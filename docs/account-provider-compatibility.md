@@ -20,10 +20,11 @@ were Claude Code 2.1.358 and Codex 0.180.0. Council's own CLI notes were recorde
    The user clicks, signs in on the provider's page and comes back. They type no command.
 2. **"Sign-in saved" needs two things:** the process exits 0, *and* one fresh status check of the *same profile* then
    reports a subscription. Neither is enough alone, and even both don't prove that the provider accepts the sign-in.
-3. **Sign in to a separate profile folder whenever a working sign-in is at stake.** `codex login` gives up the existing sign-in
-   *before* the new one succeeds, so a cancelled attempt signs that profile out. See [Profiles](#profiles).
-4. **If the browser can't return to the CLI, open a real terminal window** running the same command. Don't put a
-   field for the provider's code in Council.
+3. **Sign in to a fresh profile folder, or ask before replacing.** `codex login` gives up the existing sign-in *before* the new one
+   succeeds, so a cancelled attempt signs that profile out. "Signed out" doesn't show that there is nothing to lose. See
+   [Profiles](#profiles).
+4. **If the button doesn't get through, open a real terminal window.** The command there depends on what failed; see
+   [When the browser step fails](#when-the-browser-step-fails). Don't put a field for the provider's code in Council.
 5. **Keep it on the computer Council runs on.** Council Remote and paired devices must not start a sign-in. New commands
    are exposed to Remote *by default*, so add every sign-in command to `DESKTOP_ONLY` in `scripts/gen-remote-dispatch.py`. [code]
 6. **Allow one sign-in at a time**, across all accounts of both providers. Codex sign-ins started *outside* Council compete too; see
@@ -46,7 +47,7 @@ were Claude Code 2.1.358 and Codex 0.180.0. Council's own CLI notes were recorde
 | Folder variable | `CLAUDE_CONFIG_DIR` | `CODEX_HOME` |
 | Default account | variable **removed**, never set to `~/.claude` [noted] | variable **removed** |
 | Named account | absolute path; the CLI doesn't expand `~` [doc] | absolute path that **already exists** [doc] |
-| Without a working callback | open the printed URL, paste the code into the terminal [doc] | `codex login --device-auth` (beta), after the user turns on device codes in ChatGPT's security settings [doc] |
+| Callback unreachable | open the printed URL, paste the code into the terminal [doc] | `codex login --device-auth` (beta), after the user turns on device codes in ChatGPT's security settings [doc] |
 | Never use | `--console` (API billing), `setup-token` (prints a one-year token), `-p` | `--with-api-key`, `--with-access-token` |
 
 Sources: Claude [CLI reference](https://code.claude.com/docs/en/cli-reference),
@@ -73,7 +74,9 @@ Claude: ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_PROF
         ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID
         ANTHROPIC_IDENTITY_TOKEN ANTHROPIC_IDENTITY_TOKEN_FILE ANTHROPIC_WORKSPACE_ID
         CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN CLAUDE_CODE_OAUTH_SCOPES
-        CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDECODE
+        CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+        CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD
+        ANTHROPIC_CUSTOM_HEADERS CLAUDECODE
 Codex:  OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN
         OPENAI_FEDERATION_RULE_ID OPENAI_IDENTITY_TOKEN_FILE OPENAI_IDENTITY_TOKEN_SOURCE
         OPENAI_SPIFFE_ID OPENAI_SPIFFE_AUDIENCE SPIFFE_ENDPOINT_SOCKET
@@ -82,6 +85,11 @@ Codex:  OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN
 
 - Claude ranks all of its provider, key and token variables above the stored subscription, and with
   `CLAUDE_CODE_OAUTH_REFRESH_TOKEN` set, `auth login` opens no browser at all. [doc]
+- Any `CLAUDE_CODE_USE_...` provider switch sends requests to that provider instead of the subscription. The list has all six in the
+  [environment reference](https://code.claude.com/docs/en/env-vars) of 2026-12-28; check it again when the supported version
+  changes. Keys of a single provider, such as `ANTHROPIC_FOUNDRY_API_KEY`, aren't listed: we expect them to matter only with its switch. [unverified]
+- `ANTHROPIC_CUSTOM_HEADERS` adds headers to every request [doc], which can include one that authenticates. Status may not show it
+  [unverified], so look at the variable itself.
 - **Workload identity** is a sign-in that a managed computer supplies through the environment, and it overrides the user's own.
   While it is selected, Codex refuses `codex login` and `codex logout` [doc], and status says
   `Logged in using workload identity` [package]. Claude's federation variables rank above the stored subscription, and so does a
@@ -90,7 +98,7 @@ Codex:  OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN
   [Codex](https://learn.chatgpt.com/docs/config-file/environment-variables), and for the token source and SPIFFE names [package].
 - If any of these is set in Council's own environment, an administrator probably did it on purpose. Name the variable, never its
   value, and ask before signing in past it.
-- `claude_cloud.rs` already removes most of the Claude list. `setup.rs::run_cmd` and the normal chat and worker
+- `claude_cloud.rs` already removes some of the Claude list, but not the last three provider switches or the custom headers. `setup.rs::run_cmd` and the normal chat and worker
   launches remove only the folder variable. [code] So a cleaned status can say "subscription" while a worker inherits a
   key or workload identity and uses that instead. T579 should use one shared list for sign-in, status and launches. Until
   launches use it too, say that the variable is present and don't call the account ready.
@@ -156,22 +164,22 @@ failure is "That sign-in didn't finish." After Cancel it is "Cancelled."
 
 | Fresh status | Compared with before | Tell the user |
 |---|---|---|
-| Subscription | It had none | "Signed in as <email>." |
+| Subscription | Status showed none, and the email is known now | "Signed in as <email>." |
 | Subscription | Same email | "The sign-in for <email> is still saved." Not proof that it is the same organization or that it still works |
 | Subscription | **Another email** | "This profile is now signed in as <new>, not <old>." Never call it the earlier sign-in, not even after Cancel |
-| Subscription | Either email or the earlier status is unknown. Always so for Codex's text | "A sign-in is saved, but Council can't tell which account it is, or whether it still works." |
+| Subscription | The email now is unknown, or the earlier email or status was. Always so for Codex's text, **on a first sign-in too** | "A sign-in is saved, but Council can't tell which account it is, or whether it still works." |
 | Another method | | "This is signed in another way, not with your subscription." |
-| Signed out | | "Not signed in." If it was signed in before, say that the attempt removed it |
+| Signed out | | "Not signed in." If it was signed in before, say that the attempt removed it. For Codex in a used profile, otherwise: "Anything saved here before may be gone." |
 | Can't tell | | "The state of this sign-in is unknown." Offer Check again |
 
 Offer the test prompt after every subscription row, and Try again after the others. When the account changed or can't be told, don't start new work
 on it until the user confirms the account: Council's name for the account may no longer fit who is signed in. Running
 workers in that folder are affected too. Cancel can't undo the change, and Council must not try to by signing out.
-Codex's text has no email, but `account/read` does.
+Codex's text has no email, but `account/read` does. Without it, ask after every Codex sign-in: "Which account did you use?"
 
 **Cancel and retry.** Start the CLI in its own process group. On Cancel, on closing Council, or after a limit of about 10
 minutes, send SIGTERM to the group, then SIGKILL after a few seconds, wait for it to exit, and only then check status once. Retry starts
-a fresh process with the same folder. Never reuse an old URL or code. For Codex, expect the profile's earlier sign-in to be gone
+a fresh process with the same folder, after the same question as for any used profile ([Profiles](#profiles)). Never reuse an old URL or code. For Codex, expect the profile's earlier sign-in to be gone
 as soon as the command has started. For Claude, the docs say the old one is kept until the new one is saved (2.1.318 or later), but not what
 stopping the command does [unverified]. Never run `logout`, delete files or clear a folder to "reset". Claude's
 logout also removes saved MCP sign-ins and plugin secrets. [doc]
@@ -184,9 +192,20 @@ write nothing to it. Codex also writes its own `codex-login.log`. [doc] Don't re
 
 - **New account:** make a new private folder (mode 0700), such as `~/.claude-work` or `~/.codex-work`. Sign in there, then save the
   account in Council once status confirms it. `account_add` needs the folder to exist. [code] Keep the folder after a
-  failure and reuse it for the retry.
+  failure and offer it for the retry, now as a used profile: the failed attempt may have stored something.
+- **Every used profile needs a yes first, whatever its status says.** Codex filters the stored sign-in by policy before it reports it, so an
+  excluded one reads as `Not logged in`, and `codex login` then clears it all the same. [review: 0.180.0 source; the docs describe
+  `allowed_login_methods` and `allowed_chatgpt_workspaces`] So neither "signed out" nor "can't tell" means empty. Before signing in to a used profile, say: "This
+  replaces any sign-in saved in this profile, even one Council can't see, and even if you cancel." Continue only after an explicit
+  **Replace**, and offer **Use a new profile** beside it.
+  - Fresh means one thing only: Council has just made the folder for this sign-in, under a name it hasn't used before. An existing, empty
+    or missing folder, `~/.codex` and `~/.claude` included, counts as used. With a keyring the entry belongs to the path and can outlive the folder.
+  - Use the same rule for Claude. It normally keeps the old sign-in until the new one is saved, so there leave out "even if you cancel".
 - **One folder, one account.** Before adding or signing in, compare the folder with every other account of that provider *and* the provider's
   default folder, even when the default isn't in Council. Refuse it when it is the same folder on disk, or lies inside or around one.
+  To find nesting, walk up from each of the two folders to `/` and compare every folder on the way with the other one by device and inode.
+  Comparing paths alone misses a bind mount. One case remains: a mount of a folder *inside* a profile, seen from elsewhere, has no
+  common parent to find. Making fresh profiles directly in the home folder avoids it.
   Two accounts on one folder look separate, but a sign-in to either replaces or removes both. `account_add` and `Store::add_account` compare
   only the text, so a link, `/home` against `/var/home`, or a link to `~/.codex` gets through today. [code]
 - **Never set `CLAUDE_CONFIG_DIR` to a link to `~/.claude`.** `configDirectory` then resolves to the right folder, but the CLI looks for
@@ -197,8 +216,8 @@ write nothing to it. Codex also writes its own `codex-login.log`. [doc] Don't re
   or a network fault then leaves the profile signed out, and revoking can't be undone by restoring a file. Running workers and
   the user's own terminal lose it too. So:
   - Offer **Add another account** in a new folder, not **Sign in again**. The old profile stays as it is until the new one is confirmed.
-  - Offer signing in to the same folder only when it is already signed out or a prompt was refused. If the user still wants it for a
-    working account, first say: "This signs this account out now, even if you cancel." Refuse while its workers are running.
+  - Signing in to the same folder always needs the yes above, also when it reads as signed out or a prompt was refused. Refuse while its
+    workers are running.
   - Don't silently point an existing Council account at the new folder. Codex keeps its sessions and settings in the old one [doc], so
     chats couldn't be resumed. Let the user pick the new account for new work and remove the old one.
 - **Claude account that already works:** signing in again replaces the profile's sign-in when it succeeds, for workers and the user's
@@ -236,7 +255,7 @@ Council and both CLIs run inside the box (`scripts/install.sh`), and the browser
 - **Opening the browser:** Council already opens links from the box with `xdg-open` [code], which suggests the CLIs can too
   [unverified]. In a box without its own `xdg-open`, distrobox makes that name a link to `distrobox-host-exec` [package], so opening a
   page can start the same installation. Resolve `xdg-open` first. If it leads to `distrobox-host-exec` and the check above fails,
-  don't start the sign-in from the button. If nothing opens, offer the terminal window, where the CLI prints its URL.
+  don't start the sign-in from the button. If nothing opens, see [When the browser step fails](#when-the-browser-step-fails).
 - **Terminal window:** the fallback runs on the host and re-enters the box. Only after the check passes, call `host-spawn` itself, which has no
   installer. As an argument list, with no shell string:
 
@@ -255,20 +274,46 @@ host-spawn --no-pty <host terminal> <its "run this" option>
 
 ### The Codex callback port
 
-Codex receives the browser on `localhost:1455` by default. [doc] There is one such port for the whole computer, and the box shares it with the
-host. Council's own "one at a time" doesn't cover a `codex login` in a terminal, the ChatGPT app or an editor extension. Codex 0.180.0 contains
-a `GET /cancel` request and the messages `Login cancelled` and `Port ... is already in use`. [package] We read these as: a new sign-in asks the one
-that holds the port to stop, and gives up if the port stays taken [unverified]. So plan for both directions:
+Codex receives the browser on `localhost:1455` by default [doc], and on **1457** when it can't have that port. [review: 0.180.0 source; the package has
+`default login callback port is unavailable; falling back to the registered fallback port`] Its first line names the one it took. The whole
+computer shares these ports, and the box shares them with the host. Council's own "one at a time" doesn't cover a `codex login` in a terminal, the
+ChatGPT app or an editor extension. Before falling back, Codex asks whatever holds the port to stop (`GET /cancel`), which ends another waiting Codex
+sign-in (`Login cancelled`). [package for the texts; that one really ends the other is unverified]
 
-- **Council's sign-in can end someone else's.** Before starting, see whether anything listens on that port on `127.0.0.1`. If so, don't start:
-  "Another Codex sign-in seems to be open. Finish or close it, then try again." Nothing is lost at that point, whereas a started `codex login`
-  may already have removed the profile's sign-in. Only look at whether the port is taken. Don't send it a request, and never stop the program that holds it.
+| 1455 | 1457 | What `codex login` does |
+|---|---|---|
+| Free | Any | Uses 1455 |
+| Another Codex sign-in | Any | Ends that one and uses 1455 |
+| Another program | Free | Uses 1457 and works as usual |
+| Another program | Another program | Fails with `Port ... is already in use`, *after* the profile's sign-in may have been cleared |
+
+- **Look before starting.** See whether anything listens on the two ports on `127.0.0.1`. Don't send it a request, and never stop the program that holds it.
+  - Only 1455 taken: this is no failure. Council can't tell who holds it, so ask: "Another Codex sign-in may be open. Continuing may end it." Offer
+    Continue and Cancel.
+  - Both taken: don't start. "Two programs are using the ports Codex needs. Close one and try again", or offer the device code, which needs no port.
 - **Someone else's sign-in can end Council's.** The check can't prevent that. The process then fails although nobody pressed Cancel. Treat it as
   a failure, not as a cancel, and check status as usual. The profile may be signed out now.
 - **After Cancel, wait until the process is gone** before allowing another sign-in, also of another profile. Tell the user to close the old browser
-  tab: if they finish it later, it reaches whichever sign-in holds the port by then. It should be refused there [unverified], but it can confuse.
+  tab: if they finish it later, it reaches whichever sign-in holds that port by then. It should be refused there [unverified], but it can confuse.
 - Don't retry by itself. Two programs that both retry would keep ending each other's sign-ins.
 - Claude's documented flow names no fixed port, so a Claude and a Codex sign-in aren't known to compete. One at a time is still simpler to follow.
+
+### When the browser step fails
+
+Two different faults look alike to the user and need different help:
+
+| | No browser opened | The page opened, but can't reach `localhost` |
+|---|---|---|
+| Sign | Codex prints `Browser launch failed; open the URL above manually.` [package] | The browser shows a connection error after signing in. The CLI says nothing and keeps waiting |
+| Is the callback working? | Yes | No, for instance in a box with its own network, or with the browser on another computer |
+| Codex | Terminal window with plain `codex login`; open the printed URL in a browser on this computer | Terminal window with `codex login --device-auth`. Opening the URL again or by hand can't help |
+| Claude | Terminal window; open the printed URL | Terminal window; open the printed URL and paste the code [doc] |
+
+- Council can see the first from the output. For the second, ask: offer **The page couldn't connect back** next to Cancel while waiting.
+- Either way, first stop the waiting process and check status, then start the other command. That is a new sign-in to a used profile, so the
+  question in [Profiles](#profiles) applies. `--device-auth` also clears the old sign-in first. [review]
+- Device codes must be turned on in ChatGPT first. [doc] If they aren't, Codex says so and the user has to change that setting or ask their administrator.
+- In a box known to have its own network, offer the device code straight away.
 
 **Other computers.** Over SSH the callback goes to that computer and the browser may open on the wrong one. Leave this out of T579's first
 version: show "Sign in on <device>". Copying a sign-in between computers is not a substitute. Anthropic says to sign in on each
@@ -289,14 +334,16 @@ one. [doc]
   credential variables to remove. A test keeps that list equal to the one above.
 - [`fake_account_cli.py`](../src-tauri/tests/fakes/fake_account_cli.py): symlink it as `claude` or `codex`. It acts out success, a second
   account, an API key, refusal, a sign-in that wasn't saved, false success, waiting for cancel, a browser that finished just before the
-  cancel, and a hanging status, with a separate state for each profile. All `codex` symlinks in one folder share one callback port: a second sign-in
-  ends the waiting one, and `callback_busy` stands for another program on the port.
+  cancel, a browser that didn't open, an unreachable callback, a device code, and a hanging status, with a separate state for each profile. All `codex`
+  symlinks in one folder share the two callback ports: a second sign-in ends the waiting one, and `callback_busy` lists ports that another program
+  holds. `policy_hides` makes a stored Codex sign-in read as signed out. Any listed credential variable hides a stored subscription, so a forgotten one
+  shows; for most of them that is a safety choice of the fake, not known behaviour.
   As `codex` it clears the profile's sign-in as soon as a sign-in starts, like 0.180.0. As `claude` it keeps it until a new one is stored.
   The default folder may be missing, as on first use, and is made by the first sign-in; a folder named in `CODEX_HOME` must exist. Unsupported
   arguments exit 64 and change nothing. Each call records the names of all listed credential variables it was given, never their values, so a T579
   test can require that list to be empty.
 - `scripts/proof_tests/test_account_fakes.py` checks both and holds small reference versions of the rules: `classify` (status), `clashes`
-  (folders) and `holds` (what changed). It runs with the proof.
+  (folders), `needs_consent` (replacing) and `holds` (what changed). It runs with the proof.
 
 ```python
 (tmp / "claude").symlink_to(FAKES / "fake_account_cli.py")
@@ -308,7 +355,7 @@ They test Council's handling. They are no evidence of how the real CLIs behave.
 
 ## Still to verify
 
-Only the user can settle these, with their own real sign-in on their computer. Until then, keep the terminal fallback in the first version.
+Only the user can settle most of these, with their own real sign-in on their computer. Until then, keep the terminal fallback in the first version.
 
 | # | Question | If the answer is no |
 |---|---|---|

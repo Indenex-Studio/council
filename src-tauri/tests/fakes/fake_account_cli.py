@@ -16,22 +16,32 @@ Beside the symlink a test may write:
             stored_then_wait
                             profile becomes `second_account`, then it waits like `wait`: the browser
                             finished just before the user cancelled
+            browser_failed  the CLI can't open a browser and says so; the page is opened by hand and
+                            the callback works, so the profile becomes `subscription`, exit 0
+            unreachable     the page opens but can't reach the callback: waits like `wait`
           Any other word exits 64. When nothing is stored, `claude` keeps the earlier sign-in. `codex`
           has already cleared it, as 0.180.0 does before the browser opens.
+          `codex login --device-auth` clears it too, but needs no callback port, so `browser_failed`
+          and `unreachable` succeed there.
   status  a case name from account_status_cases.json, overriding what the profile holds,
           or `hang` (exit 1 without output after `wait_seconds`)
+  policy_hides
+          its presence means a policy excludes the stored `codex` sign-in: status says `Not logged in`,
+          and a sign-in still clears what is stored
   callback_busy
-          its presence means a program that isn't Codex holds Codex's callback port: `codex` sign-in exits 1
+          the callback ports, 1455 and 1457, that a program other than Codex holds, separated by spaces.
+          `codex` takes 1455, else 1457, else exits 1
 
-The folder that holds the symlink stands for one computer, with one Codex callback port. A second
-`codex` sign-in there ends the one that is waiting, whatever its profile, as 0.180.0 can.
+The folder that holds the symlink stands for one computer. A second `codex` sign-in there ends the one
+that waits on the port it takes, whatever its profile, as 0.180.0 can (assumed for 1457).
 
 It appends each call to `calls` as JSON: arguments, profile folder, whether the folder variable was
 set, and names (never values) of the credential variables it was given.
 
 The profile's state is one word in `fake-account-state` in its folder: CLAUDE_CONFIG_DIR or
 CODEX_HOME, else the default folder under HOME, which the first sign-in creates. Tests must set
-HOME to a temporary folder. Arguments the real sign-in and status don't need exit 64 and change nothing.
+HOME to a temporary folder. Any listed credential variable that is set hides a stored subscription,
+so a forgotten one shows. Arguments the real sign-in and status don't need exit 64 and change nothing.
 """
 import json
 import os
@@ -46,17 +56,18 @@ STATE = "fake-account-state"
 KINDS = {
     "claude": ("CLAUDE_CONFIG_DIR", ".claude", (["auth", "login"],),
                (["auth", "status"], ["auth", "status", "--json"])),
-    "codex": ("CODEX_HOME", ".codex", (["login"],), (["login", "status"],)),
+    "codex": ("CODEX_HOME", ".codex", (["login"], ["login", "--device-auth"]), (["login", "status"],)),
 }
-# The first of these that is set decides the status, ahead of a stored sign-in. The other credential
-# variables are only recorded in `calls`: how status shows them isn't known.
+# The first of these that is set decides the status, ahead of a stored sign-in. For any other listed
+# credential variable the real answer isn't known: it shows as FORGOTTEN, never as a subscription.
 OVERRIDES = {
-    "claude": {"CLAUDE_CODE_USE_BEDROCK": "third_party", "CLAUDE_CODE_USE_VERTEX": "third_party",
-               "CLAUDE_CODE_USE_FOUNDRY": "third_party", "ANTHROPIC_AUTH_TOKEN": "unknown_method",
-               "ANTHROPIC_API_KEY": "api_key", "CLAUDE_CODE_OAUTH_TOKEN": "oauth_token",
-               "ANTHROPIC_PROFILE": "unknown_method", "ANTHROPIC_FEDERATION_RULE_ID": "unknown_method"},
+    "claude": {**dict.fromkeys(("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+                                "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+                                "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD"), "third_party"),
+               "ANTHROPIC_API_KEY": "api_key", "CLAUDE_CODE_OAUTH_TOKEN": "oauth_token"},
     "codex": {"OPENAI_FEDERATION_RULE_ID": "workload_identity", "CODEX_ACCESS_TOKEN": "access_token"},
 }
+FORGOTTEN = {"claude": "unknown_method", "codex": "new_wording"}
 
 
 def word(name, default=""):
@@ -96,36 +107,58 @@ def status(folder):
     for name, case in OVERRIDES[KIND].items():
         if os.environ.get(name):
             return show(case, folder)
+    if any(os.environ.get(n) for n in DATA["credential_variables"][KIND]):
+        return show(FORGOTTEN[KIND], folder)
+    if KIND == "codex" and (HERE / "policy_hides").exists():
+        return show("signed_out", folder)
     state = folder / STATE
     return show(state.read_text().strip() if state.exists() else "signed_out", folder)
 
 
-def login(folder):
+def take_port():
+    """Take Codex's callback port and return it with a check for having lost it, or (None, None)."""
+    busy = word("callback_busy").split()
+    number = next((p for p in ("1455", "1457") if p not in busy), None)
+    if number is None:
+        return None, None
+    me, port = str(os.getpid()), HERE / f"callback-{number}"
+    # Replace in one step, so a waiting sign-in never reads half a line.
+    mine = HERE / f"callback-{number}.{me}"
+    mine.write_text(me)
+    mine.replace(port)
+    return number, lambda: port.read_text() != me
+
+
+def login(folder, device):
     does = word("login", "success")
     stores = {"success": "subscription", "second_account": "second_account", "api_key": "api_key",
-              "stored_then_wait": "second_account"}
-    if does not in {*stores, "denied", "not_saved", "claims_success", "wait"}:
+              "stored_then_wait": "second_account", "browser_failed": "subscription"}
+    if does not in {*stores, "denied", "not_saved", "claims_success", "wait", "unreachable"}:
         return fail("fake_account_cli: unknown login word " + does, 64)
-    replaced = lambda: False  # noqa: E731
+    if device and does in ("browser_failed", "unreachable"):
+        does = "success"
+    lost = lambda: False  # noqa: E731
     if KIND == "codex":
         if os.environ.get("OPENAI_FEDERATION_RULE_ID"):
             return fail("Synthetic refusal: workload identity controls authentication")
         (folder / STATE).unlink(missing_ok=True)
-        if (HERE / "callback_busy").exists():
-            return fail("Synthetic failure: the callback port is already in use")
-        me, port = str(os.getpid()), HERE / "callback-port"
-        # Replace in one step, so a waiting sign-in never reads half a line.
-        mine = HERE / f"callback-port.{me}"
-        mine.write_text(me)
-        mine.replace(port)
-        replaced = lambda: port.read_text() != me  # noqa: E731
+        if not device:
+            number, lost = take_port()
+            if number is None:
+                return fail("Synthetic failure: Port 1457 is already in use")
+            print(f"Starting local login server on http://localhost:{number}", flush=True)
     folder.mkdir(parents=True, exist_ok=True)
     if does == "stored_then_wait":
         (folder / STATE).write_text(stores[does])
     print("Open this page to sign in: https://signin.example.invalid/synthetic", flush=True)
-    if does in ("wait", "stored_then_wait") and wait(replaced):
+    if device:
+        print("Synthetic one-time code: EXAMPLE", flush=True)
+    if does == "browser_failed":
+        fail("Browser launch failed; open the URL above manually.")
+    waits = ("wait", "stored_then_wait", "unreachable")
+    if does in waits and wait(lost):
         return fail("Synthetic failure: another sign-in took the callback port")
-    if does in ("denied", "not_saved", "wait", "stored_then_wait"):
+    if does in ("denied", "not_saved", *waits):
         return fail("Synthetic sign-in failure: " + does)
     if does in stores:
         (folder / STATE).write_text(stores[does])
@@ -151,7 +184,7 @@ def main():
     # Only a folder that was asked for by name has to exist already.
     if KIND == "codex" and chosen and not folder.is_dir():
         return show("folder_missing", folder)
-    return login(folder) if args in logins else status(folder)
+    return login(folder, "--device-auth" in args) if args in logins else status(folder)
 
 
 sys.exit(main())

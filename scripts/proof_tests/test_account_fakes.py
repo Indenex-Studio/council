@@ -1,6 +1,6 @@
 """The synthetic sign-in CLI and its status cases (docs/account-provider-compatibility.md).
 
-`classify`, `clashes` and `holds` are the document's rules in code, as a reference for the app's own.
+`classify`, `clashes`, `needs_consent` and `holds` are the document's rules in code, as a reference for the app's own.
 """
 import json
 import os
@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKES = ROOT / "src-tauri/tests/fakes"
@@ -32,10 +33,22 @@ def same_folder(a, b):
 
 
 def clashes(folder, taken):
-    """Whether a profile folder is, contains or lies in one that is taken. `taken` includes the default folder."""
-    mine = Path(os.path.realpath(folder))
-    return any(same_folder(folder, t) or mine in Path(os.path.realpath(t)).parents
-               or Path(os.path.realpath(t)) in mine.parents for t in taken)
+    """Whether a profile folder is, contains or lies in one that is taken. `taken` includes the default folder.
+
+    Every folder on the way up is compared by identity, in both directions, so a mount can't hide one."""
+    def within(inner, outer):
+        inner = Path(os.path.realpath(inner))
+        return any(same_folder(p, outer) for p in (inner, *inner.parents))
+    return any(within(folder, t) or within(t, folder) for t in taken)
+
+
+def needs_consent(folder, just_made):
+    """Whether signing in there may replace something. Decide before running the CLI there.
+
+    Only a folder Council has just made for this, under a new name, can't hold a sign-in. A status, `signed_out`
+    included, is no evidence, because a policy can hide what is stored. Neither is an empty or missing folder:
+    a keyring keeps its entry under the folder's path."""
+    return not just_made or any(Path(folder).iterdir())
 
 
 def classify(kind, folder, code, out, err):
@@ -74,9 +87,11 @@ def holds(before, after):
     """What a profile holds after a sign-in ended in any way. Each is (result, email or None)."""
     if after[0] != "subscription":
         return after[0]
+    if not after[1]:
+        return "account_not_known"
     if before[0] in ("signed_out", "other_method"):
         return "new_sign_in"
-    if before[0] == "subscription" and before[1] and after[1]:
+    if before[0] == "subscription" and before[1]:
         return "same_email" if before[1].lower() == after[1].lower() else "account_changed"
     return "account_not_known"
 
@@ -113,10 +128,10 @@ class AccountFakes(unittest.TestCase):
     def status(self, kind, **env):
         return self.snapshot(kind, **env)[0]
 
-    def login(self, kind, word=None, **env):
+    def login(self, kind, word=None, *more, **env):
         if word:
             self.say("login", word)
-        return self.run_cli(kind, *LOGIN[kind], **env)[0]
+        return self.run_cli(kind, *LOGIN[kind], *more, **env)[0]
 
     @contextmanager
     def waiting(self, kind, word="wait", **env):
@@ -125,7 +140,11 @@ class AccountFakes(unittest.TestCase):
         with subprocess.Popen([self.home / kind, *LOGIN[kind]], env=self.env(**env), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as child:
             try:
-                self.assertIn("https://signin.example.invalid/", child.stdout.readline())
+                child.shown = ""
+                while "https://signin.example.invalid/" not in child.shown:
+                    line = child.stdout.readline()
+                    self.assertTrue(line, "it ended without showing its page")
+                    child.shown += line
                 self.say("login", "success")
                 yield child
             finally:
@@ -205,10 +224,50 @@ class AccountFakes(unittest.TestCase):
             with self.subTest(folder=str(folder)):
                 self.assertTrue(clashes(folder, taken))
         self.assertFalse(clashes(self.profile("work-two"), taken))
+        # A folder that doesn't exist yet can clash too.
+        self.assertTrue(clashes(self.home / "home-again/work/new", taken))
         # Why it matters: signing in through the alias takes away the default profile's sign-in.
         self.login("codex")
         self.cancel("codex", CODEX_HOME=self.home / "to-default")
         self.assertEqual(self.status("codex"), "signed_out")
+
+    def test_nested_folders_clash_across_a_bind_mount(self):
+        # `mounted` stands for a bind mount of `work`: another path, no link, the same folder on disk.
+        work, mounted, other = self.profile("work"), self.profile("mounted"), self.profile("other")
+        for parent in (work, mounted):
+            (parent / "inner").mkdir()
+        samefile = os.path.samefile
+
+        def through_mount(a, b):
+            a, b = (work / Path(p).relative_to(mounted) if Path(p).is_relative_to(mounted) else p for p in (a, b))
+            return samefile(a, b)
+
+        with mock.patch("os.path.samefile", through_mount):
+            for folder, taken in ((mounted, work), (mounted / "inner", work), (work, mounted / "inner"),
+                                  (work / "inner", mounted), (mounted, work / "inner")):
+                with self.subTest(folder=folder.name, taken=taken.name):
+                    self.assertTrue(clashes(folder, [other, taken]))
+            self.assertFalse(clashes(mounted, [other]))
+
+    def test_signed_out_does_not_mean_empty(self):
+        used, fresh = self.profile("used"), self.profile("fresh")
+        self.assertFalse(needs_consent(fresh, just_made=True))
+        self.assertTrue(needs_consent(fresh, just_made=False))
+        self.login("codex", CODEX_HOME=used)
+        self.say("policy_hides", "")
+        # Status can't see the stored sign-in, so it must not be what decides.
+        self.assertEqual(self.status("codex", CODEX_HOME=used), "signed_out")
+        self.assertTrue(needs_consent(used, just_made=False))
+        self.assertTrue(needs_consent(used, just_made=True))
+        # A cancelled sign-in in a fresh profile leaves it alone.
+        self.cancel("codex", CODEX_HOME=fresh)
+        (self.home / "policy_hides").unlink()
+        self.assertEqual(self.status("codex", CODEX_HOME=used), "subscription")
+        # In the same profile it is lost, with the policy gone as well.
+        self.say("policy_hides", "")
+        self.cancel("codex", CODEX_HOME=used)
+        (self.home / "policy_hides").unlink()
+        self.assertEqual(self.status("codex", CODEX_HOME=used), "signed_out")
 
     # ---- how a sign-in ends
 
@@ -265,8 +324,10 @@ class AccountFakes(unittest.TestCase):
         # The browser finished first: the profile is signed in, but not as the account it had.
         for kind, expect in (("claude", "account_changed"), ("codex", "account_not_known")):
             with self.subTest(kind=kind):
-                self.assertEqual(holds(self.snapshot(kind), ("subscription", None)), "new_sign_in")
+                before = self.snapshot(kind)
                 self.login(kind)
+                # Codex's text never says who signed in, so the first sign-in needs confirming as well.
+                self.assertEqual(holds(before, self.snapshot(kind)), "new_sign_in" if kind == "claude" else expect)
                 before = self.snapshot(kind)
                 self.cancel(kind, "stored_then_wait")
                 self.assertEqual(holds(before, self.snapshot(kind)), expect)
@@ -276,13 +337,15 @@ class AccountFakes(unittest.TestCase):
         for before, after, expect in (
                 (first, first, "same_email"), (first, ("subscription", "First@Example.com"), "same_email"),
                 (first, second, "account_changed"), (first, ("subscription", None), "account_not_known"),
+                (("signed_out", None), ("subscription", None), "account_not_known"),
+                (("other_method", None), ("subscription", None), "account_not_known"),
                 (("unknown", None), first, "account_not_known"), (("signed_out", None), first, "new_sign_in"),
                 (("other_method", None), first, "new_sign_in"), (first, ("signed_out", None), "signed_out"),
                 (first, ("other_method", None), "other_method"), (first, ("unknown", None), "unknown")):
             with self.subTest(before=before, after=after):
                 self.assertEqual(holds(before, after), expect)
 
-    # ---- one Codex callback port for the whole computer
+    # ---- Codex callback ports, shared by the whole computer
 
     def test_a_second_codex_sign_in_ends_the_first(self):
         one, two = ({"CODEX_HOME": self.profile(n)} for n in ("one", "two"))
@@ -299,11 +362,40 @@ class AccountFakes(unittest.TestCase):
             self.assertEqual(self.login("codex"), 0)
             self.assertIsNone(claude.poll())
 
-    def test_a_busy_callback_port_costs_the_sign_in(self):
+    def test_codex_falls_back_to_its_second_port(self):
+        self.say("callback_busy", "1455")
+        with self.waiting("codex") as child:
+            self.assertIn("http://localhost:1457", child.shown)
+        self.assertEqual((self.login("codex"), self.status("codex")), (0, "subscription"))
+        (self.home / "callback_busy").unlink()
+        with self.waiting("codex") as child:
+            self.assertIn("http://localhost:1455", child.shown)
+
+    def test_both_callback_ports_busy_costs_the_sign_in(self):
         self.login("codex")
-        self.say("callback_busy", "")
+        self.say("callback_busy", "1455 1457")
         self.assertEqual((self.login("codex"), self.status("codex")), (1, "signed_out"))
+        # A device code needs no port, and Claude doesn't use these.
+        self.assertEqual((self.login("codex", None, "--device-auth"), self.status("codex")), (0, "subscription"))
         self.assertEqual(self.login("claude"), 0)
+
+    def test_no_browser_is_not_an_unreachable_callback(self):
+        # Without a browser the page can be opened by hand, and the callback still works.
+        self.say("login", "browser_failed")
+        code, _, err = self.run_cli("codex", *LOGIN["codex"])
+        self.assertIn("Browser launch failed", err)
+        self.assertEqual((code, self.status("codex")), (0, "subscription"))
+        # With an unreachable callback nothing is said, waiting doesn't help, and only a device code does.
+        self.say("wait_seconds", "0")
+        self.say("login", "unreachable")
+        code, _, err = self.run_cli("codex", *LOGIN["codex"])
+        self.assertNotIn("Browser launch failed", err)
+        self.assertEqual((code, self.status("codex")), (1, "signed_out"))
+        self.assertEqual((self.login("codex", "unreachable", "--device-auth"), self.status("codex")), (0, "subscription"))
+
+    def test_a_device_code_gives_up_the_old_sign_in_too(self):
+        self.login("codex")
+        self.assertEqual((self.login("codex", "denied", "--device-auth"), self.status("codex")), (1, "signed_out"))
 
     # ---- credentials in the environment
 
@@ -326,11 +418,12 @@ class AccountFakes(unittest.TestCase):
     def test_environment_credentials_hide_the_stored_sign_in(self):
         for kind in VARS:
             self.login(kind)
-        for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_OAUTH_TOKEN",
-                     "ANTHROPIC_FEDERATION_RULE_ID", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
-            with self.subTest(name=name):
-                self.assertIn(self.status("claude", **{name: "fixture"}), ("other_method", "unknown"))
-        self.assertEqual(self.status("codex", CODEX_ACCESS_TOKEN="fixture"), "other_method")
+        for kind, names in CASES["credential_variables"].items():
+            for name in names:
+                with self.subTest(name=name):
+                    self.assertIn(self.status(kind, **{name: "fixture"}), ("other_method", "unknown"))
+        for name in ("MANTLE", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD"):
+            self.assertEqual(self.status("claude", **{f"CLAUDE_CODE_USE_{name}": "1"}), "other_method")
         self.assertEqual([self.status(k) for k in VARS], ["subscription", "subscription"])
 
     def test_workload_identity_owns_codex_sign_in(self):
