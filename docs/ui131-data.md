@@ -35,17 +35,24 @@ Each `link.view` can be assigned to `app.view`, and `link.itemId` to `app.focusI
 ## What the words mean
 
 - **Running** needs current evidence: a live process of the same run, or a confirmed Codex stream. This follows
-  `workerStatus`, and drops a stream after 45 quiet minutes, as Council does. Everything else that is saved as working is `unconfirmed`, with a reason. Claude web sessions always
-  are. When Remote is offline, nothing is running. Never add the two counts together.
+  `workerStatus`, and drops a stream after 45 quiet minutes, as Council does. Everything else that is saved as working is
+  `unconfirmed`, with a reason. Claude web sessions always are, and so is a Codex task whose recovery timed out: Council
+  stopped only its own monitor. A later record with another provider, model or start ends what the earlier run showed.
+  When Remote is offline, nothing is running. Never add the two counts together.
 - **`lastConfirmedEvent`** is something the worker's CLI or provider did. It is null when neither the cloud monitor nor a
   loaded conversation shows one, which is normal for a local worker that isn't open. **`lastObservation`** is only when
   Council last looked or wrote. Don't show it as progress.
 - **`dependencies: null`** means not known. `[]` means there are none. A `done` dependency is marked done, and no
   known hold or queue phase contradicts it. Admission also checks the saved result and released reservations, which the
   app doesn't get, so don't say that a worker may start.
-- **`stage.current: false`** means the dashboard is older than 30 seconds or other records contradict it.
+- **`stage.current: false`** means the dashboard is older than 30 seconds or other records contradict it. A stage that
+  follows a review counts only while the dashboard read the same latest verdict as the conversation.
 - **`blocking`** says who can move the worker on. Null means that nothing recorded holds it up.
-- **`hold: unknown`** differs from `none`. Acknowledging a hold stays in Settings, with the exact `record`.
+  `waiting_for_slot` appears only for a local worker while a fresh dashboard shows no free slot. Council doesn't publish its
+  other reasons (files, usage, provider limits), so a ready worker otherwise has `queue_reason_unknown`.
+- **`hold: unknown`** differs from `none`. Everything in the holds list has `ownerCanClear: true`. Acknowledging it
+  stays in Settings, with the exact `record`. With `false` the launch stays reserved and there is nothing to acknowledge.
+  An entry of another run of the worker doesn't count.
 - Times more than five seconds after `now` are dropped.
 
 ## Review evidence
@@ -59,15 +66,17 @@ Nothing here authorizes anything. Council's own gate (`projects/publication.rs`)
 | `stale` | Council invalidated the verdict, or it is for another branch |
 | `unbound` | It doesn't name one exact commit |
 | `none` | The whole conversation is loaded and has no verdict |
-| `unknown` | Only the dashboard's verdict is known, or the records contradict each other |
+| `unknown` | Only the dashboard's verdict is known, or the records contradict each other. `latest.outcome` is `unknown` too when two copies of the latest verdict differ |
 
 Load the worker's conversation (`views`) for full evidence. The dashboard gives only the latest verdict that wasn't
 invalidated, and not whether it names one exact commit, so its `revision` is null. Show `recordedCommit` as text.
 
 A sign-off is `approved` only when its entry, the latest request and the images agree on one commit, as Council's gate
-requires. Pass the answered request (`api.projectChat` without a limit) and `visuals`. Without them it is `unknown`.
+requires. Its commit has 40 or 64 hex digits and isn't all zeros. Pass the answered request (`api.projectChat` without a limit) and `visuals`. Without them it is `unknown`.
 
-`openApprovals` has only requests of the run that waits now, from workers, the coordinator and the chat's reviewer.
+`openApprovals` has only requests of the run that waits now, from workers, the coordinator and the chat's reviewer, and
+only from a copy of the conversation that no later record outdates. `attention` lists each request once: a question stands
+for the worker that waits for its answer, a hold for the failed launch behind it, and only the latest sign-off request counts.
 
 ## Not available from the app today
 
@@ -76,4 +85,5 @@ Show these as unknown:
 - the current head of a branch or pull request, and whether a pull request is merged
 - test and check results per commit, and findings as separate entries (a verdict has one summary text)
 - the device of a worker that only the dashboard knows, and dependencies on Remote
+- why Council keeps a ready worker in the queue while slots are free, and whether a reservation was given up
 - whether an entry of the autopilot log worked out: `action` entries have no status

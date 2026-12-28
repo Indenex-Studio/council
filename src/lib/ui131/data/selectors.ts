@@ -50,18 +50,28 @@ export function attention(m: ProjectModel): Attention[] {
     explained.add(a.threadId);
     add("approval", a.itemId, a.workerId, a.text, a.at, a.link);
   }
-  for (const d of m.decisions) if (d.open) add(d.kind === "question" ? "decision" : "signoff", d.id, d.workerId, d.question, d.at, d.link);
+  // The question itself is the request, so whoever waits for its answer isn't listed again.
+  let askedInChat = false;
+  for (const d of m.decisions) if (d.open && !d.superseded) {
+    explained.add(d.askedIn);
+    askedInChat ||= !m.workerById.has(d.askedIn);
+    add(d.kind === "question" ? "decision" : "signoff", d.id, d.workerId, d.question, d.at, d.link);
+  }
   for (const w of m.workers) {
     if (w.archived) continue;
     const at = w.lastObservation?.at ?? null;
     if (w.status === "waiting_for_you" && !explained.has(w.id)) add("answer", w.id, w.id, w.title, at, w.link);
-    if (w.hold.state === "held") add("hold", w.id, w.id, w.hold.nextAction ?? w.title, at, w.link);
+    if (w.hold.state === "held") {
+      // A held worker always ended too. That is the same thing to look at.
+      add("hold", w.id, w.id, w.hold.nextAction ?? w.title, at, w.link);
+      continue;
+    }
     if (w.status === "failed") add("failed", w.id, w.id, w.error ?? w.title, at, w.link);
     if (w.status === "usage_limit") add("usage_limit", w.id, w.id, w.error ?? w.title, at, w.link);
-    if (w.stage?.current && w.stage.value === "review_failed") add("review_failed", w.id, w.id, w.review.latest?.summary ?? w.title, w.review.latest?.at ?? at, w.link);
+    if (w.stage?.current && w.stage.value === "review_failed") add("review_failed", w.id, w.id, w.review.latest?.outcome === "failed" ? w.review.latest.summary : w.title, w.review.latest?.at ?? at, w.link);
   }
   for (const s of [m.coordinator, m.chatReviewer]) {
-    if (s?.status === "waiting_for_you" && !(s.id && explained.has(s.id))) add("answer", s.role.kind, null, "", s.lastObservation?.at ?? null, s.link);
+    if (s?.status === "waiting_for_you" && !(s.id ? explained.has(s.id) : askedInChat)) add("answer", s.role.kind, null, "", s.lastObservation?.at ?? null, s.link);
   }
   for (const h of m.unmatchedHolds) add("hold", h.hold.id, null, h.next_action, null, { view: { kind: "project", id: m.projectId, section: "chat" }, itemId: null });
   for (const g of m.cycles) {

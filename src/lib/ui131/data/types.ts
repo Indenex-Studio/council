@@ -47,6 +47,8 @@ export type ActivityReason =
   | "process_running" | "live_stream" | "asked_you"
   | "starting" | "process_unknown" | "process_gone" | "web_session" | "monitor_only" | "stream_stale"
   | "busy_at_last_attempt" | "stream_unknown" | "sources_disagree" | "offline" | "unknown_status"
+  /** Council stopped only its own monitor. The Codex task may still run. */
+  | "recovery_timed_out"
   | "queued" | "turn_finished" | "ended" | "saved_history";
 export interface Activity { state: ActivityState; reason: ActivityReason }
 
@@ -83,7 +85,9 @@ export type Hold =
   | { state: "unknown" }
   | {
       state: "held";
-      phase: "uncertain" | "launch_unknown" | "worker_missing" | "worker_died";
+      phase: "uncertain" | "running" | "launch_unknown" | "worker_missing" | "worker_died";
+      /** Only the user can release it, in Settings. False: it stays reserved, and there is nothing to acknowledge. */
+      ownerCanClear: boolean;
       /** The exact state from the holds list, needed to acknowledge it in Settings. */
       record: DispatchHold["hold"] | null;
       /** Whether the record names the worker's current run. */
@@ -95,7 +99,11 @@ export interface Blocking {
   /** Who can move it on. "council": it waits for Council's own next step. "unassigned": nobody is on it. */
   kind: "you" | "worker" | "reviewer" | "council" | "provider" | "cycle" | "unassigned" | "unknown";
   reason:
-    | "hold" | "answer_needed" | "dependencies" | "dependency_unknown" | "dependency_cycle" | "waiting_for_slot"
+    | "hold" | "answer_needed" | "dependencies" | "dependency_unknown" | "dependency_cycle"
+    /** Every local slot is taken. Only then: Council doesn't publish its other reasons. */
+    | "waiting_for_slot"
+    /** Its dependencies are done. What else it waits for isn't known. */
+    | "queue_reason_unknown"
     | "in_review" | "awaiting_review" | "correcting" | "usage_limit" | "failed" | "stopped"
     | "review_failed" | "not_reviewed" | "no_data"
     /** Marked done, but the queue has no verified result of it. */
@@ -225,7 +233,7 @@ export interface SeatModel {
 export interface Issue {
   code:
     | "foreign_snapshot" | "duplicate_worker" | "status_conflict" | "future_timestamp" | "missing_dependency"
-    | "dependency_cycle" | "foreign_review_target" | "foreign_item" | "record_conflict" | "review_order" | "dashboard_stale";
+    | "dependency_cycle" | "foreign_review_target" | "foreign_item" | "record_conflict" | "review_order" | "review_conflict" | "dashboard_stale";
   workerId: string | null;
   detail: string;
 }
@@ -236,6 +244,10 @@ export interface DecisionModel {
   question: string;
   askedBy: string;
   open: boolean;
+  /** A later sign-off request for the same worker replaced it. An answer to it approves nothing. */
+  superseded: boolean;
+  /** The worker or seat that asked, and waits for the answer. */
+  askedIn: string;
   /** The worker it is about or was asked in. Null for the project chat. */
   workerId: string | null;
   revision: string | null;

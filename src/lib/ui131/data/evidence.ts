@@ -18,6 +18,11 @@ export function exactRevision(v: unknown): string | null {
   return typeof v === "string" && /^[0-9a-f]{40}$/.test(v) ? v : null;
 }
 
+/** The commit of a visual sign-off, by the rule of `check_request`: 40 or 64 hex digits, not all zero. */
+export function signoffSha(v: unknown): string | null {
+  return typeof v === "string" && /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(v) && !/^0+$/.test(v) ? v : null;
+}
+
 export const threadLink = (projectId: string, id: string, itemId: string | null = null): Link =>
   ({ view: { kind: "thread", id, projectId }, itemId });
 export const chatLink = (projectId: string, itemId: string | null = null): Link =>
@@ -35,6 +40,9 @@ export function deviceOf(t: Pick<Thread, "cloud" | "backend" | "worktree_path">)
 
 /** `CloudMonitor::QUIET_MS`: a stream that showed nothing for this long is no evidence any more. */
 export const STREAM_QUIET_MS = 45 * 60_000;
+
+/** `expire_codex_recovery` stops only the local monitor and leaves this error. The task may still run. */
+const RECOVERY_EXPIRED = "Local monitor stopped after 30 seconds. Remote Codex state unknown.";
 
 type ActivityThread = Pick<Thread, "status" | "cloud" | "backend" | "generation" | "cloud_monitor" | "cloud_status"> & Partial<Thread>;
 
@@ -59,6 +67,8 @@ function observedActivity(t: ActivityThread, running: boolean | null, now: numbe
   if (codexCloud && m?.passive && ["starting", "working", "idle"].includes(t.status)) {
     return unconfirmed(stale ? "stream_stale" : "monitor_only");
   }
+  if (codexCloud && t.status === "stopped" && m?.state !== "completed" && m?.state !== "failed" &&
+    (p?.recovery === "timed_out" || t.error?.startsWith(RECOVERY_EXPIRED))) return unconfirmed("recovery_timed_out");
   switch (t.status) {
     case "queued": return { state: "not_running", reason: "queued" };
     case "idle": return { state: "not_running", reason: "turn_finished" };
@@ -120,7 +130,8 @@ export function verdictOf(i: Item, projectId: string, knownWorker: (id: string) 
   const commit = exactRevision(d.commit);
   const reviewer = typeof d.by_thread === "string" && knownWorker(d.by_thread) ? d.by_thread : null;
   return {
-    outcome: stale ? "stale" : i.status === "failed" || d.passed === false ? "failed"
+    // The status and the flag are written together. Two that differ prove neither outcome.
+    outcome: stale ? "stale" : i.status === "failed" && d.passed === false ? "failed"
       : i.status === "passed" && d.passed === true ? "passed" : "unknown",
     // The gate wants both fields, and equal. One alone, or two that differ, is no exact commit.
     revision: commit && commit === d.expected_sha ? commit : null,
@@ -138,7 +149,7 @@ export interface EvidenceInput {
   visual: boolean | null;
   /** Records of the same time name different branches or pull requests. */
   recordConflict: boolean;
-  /** The worker was started again after this conversation was read. */
+  /** The worker's record changed after this conversation was read, for example by a new message. */
   laterRun: boolean;
   branch: string | null;
   prUrl: string | null;
@@ -154,7 +165,7 @@ export interface EvidenceInput {
   now: number;
 }
 
-export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; orderConflict: boolean } {
+export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; orderConflict: boolean; verdictConflict: boolean } {
   const items = e.items ?? [];
   const loaded = e.items !== null;
   const complete = loaded && !e.hasOlder;
@@ -166,7 +177,12 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
   let latest = history[0] ?? null;
   // The dashboard was read after this conversation: its verdict is newer than anything loaded here.
   const ahead = !!e.dashboardVerdict && (!latest || (e.dashboardVerdict.at ?? 0) > (latest.at ?? Infinity));
-  if (ahead) history.unshift(latest = e.dashboardVerdict!);
+  // The same verdict, or two that nothing orders, with different contents: neither copy can be trusted.
+  const d = e.dashboardVerdict;
+  const verdictConflict = !!d && !!latest && !ahead && latest.outcome !== "stale" &&
+    (d.at === null || latest.at === null || d.at === latest.at) && (d.outcome !== latest.outcome || d.recordedCommit !== latest.recordedCommit);
+  if (verdictConflict) history[0] = latest = { ...latest!, outcome: "unknown" };
+  if (ahead) history.unshift(latest = d!);
 
   let publication: PublicationRecord | null = null, publishedAt = -1;
   let askedSince: boolean | null = latest && loaded && !ahead && !e.laterRun ? false : null;
@@ -178,17 +194,18 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
   const published = publication as PublicationRecord | null;
 
   let binding: ReviewEvidence["binding"];
-  if (orderConflict || e.recordConflict || latest?.source === "dashboard") binding = "unknown";
+  if (orderConflict || verdictConflict || e.recordConflict || latest?.source === "dashboard") binding = "unknown";
   else if (!latest) binding = complete ? "none" : "unknown";
   else if (latest.outcome === "stale") binding = "stale";
   else if (!latest.revision) binding = "unbound";
+  else if (latest.outcome === "unknown") binding = "unknown";
   else if (latest.branch !== e.branch) binding = "stale";
   else if (last && latest.outcome === "passed" && published && publishedAt > last.at && askedSince === false &&
       published.revision === latest.revision && published.url === e.prUrl) binding = "published";
   else binding = "unconfirmed";
 
   return {
-    orderConflict,
+    orderConflict, verdictConflict,
     evidence: {
       workerId: e.workerId, link: threadLink(e.projectId, e.workerId), binding, latest, history,
       complete: complete && !ahead, askedSince, publication: published,
@@ -201,7 +218,7 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
 const EXPIRED = "Expired visual request. No approval granted.";
 
 /** The commit a sign-off entry covers. A concept approval covers none. */
-export const signoffRevision = (i: Item): string | null => (i.data?.concept_only === true ? null : exactRevision(i.data?.commit));
+export const signoffRevision = (i: Item): string | null => (i.data?.concept_only === true ? null : signoffSha(i.data?.commit));
 
 const same = (a: unknown, b: readonly string[]) => Array.isArray(a) && a.length === b.length && a.every((v, n) => v === b[n]);
 
@@ -224,7 +241,7 @@ function signoffEvidence(e: EvidenceInput, items: readonly Item[], complete: boo
     if (!request || d.decision !== request.id || d.branch !== e.branch) return "unknown";
     const concept = request.concept_only;
     if ((d.concept_only === true) !== concept || !same(d.images, request.images)) return "unknown";
-    if (concept ? d.commit != null || request.signoff_sha !== null : !exactRevision(d.commit) || d.commit !== request.signoff_sha) return "unknown";
+    if (concept ? d.commit != null || request.signoff_sha !== null : !signoffSha(d.commit) || d.commit !== request.signoff_sha) return "unknown";
     if (item.status === "changes" && d.approved === false && request.answer !== "Approve") return "changes_requested";
     if (item.status !== "approved" || d.approved !== true || request.answer !== "Approve") return "unknown";
     const images = request.images.map(visual);
@@ -235,7 +252,7 @@ function signoffEvidence(e: EvidenceInput, items: readonly Item[], complete: boo
   const state = decide();
   const asked = state === "pending" || state === "expired";
   const settled = state === "approved" || state === "changes_requested";
-  const sha = asked ? exactRevision(request?.signoff_sha) : settled ? signoffRevision(item!) : null;
+  const sha = asked ? signoffSha(request?.signoff_sha) : settled ? signoffRevision(item!) : null;
   const images: unknown = asked ? request?.images : d.images;
   return {
     state, revision: sha,
