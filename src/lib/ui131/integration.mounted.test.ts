@@ -203,6 +203,25 @@ it("closes focused worker updates before the Seats panel, then Seats, then Focus
   expect(state()).toEqual([false, false, false]);
 });
 
+it("closes focused worker updates before the chat index, then the index, then Focus", async () => {
+  await chatWithNotice();
+  await click(tab("Focus"));
+  await click(named("Index"));
+  const updates = $<HTMLDetailsElement>(".worker-updates")!;
+  updates.open = true;
+  updates.dispatchEvent(new Event("toggle"));
+  await settle();
+  updates.querySelector("ol")!.focus();
+  const state = () => [updates.open, !!$(".cindex"), focused()];
+  expect(state()).toEqual([true, true, true]);
+  await press("Escape");
+  expect(state()).toEqual([false, true, true]);
+  await press("Escape");
+  expect(state()).toEqual([false, false, true]);
+  await press("Escape");
+  expect(state()).toEqual([false, false, false]);
+});
+
 const pickInSwitcher = async (name: string) => {
   await press("k", { ctrlKey: true });
   expect(app.switcherOpen).toBe(true);

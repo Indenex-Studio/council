@@ -14,6 +14,8 @@
   import WorkerUpdates from "./chat/WorkerUpdates.svelte";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
+  import { historyOf, projectPlace } from "../lib/ui131/continuity";
+  import { visitHere } from "../lib/ui131/continuity/visit";
   import MicButton from "../lib/MicButton.svelte";
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
@@ -34,6 +36,7 @@
   // The parent keys this component by conversation, including all asynchronous actions.
   const timeline = new Timeline<import("../lib/api.svelte").ProjectChat>(untrack(() => project.id), false, () => scroller,
     untrack(() => JSON.stringify([project.coordinator_account_id, project.reviewer_account_id])));
+  const visit = visitHere(projectPlace(timeline.id));
   const draft = projectDraft(timeline.id);
   const onDictation = draft.capture(joinText);
   onMount(() => timeline.start());
@@ -197,7 +200,8 @@
 
   // An Index destination may arrive in an older page. Reveal its row before
   // JumpNav measures it, then position it within the disclosure's own list.
-  let destination = untrack(() => app.focusItem);
+  // The same goes for a notice the reader was at when they left.
+  let destination = visit.opensAt ?? null;
   $effect.pre(() => {
     if (!destination) return;
     const id = destination;
@@ -559,7 +563,7 @@
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
       {/if}
     {/each}
-    {#if c}<JumpNav {scroller} reveal={() => c?.has_older && timeline.older(true)} key={"project:" + project.id} mine=".user" />{/if}
+    {#if c}<JumpNav {scroller} {visit} rows={items} history={() => historyOf(timeline.loading, timeline.verified, hasOlder)} reveal={() => void timeline.older(true)} />{/if}
   </div>
 
   {#if openDecisions.length}

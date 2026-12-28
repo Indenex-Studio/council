@@ -88,8 +88,9 @@
     app.rightOpen = !hide;
     if (layout.narrow && !hide) void tick().then(() => document.querySelector<HTMLElement>(".pane .close")?.focus());
   }
-  export function restoreRail(side: "left" | "right") {
-    (side === "left" ? menu : activity).focus({ preventScroll: true });
+  /** The button that shows and hides a rail. */
+  export function railButton(side: "left" | "right") {
+    return side === "left" ? menu : activity;
   }
   export function focusTab() {
     strip.querySelector<HTMLElement>('[aria-current]')?.focus({ preventScroll: true });
