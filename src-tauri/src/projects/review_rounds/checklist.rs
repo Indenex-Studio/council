@@ -130,7 +130,7 @@ pub fn waived(command: &str, by: Option<String>, notes: &[Note]) -> Option<Strin
     for n in notes.iter().filter(|n| n.from == super::decisions::USER && n.superseded_by.is_none()) {
         if proof::waives(&n.said, command) {
             by = Some(n.id.clone());
-        } else if proof::touches(&n.said, command) || proof::touches(&n.question, command) {
+        } else if proof::answer_touches(&n.question, &n.said, command) {
             by = None;
         }
     }

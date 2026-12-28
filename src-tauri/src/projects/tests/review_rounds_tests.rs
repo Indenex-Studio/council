@@ -836,7 +836,8 @@ async fn a_newer_request_takes_the_waiver_back() {
         let later = ["Do run `python3 scripts/proof.py && make test` after all.", "Do run `python3 ./scripts/proof.py` after all.", "Do run `./scripts/proof.py` after all.", "`scripts/proof.py`", "Do run python3 scripts/proof.py after all.",
             "Do run scripts/proof.py after all.", "Do run it after all.",
             "Run **python3 scripts/proof.py**.", "Run python3 scripts/proof.py—no exceptions.", "```python3 scripts/proof.py```", "It must be run.", "Run /home/ana/council/scripts/proof.py.", "Run `/home/ana/council/scripts/proof.py`.", "- Always run the full proof.", "Run the tests again.",
-            "It has to pass before every merge.", "Make sure it passes.", "Don't merge without it.", "I still want it in every review.", "Turn it back on.", "Actually, I do want it for this one."].map(String::from);
+            "It has to pass before every merge.", "Make sure it passes.", "Don't merge without it.", "I still want it in every review.", "Turn it back on.", "Actually, I do want it for this one.",
+            "My last instruction no longer applies.", "Disregard my last note.", "Strike my last instruction.", "Treat my last message as void.", "The exception is over.", "On reflection, include the full thing.", "Not for release work.", "`cargo test` alone is not enough.", "The amnesty has ended."].map(String::from);
         let same = ["X Run `python3 scripts/proof.py && make test`.", "X Not true: always run it.", "X\n\n- Only on Windows.", "X Do run ./scripts/proof.py on Fridays.", "X Run **python3 scripts/proof.py**.", "X\n\n```python3 scripts/proof.py```", "- X\n- Always run the full proof."].map(|t| t.replace('X', FREE));
         for text in later.iter().chain(&same) {
             say(FREE);
@@ -862,6 +863,8 @@ async fn a_newer_request_takes_the_waiver_back() {
         }
         instruct(FREE);
         say(FREE);
+        // What is plainly about something else leaves it alone.
+        say("Also make the button round.");
         pass().await.unwrap();
         assert_eq!(v.verdicts(), ["passed"], "{route}");
         review_gate(&v.st, &v.t).await.unwrap();
@@ -1145,7 +1148,8 @@ async fn a_partial_quotation_holds_no_private_details() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_required_test_isnt_taken_for_a_listing() {
     for route in ROUTES {
-        for command in ["npx jest --collectCoverage", "dotnet test --collect \"XPlat Code Coverage\"", "SKIP_PREFLIGHT_CHECK=true npm test", "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm test"] {
+        for command in ["npx jest --collectCoverage", "dotnet test --collect \"XPlat Code Coverage\"", "SKIP_PREFLIGHT_CHECK=true npm test", "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm test",
+            "tox -e py312 -- -n auto", "just test -n 4", "nox -- -l", "npm run test:list", "npm run test:plan", "make test-list"] {
             let v = start_on(route, "Review it", |d, _, _| fs::write(d.path().join("rules"), format!("Reviewers must run `{command}` on every commit.\n")).unwrap()).await;
             assert!(v.r.task.contains(&format!("[run:{command}]")), "{route}: {}", v.r.task);
             let whole = v.report("PASS", "").await;
@@ -1155,6 +1159,16 @@ async fn a_required_test_isnt_taken_for_a_listing() {
             let told = v.answer("PASS", &v.head, "All good.", Some(&less)).await.unwrap();
             assert!(told.contains(&format!("run:{command}")), "{route}: {told}");
             v.counts_for_nothing(route).await;
+            let mut whole = whole;
+            if command.ends_with("list") || command.ends_with("plan") {
+                // It ran as asked, and still proves nothing by itself. A cloud session is reminded only once.
+                if route == "local" {
+                    let told = v.answer("PASS", &v.head, "All good.", Some(&whole)).await.unwrap();
+                    assert!(told.contains("PASS needs a build or test that really ran"), "{route}: {told}");
+                    v.counts_for_nothing(route).await;
+                }
+                whole["proof"]["runs"].as_array_mut().unwrap().extend(less["proof"]["runs"].as_array().unwrap().clone());
+            }
             assert_eq!(v.answer("PASS", &v.head, "All good.", Some(&whole)).await, None, "{route}: {command}");
             assert_eq!(v.verdicts(), ["passed"], "{route}");
             review_gate(&v.st, &v.t).await.unwrap();
@@ -1176,6 +1190,7 @@ async fn a_run_that_never_happened_charges_nobody() {
         };
         for (command, code, summary, why) in [("python3 scripts/proof.py 2>&1 | tail -60", 2, "NOT RUN: glslc is missing", "says nothing about the commit"), ("python3 scripts/proof.py > proof.log 2>&1", 2, "NOT RUN: glslc is missing", "says nothing about the commit"),
             ("timeout 7200 python3 scripts/proof.py", 2, "NOT RUN: glslc is missing", "says nothing about the commit"), ("cargo test", 127, "cargo: command not found", "says nothing about the commit"),
+            ("uv run scripts/proof.py", 2, "NOT RUN: glslc is missing", "says nothing about the commit"), ("python3.12 scripts/proof.py", 2, "NOT RUN: glslc is missing", "says nothing about the commit"),
             ("timeout 60 cargo build && npm test", 1, "The build failed", "Several commands in one failed run"), ("npm ci && npm test", 1, "npm ci failed", "Several commands in one failed run")] {
             let e = h.verdict("FAIL", &claim(command, code, summary)).await.unwrap_err();
             assert!(e.contains(why), "{route}, {command}: {e}");
@@ -1186,6 +1201,55 @@ async fn a_run_that_never_happened_charges_nobody() {
         h.verdict("FAIL", &claim("cargo test", 101, "11 passed, 1 failed")).await.unwrap();
         assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (1, 1), "{route}");
         assert!(h.held().is_some() && review_gate(&h.st, &h.t).await.is_err(), "{route}");
+    }
+}
+
+/// Words like "not installed" or "not run" in a summary excuse no real failure: it is charged once and
+/// holds the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_failure_is_charged_whatever_its_words() {
+    for route in ROUTES {
+        for (command, code, summary) in [("cargo test", 101, "test plugin_not_installed_is_reported panicked"), ("npm run build", 1, "This commit imports lodash, which is not installed because package.json lacks it"),
+            ("python3 scripts/proof.py", 1, "Front-end types failed, so the app build was not run")] {
+            let h = Handoff::start(route).await;
+            let mut v = fixture::report(&h.spec, "FAIL", "The build is broken");
+            v["findings"][0]["kind"] = json!("broken_build");
+            v["proof"]["runs"] = json!([{"command": command, "result": "failed", "exit_code": code, "summary": summary}]);
+            if route == "local" {
+                fixture::seen(&h.st, &h.r.id, &h.head, command, &format!("failed {code}"));
+            }
+            h.verdict("FAIL", &v).await.unwrap();
+            assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (1, 1), "{route}: {command}");
+            assert!(h.held().is_some() && review_gate(&h.st, &h.t).await.is_err(), "{route}: {command}");
+        }
+    }
+}
+
+/// No piece of any kind of secret in a recorded finding reaches the cloud worker, in a message of the
+/// coordinator's or in Council's correction.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_piece_of_a_secret_goes_out() {
+    for route in ROUTES {
+        for (title, quotes, never) in [
+            ("Prints PASSWORD=Sommer2026blau", vec!["see src/lib.rs:12:Sommer2026blau", "(src/lib.rs:Sommer2026blau)"], "2026"),
+            ("Logs postgres://app:Winter2027gruen@db.intern.net/prod", vec!["it starts with Winter2027", "it ends with 2027gruen"], "2027"),
+            ("Prints password: Kirsch@Torte2029", vec!["rte2029"], "2029"),
+            ("Prints AWS_SECRET=wJalrXUtnFEMI/K7MDENGzz/bPxRfiCYQQQKEY", vec!["it starts with wJalrXUt", "it ends with CYQQQKEY"], "wJal"),
+            ("Prints PASSWORD=\"Herbst 2028 rotgold\"", vec!["it ends with rotgold", "it starts with Herbst"], "rotgold"),
+        ] {
+            let h = Handoff::start(route).await;
+            let mut fail = fixture::report(&h.spec, "FAIL", title);
+            fail["findings"][0]["locations"] = json!(["src/lib.rs:12"]);
+            h.verdict("FAIL", &fail).await.unwrap();
+            for quote in quotes {
+                let safe = crate::projects::review_rounds::outgoing(&h.st.store, &h.t, quote).unwrap();
+                let last = quote.rsplit([' ', ':']).next().unwrap().trim_end_matches(')');
+                assert!(safe.contains("[withheld]") && !safe.contains(last) && (!quote.contains("src/lib.rs") || safe.contains("src/lib.rs")), "{route}, {quote}: {safe}");
+            }
+            let text = h.st.store.items(&h.t.id, None).unwrap().into_iter().find(|i| i.kind == "review").unwrap().text;
+            let sent = crate::projects::review_rounds::finding_for(&h.st.store, &h.t, &text);
+            assert!(sent.contains("src/lib.rs:12") && !sent.contains(never), "{route}: {sent}");
+        }
     }
 }
 

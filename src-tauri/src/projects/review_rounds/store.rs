@@ -208,8 +208,6 @@ pub fn save_spec(store: &Store, round: &Round) -> Result<()> {
     Ok(())
 }
 
-/// The reviewer's round for this commit. A round is written before its reviewer exists, so the
-/// first time it is found by the id at the end of the reviewer's task.
 /// Every file the reviewed commits of this job changed.
 pub fn files_of(store: &Store, target: &str) -> Result<std::collections::BTreeSet<String>> {
     let c = store.conn();
@@ -218,6 +216,8 @@ pub fn files_of(store: &Store, target: &str) -> Result<std::collections::BTreeSe
     Ok(all.iter().filter_map(|s| serde_json::from_str::<Spec>(s).ok()).filter_map(|s| s.files).flatten().collect())
 }
 
+/// The reviewer's round for this commit. A round is written before its reviewer exists, so the
+/// first time it is found by the id at the end of the reviewer's task.
 pub fn round_of(store: &Store, reviewer: &str, token: Option<&str>, target: &str, head: &str) -> Result<Option<Round>> {
     let c = store.conn();
     if let Some(token) = token {

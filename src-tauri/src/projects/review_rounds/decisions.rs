@@ -144,7 +144,23 @@ const WITHHELD: &str = "[withheld]";
 
 /// An excerpt without what must not leave this computer: secrets, addresses, private folders.
 pub fn cloud_safe(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    scan(text).into_iter().map(|p| p.safe).collect()
+}
+
+/// One word with the space after it: as a cloud may see it, and what was withheld.
+struct Piece {
+    safe: String,
+    hidden: Option<Detail>,
+}
+
+struct Detail {
+    word: String,
+    /// The value of a secret by its place in the text. Otherwise the word itself shows what it is.
+    value: bool,
+}
+
+fn scan(text: &str) -> Vec<Piece> {
+    let mut out: Vec<Piece> = vec![];
     let mut next = Next::Anything;
     // Inside a private key, and after the start of its last line.
     let (mut key_block, mut key_end) = (false, false);
@@ -153,17 +169,18 @@ pub fn cloud_safe(text: &str) -> String {
         let word = piece.trim_end();
         let gap = &piece[word.len()..];
         if word.is_empty() {
-            out.push_str(piece);
+            out.push(Piece { safe: piece.into(), hidden: None });
             continue;
         }
         // -----BEGIN ... KEY----- to -----END ... KEY-----
         if key_block {
             let ends = word.rfind("END");
-            if (key_end && word.contains("-----")) || ends.is_some_and(|at| word[at..].contains("-----")) {
+            let done = (key_end && word.contains("-----")) || ends.is_some_and(|at| word[at..].contains("-----"));
+            if done {
                 (key_block, key_end) = (false, false);
-                out.push_str(WITHHELD);
-                out.push_str(gap);
             }
+            let detail = (word.len() > 7 && !word.contains("-----")).then(|| Detail { word: word.into(), value: true });
+            out.push(Piece { safe: if done { format!("{WITHHELD}{gap}") } else { String::new() }, hidden: detail });
             key_end = key_block && (key_end || word.contains("-----END"));
             continue;
         }
@@ -172,13 +189,13 @@ pub fn cloud_safe(text: &str) -> String {
             continue;
         }
         let (hide, after) = judge(word, &before, next);
+        let value = matches!(next, Next::Named | Next::Value | Next::Quoted(_) | Next::Line);
         before = word.to_lowercase();
-        out.push_str(if hide { WITHHELD } else { word });
-        out.push_str(gap);
+        out.push(Piece { safe: format!("{}{gap}", if hide { WITHHELD } else { word }), hidden: hide.then(|| Detail { word: word.into(), value }) });
         next = if after == Next::Line && gap.contains('\n') { Next::Anything } else { after };
     }
     if key_block {
-        out.push_str(WITHHELD);
+        out.push(Piece { safe: WITHHELD.into(), hidden: None });
     }
     out
 }
@@ -208,7 +225,7 @@ fn judge(word: &str, before: &str, next: Next) -> (bool, Next) {
     let secret = |name: &str| secret_name(name) || name == "key" && secret_name(&format!("{} key", before.trim_matches(|c: char| !c.is_alphanumeric())));
     // The value starts here, and goes on to the closing mark if it is quoted.
     let value = |v: &str| {
-        let open = v.trim_start_matches(['(', '[', '{', ',']);
+        let open = v.trim_start_matches(['(', '[', '{', ',', '\\']);
         let mark = open.chars().next().filter(|c| matches!(c, '"' | '\'' | '`' | '“'));
         let close = mark.map(|m| if m == '“' { '”' } else { m });
         let scheme = SCHEMES.contains(&v.to_lowercase().trim_matches(|c: char| !c.is_alphanumeric()));
@@ -337,9 +354,17 @@ pub struct Hidden {
     words: std::collections::BTreeSet<String>,
     /// The words of secrets: any piece of one gives a part of it away.
     secrets: std::collections::BTreeSet<String>,
-    /// What stays readable in those texts.
+    /// Folder names that say nothing: the repository's own.
     open: std::collections::BTreeSet<String>,
 }
+
+/// Words every text has. A value that is one of them ("token: missing") is none.
+const EVERYDAY: [&str; 62] = ["the", "and", "for", "not", "with", "from", "that", "this", "then", "when", "are", "was", "were", "has", "have", "its", "but", "all", "any", "can", "will", "must", "should", "into", "only", "here", "there", "which", "none", "null", "nil",
+    "true", "false", "empty", "missing", "unset", "value", "withheld", "string", "text", "line", "file", "before", "after", "instead", "again", "still", "also", "invalid", "expired", "wrong", "optional", "required", "shown", "sent", "read", "written", "stored", "saved", "lost", "test", "example"];
+
+/// Folders and parts of addresses that everybody has.
+const COMMON: [&str; 48] = ["home", "users", "user", "work", "root", "media", "system", "host", "run", "var", "mnt", "com", "org", "net", "mail", "https", "http", "ftp", "ssh", "postgres", "mysql", "redis", "app", "apps", "src", "lib", "bin", "etc", "tmp", "usr", "data", "docs",
+    "documents", "desktop", "downloads", "projects", "project", "code", "repo", "repos", "git", "dev", "tests", "council", "worktrees", "workspace", "main", "build"];
 
 fn core(word: &str) -> &str {
     word.trim_matches(|c: char| !c.is_alphanumeric())
@@ -349,91 +374,124 @@ fn alnum(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
 }
 
+/// What stands before, inside and after a secret in one word: the values of its named secrets
+/// (`TOKEN=x`, `{"user":"y","token":"x"}`), and the password of a login address.
+fn secret_parts(word: &str) -> Option<Vec<(bool, &str)>> {
+    let (mut out, mut from) = (vec![], 0);
+    for (at, _) in word.match_indices(['=', ':']) {
+        let name = word[from.min(at)..at].to_lowercase();
+        if at < from || !secret_name(core(&name)) {
+            continue;
+        }
+        let rest = &word[at + 1..];
+        // Another name can follow. Any other sign can be a part of the value.
+        let end = ["&", "\",", "',", "\\\","].iter().filter_map(|e| rest.find(e)).min().unwrap_or(rest.len());
+        out.extend([(false, &word[from..at]), (true, &rest[..end])]);
+        from = at + 1 + end;
+    }
+    if let Some(at) = word[from..].find("://").map(|i| from + i + 3) {
+        // A password can have any sign but `/` in it, and people write that one too.
+        let host = word[at..].rfind('@').map(|i| at + i);
+        if let Some((host, sign)) = host.and_then(|h| Some((h, at + word[at..h].find(':')?))) {
+            out.extend([(false, &word[from..sign]), (true, &word[sign + 1..host])]);
+            from = host;
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.push((false, &word[from..]));
+    Some(out)
+}
+
 impl Hidden {
     pub fn new(inside: Inside) -> Self {
-        let open = inside.names.iter().flat_map(|n| alnum(n)).collect();
+        let open = inside.names.iter().chain(&inside.files).flat_map(|n| alnum(n)).collect();
         Self { inside, open, ..Default::default() }
+    }
+
+    /// Whether nothing in the texts was private.
+    pub fn is_empty(&self) -> bool {
+        self.whole.is_empty()
     }
 
     pub fn add(&mut self, text: &str) {
         // The path inside the repository is no private detail, only what is in front of it.
-        let text = self.inside.shorten(text);
-        let safe = cloud_safe(&text);
-        let mut hidden: Vec<String> = vec![];
-        let mut kept: std::collections::BTreeMap<&str, usize> = Default::default();
-        for w in safe.split_whitespace() {
-            *kept.entry(w).or_default() += 1;
-        }
-        for w in text.split_whitespace() {
-            match kept.get_mut(w) {
-                Some(n) if *n > 0 => *n -= 1,
-                _ => hidden.push(w.into()),
-            }
-        }
-        self.open.extend(alnum(&safe));
-        for w in hidden {
-            self.hide(&w);
-        }
-    }
-
-    /// The folders that `shorten` takes off.
-    pub fn add_folders(&mut self, text: &str) {
         for w in text.split_whitespace().filter(|w| private(w)) {
             if let Some((from, at)) = w.find(['/', '~']).and_then(|from| Some((from, self.inside.begins(&w[from..])?))).filter(|(_, at)| *at > 1) {
-                self.hide(&w[from..from + at]);
+                self.hide(&Detail { word: w[from..from + at].into(), value: false });
             }
+        }
+        for detail in scan(&self.inside.shorten(text)).into_iter().filter_map(|p| p.hidden) {
+            self.hide(&detail);
         }
     }
 
-    fn hide(&mut self, word: &str) {
-        let word = core(word).to_lowercase();
-        if word.is_empty() {
+    fn hide(&mut self, detail: &Detail) {
+        let word = unescaped(&detail.word);
+        if core(&word).is_empty() {
             return;
         }
-        for part in word.split(['=', ':', ',', ';', '{', '}', '"', '\'', '&', '?']).map(core).filter(|p| !p.is_empty() && !secret_name(p)) {
-            let folder = part.contains(['/', '\\', '@']);
-            for w in alnum(part) {
-                if folder { &mut self.words } else { &mut self.secrets }.insert(w);
+        let parts = secret_parts(&word);
+        // A token or random text shows by itself that it is one.
+        let secret = detail.value || !place(&word);
+        for (value, part) in parts.unwrap_or_else(|| vec![(secret, &word)]) {
+            if !value {
+                self.words.extend(alnum(part).filter(|w| !secret_name(w)));
+                continue;
             }
+            let all: Vec<String> = alnum(part).collect();
+            // Without its signs too, as somebody may quote it.
+            self.secrets.extend(all.iter().cloned().chain([all.concat()]).filter(|w| !EVERYDAY.contains(&w.as_str()) && !secret_name(w) && !SCHEMES.contains(&w.as_str())));
         }
-        self.whole.insert(word);
+        self.whole.insert(core(&word).to_lowercase());
     }
 
     /// Whether this word is one of them or a piece of one.
     fn holds(&self, word: &str) -> bool {
-        // Every folder and address has these.
-        const COMMON: [&str; 25] = ["home", "users", "user", "work", "root", "media", "system", "host", "token", "password", "secret", "session", "cookie", "https", "http", "file", "run", "var", "mnt", "com", "org", "net", "mail", "example", "bearer"];
-        let w = core(word).to_lowercase();
-        let one = |w: &String| w.chars().count() >= 3 && !COMMON.contains(&w.as_str()) && !secret_name(w) && !self.open.contains(w)
-            && (self.words.contains(w) || self.secrets.iter().any(|s| s == w || w.chars().count() >= 4 && s.contains(w.as_str()) || s.chars().count() >= 4 && w.contains(s.as_str())));
+        let word = unescaped(word);
+        let w = core(&word).to_lowercase();
+        let long = |w: &str| w.chars().count() >= 4;
+        let one = |w: &String| w.chars().count() >= 3 && !EVERYDAY.contains(&w.as_str()) && !secret_name(w)
+            && (self.words.contains(w) && !COMMON.contains(&w.as_str()) && !self.open.contains(w) || self.secrets.iter().any(|s| s == w || long(w) && s.contains(w.as_str()) || long(s) && w.contains(s.as_str())));
         let plain = w.chars().all(char::is_alphanumeric);
-        self.whole.iter().any(|h| h.chars().count() >= 4 && w.contains(h.as_str()) || !plain && w.chars().count() >= 3 && h.contains(&w)) && !(plain && (self.open.contains(&w) || COMMON.contains(&w.as_str())))
-            || alnum(&w).any(|p| one(&p))
+        let joined: String = alnum(&w).collect();
+        alnum(&w).any(|p| one(&p)) || !plain && one(&joined)
+            || !plain && self.whole.iter().any(|h| long(h) && w.contains(h.as_str()))
     }
 
     pub fn remove(&self, text: &str) -> String {
         let text = self.inside.safe(text);
-        if self.whole.is_empty() {
+        if self.is_empty() {
             return text;
         }
         let mut out = String::new();
         for piece in text.split_inclusive(char::is_whitespace) {
             let word = piece.trim_end();
             let start = word.find(char::is_alphanumeric).unwrap_or(word.len());
-            // A path of the repository stays, and what is in front of it is judged by itself.
-            let (head, tail) = match self.inside.begins(&word[start..]) {
-                Some(at) => word.split_at(start + at),
-                None => (word, ""),
-            };
-            if head.contains("[withheld]") || core(head).is_empty() || !self.holds(head) {
-                out.push_str(piece);
-            } else {
-                out.push_str(&head.replacen(core(head), "[withheld]", 1));
-                out.push_str(tail);
-                out.push_str(&piece[word.len()..]);
+            // A path of the repository stays. What is in front of it and behind it is judged by itself.
+            match self.inside.begins(&word[start..]).map(|at| start + at) {
+                Some(at) => {
+                    let end = at + word[at..].find([':', '#']).unwrap_or(word.len() - at);
+                    out.push_str(&self.clean(&word[..at]));
+                    out.push_str(&word[at..end]);
+                    let rest = &word[end..];
+                    let by_part: String = rest.split_inclusive([':', '#']).map(|p| self.clean(p)).collect();
+                    out.push_str(&if by_part == rest { self.clean(rest) } else { by_part });
+                }
+                None => out.push_str(&self.clean(word)),
             }
+            out.push_str(&piece[word.len()..]);
         }
         out
+    }
+
+    /// One word, or its middle withheld if it holds a detail.
+    fn clean(&self, word: &str) -> String {
+        if core(word).is_empty() || !self.holds(&word.replace(WITHHELD, "")) {
+            return word.into();
+        }
+        word.replacen(core(word), WITHHELD, 1)
     }
 }
 
@@ -443,9 +501,9 @@ fn secret_name(name: &str) -> bool {
         "credential", "credentials", "authorization", "cookie"].iter().any(|s| name.ends_with(s))
 }
 
-fn private(word: &str) -> bool {
+/// Whether a word is private for the folder or the address in it.
+fn place(word: &str) -> bool {
     let low = word.to_lowercase();
-    let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
     // Only from the root: `src/home/page.ts` is in the repository. Some systems keep the root's folders
     // in another one, and a container sees the computer's below `/run/host`.
     const ROOTS: [&str; 12] = ["/var", "/usr", "/export", "/sysroot", "/host", "/hostfs", "/rootfs", "/private", "/private/var", "/c", "/d", "/data"];
@@ -461,19 +519,25 @@ fn private(word: &str) -> bool {
         !user.is_empty() && user != "tig" && host.contains('.') && end.len() >= 2 && end.bytes().all(|b| b.is_ascii_alphabetic())
             && !matches!(end.as_str(), "png" | "jpg" | "jpeg" | "svg" | "webp" | "gif" | "avif" | "ico") && host.trim_end_matches('.') != "users.noreply.github.com"
     });
-    // `https://name:secret@host`
-    let login = low.split_once("://").and_then(|(_, r)| r.split('/').next()).and_then(|h| h.rsplit_once('@')).is_some_and(|(user, _)| user.contains(':'));
-    let token = ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "xoxb-", "xoxp-", "xoxa-", "akia", "asia", "glpat-", "npm_", "aiza", "eyj"].iter()
-        .any(|p| low.match_indices(p).any(|(at, _)| low[at..].len() >= 16 && low[..at].chars().last().is_none_or(|c| !c.is_alphanumeric())));
     // An address in a private network.
     let address = word.split(|c: char| !c.is_ascii_digit() && c != '.').any(|a| {
         let n: Vec<u8> = a.trim_matches('.').split('.').filter_map(|p| p.parse().ok()).collect();
         a.trim_matches('.').split('.').count() == 4 && matches!(n.as_slice(), [10, _, _, _] | [192, 168, _, _] | [172, 16..=31, _, _] | [100, 64..=127, _, _])
     });
+    folder || mail || address
+}
+
+fn private(word: &str) -> bool {
+    let low = word.to_lowercase();
+    let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+    // `https://name:secret@host`
+    let login = low.split_once("://").and_then(|(_, r)| r.split('/').next()).and_then(|h| h.rsplit_once('@')).is_some_and(|(user, _)| user.contains(':'));
+    let token = ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "xoxb-", "xoxp-", "xoxa-", "akia", "asia", "glpat-", "npm_", "aiza", "eyj"].iter()
+        .any(|p| low.match_indices(p).any(|(at, _)| low[at..].len() >= 16 && low[..at].chars().last().is_none_or(|c| !c.is_alphanumeric())));
     // Long random text. Commits and hashes are hexadecimal, and paths have separators.
     let random = bare.len() >= 32 && bare.bytes().all(|b| b.is_ascii_alphanumeric() || b"+=".contains(&b)) && !bare.bytes().all(|b| b.is_ascii_hexdigit())
         && bare.bytes().any(|b| b.is_ascii_digit()) && bare.bytes().any(|b| b.is_ascii_uppercase()) && bare.bytes().any(|b| b.is_ascii_lowercase());
-    folder || mail || login || token || address || random
+    place(word) || login || token || random
 }
 
 /// `2026-07-01 14:05 UTC`.

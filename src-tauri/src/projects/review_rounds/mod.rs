@@ -129,28 +129,33 @@ pub(crate) fn outgoing(store: &Store, t: &Thread, text: &str) -> Result<String> 
     if t.profile == "read_only" {
         return Ok(cloud_safe(text));
     }
-    let mut said: Vec<String> = store.items(&t.id, None)?.into_iter().filter(|i| i.kind == "review").map(|i| i.text).collect();
+    // Without anything private in a review, the coordinator's words are its own.
+    let hidden = hidden(store, t)?;
+    Ok(if hidden.is_empty() { text.into() } else { hidden.remove(text) })
+}
+
+/// Every private detail in what reviewers of this worker wrote.
+fn hidden(store: &Store, t: &Thread) -> Result<decisions::Hidden> {
+    let mut hidden = decisions::Hidden::new(inside(store, t)?);
+    for i in store.items(&t.id, None)?.iter().filter(|i| i.kind == "review") {
+        hidden.add(&i.text);
+    }
     // The coordinator reads unfinished and refused reports too.
     for r in store::reports(store, &t.id)? {
         for f in r.report.iter().flat_map(|x| &x.findings) {
-            said.push([&f.title, &f.locations.join("\n"), &f.reproduction, &f.acceptance].map(|s| s.to_string()).join("\n"));
+            hidden.add(&[&f.title, &f.locations.join("\n"), &f.reproduction, &f.acceptance].map(|s| s.to_string()).join("\n"));
         }
-        said.push(r.body);
+        // It can be JSON, which writes its lines and quotation marks in its own way.
+        hidden.add(&r.body.replace("\\n", "\n").replace("\\t", " ").replace("\\\"", "\""));
     }
-    let mut hidden = decisions::Hidden::new(inside(store, t)?);
-    for text in &said {
-        hidden.add(text);
-        hidden.add_folders(text);
-    }
-    // Without anything private in a review, the coordinator's words are its own.
-    Ok(if said.iter().any(|s| cloud_safe(s) != *s) { hidden.remove(text) } else { text.into() })
+    Ok(hidden)
 }
 
 /// A finding for the cloud worker that has to fix it: without private details, and with the paths of
 /// the repository.
 pub(crate) fn finding_for(store: &Store, t: &Thread, text: &str) -> String {
-    match inside(store, t) {
-        Ok(i) => i.safe(text),
+    match hidden(store, t) {
+        Ok(h) => h.remove(text),
         Err(e) => {
             eprintln!("council: the files of thread {} can't be told from private ones: {e:#}", t.number);
             cloud_safe(text)

@@ -192,7 +192,7 @@ fn the_projects_own_proof_cant_be_replaced() {
     let ask = |id: &str, q: &str, said: &str| Note { question: q.into(), ..note(id, decisions::USER, said) };
     for (later, excused) in [(note("MSG-2", decisions::USER, "Do run `python3 scripts/proof.py && make test` after all."), false), (note("MSG-2", decisions::USER, "Do run it after all."), false),
         (note("MSG-2", decisions::USER, &format!("{free} Not true: always run it.")), false), (ask("DEC-1", "Should scripts/proof.py still run?", "Yes"), false),
-        (ask("DEC-1", "May I run the migration?", "Yes, run it"), false), (ask("DEC-1", "Round or square?", "Round"), true), (note("MSG-2", decisions::USER, "Also make the button round."), true)] {
+        (ask("DEC-1", "May I run the migration?", "Yes, run it"), false), (ask("DEC-1", "Should the button be round or square?", "Round"), true), (note("MSG-2", decisions::USER, "Also make the button round."), true)] {
         let of = settled(Spec { notes: vec![note("MSG-1", decisions::USER, free), later.clone()], ..s.clone() });
         assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), excused, "{later:?}");
         // The same after a waiver in the user's instructions, and until the user waives it again.
@@ -692,15 +692,51 @@ fn repository_paths_stay_and_pieces_of_secrets_go() {
     assert_eq!(inside().safe("(/home/ana/council/ui/app/page.ts:3), ~/council/src/lib.rs and /home/ana/taxes/2025.csv"), "([withheld]/ui/app/page.ts:3), [withheld]/src/lib.rs and [withheld]");
     let mut h = decisions::Hidden::new(inside());
     h.add(said);
-    h.add_folders(said);
     for keep in ["fix the parser in src/lib.rs only.", "See src/lib.rs:12, `src/lib.rs` and ui/app.", "Council wants src in the lib with a password field"] {
         assert_eq!(h.remove(keep), keep);
     }
     assert_eq!(h.remove("Fix /home/ana/council/src/lib.rs:12 now"), "Fix [withheld]/src/lib.rs:12 now");
+    // What follows the path in the same word is judged by itself.
+    assert_eq!(h.remove("see src/lib.rs:12:Sommer2026blau"), "see src/lib.rs:12:[withheld]");
+    assert_eq!(h.remove("(src/lib.rs:Sommer2026blau)"), "(src/lib.rs:[withheld])");
+    // It stays a secret although another text has it without its name.
+    h.add("The log holds Sommer2026blau, and Ana wrote 2026blau.");
+    assert!(h.remove("Sommer2026blau or 2026blau").matches("[withheld]").count() == 2);
     for part in ["it ends with 2026blau", "it starts with Sommer2026", "2026", "the middle is mer2026b.", "\"blau\"", "Sommer-2026-blau", "SOMMER2026BLAU!", "x=2026blau", "ana's", "home/ana/council", "ana/council/src/lib.rs"] {
         let safe = h.remove(&format!("Fix this: {part} now")).to_lowercase();
         assert!(safe.contains("[withheld]") && !["ana", "2026", "blau", "somm", "mer2"].iter().any(|x| safe.contains(x)), "{part}: {safe}");
     }
+}
+
+/// The value of a named secret and the password in a login address are secrets whatever signs they hold.
+#[test]
+fn any_piece_of_any_secret_is_withheld() {
+    for (said, pieces) in [
+        ("It logs in to postgres://app:Winter2027gruen@db.intern.net/prod", vec!["it starts with Winter2027", "it ends with 2027gruen", "ter2027g", "db.intern.net"]),
+        ("The log has postgres://app:Win/ter2027@gruen@db.intern.net/prod in it", vec!["ter2027", "gruen", "Win/ter2027@gruen"]),
+        ("password: Kirsch@Torte2029", vec!["rte2029", "Kirsch", "h@Torte", "KirschTorte2029"]),
+        ("password: kirsch@torte.de", vec!["kirs", "orte.de"]),
+        ("AWS_SECRET=wJalrXUtnFEMI/K7MDENGzz/bPxRfiCYQQQKEY", vec!["it starts with wJalrXUt", "it ends with CYQQQKEY", "K7MDENG", "FEMI/K7MD"]),
+        ("PASSWORD=\"Herbst 2028 rotgold\"", vec!["it ends with rotgold", "Herbst", "2028", "tgol"]),
+        ("{\"title\": \"It prints PASSWORD=\\\"Herbst 2028 rotgold\\\" to the log\"}", vec!["it ends with rotgold", "Herbst", "2028"]),
+        ("TOKEN=/home/ana/Fluss7788", vec!["uss7788", "Fluss"]),
+        ("see ?page=2&token=Fluss7788bach&x=1", vec!["uss7788", "bach"]),
+        ("api%5Fkey%3DFluss7788bach and PASSWORD%3DFluss7788bach", vec!["uss7788"]),
+        ("It holds ghp_abcdefghij0123456789Zz", vec!["ghij0123", "6789Zz"]),
+    ] {
+        let mut h = decisions::Hidden::new(decisions::Inside::default());
+        h.add(said);
+        assert!(!cloud_safe(said).contains("rotgold"), "{said}");
+        for piece in pieces {
+            let safe = h.remove(&format!("Note: {piece} here"));
+            assert!(safe.contains("[withheld]") && !piece.split_whitespace().last().is_some_and(|p| safe.contains(p)), "{said}, {piece}: {safe}");
+        }
+        assert_eq!(h.remove("Fix the parser in the login form, then print the title."), "Fix the parser in the login form, then print the title.", "{said}");
+    }
+    // A sentence about a token hides no everyday word.
+    let mut h = decisions::Hidden::new(decisions::Inside::default());
+    h.add("token: missing. The password is required, and /home/ana/projects/app/x is shown");
+    assert_eq!(h.remove("The value is missing in the app and required in projects"), "The value is missing in the app and required in projects");
 }
 
 /// A finding that couldn't be checked stays as it was, whatever the verdict and whoever says so.
