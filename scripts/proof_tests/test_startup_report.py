@@ -73,6 +73,24 @@ class StartupReport(unittest.TestCase):
         self.path.write_bytes(retry + event("result", result="opened", attempt=2))
         self.assertIsNone(self.read())
 
+    def test_timeout_reports_only_verified_last_state(self):
+        reason = "container_init_timeout"
+        self.path.write_bytes(event("begin", attempt=2) + event("container", state="running")
+                              + event("result", attempt=2, reason=reason, result="failed"))
+        rows = dict(self.read(reason=reason))
+        self.assertEqual(rows["Container"], "Running at last check")
+        self.assertNotIn("journal", str(rows))
+        self.assertNotIn("container_setup_done", str(rows))
+
+    def test_numbers_are_checked_and_no_start_error_is_inferred_from_125(self):
+        self.path.write_bytes(REPORT.replace(b"125", b'"private"'))
+        self.assertNotIn("private", str(self.read()))
+        other = "container_start_failed"
+        self.path.write_bytes(REPORT.replace(REASON.encode(), other.encode()))
+        self.assertNotIn("ENOENT", str(self.read(reason=other)))
+        self.path.write_bytes(REPORT.replace(b'"attempt": 1', b'"attempt": true'))
+        self.assertIsNone(self.read())
+
     def test_only_launcher_names_in_the_exact_directory(self):
         self.assertIsNone(self.read(self.path.name))
         self.assertIsNone(self.read(self.folder / ".." / "startup" / NAME))

@@ -22,6 +22,7 @@ WAIT = "Wait a few seconds, then choose Retry."
 LATE = "If Council hasn’t opened, choose Retry."
 CHECK = "Check the container setup before retrying."
 INSTALL = "Check the Council installation before retrying."
+RECHECK = "Choose Retry to check the same instance again."
 GENERIC = ("Startup failed", "The launcher couldn’t confirm that Council opened.", LATE)
 
 # Only these sentences, checked numbers and the fixed labels below reach the UI.
@@ -53,7 +54,7 @@ MESSAGES = {
                               "Podman couldn’t create a temporary file needed to start the container.", WAIT),
     "dependency_missing": ("Missing dependency", "Podman couldn’t find a file needed to start the container.", CHECK),
     "container_init_timeout": ("Readiness timeout",
-                               "The launcher couldn’t confirm in time that the container was ready.", LATE),
+                               "The launcher couldn’t confirm that the container was ready in time.", LATE),
     "container_user_missing": ("User check failed", "The container couldn’t confirm your user account.", CHECK),
     "app_missing": ("Program unavailable", "Council is missing or can’t run inside the container.", INSTALL),
     "app_dependency_missing": ("Missing library", "A library Council needs is missing in the container.", INSTALL),
@@ -61,8 +62,7 @@ MESSAGES = {
     "display_unavailable": ("Display unavailable", "The container couldn’t reach your desktop session.",
                             "Check the desktop session before retrying."),
     "app_exited_early": ("Early exit", "Council closed before its window was ready.", WAIT),
-    "app_not_ready": ("Window not ready", "Council is running, but its window hasn’t answered.",
-                      "Choose Retry to check the same instance again."),
+    "app_not_ready": ("Window not ready", "Council is running, but its window hasn’t answered.", RECHECK),
     "launch_failed": ("Launch failed", "Council didn’t start in its container or closed immediately.", WAIT),
     "handoff_timeout": ("Launch timeout", "Council didn’t start within the time limit.", LATE),
     "handoff_uncertain": ("Launch still pending", "The launch may still finish and open Council.", LATE),
@@ -189,7 +189,7 @@ def panel(title, rows):
 
 
 def message(title, cause, action):
-    lines = textwrap.wrap(cause, width=49)
+    lines = textwrap.wrap(cause, width=42)
     return panel(title, lines + [""] * (3 - len(lines)) + [action])
 
 
@@ -215,9 +215,15 @@ def ask(body, expanded):
         return None
 
 
-def notify(title, cause):
+def notify(title, cause, action):
     """Give a visible next step without requiring an interactive notification server."""
-    text = cause + "\nOpen Council again from the application menu to retry."
+    if action == WAIT:
+        action = "Wait a few seconds, then reopen Council from the app menu."
+    elif action == LATE:
+        action = "If Council hasn’t opened, try again from the application menu."
+    elif action == RECHECK:
+        action = "Open Council again from the application menu to check the same instance."
+    text = cause + "\n" + action
     try:
         result = subprocess.run(["notify-send", "-a", "Council", "-i", "council", "-u", "critical", title, text],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -250,7 +256,7 @@ def main(argv):
         if choice == 2:  # Close, Escape or window close
             return 0
         if choice != 1:
-            return notify(title, cause)
+            return notify(title, cause, action)
         if details is None:
             rows = diagnostics(path, reason)
             if rows:
