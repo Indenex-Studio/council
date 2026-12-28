@@ -302,6 +302,45 @@ describe("loading and saving", () => {
     expect(own(b.disk())).toMatchObject({ typography: { weight: 520, word_spacing: 60 }, projects: { p: { font: "lexend" } } });
   });
 
+  // The caller may reuse its objects (a scope that follows the open project, a form's patch) while a save waits.
+  const two = () => current({ projects: { a: { theme: "navy", weight: 600 }, b: { theme: "paper", weight: 500 } } });
+
+  it("resets the project it was asked for when the scope changes while waiting", async () => {
+    const b = backend(two());
+    const store = createPreferenceStore(b.port);
+    const scope = { project: "a" };
+    const pending = store.resetTypography(scope);
+    scope.project = "b";
+    expect(await pending).toMatchObject({ ok: true, written: true });
+    expect(own(b.disk()).projects).toEqual({ a: { theme: "navy" }, b: { theme: "paper", weight: 500 } });
+  });
+
+  it("saves the scope and patch as they were when asked, also behind another save", async () => {
+    const b = backend(two());
+    const store = createPreferenceStore(b.port);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const write = b.port.write.getMockImplementation()!;
+    b.port.write.mockImplementationOnce(async (s) => (await held, write(s)));
+    const first = store.set("global", { word_spacing: 50 });
+    await vi.waitFor(() => expect(b.port.write).toHaveBeenCalled());
+    const scope = { project: "a" };
+    const patch: { weight?: number; line_height?: number; font?: string } = { weight: 450, line_height: 180 };
+    const second = store.set(scope, patch);
+    scope.project = "b";
+    patch.weight = 700;
+    delete patch.line_height;
+    patch.font = "plex";
+    const third = store.set(scope, patch);
+    patch.weight = 9999;
+    release();
+    expect((await Promise.all([first, second, third])).map((r) => r.ok)).toEqual([true, true, true]);
+    expect(own(b.disk())).toMatchObject({ typography: { word_spacing: 50 } });
+    expect(own(b.disk()).projects).toEqual({
+      a: { theme: "navy", weight: 450, line_height: 180 }, b: { theme: "paper", weight: 700, font: "plex" },
+    });
+  });
+
   it("refuses what today's backend would drop, before writing, and still saves the old fields", async () => {
     const b = backend(old(), false);
     const store = createPreferenceStore(b.port);

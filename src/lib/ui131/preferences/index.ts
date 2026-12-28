@@ -357,6 +357,8 @@ export function createPreferenceStore(port: PreferencePort) {
     if (!isObj(s)) throw new Error("Council's settings could not be read.");
     return s;
   }
+  // A save runs later. By then the caller may have changed its objects, for example to another project.
+  const copyScope = (scope: Scope): Scope => (typeof scope === "object" ? { ...scope } : scope);
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
   const save = (change: (s: PreferenceSettings) => PreferenceSettings) =>
@@ -384,8 +386,14 @@ export function createPreferenceStore(port: PreferencePort) {
           return { ok: false, preferences: resolvePreferences(null, projectId), message: message(e) };
         }
       }),
-    set: (scope: Scope, patch: GlobalPatch | ProjectPatch) => save((s) => setPreferences(s, scope, patch)),
-    resetTypography: (scope: Scope, preset?: Preset) => save((s) => resetTypography(s, scope, preset)),
+    set: (scope: Scope, patch: GlobalPatch | ProjectPatch) => {
+      const [to, values] = [copyScope(scope), { ...patch }];
+      return save((s) => setPreferences(s, to, values));
+    },
+    resetTypography: (scope: Scope, preset?: Preset) => {
+      const to = copyScope(scope);
+      return save((s) => resetTypography(s, to, preset));
+    },
     migrate: () => save(migratePreferences),
   };
 }
