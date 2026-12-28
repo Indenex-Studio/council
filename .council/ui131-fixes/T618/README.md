@@ -7,8 +7,8 @@ Two patches. Use one of them, depending on the tree you have.
 | For | T618 alone | The combined T769 candidate, which already has the first version of `fix.patch` |
 | Holds | The code and all new tests | Tests only: the three files in `scripts/search-jump/` |
 | Base | commit `4fceddfb7ff45c1c6646e893036a93c74585268b` | tree `51f5fc54a3ee66694b3cbd2eff618ed2dceaa0d1` |
-| SHA-256 | `1ea81bd866dbe39d481734d9bec29beb36486db0da3187b117340cfb2b291af8` | `42ebf2c856d47a8e5a1d65036ed44eb6ca3ae8b044dd6ab57b630ff3e8c4e169` |
-| Tree after applying | `5ad92ab19ca57d3aef49b8ba48e2facdc14d42ed` | `fff518af39976286a9ce009b83a78a749dae902c` |
+| SHA-256 | `aa002d818a62f2ed6df6d0bcd8919ba94a4babd4c7a741fd92602e4c99d39474` | `0d520a8238547673df642df025b00408a42bfefb6a3e342a5f23f93558b28426` |
+| Tree after applying | `6a127ba65ca0e7f1dd5edaa21f08430791d4b566` | `a86aa57a78e2bcf2cc79797884d6996327b90382` |
 
 `git apply --check` passes for each on a clean checkout of its base, and applying it gives exactly that tree.
 
@@ -19,6 +19,20 @@ messages. The user and notice cases stay. New are a coordinator's reply that is 
 Each case now also fails if the search result or the message it lands on has another role, or if the target's history
 was loaded or not loaded against expectation. Labelling a user message as a reply, and an unloaded one as loaded, made
 those cases fail as intended. The app code in `fix.patch` is unchanged from the first version.
+
+## Correction after the review of `91c6b753`
+
+The check looked for the target's highlight only after 30 still frames. The highlight lasts 2.2 s, so on a loaded computer
+it could be gone although the jump was right. It is now recorded when it is set, during the jump, and must be on the target
+alone. Where the message ends up, its role and the layout are checked separately, after the scrolling has stopped.
+
+| Search jumps passed | Before this correction | After |
+|---|---|---|
+| Slow frames (each wait at least 85 ms, so 30 outlast the highlight) | 0 of 40 | 40 of 40 |
+| 8 busy processes on 4 cores, T618 and combined tree at the same time | not run | 40 of 40 on each |
+| Highlight removed from the app on purpose | not run | 0 of 40, as intended |
+
+Only `scripts/search-jump/fixture.js` changed.
 
 ## What changed
 
@@ -49,7 +63,7 @@ Escape handling is untouched.
 
 ## Results
 
-The corrected check also passes 40 of 40 on the combined tree `fff518af39976286a9ce009b83a78a749dae902c`.
+The corrected check also passes 40 of 40 on the combined tree `a86aa57a78e2bcf2cc79797884d6996327b90382`.
 
 | Check | Base with the new tests | Patched |
 |---|---|---|
@@ -76,36 +90,40 @@ The arrival, `chat-layout.py` and screenshot comparisons are from the first vers
 ## Full proof
 
 `python3 scripts/proof.py --base afa015e47d5ddbfa2a7ae506106873cc41c8487a`, in one cloud container, on corrected T618. The
-isolated copy had no `origin`, so `main` was named by commit. This commit passed on its first run. The full proof was not
-run on the corrected combined tree, whose only change is the browser check, which the proof doesn't run. Report:
+isolated copy had no `origin`, so `main` was named by commit. The full proof was not run on the corrected combined tree,
+whose only change is the browser check, which the proof doesn't run.
+
+**This commit failed its first run and passed its second**, with nothing changed in between. The first failed only in
+"Orchestration without the desktop" (1189 passed, 1 failed), on the race described below. The report of the second:
 
 **Council proof: PASS**
 
-Commit `e9b3122fe0c17e5d7fdab314018ccb25062f4d0b`, tree `5ad92ab19ca57d3aef49b8ba48e2facdc14d42ed`, on top of afa015e47d5ddbfa2a7ae506106873cc41c8487a `afa015e47d5ddbfa2a7ae506106873cc41c8487a`.
+Commit `75ca5cd194b497742071bba604cee97d736ce369`, tree `6a127ba65ca0e7f1dd5edaa21f08430791d4b566`, on top of afa015e47d5ddbfa2a7ae506106873cc41c8487a `afa015e47d5ddbfa2a7ae506106873cc41c8487a`.
 
 Ran with Ubuntu 24.04.5 LTS, rustc 1.100.1 (20ddd0171 2026-11-25), node v22.24.0, WebKitGTK 2.52.6.
 
+**Run 2 of this commit in this container.** Earlier: FAIL (offline).
+
 | Check | Result | Time |
 |---|---|---|
-| Front-end tests | pass: 508 tests passed, 0 skipped | 18 s |
-| Front-end types | pass: no type errors | 7 s |
-| Script tests | pass: 103 tests passed, 0 skipped | 47 s |
-| Whole app build | pass: app and front end built | 55 s |
-| Rust, coordinator and worker, and device tests | pass: 1197 tests passed, 14 skipped | 239 s |
-| Orchestration without the desktop | pass: 1190 tests passed, 11 skipped | 199 s |
-| Artifact sandbox in the real app | pass: real window blocked every escape attempt and drew a diagram | 8 s |
-| Real app opens, closes and reopens | pass: window drawn on both starts, Everything kept | 40 s |
+| Front-end tests | pass: 508 tests passed, 0 skipped | 22 s |
+| Front-end types | pass: no type errors | 9 s |
+| Script tests | pass: 103 tests passed, 0 skipped | 40 s |
+| Whole app build | pass: app and front end built | 16 s |
+| Rust, coordinator and worker, and device tests | pass: 1197 tests passed, 14 skipped | 237 s |
+| Orchestration without the desktop | pass: 1190 tests passed, 11 skipped | 204 s |
+| Artifact sandbox in the real app | pass: real window blocked every escape attempt and drew a diagram | 6 s |
+| Real app opens, closes and reopens | pass: window drawn on both starts, Everything kept | 41 s |
 
-## The intermittent failure T777 saw
+## The intermittent failure at `autopilot_failure_tests.rs:746`
 
-The coordinator reports that T777's proof failed once in "Orchestration without the desktop", at
-`src-tauri/src/projects/autopilot_failure_tests.rs:746`, and that the test passed on its own. T777 pushed no report, so
-this is the coordinator's account and was not checked against its log.
+The test is `a_worker_that_is_about_to_go_on_gets_no_second_message`. Neither patch changes any Rust.
 
-- Line 746 is in `a_worker_that_is_about_to_go_on_gets_no_second_message`. Neither patch changes any Rust.
-- In this container it passed in both proof stages that run it, and 5 of 5 times on its own on tree
-  `5ad92ab19ca57d3aef49b8ba48e2facdc14d42ed`:
+- **Seen here:** the failed run above. It panicked at line 746, on a `crash:` step right after a `reconnect:` step.
+- **Seen by T777:** the coordinator reports the same line in the same stage, and that the test passed on its own. T777 pushed
+  no report, so that was not checked against its log.
+- **On its own** it passed 5 of 5 times here, on tree `6a127ba65ca0e7f1dd5edaa21f08430791d4b566`:
   `cargo test --lib a_worker_that_is_about_to_go_on_gets_no_second_message`
-- `docs/reconnect-race.md` on `claude/council-t614-ui-131-08-production-performance-and-reg` describes the cause as a race
-  that is also in `main`, seen in 39 of 400 runs under load, with a fix waiting for its own pull request. Until that lands,
-  a proof of any change can fail there. Passes on its own don't show that the race is gone.
+- **Cause:** `docs/reconnect-race.md` on `claude/council-t614-ui-131-08-production-performance-and-reg` describes a race that
+  is also in `main`, with the same `crash:` step, seen in 39 of 400 runs under load. Its fix waits for its own pull request.
+  Until that lands, a proof of any change can fail there. Passes on its own don't show that the race is gone.
