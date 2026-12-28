@@ -160,8 +160,8 @@ What that saves, measured in one Claude cloud container in December 2026 with ev
 
 | Run | Time | Taken from earlier passes |
 |---|---|---|
-| Whole proof | 9½ to 11½ min | nothing |
-| `--retry` after a change in `src/` | about 8 min | Orchestration without the desktop |
+| Whole proof | 9½ to 12½ min | nothing |
+| `--retry` after a change in `src/` | about 9 min | Orchestration without the desktop |
 | `--retry` after a change in `src-tauri/src/` | about 9½ min | Front-end tests, front-end types |
 | `--retry` on a commit that passed | 30 s | all 8 |
 

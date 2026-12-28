@@ -1741,7 +1741,7 @@ class Telling(unittest.TestCase):
             def answers(command, timeout=60):
                 return tools.get(command[0], command[0] + " 1")
             with mock.patch.object(proof, "answers", answers), mock.patch.object(proof.shutil, "which", return_value=str(few / "x")), \
-                    mock.patch.object(proof, "tool_folders", return_value=[]):
+                    mock.patch.object(proof, "tool_folders", return_value=[]), mock.patch.object(proof, "ABOVE", "(?!)"):  # wherever this checkout lies
                 return proof.surroundings(environ or {"PATH": str(few)})
         same = around()
         self.assertRegex(same, "^[0-9a-f]{64}$")
