@@ -31,6 +31,7 @@ pub ui_preferences: toml::Table,
 - A free table, not a typed struct, so an older Council passes on values that a newer one wrote.
 - `validate` should limit its size.
 - `newer_files_keep_everything` expects every key that turns into a table to be dropped. Exempt this one.
+  With the field added on a scratch copy, the record survived saving and loading, and this was the only settings test to fail.
 - `Settings` in `api.svelte.ts` and `devmock.ts` get `ui_preferences`.
 - **New installs.** Only the backend can tell a new install from an old one that never saved settings. When there is
   neither a settings file nor a database, start with `font = "lexend"`, `text_size = 16`, the redesign's two themes and
