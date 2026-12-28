@@ -1,7 +1,7 @@
 // Runs with the front-end tests. Nothing here needs a browser.
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
-import { Backend } from "./backend.mjs";
+import { Backend, SEND_ID } from "./backend.mjs";
 import { acts, classify, CLASSES } from "./commands.mjs";
 import { compare, shifted, SLICES } from "./contract.mjs";
 import { generate, MARKERS } from "./data.mjs";
@@ -24,7 +24,9 @@ test("a command nobody classified counts as acting", () => {
   expect(classify("made_up")).toBe("unknown");
   expect(acts("made_up")).toBe(true);
   expect(acts("project_chat")).toBe(false);
-  for (const cmd of ["project_chat_send", "thread_answer", "thread_resume"]) expect(acts(cmd)).toBe(true);
+  // Saves the picture it finds as a file of Council's own.
+  expect(classify("clipboard_image")).toBe("local");
+  for (const cmd of ["project_chat_send", "thread_answer", "thread_resume", "clipboard_image"]) expect(acts(cmd)).toBe(true);
 });
 
 test("every scenario in the baseline still runs, and finished on production", () => {
@@ -92,6 +94,47 @@ test("files are compared with production beside it, and never with a recorded nu
   expect(ok({ "file .js": 2 }, {})).toBe(true);
   expect(compare({ scenarios: files({}) }, { s: { checks: {}, reads: {} } }).ok).toBe(false);
   expect(JSON.stringify(baseline)).not.toContain('"file .');
+});
+
+test("what the record has is still missing when both of today's runs leave it out", () => {
+  const recorded = { scenarios: { s: { checks: { c: { ok: true }, d: { ok: false } }, reads: { step: { project_chat: 2 }, other: {} }, fileSteps: ["step"] } } };
+  const full = () => ({ s: { checks: { c: { ok: true }, d: { ok: false } }, reads: { step: { project_chat: 2 }, other: {} }, files: { step: { "file .js": 1 } } } });
+  const without = change => { const both = full(); change(both.s); return compare({ scenarios: both }, both, undefined, recorded, true).worse; };
+  expect(without(() => {})).toEqual([]);
+  expect(without(s => delete s.checks.c)).toEqual(["s › c: no longer checked"]);
+  // Also one that production fails, or a slice could drop it in passing.
+  expect(without(s => delete s.checks.d)).toEqual(["s › d: no longer checked"]);
+  expect(without(s => delete s.reads.other)).toEqual(['s › reads for "other" are no longer measured']);
+  expect(without(s => delete s.reads.step.project_chat)).toEqual(["s › step: project_chat 2 → 0: no longer read at all"]);
+  expect(without(s => (s.reads.step.project_chat = 3))).toEqual(["s › step: project_chat 2 → 3"]);
+  expect(without(s => delete s.files)).toEqual(['s › files for "step" are no longer measured']);
+  expect(compare({ scenarios: {} }, {}, undefined, recorded, true).worse).toEqual(["s: no longer run"]);
+  // Some scenarios by themselves are no statement about the others.
+  expect(compare({ scenarios: {} }, {}, undefined, recorded).ok).toBe(true);
+  expect(Object.values(baseline.scenarios).filter(s => s.fileSteps?.length)).toHaveLength(2);
+});
+
+test("a message is held to its destination, text and pictures, whatever its id", async () => {
+  const args = { projectId: "p0", text: "x", images: ["image-1"], expectedSeats: ["a1", "a2", false], sendId: "0".repeat(32) };
+  const stray = async change => {
+    const b = new Backend(generate({ queue: 1 }));
+    b.asked.push(["project_chat_send", { ...args, sendId: SEND_ID }]);
+    await b.call("project_chat_send", { ...args, ...change });
+    return b.unasked().length;
+  };
+  expect(await stray({})).toBe(0);
+  expect(await stray({ sendId: "f".repeat(32) })).toBe(0);
+  for (const change of [{ projectId: "p1" }, { images: [] }, { images: ["image-1", "image-2"] }, { text: "y" }, { expectedSeats: ["a2", "a1", false] }, { sendId: "" }, { extra: 1 }]) {
+    expect(await stray(change), JSON.stringify(change)).toBe(1);
+  }
+});
+
+test("an answer's size is counted in bytes, not characters", async () => {
+  const b = new Backend(generate({ queue: 1 }));
+  const { ok } = await b.call("project_get", { id: "p0" });
+  expect(ok.name).toBe("Atlas ‹p0›");
+  // Two marks of three bytes each.
+  expect(b.calls[0].bytes).toBe(JSON.stringify(ok).length + 4);
 });
 
 test("a read that is gone needs a reason", () => {

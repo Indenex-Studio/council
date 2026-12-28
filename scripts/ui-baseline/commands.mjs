@@ -20,7 +20,7 @@ export const READ = words(`
  *  but they cost something, so each view that makes them is recorded in the baseline. */
 export const PROBE = words(`
   setup_status github_issues github_issue board_get github_boards thread_pr_state mcp_import_candidates
-  knowledge_overview runners_overview device_check remote_status backup_list update_check clipboard_image
+  knowledge_overview runners_overview device_check remote_status backup_list update_check
 `);
 
 /** Starts or stops a model, a worker or a turn. */
@@ -45,11 +45,11 @@ export const EXTERNAL = words(`
   remote_pair remote_revoke remote_set runners_set runners_move
 `);
 
-/** Changes Council's own data. */
+/** Changes Council's own data. `clipboard_image` saves the picture it finds, whatever its name suggests. */
 export const LOCAL = words(`
   settings_set account_add account_rename account_remove chat_rename chat_delete chat_set_project
   artifact_create artifact_save artifact_rename project_create project_update project_delete
-  file_upload file_delete thread_remove chat_image_add visual_delete visual_upload
+  file_upload file_delete thread_remove chat_image_add clipboard_image visual_delete visual_upload
   knowledge_save knowledge_update knowledge_delete index_update index_delete
   parked_add parked_update parked_delete runners_patterns devices_set devices_default backup_configure
   orchestration_set orchestration_archive orchestration_restore

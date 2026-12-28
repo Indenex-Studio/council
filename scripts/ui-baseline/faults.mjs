@@ -11,7 +11,28 @@ const style = css => onReady(`const s = document.createElement("style"); s.textC
 /** Events the page never hears, as if the front end had ignored them. */
 const deaf = test => `{ const p = window.__probe, emit = p.emit; p.emit = (name, e) => { if (!(${test})) emit(name, e); }; }`;
 
+/** Changes a call on its way out of the page. `args` is a copy. */
+const redirect = body => `{ const t = window.__TAURI_INTERNALS__, invoke = t.invoke; t.invoke = (cmd, given) => { const args = { ...given }; ${body}; return invoke(cmd, args); }; }`;
+
 export const FAULTS = [
+  { name: "a message goes to another project", scenario: "keyboard", caughtBy: "Enter sends the message once, to the seats shown", inject: redirect(`if (cmd === "project_chat_send") args.projectId = "p1"`) },
+  { name: "a message takes another project's picture along", scenario: "sending from several places", caughtBy: "a message goes to its own project, with its own picture",
+    inject: redirect(`if (cmd === "project_chat_send" && args.projectId === "p1") args.images = ["image-1"]`) },
+  { name: "a message without a picture takes the last one along", scenario: "sending from several places", caughtBy: "a message without a picture takes none along",
+    inject: redirect(`if (cmd === "project_chat_send" && !args.images.length) args.images = ["image-1"]`) },
+  { name: "a worker's message goes to another project's worker", scenario: "sending from several places", caughtBy: "a worker's message goes to that worker", inject: redirect(`if (cmd === "thread_send") args.id = "p0-w1"`) },
+  { name: "a phone's message goes to another project", scenario: "sending from several places on a phone", caughtBy: "a message goes to its own project, with its own picture",
+    inject: `{ const real = window.fetch; window.fetch = (url, init) => real(url, String(url).endsWith("/project_chat_send") ? { ...init, body: init.body.replace('"p1"', '"p0"') } : init); }` },
+  { name: "a view copies something", scenario: "every view on the desktop", caughtBy: "reaches nothing outside Council", inject: onProject(`navigator.clipboard.writeText("x")`) },
+  { name: "a view copies something the old way", scenario: "every view on a phone", caughtBy: "reaches nothing outside Council", inject: onProject(`document.execCommand("copy")`) },
+  { name: "something is copied as the page reloads", scenario: "preferences", caughtBy: "reaches nothing outside Council", inject: `addEventListener("pagehide", () => navigator.clipboard.writeText("x"));` },
+  { name: "opening a project saves the picture on the clipboard", scenario: "every view on the desktop", caughtBy: "starts, approves and changes nothing", inject: onProject(call("clipboard_image", {})) },
+  { name: "a missing image is described like any other", scenario: "media on the desktop", caughtBy: "a missing image still has its description",
+    inject: `addEventListener("error", e => { if (e.target.tagName === "IMG") e.target.alt = "Shared image"; }, true);` },
+  { name: "Escape takes the video away and leaves its error open", scenario: "media on the desktop", caughtBy: "a missing video can be closed from the keyboard",
+    inject: `addEventListener("keydown", e => { if (e.key === "Escape") { e.stopImmediatePropagation(); document.querySelector("video")?.remove(); } }, true);` },
+  { name: "a phone's Close button takes the video away and leaves its error open", scenario: "media on a phone", caughtBy: "a missing video can be closed with its button",
+    inject: `addEventListener("click", e => { if (e.target.closest?.('[aria-label="Close"]')) { e.stopImmediatePropagation(); document.querySelector("video")?.remove(); } }, true);` },
   { name: "reading a review approves a request", scenario: "requests and reviews", caughtBy: "reading reviews: starts, approves and changes nothing",
     inject: onClick('nav [title*="‹p1›"]', call("thread_answer", { id: "p4-w2", itemId: "p4-w2-ask", allow: true })) },
   { name: "reading a review comments on GitHub", scenario: "requests and reviews", caughtBy: "reading reviews: starts, approves and changes nothing",

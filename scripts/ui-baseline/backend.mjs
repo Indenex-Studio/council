@@ -1,13 +1,20 @@
 // Stands in for the Rust side of one app window. It keeps every call it was asked to make, answers from
 // generated data with the paging and revision rules of chat_view and thread_view (src-tauri/src/projects),
 // and can hold any answer back until a scenario releases it, so races are arranged and never waited for.
+import { isDeepStrictEqual } from "node:util";
 import { acts, classify } from "./commands.mjs";
+
+/** Stands for the random id that the page gives each message, so that everything else can be named beforehand. */
+export const SEND_ID = "a fresh id";
+/** A call as [command, arguments], comparable with one that a scenario expects. */
+export const plain = ({ cmd, args }) => [cmd, /^[0-9a-f]{32}$/.test(args?.sendId) ? { ...args, sendId: SEND_ID } : args];
 
 const HELD = ["starting", "working", "waiting_for_you"];
 
 export class Backend {
   calls = [];
-  /** What a scenario did on purpose: [command, arguments]. Each covers one call. */
+  /** What a scenario did on purpose: [command, arguments], written down by the scenario and never copied from
+   *  what the page sent. Each covers one call. */
   asked = [];
   failures = [];
   inFlight = 0;
@@ -15,6 +22,7 @@ export class Backend {
   #idle = [];
   #revisions = new Map();
   #sent = 0;
+  #images = 0;
   /** Set by the transport: (event name, payload) => Promise. */
   deliver = async () => {};
 
@@ -31,7 +39,7 @@ export class Backend {
       // The answer describes the moment of the read, as SQLite's does, however late it arrives.
       const answer = structuredClone(this.#answer(cmd, args));
       if (hold) await hold.wait(cmd, args);
-      entry.bytes = JSON.stringify(answer ?? null).length;
+      entry.bytes = Buffer.byteLength(JSON.stringify(answer ?? null));
       return { ok: answer ?? null };
     } catch (e) {
       entry.error = String(e.message ?? e);
@@ -83,9 +91,9 @@ export class Backend {
   actsSince(mark = 0) { return this.calls.slice(mark).filter(c => acts(c.cmd)); }
   /** Everything that acted without a scenario having asked for exactly that. */
   unasked(mark = 0) {
-    const asked = this.asked.map(a => JSON.stringify(a));
+    const asked = [...this.asked];
     return this.actsSince(mark).filter(c => {
-      const n = asked.indexOf(JSON.stringify([c.cmd, c.args]));
+      const n = asked.findIndex(a => isDeepStrictEqual(a, plain(c)));
       if (n >= 0) asked.splice(n, 1);
       return n < 0;
     });
@@ -215,6 +223,11 @@ export class Backend {
         // The page may be gone by the time it would hear of it.
         this.item(project + "-c", { id: `sent-${++this.#sent}`, kind: "user", label: "Tester", text: args.text }).catch(() => {});
         return null;
+      case "thread_send":
+        this.thread(args.id);
+        this.item(args.id, { id: `sent-${++this.#sent}`, kind: "user", label: "Tester", text: args.text }).catch(() => {});
+        return null;
+      case "chat_image_add": return `image-${++this.#images}`;
       case "thread_answer": {
         const row = d.items[args.id].find(i => i.id === args.itemId);
         row.status = args.allow ? "approved" : "denied";

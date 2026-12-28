@@ -121,6 +121,16 @@ function prepare({ desktop, markers, watch }) {
   const note = what => void saw("outside", what);
   window.open = url => (note("window.open " + url), null);
   navigator.sendBeacon = url => (note("sendBeacon " + url), true);
+  // Copying replaces what the person has on the clipboard, and reading it takes what other programs put there.
+  // Nothing gets that far here.
+  for (const name of ["writeText", "write", "readText", "read"]) if (window.Clipboard) Clipboard.prototype[name] = async () => (note("clipboard " + name), name === "read" ? [] : name === "readText" ? "" : undefined);
+  const run = Document.prototype.execCommand;
+  Document.prototype.execCommand = function (command, ...rest) {
+    if (!/^(copy|cut|paste)$/i.test(command)) return run.call(this, command, ...rest);
+    note("clipboard " + command);
+    return true;
+  };
+  if (navigator.share) Navigator.prototype.share = async () => note("share");
   window.Notification = class { static permission = "granted"; static requestPermission = async () => (note("asked for notifications"), "granted"); constructor(t) { note("notification " + t); } };
   const play = HTMLMediaElement.prototype.play;
   HTMLMediaElement.prototype.play = function () { note("media play"); return play.call(this); };
@@ -236,6 +246,7 @@ export async function open(browser, site, backend, { remote = false, width = 140
     } else if (!/^(data|blob|council-visual):/.test(r.url())) outside.push("request " + r.url());
   });
   page.on("websocket", s => outside.push("websocket " + s.url()));
+  page.on("download", d => outside.push("download " + d.suggestedFilename()));
   page.on("popup", p => outside.push("window " + p.url()));
   // Intercepting requests turns the browser's cache off, which a warm start needs.
   if (intercept) await context.route(url => !url.href.startsWith(site.origin + "/"), route => {

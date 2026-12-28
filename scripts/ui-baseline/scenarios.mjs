@@ -1,7 +1,8 @@
 // What must stay true, whatever the interface looks like. Each scenario opens the app on fresh generated
 // data, does what a person would, and reports named checks. Names are the contract: baseline.json records
 // how each one stands on production, and run.mjs compares by name.
-import { Backend } from "./backend.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { Backend, plain, SEND_ID } from "./backend.mjs";
 import { generate, marker } from "./data.mjs";
 import { open } from "./window.mjs";
 import { reading, shown, surface, wheel, workers } from "./surface.mjs";
@@ -26,6 +27,15 @@ async function start(t, options = {}) {
     },
     text: () => w.main.innerText(),
     draft: () => surface(w).composer.inputValue(),
+    /** Do something that should act, and hold it to exactly these calls: [command, arguments]. */
+    async deliberately(name, expected, action) {
+      const mark = w.backend.mark();
+      w.backend.asked.push(...expected);
+      await action();
+      await w.advance(1000);
+      const sent = w.backend.actsSince(mark).map(plain);
+      t.check(name, isDeepStrictEqual(sent, expected), sent);
+    },
     async quiet(name, mark = 0) {
       const { outside, cancelled, leaks, errors } = await w.trouble();
       const acts = [...w.backend.unasked(mark).map(c => `${c.cmd} (${c.class})`), ...cancelled.map(cmd => `${cmd} (asked for as the page went away)`)];
@@ -337,12 +347,7 @@ async function approvals(t) {
   t.check("it offers Approve again once checked", await w.approve.count() === 1);
   await w.quiet("reading requests");
 
-  const mark = b.mark();
-  await w.approve.click();
-  await w.advance(1000);
-  const sent = b.actsSince(mark).map(c => [c.cmd, c.args]), answer = ["thread_answer", { id: "p4-w1", itemId: "p4-w1-ask", allow: true, remember: false }];
-  b.asked.push(answer);
-  t.check("Approve answers that one request, once", JSON.stringify(sent) === JSON.stringify([answer]), sent);
+  await w.deliberately("Approve answers that one request, once", [["thread_answer", { id: "p4-w1", itemId: "p4-w1-ask", allow: true, remember: false }]], () => w.approve.click());
   const reviewing = b.mark();
 
   await w.project("p1");
@@ -417,14 +422,60 @@ async function keyboard(t, options) {
   await w.settle();
   t.check("Shift+Enter makes a new line", await w.draft() === "one\ntwo", await w.draft());
   await w.quiet("using the keyboard");
-  const mark = w.backend.mark();
-  await page.keyboard.press("Enter");
-  await w.advance(1000);
-  const sent = w.backend.actsSince(mark);
-  if (sent[0]) w.backend.asked.push([sent[0].cmd, sent[0].args]);
-  t.check("Enter sends the message once, to the seats shown", sent.length === 1 && sent[0].cmd === "project_chat_send" && sent[0].args.text === "one\ntwo" &&
-    JSON.stringify(sent[0].args.expectedSeats) === '["a1","a2",false]', sent.map(c => [c.cmd, c.args]));
+  await w.deliberately("Enter sends the message once, to the seats shown", [toProject("p0", "one\ntwo")], () => page.keyboard.press("Enter"));
   t.check("a sent message clears the box and shows once", await w.draft() === "" && times(await w.text(), "one\ntwo") <= 1 && (await w.text()).includes("two"));
+}
+
+// ---- sending -------------------------------------------------------------------------------------
+
+const toProject = (projectId, text, images = []) => ["project_chat_send", { projectId, text, images, expectedSeats: ["a1", "a2", false], sendId: SEND_ID }];
+const toWorker = (id, text, images = []) => ["thread_send", { id, text, images, expectedAccount: "a1", sendId: SEND_ID }];
+
+/** Messages and pictures waiting in several places at once. Each goes where it was written, with its own pictures. */
+async function sending(t, options) {
+  const w = await start(t, options);
+  const b = w.backend;
+  let made = 0;
+  /** Paste a picture. Each is a different one, so that a mix-up shows. */
+  const attach = async where => {
+    const data = Buffer.from(`generated picture ${++made}`).toString("base64");
+    await w.deliberately(`a picture pasted into ${where} is saved once`, [["chat_image_add", { data: `data:image/png;base64,${data}` }]], () => w.composer.evaluate((el, data) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.items.add(new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], "generated.png", { type: "image/png" }));
+      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+      // The file is read outside page time. The same kind of read, started later, ends later.
+      return new Promise(done => { const r = new FileReader(); r.onload = () => done(); r.readAsDataURL(clipboardData.files[0] ?? new Blob()); });
+    }, data));
+  };
+  const go = async open => { await open(); await w.advance(1000); };
+  const first = `First ${marker("p0")}`, second = `Second ${marker("p1")}`, third = `Third ${marker("p1")}`;
+  await go(() => w.project("p0"));
+  await w.composer.fill(first);
+  await attach("one project");
+  await go(() => w.project("p1"));
+  t.check("another project's pictures stay with it", await w.attached.count() === 0, await w.attached.count());
+  await w.composer.fill(second);
+  await attach("another project");
+  await go(() => w.worker(1));
+  t.check("a project's pictures stay out of its worker's message", await w.attached.count() === 0, await w.attached.count());
+  await w.composer.fill(third);
+  await attach("a worker");
+  await go(() => w.project("p1"));
+  // The answer to this one is still on its way when another project is opened.
+  const hold = b.hold(cmd => cmd === "project_chat_send");
+  await w.deliberately("a message goes to its own project, with its own picture", [toProject("p1", second, ["image-2"])], () => w.send.click());
+  await go(() => w.project("p0"));
+  hold.end();
+  await w.advance(1000);
+  t.check("a send that ends late leaves the next project's message alone", await w.draft() === first && await w.attached.count() === 1, [await w.draft(), await w.attached.count()]);
+  await w.deliberately("the first project's message still has its own picture", [toProject("p0", first, ["image-1"])], () => w.send.click());
+  await w.composer.fill(`Fourth ${marker("p0")}`);
+  await w.deliberately("a message without a picture takes none along", [toProject("p0", `Fourth ${marker("p0")}`)], () => w.send.click());
+  await go(() => w.project("p1"));
+  await go(() => w.worker(1));
+  await w.deliberately("a worker's message goes to that worker, with its own picture", [toWorker("p1-w1", third, ["image-3"])], () => w.send.click());
+  t.check("a sent message leaves nothing behind", await w.draft() === "" && await w.attached.count() === 0, [await w.draft(), await w.attached.count()]);
+  await w.quiet("sending messages");
 }
 
 // ---- layout --------------------------------------------------------------------------------------
@@ -490,16 +541,38 @@ async function media(t, options) {
   await w.step("visuals with missing files", () => w.section("Visuals"));
   const text = await w.text();
   t.check("every shared item is listed, missing or not", [1, 2, 3, 4].every(n => text.includes(`Frame ${n}`)), text.slice(0, 300));
-  t.check("a missing image still has its description", await w.main.locator("img").evaluateAll(all => all.length > 0 && all.every(i => i.alt)));
+  // By what a screen reader is told, for the picture that is gone and for the one that isn't.
+  const caption = n => `Frame ${n} ${marker("p5")}`, picture = n => w.main.getByRole("img", { name: caption(n), exact: true });
+  const loaded = async n => await picture(n).count() === 1 && await picture(n).evaluate(async i => {
+    if (!i.complete) await new Promise(done => ["load", "error"].forEach(e => i.addEventListener(e, done, { once: true })));
+    return i.naturalWidth > 0;
+  });
+  t.check("a missing image still has its description", await loaded(2) === false && await picture(2).count() === 1 && await picture(2).isVisible(), await w.main.locator("img").evaluateAll(all => all.map(i => i.alt)));
+  t.check("an image that is there loads, with its description", await loaded(1));
   t.check("video and models are not fetched until opened", !t.site.media.some(id => /[34]$/.test(id)), t.site.media);
   await w.quiet("looking at media");
   const opening = w.backend.mark();
-  await w.main.getByTitle(`Frame 3 ${marker("p5")}`).click();
+  const open = () => w.main.getByTitle(caption(3), { exact: true }).click();
+  // Inside what opened, and not somewhere on the page. The failed load is reported by the browser, not by a page timer.
+  const says = () => w.opened.getByText(/couldn't be played|can't be played|unavailable|TypeError|failed/i).first().waitFor({ timeout: 5000 }).then(() => true, () => false);
+  /** Closed means that the message, the button and the video are gone, and the list is back within reach. */
+  const closed = async () => await w.opened.count() === 0 && await w.page.locator("video").count() === 0 &&
+    await w.main.getByTitle(caption(3), { exact: true }).evaluate(el => { el.scrollIntoView({ block: "center" }); const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); });
+  t.check("nothing is open before a video is", await closed());
+  await open();
   await w.settle();
-  // The failed load is reported by the browser, not by a page timer.
-  const said = await w.page.getByText(/couldn't be played|can't be played|unavailable|missing|TypeError|failed/i).first().waitFor({ timeout: 5000 }).then(() => true, () => false);
+  const said = await says();
   t.check("a missing video says so", said);
-  t.check("a missing video can be closed from the keyboard", (await w.page.keyboard.press("Escape"), await w.settle(), await w.page.locator("video").count()) === 0);
+  await w.page.keyboard.press("Escape");
+  await w.settle();
+  t.check("a missing video can be closed from the keyboard", said && await closed());
+  // If it is still open, the button is the way out, and closes that one.
+  if (await closed()) await open();
+  await w.settle();
+  const again = await says();
+  if (again) await w.opened.getByRole("button", { name: "Close", exact: true }).click();
+  await w.settle();
+  t.check("a missing video can be closed with its button", again && await closed());
   await w.advance(1000);
   await w.quiet("opening media", opening);
 }
@@ -577,6 +650,8 @@ export const SCENARIOS = {
   "keyboard": t => keyboard(t),
   "keyboard in a narrow window": t => keyboard(t, { remote: true, width: 390, height: 844 }),
   ...Object.fromEntries(Object.keys(SIZES).map(name => [`layout, ${name}`, t => layout(t, name)])),
+  "sending from several places": t => sending(t),
+  "sending from several places on a phone": t => sending(t, PHONE),
   "media on the desktop": t => media(t),
   "media on a phone": t => media(t, PHONE),
   "preferences": preferences,

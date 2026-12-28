@@ -36,6 +36,10 @@ export function surface({ page }) {
     worker: n => reach(nav.locator("button").filter({ hasText: new RegExp(`^\\s*T${n}\\s*\\D`) }).first()),
     tab: label => main.getByRole("button", { name: label, exact: true }),
     approve: main.getByRole("button", { name: "Approve", exact: true }),
+    /** Pictures that go with the next message. */
+    attached: main.getByAltText("To send", { exact: true }),
+    /** Shared media opened full size, told by its Close button. */
+    opened: page.locator("div").filter({ has: page.getByRole("button", { name: "Close", exact: true }) }).last(),
     switcher: page.getByRole("dialog", { name: "Quick switcher" }),
   };
 }

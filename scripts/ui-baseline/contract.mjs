@@ -25,7 +25,7 @@ export const SLICES = {
   media: { covers: "Bookmarks, visual comparison and annotation", scenarios: ["media", "every view", "switch projects"], reads: {}, unread: {}, gone: {} },
 };
 
-const FIRM = /starts, approves and changes nothing|does only what was asked|reaches nothing outside|never mixes two projects|ran to the end|answers that one request/;
+const FIRM = /starts, approves and changes nothing|does only what was asked|reaches nothing outside|never mixes two projects|ran to the end|answers that one request|sends the message once|with its own picture|still has its own picture|takes none along|is saved once/;
 
 /** What a failing check now fails for that it didn't before, or fails for by more. */
 function grown(before, after) {
@@ -53,21 +53,26 @@ export function shifted(recorded, now) {
  * @param recorded baseline.json. It says what production is known to do. A check that it calls passed may fail on
  *   production here only by an amount (`at`), which is what a browser can shift. Any other means that the harness
  *   no longer drives production, and then nothing here is compared with anything.
+ *   It also says what is measured: a check, step or read that both of today's runs leave out is still missing.
+ *   Reads don't depend on the browser, so they are held to its numbers.
+ * @param whole every scenario was meant to run, so one that didn't is missing too.
  */
-export function compare(production, result, slice, recorded = production) {
+export function compare(production, result, slice, recorded = production, whole = false) {
   const allowed = slice ? SLICES[slice] : { reads: {}, unread: {}, gone: {} };
   if (!allowed) throw new Error(`No slice called ${slice}. There are: ${Object.keys(SLICES).join(", ")}`);
   const worse = [], better = [], open = [], fresh = [], allowedNotes = [];
   let passed = 0;
+  if (whole) for (const name of Object.keys(recorded.scenarios)) if (!result[name]) worse.push(`${name}: no longer run`);
   for (const [name, now] of Object.entries(result)) {
-    const was = production.scenarios[name] ?? { checks: {}, reads: {} }, known = recorded.scenarios[name]?.checks ?? {};
-    for (const id of new Set([...Object.keys(was.checks), ...Object.keys(now.checks)])) {
+    const was = production.scenarios[name] ?? { checks: {}, reads: {} }, record = recorded.scenarios[name], known = record?.checks ?? {};
+    const reads = { ...was.reads, ...record?.reads }, fileSteps = new Set([...Object.keys(was.files ?? {}), ...record?.fileSteps ?? []]);
+    for (const id of new Set([...Object.keys(known), ...Object.keys(was.checks), ...Object.keys(now.checks)])) {
       const before = was.checks[id], after = now.checks[id], at = `${name} › ${id}`;
       const why = allowed.gone[name]?.[id];
       if (after?.ok) {
         passed++;
         if (before && !before.ok) better.push(at);
-        else if (!before) fresh.push(at);
+        else if (!before && !known[id]) fresh.push(at);
       } else if (why && !after && !FIRM.test(id)) allowedNotes.push(`${at}: gone. ${why}`);
       else if (!after) worse.push(`${at}: no longer checked`);
       else if (before && !before.ok && !FIRM.test(id) && known[id] && (!known[id].ok || before.at)) {
@@ -83,23 +88,23 @@ export function compare(production, result, slice, recorded = production) {
       else if (count > before) allowedNotes.push(line);
       else if (count < before) better.push(line);
     }
-    for (const step of Object.keys(was.files ?? {})) if (!now.files?.[step]) worse.push(`${name} › files for "${step}" are no longer measured`);
-    for (const step of new Set([...Object.keys(was.reads), ...Object.keys(now.reads)])) {
+    for (const step of fileSteps) if (!now.files?.[step]) worse.push(`${name} › files for "${step}" are no longer measured`);
+    for (const step of new Set([...Object.keys(reads), ...Object.keys(now.reads)])) {
       if (!now.reads[step]) {
         worse.push(`${name} › reads for "${step}" are no longer measured`);
         continue;
       }
-      if (!was.reads[step]) {
+      if (!reads[step]) {
         fresh.push(`${name} › reads for "${step}"`);
         continue;
       }
       for (const [cmd, count] of Object.entries(now.reads[step])) {
-        const before = was.reads[step][cmd] ?? 0, extra = allowed.reads[name]?.[step]?.[cmd] ?? 0;
+        const before = reads[step][cmd] ?? 0, extra = allowed.reads[name]?.[step]?.[cmd] ?? 0;
         const line = `${name} › ${step}: ${cmd} ${before} → ${count}`;
         if (count > before + extra) worse.push(line);
         else if (count > before) allowedNotes.push(line);
       }
-      for (const [cmd, before] of Object.entries(was.reads[step])) {
+      for (const [cmd, before] of Object.entries(reads[step])) {
         const count = now.reads[step][cmd] ?? 0;
         const line = `${name} › ${step}: ${cmd} ${before} → ${count}`, why = allowed.unread[name]?.[step]?.[cmd];
         if (count < before && count) better.push(line);

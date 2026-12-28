@@ -153,9 +153,11 @@ try {
       if (dirty || opt.only) throw new Error("Record the whole baseline from a clean commit");
       const bad = Object.entries(result).filter(([, r]) => !r.checks["ran to the end"].ok).map(([n]) => n);
       if (bad.length) throw new Error("These didn't finish: " + bad.join(", "));
-      writeFileSync(BASELINE, JSON.stringify({ ...about, production, scenarios: Object.fromEntries(names.map(n => [n, { checks: result[n].checks, reads: result[n].reads }])) }, null, 1) + "\n");
+      writeFileSync(BASELINE, JSON.stringify({ ...about, production, scenarios: Object.fromEntries(names.map(n => [n, { checks: result[n].checks, reads: result[n].reads,
+        // Which steps count files, and not how many: that depends on the browser.
+        ...(result[n].files ? { fileSteps: Object.keys(result[n].files) } : {}) }])) }, null, 1) + "\n");
     }
-    const report = compare({ scenarios: other ? there : result }, result, opt.slice, baseline());
+    const report = compare({ scenarios: other ? there : result }, result, opt.slice, baseline(), !opt.only);
     const odd = other ? shifted(baseline(), there) : [];
     console.log(`Council UI baseline: ${commit.slice(0, 12)}, tree ${tree.slice(0, 12)}${dirty ? ", with uncommitted changes" : ""}, Chromium ${browser.version()}\n${report.text}`);
     if (odd.length) console.log(`\nProduction itself differs from the record in this browser (recorded with Chromium ${recorded.chromium}) (${odd.length})\n${odd.map(l => "  - " + l).join("\n")}`);
