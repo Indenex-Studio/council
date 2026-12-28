@@ -35,15 +35,20 @@ const html = (el: Element) => el.innerHTML.replace(/<!---->/g, "");
 const worker = (id: string, number: number, project = "p") => ({ id, number, title: `Worker ${id}`, kind: "worker", project_id: project }) as Thread;
 
 describe("a reply that is still being written", () => {
-  it("has the same blocks as the whole reply after every character", () => {
-    const blocks = new MarkdownBlocks();
-    for (let n = 0; n <= REPLY.length; n++) {
-      const text = REPLY.slice(0, n);
-      const whole = renderMarkdown(text, false);
-      expect(blocks.render(text).join(""), JSON.stringify(text.slice(-30))).toBe(whole);
-      expect(new MarkdownBlocks().render(text).join("")).toBe(whole); // all blocks at once
-    }
-  });
+  // In parts, so that a slow machine stays within the time limit. What a step does depends only on the step before
+  // it, which each part draws first, so together they still cover every character and every step between two.
+  const PARTS = 12, start = (part: number) => Math.floor((REPLY.length + 1) * part / PARTS);
+  it.each(Array.from({ length: PARTS }, (_, part) => [start(part), start(part + 1) - 1]))(
+    "has the same blocks as the whole reply after every character (%i to %i)", (from, to) => {
+      const blocks = new MarkdownBlocks();
+      if (from) blocks.render(REPLY.slice(0, from - 1));
+      for (let n = from; n <= to; n++) {
+        const text = REPLY.slice(0, n);
+        const whole = renderMarkdown(text, false);
+        expect(blocks.render(text).join(""), JSON.stringify(text.slice(-30))).toBe(whole);
+        expect(new MarkdownBlocks().render(text).join("")).toBe(whole); // all blocks at once
+      }
+    });
 
   it("shows what the finished reply shows, with thread links and copy buttons", () => {
     projects.threads = { p: [worker("a", 1), worker("b", 2)], other: [worker("c", 1, "other")] };
@@ -124,6 +129,39 @@ describe("a reply that is still being written", () => {
     expect(live.md().querySelector("a.thread-link")).not.toBeNull();
     expect(live.md().firstChild).toBe(first);
     expect(document.getSelection()!.toString()).toBe("Keep this selected");
+  });
+
+  it("keeps a block that has a worker's number only inside other inline code when that worker appears or changes", () => {
+    projects.threads = { p: [worker("z", 9)] };
+    const live = show({ streaming: true, projectId: "p", text:
+      "- Keep this selected\n- Run `cargo test T2 --all` and `T2 T3`\n\n  ```js\n  const wide = 1; // T2\n  ```\n\nAsk T2, `T2` or thread 3\n\nLast" });
+    const list = live.md().firstChild!;
+    const pre = live.md().querySelector("pre")!, copy = live.md().querySelector<HTMLElement>("button.codecopy")!;
+    pre.scrollLeft = 120;
+    copy.focus();
+    document.getSelection()!.selectAllChildren(live.md().querySelector("li p")!);
+    const links = () => [...live.md().querySelectorAll<HTMLElement>("a.thread-link")].map(a => [a.textContent, a.dataset.thread, a.title.split(": ")[1]]);
+    const stays = () => {
+      expect(live.md().firstChild).toBe(list);
+      expect(list.contains(pre) && list.contains(copy)).toBe(true);
+      expect(pre.scrollLeft).toBe(120);
+      expect(document.activeElement).toBe(copy);
+      expect(document.getSelection()!.toString()).toBe("Keep this selected");
+      expect((list as Element).querySelector("a")).toBeNull();
+      expect(html(live.md())).toBe(html(show({ text: live.state.text, projectId: "p" }).md()));
+    };
+    expect(links()).toEqual([]);
+    for (const [threads, expected] of [
+      [[worker("b", 2)], [["T2", "b", "Worker b"], ["T2", "b", "Worker b"]]],
+      [[{ ...worker("b", 2), title: "Renamed" }], [["T2", "b", "Renamed"], ["T2", "b", "Renamed"]]],
+      [[{ ...worker("b", 2), title: "Renamed" }, worker("c", 3)], [["T2", "b", "Renamed"], ["T2", "b", "Renamed"], ["thread 3", "c", "Worker c"]]],
+      [[worker("c", 3)], [["thread 3", "c", "Worker c"]]],
+    ] as const) {
+      projects.threads = { p: [worker("z", 9), ...threads] };
+      flushSync();
+      expect(links()).toEqual(expected);
+      stays();
+    }
   });
 
   it("keeps a selection in the finished part", () => {

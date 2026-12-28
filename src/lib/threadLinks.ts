@@ -60,8 +60,8 @@ export function linkThreads(html: string, known: ReadonlyMap<number, ThreadTarge
 }
 
 /** Add the links in place. Other links and code blocks stay as they are; inline code is linked only when
-    it is nothing but the thread's name. Returns every thread number in the text, also of threads that
-    don't exist yet. */
+    it is nothing but the thread's name. Returns the number of every thread that is linked or would be
+    if it existed. */
 export function addThreadLinks(root: DocumentFragment, known: ReadonlyMap<number, ThreadTarget>): Set<number> {
   const numbers = new Set<number>();
   const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -70,9 +70,9 @@ export function addThreadLinks(root: DocumentFragment, known: ReadonlyMap<number
   for (const node of texts) {
     if (node.parentElement?.closest("a, pre")) continue;
     const parts = threadParts(node.data);
+    if (parts.length > 1 && node.parentElement?.closest("code")) continue;
     for (const p of parts) if (p.number !== undefined) numbers.add(p.number);
     if (!parts.some((p) => p.number !== undefined && known.has(p.number))) continue;
-    if (parts.length > 1 && node.parentElement?.closest("code")) continue;
     node.replaceWith(...parts.map((p) => {
       const to = p.number === undefined ? undefined : known.get(p.number);
       if (!to) return document.createTextNode(p.text);

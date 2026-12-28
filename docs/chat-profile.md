@@ -46,7 +46,7 @@ slower, so they say which build does less work and nothing about the speed anyon
 
 ## Redrawing only the changed blocks of a reply (December 2026)
 
-Base `afa015e`, head `b9dbd0d` (later commits change no app code). Chromium 159, Node 22.24, 4 × Xeon 2.60 GHz, no
+Base `afa015e`, head `b9dbd0d` (since then only which inline code counts as naming a worker has changed). Chromium 159, Node 22.24, 4 × Xeon 2.60 GHz, no
 throttling. All figures come from one container and from 4 runs per build. Every cell is base → head. Busy time is the
 median / slowest run, long tasks are the total of the 4 runs, and the rest is median / 95th percentile / slowest over
 all events.
