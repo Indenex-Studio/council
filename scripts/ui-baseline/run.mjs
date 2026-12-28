@@ -153,7 +153,7 @@ try {
       if (dirty || opt.only) throw new Error("Record the whole baseline from a clean commit");
       const bad = Object.entries(result).filter(([, r]) => !r.checks["ran to the end"].ok).map(([n]) => n);
       if (bad.length) throw new Error("These didn't finish: " + bad.join(", "));
-      writeFileSync(BASELINE, JSON.stringify({ ...about, production, scenarios: inOrder(result) }, null, 1) + "\n");
+      writeFileSync(BASELINE, JSON.stringify({ ...about, production, scenarios: Object.fromEntries(names.map(n => [n, { checks: result[n].checks, reads: result[n].reads }])) }, null, 1) + "\n");
     }
     const report = compare({ scenarios: other ? there : result }, result, opt.slice, baseline());
     const odd = other ? shifted(baseline(), there) : [];
