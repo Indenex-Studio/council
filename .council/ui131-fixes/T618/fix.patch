@@ -1,23 +1,24 @@
 diff --git a/scripts/search-jump/README.md b/scripts/search-jump/README.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..63919c59a41271dea03e57286371a33677b67b45
+index 0000000000000000000000000000000000000000..5f0db09a83883e8f4ce28d3032b2a8dbb74af456
 --- /dev/null
 +++ b/scripts/search-jump/README.md
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,9 @@
 +# Search jumps in real Chromium
 +
 +`python3 scripts/search-jump/check.py` opens the whole app (with the dev mock, no backend) at 320, 390,
 +1100 and 1440 px, with and without the update banner. It searches the project chat and jumps to a worker
-+notice, a reply and a reply that has to be loaded first. In every frame, only the conversation may scroll:
++notice, and to a message of yours and a coordinator's reply, each both already loaded and in older history. It
++checks whose message each one is. In every frame, only the conversation may scroll:
 +the shell stays at the top and the header and composer don't move.
 +
 +Needs `npm ci`, Python Playwright and `chromium` on the `PATH`.
 diff --git a/scripts/search-jump/check.py b/scripts/search-jump/check.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..607219eeecf1ed2503f0b52b83985194da954237
+index 0000000000000000000000000000000000000000..5b80d66cff5e5e1f446da3193f3175c84e16f05c
 --- /dev/null
 +++ b/scripts/search-jump/check.py
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,88 @@
 +"""Run python3 scripts/search-jump/check.py after npm ci. Requires Python Playwright and Chromium."""
 +import asyncio
 +from pathlib import Path
@@ -29,11 +30,18 @@ index 0000000000000000000000000000000000000000..607219eeecf1ed2503f0b52b83985194
 +from playwright.async_api import async_playwright
 +
 +
-+JUMPS = [("branch-6 ", "push-6"), ("recent entry3.", "tail-3"), ("history entry11.", "row-11")]
++# Search words, the item they find, whose it is, and whether the chat has loaded it before the search.
++JUMPS = [
++    ("branch-6 ", "push-6", "notice", True),
++    ("recent entry3.", "tail-3", "user", True),
++    ("recent entry4.", "tail-4", "assistant", True),
++    ("history entry11.", "row-11", "user", False),
++    ("history entry12.", "row-12", "assistant", False),
++]
 +
 +
-+async def jump(browser, origin, width, banner, query, item):
-+    case = f"{width}px {'banner' if banner else 'no banner'} {item}"
++async def jump(browser, origin, width, banner, query, item, role, loaded):
++    case = f"{width}px {'banner' if banner else 'no banner'} {'loaded' if loaded else 'unloaded'} {role} {item}"
 +    page = await browser.new_page(viewport={"width": width, "height": 800})
 +    page.set_default_timeout(15000)
 +    errors = []
@@ -53,7 +61,7 @@ index 0000000000000000000000000000000000000000..607219eeecf1ed2503f0b52b83985194
 +        if banner:
 +            await page.wait_for_selector("main .banner")
 +        await page.wait_for_timeout(300)
-+        metrics = await page.evaluate("([query, id]) => window.measureJump(query, id)", [query, item])
++        metrics = await page.evaluate("args => window.measureJump(...args)", [query, item, role, loaded])
 +        print(case, metrics, flush=True)
 +        return not errors and all(value <= 1 for value in metrics.values())
 +    except Exception as error:
@@ -101,10 +109,10 @@ index 0000000000000000000000000000000000000000..607219eeecf1ed2503f0b52b83985194
 +        server.wait(timeout=10)
 diff --git a/scripts/search-jump/fixture.js b/scripts/search-jump/fixture.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..b0ef7637f136ef3e8fcf1301f536d39c880e24d9
+index 0000000000000000000000000000000000000000..9a3312574dfd80dd37529c09acf334bae8823cc7
 --- /dev/null
 +++ b/scripts/search-jump/fixture.js
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,131 @@
 +// Loaded only by check.py in a fresh browser context for each case.
 +import "../../src/app.css";
 +import { mount } from "svelte";
@@ -154,11 +162,22 @@ index 0000000000000000000000000000000000000000..b0ef7637f136ef3e8fcf1301f536d39c
 +const find = selector => document.querySelector("main.centre " + selector);
 +const round = n => Math.round(n * 10) / 10;
 +
-+window.measureJump = async (query, id) => {
++// What the search result says and what the target row is, by role.
++const roles = {
++  user: ["You", row => row.matches(".chat > .scroll > .user")],
++  assistant: ["Claude", row => row.matches(".chat > .scroll > .assistant:not(.live)")],
++  notice: ["Council", row => row.matches(".chat > .scroll > .worker-updates li")],
++};
++
++window.measureJump = async (query, id, role, loaded) => {
 +  await document.fonts.ready;
 +  // Not optional: with these cases the update banner has to be there, or not.
 +  if (!!find(".banner") !== banner) throw Error("Wrong banner state");
 +  const scroller = find(".chat > .scroll");
++  // A closed group of notices has no row for each one yet. Its heading shows that they are loaded.
++  const present = !!find(role === "notice" ? ".worker-updates" : `[data-item="${id}"]`);
++  if (present !== loaded) throw Error(`${id} is ${present ? "already" : "not"} loaded`);
++  const [label, isRole] = roles[role];
 +  const fixed = () => [find(".chat > header"), find(".chat > .composer")].flatMap(el => {
 +    const { x, y, width, height } = el.getBoundingClientRect();
 +    return [x, y, width, height];
@@ -189,6 +208,8 @@ index 0000000000000000000000000000000000000000..b0ef7637f136ef3e8fcf1301f536d39c
 +  }
 +  if (hits.length !== 1) throw Error(`${hits.length} hits for ${query}`);
 +  sample();
++  const who = hits[0].querySelector(".who").textContent;
++  if (who !== label) throw Error(`The result is from ${who}, not ${label}`);
 +  const from = scroller.scrollTop;
 +  hits[0].click();
 +  // A reply jump scrolls smoothly. Watch every frame until it has been still for a while.
@@ -202,6 +223,8 @@ index 0000000000000000000000000000000000000000..b0ef7637f136ef3e8fcf1301f536d39c
 +  if (still < 30) throw Error("Jump did not settle");
 +  if (Math.abs(last - from) < 100) throw Error("The conversation did not scroll");
 +  const target = find(`[data-item="${id}"]`);
++  if (!isRole(target)) throw Error(`${id} is not a ${role} row`);
++  if (!target.classList.contains("flash")) throw Error("The jump did not mark its target");
 +  const row = target.getBoundingClientRect();
 +  // A row counts as reached when its middle shows in every box that clips it.
 +  const middle = (row.top + row.bottom) / 2;
