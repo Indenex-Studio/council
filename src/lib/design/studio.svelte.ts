@@ -72,7 +72,10 @@ export class Studio {
 
   // ---- navigation
   go(place: Place) {
-    if (place.tab === this.place.tab && place.subject === this.place.subject && place.anchor === this.place.anchor) return;
+    if (place.tab === this.place.tab && place.subject === this.place.subject && place.anchor === this.place.anchor) {
+      if (place.anchor) this.place = { ...place }; // The same heading again: scroll to it again.
+      return;
+    }
     this.history = [...this.history.slice(-49), this.place];
     this.place = place;
     if (place.subject) this.recent = [place, ...this.recent.filter(p => p.subject !== place.subject)].slice(0, 12);

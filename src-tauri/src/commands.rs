@@ -1847,3 +1847,95 @@ pub fn orchestration_preview(st: State<'_, Shared>, input: serde_json::Value) ->
 pub fn orchestration_migration_preview(window: tauri::WebviewWindow, st: State<'_, Shared>, project_id: String) -> R<serde_json::Value> {
     crate::orchestration::ipc::migration_preview_state(&st, window.label(), &project_id).map_err(err)
 }
+
+// ---- the Design Studio (src/design) ----------------------------------------------------------------
+
+/// Off the main thread: all of these read files or wait for the database.
+async fn design_run<T: Send + 'static>(st: &Shared, f: impl FnOnce(&crate::state::AppState) -> anyhow::Result<T> + Send + 'static) -> R<T> {
+    let st = st.clone();
+    tauri::async_runtime::spawn_blocking(move || f(&st)).await.map_err(err)?.map_err(err)
+}
+
+/// A project's Design Studio: whether it is on, its imported revisions and what people wrote.
+#[tauri::command]
+pub async fn design_get(st: State<'_, Shared>, project_id: String) -> R<crate::design::DesignState> {
+    design_run(&st, move |st| crate::design::store::state(st, &project_id)).await
+}
+
+/// Show or hide the Design tab for one project. Nothing is imported or removed.
+#[tauri::command]
+pub async fn design_enable(st: State<'_, Shared>, project_id: String, enabled: bool) -> R<crate::design::DesignState> {
+    design_run(&st, move |st| crate::design::store::enable(st, &project_id, enabled)).await
+}
+
+/// What importing a folder on this computer would change. Saves nothing.
+#[tauri::command]
+pub async fn design_preview(st: State<'_, Shared>, project_id: String, path: String) -> R<crate::design::ImportPreview> {
+    design_run(&st, move |st| crate::design::import::preview(st, &project_id, &path)).await
+}
+
+/// Import the folder as the revision its preview named, and open it.
+#[tauri::command]
+pub async fn design_import(st: State<'_, Shared>, project_id: String, path: String, revision: String) -> R<crate::design::DesignState> {
+    design_run(&st, move |st| crate::design::import::import(st, &project_id, &path, &revision)).await
+}
+
+/// Stop this project's running preview or import. Nothing of it is kept.
+#[tauri::command]
+pub fn design_cancel(project_id: String) {
+    crate::design::import::cancel(&project_id);
+}
+
+/// Open another stored revision.
+#[tauri::command]
+pub async fn design_switch(st: State<'_, Shared>, project_id: String, revision: String) -> R<crate::design::DesignState> {
+    design_run(&st, move |st| crate::design::store::switch(st, &project_id, &revision)).await
+}
+
+/// Remove Council's copies of the imported files. What people wrote stays, and so do the source files.
+#[tauri::command]
+pub async fn design_clear(st: State<'_, Shared>, project_id: String) -> R<crate::design::DesignState> {
+    design_run(&st, move |st| crate::design::store::clear(st, &project_id)).await
+}
+
+/// The files of one stored revision.
+#[tauri::command]
+pub async fn design_files(st: State<'_, Shared>, project_id: String, revision: String) -> R<Vec<crate::design::StoredFile>> {
+    design_run(&st, move |st| crate::design::store::files(st, &project_id, &revision)).await
+}
+
+/// The texts of stored JSON, CSV and Markdown files, in the order asked for.
+#[tauri::command]
+pub async fn design_texts(st: State<'_, Shared>, project_id: String, revision: String, paths: Vec<String>) -> R<Vec<String>> {
+    design_run(&st, move |st| crate::design::store::texts(st, &project_id, &revision, &paths)).await
+}
+
+/// A stored picture or video as a data URL.
+#[tauri::command]
+pub async fn design_media(st: State<'_, Shared>, project_id: String, revision: String, path: String) -> R<String> {
+    design_run(&st, move |st| crate::design::store::media(st, &project_id, &revision, &path)).await
+}
+
+/// Add a note, decision, preset or stage, or change one that isn't a decision.
+#[tauri::command]
+pub async fn design_entry_save(st: State<'_, Shared>, project_id: String, entry: crate::design::NewEntry) -> R<crate::design::Entry> {
+    design_run(&st, move |st| crate::design::store::save_entry(st, &project_id, entry)).await
+}
+
+/// Remove a note, preset or stage. Decisions stay.
+#[tauri::command]
+pub async fn design_entry_delete(st: State<'_, Shared>, project_id: String, id: String) -> R<()> {
+    design_run(&st, move |st| crate::design::store::delete_entry(st, &project_id, &id)).await
+}
+
+/// What GitHub says about links in the project's own repository. Read-only.
+#[tauri::command]
+pub async fn design_evidence(st: State<'_, Shared>, project_id: String, urls: Vec<String>, refresh: bool) -> R<Vec<crate::design::evidence::Evidence>> {
+    crate::design::evidence::evidence(&st, &project_id, urls, refresh).await.map_err(err)
+}
+
+/// Write notes or an economy scenario to the file picked in the Save dialog.
+#[tauri::command]
+pub fn design_export(st: State<'_, Shared>, path: String, text: String) -> R<()> {
+    crate::design::store::export(&st, std::path::Path::new(&path), &text).map_err(err)
+}

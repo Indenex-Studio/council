@@ -67,7 +67,11 @@ export interface QuestGraph { id: string; title: string; summary?: string; state
 export interface DeliveryLink { record: string; url: string; note?: string }
 
 /** One row of expected results that came with an economy study, for checking the simulator. */
-export interface EconomyReference { rows: Record<string, string | number>[] }
+export interface EconomyReference {
+  rows: Record<string, string | number>[];
+  /** Untrusted. Read only through readStudy in economy.ts, which keeps known names and right types. */
+  assumptions?: unknown; mixes?: unknown; cases?: unknown; caseColumns?: unknown; fees?: unknown;
+}
 
 export interface Snapshot {
   schema: 1; project: string;

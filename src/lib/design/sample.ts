@@ -55,6 +55,8 @@ const edges: Edge[] = [
   ...records.filter(r => r.kind === "recipe").map(r => edge(r.profession!.toLowerCase(), "teaches", r.id)),
   edge("knife", "hasEffect", "bleed", { basis: "hypothesis" }), edge("coat", "hasEffect", "warmth"),
   edge("knife", "canBeUsedIn", "trial"), edge("iron-knife", "canBeUsedIn", "trial"), edge("spear", "canBeUsedIn", "den", { basis: "hypothesis" }),
+  edge("first-trophy", "relatedTo", "fang"), edge("first-trophy", "relatedTo", "craft"), edge("first-trophy", "relatedTo", "knife"),
+  edge("orchard", "relatedTo", "trial"), edge("orchard", "relatedTo", "beast", { basis: "name", note: "Mentioned in “The flooded orchard”" }),
   edge("dust", "relatedTo", "bleed", { basis: "name", note: "Both pages mention thorns. Not confirmed." }),
 ];
 

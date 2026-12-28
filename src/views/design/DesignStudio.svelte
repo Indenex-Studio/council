@@ -1,6 +1,6 @@
 <script lang="ts">
   // The Design Studio of one project: tabs, search, the reading panel and the inspector.
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import type { Project } from "../../lib/api.svelte";
   import { Studio, TABS, type Tab } from "../../lib/design/studio.svelte";
   import SearchBox from "./SearchBox.svelte";
@@ -23,7 +23,10 @@
   let importing = $state(false);
   let inspector = $state(studio.recall("inspector", true));
   let strip = $state<HTMLElement>();
-  let scroller = $state<HTMLElement>();
+  let reading = $state<HTMLElement>();
+  let body = $state<HTMLElement>();
+  // In a narrow window the reading panel and the details scroll together.
+  const scroller = () => body && getComputedStyle(body).display === "block" ? body : reading;
   const tab = $derived(studio.place.tab);
   const VIEWS = { home: Home, library: Library, encyclopedia: Encyclopedia, progression: Progression, economy: Economy, visuals: Gallery, quests: Quests, decisions: Decisions, delivery: Delivery };
   const View = $derived(VIEWS[tab]);
@@ -34,14 +37,14 @@
   const at = (t: Tab) => "scroll." + t;
   $effect(() => {
     const t = tab;
-    if (!studio.snapshot || !scroller) return;
-    const target = studio.place.subject ? 0 : studio.recall(at(t), 0);
-    void tick().then(() => { if (scroller) scroller.scrollTop = target; });
+    if (!studio.snapshot || !reading) return;
+    const target = studio.place.subject ? 0 : untrack(() => studio.recall(at(t), 0));
+    void tick().then(() => { const el = scroller(); if (el) el.scrollTop = target; });
   });
   let saving: ReturnType<typeof setTimeout> | undefined;
   function scrolled() {
     clearTimeout(saving);
-    const t = tab, top = scroller?.scrollTop ?? 0;
+    const t = tab, top = scroller()?.scrollTop ?? 0;
     if (!studio.place.subject) saving = setTimeout(() => studio.remember(at(t), top), 250);
   }
   function arrows(e: KeyboardEvent) {
@@ -61,7 +64,8 @@
       <h1>{studio.snapshot?.project ?? project.name}<span>Design</span></h1>
       {#if studio.snapshot}<SearchBox {studio} />{/if}
       <button onclick={() => (importing = true)}>{studio.snapshot ? "Update" : "Import"}</button>
-      {#if studio.snapshot}<button aria-pressed={inspector} onclick={() => { inspector = !inspector; studio.remember("inspector", inspector); }}>Details</button>{/if}
+      <!-- Without something open there is nothing to detail, and the page gets the whole width. -->
+      {#if studio.snapshot && studio.place.subject}<button aria-pressed={inspector} onclick={() => { inspector = !inspector; studio.remember("inspector", inspector); }}>Details</button>{/if}
     </div>
     {#if studio.snapshot}
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -75,9 +79,9 @@
   {#if studio.error}<div class="error-box">{studio.error} <button class="ghost" onclick={() => studio.load()}>Try again</button></div>{/if}
   {#if importing}<ImportPanel {studio} {project} onclose={() => (importing = false)} />{/if}
   {#if studio.snapshot}
-    <div class="body">
-      <div class="reading" bind:this={scroller} onscroll={scrolled}><View {studio} {project} /></div>
-      {#if inspector}<aside aria-label="Details"><Inspector {studio} {project} /></aside>{/if}
+    <div class="body" bind:this={body} onscroll={scrolled}>
+      <div class="reading" bind:this={reading} onscroll={scrolled}><View {studio} {project} /></div>
+      {#if inspector && studio.place.subject}<aside aria-label="Details"><Inspector {studio} {project} /></aside>{/if}
     </div>
   {:else if studio.loading}<p class="muted empty">Opening the design files…</p>
   {:else if !studio.error}
@@ -108,6 +112,8 @@
     .body { display: block; overflow: auto; }
     .reading { overflow: visible; padding: 16px 14px 32px; }
     aside { border-left: none; border-top: 1px solid var(--border); }
+    h1 { font-size: 18px; }
+    .top > button { padding: 5px 10px; }
     .top, nav { padding-left: 14px; padding-right: 14px; }
   }
 </style>

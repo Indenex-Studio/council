@@ -1174,6 +1174,8 @@ export const api = {
   designEntrySave: <K extends EntryKind>(projectId: string, entry: { id: string | null; kind: K; subject: string | null; revision: string; data: EntryDataOf[K] }) =>
     invoke<DesignEntry<K>>("design_entry_save", { projectId, entry }),
   designEntryDelete: (projectId: string, id: string) => invoke<void>("design_entry_delete", { projectId, id }),
+  /** Writes an export (.md, .json or .csv) to a path the person chose in the Save dialog. */
+  designExport: (path: string, text: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("design_export", { path, text }),
   /** What GitHub says about links in the project's own repository. Read-only. */
   designEvidence: (projectId: string, urls: string[], refresh = false) => invoke<Evidence[]>("design_evidence", { projectId, urls, refresh }),
   selftestMode: () => invoke<string | null>("selftest_mode"),
