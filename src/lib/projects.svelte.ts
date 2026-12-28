@@ -10,9 +10,10 @@ import { isCodexHistory, isSavedHistory } from "./codexHistory";
 import { matchesRun } from "./historyCache";
 
 
-/** What an event says about a worker's activity: a new one, or none because the turn ended. `request` is the last
-    read begun when it came in. */
-type Activity = { event: ThreadEvent; text: string | null; request: number; shown: boolean };
+/** A worker's latest activity, or the newest run (`generation`) whose activity is over. `request` is the last read
+    begun when it came in: only a read begun after that can already know it. */
+type Activity = { event: Extract<ThreadEvent, { kind: "delta" | "activity" }>; request: number; shown: boolean };
+type Ended = { generation: number; request: number; shown: boolean };
 
 /** How often worker events may refresh the list. */
 const REFRESH_MS = 300;
@@ -168,6 +169,9 @@ class ProjectStore {
   // The latest activity per thread, oldest first, until a read that began
   // after it arrives. Until then an older reply may still come in.
   private activity = new Map<string, Activity>();
+  // The same for activity that is over. Kept apart, so that what a new run
+  // reports can't bring back the old run's activity from an older reply.
+  private ended = new Map<string, Ended>();
   private refreshTimer: number | null = null;
   private refreshAt = Infinity;
 
@@ -191,8 +195,9 @@ class ProjectStore {
       if (request < this.workersApplied) return;
       this.workersApplied = request;
       for (const [id, a] of this.activity) if (a.request < request) this.activity.delete(id);
+      for (const [id, a] of this.ended) if (a.request < request) this.ended.delete(id);
       // What came in after this read began may already be on screen.
-      this.showWorkers(this.withActivity(workers, [...this.activity.values()]));
+      this.showWorkers(this.withActivity(workers, [...this.ended], [...this.activity.values()]));
       this.reviewOf = new Map(workers.flatMap((w) => (w.review_of ? [[w.thread.id, w.review_of] as const] : [])));
       this.archived = new Set(workers.filter((w) => w.archived).map((w) => w.thread.id));
     } catch (e) {
@@ -683,12 +688,26 @@ class ProjectStore {
 
   private workerEvent(e: ThreadEvent) {
     this.readDue = Math.min(this.readDue, performance.now() + REFRESH_MS + (e.kind === "activity" ? CONFIRM_MS : 0));
-    const ended = e.kind === "status" && e.status !== "working" && e.status !== "waiting_for_you";
-    if ((e.kind === "activity" || ended) && (!e.thread_kind || e.thread_kind === "worker")) {
-      this.activity.delete(e.thread_id);
-      this.activity.set(e.thread_id, { event: e, text: e.kind === "activity" ? e.text : null, request: this.workerRequest, shown: false });
+    if (!e.thread_kind || e.thread_kind === "worker") {
+      this.endActivity(e);
+      if (e.kind === "activity") {
+        this.activity.delete(e.thread_id);
+        this.activity.set(e.thread_id, { event: e, request: this.workerRequest, shown: false });
+      }
     }
     this.refreshWithin(REFRESH_MS);
+  }
+
+  /** A turn's end clears its activity, and an event of a run means that every earlier run is over. */
+  private endActivity(e: ThreadEvent) {
+    const id = e.thread_id, known = this.ended.get(id)?.generation ?? -1;
+    // A requeued worker counts its runs from 0 again, below the one that was refused.
+    const over = e.kind === "process" && e.requeued ? Infinity
+      : e.kind === "status" && e.status !== "working" && e.status !== "waiting_for_you" ? e.generation ?? Infinity : null;
+    const generation = over ?? (e.generation ?? 0) - 1;
+    if (over === null && generation <= known) return;
+    this.ended.set(id, { generation: Math.max(generation, known), request: this.workerRequest, shown: false });
+    if ((this.activity.get(id)?.event.generation ?? -1) <= generation) this.activity.delete(id);
   }
 
   private refreshWithin(ms: number) {
@@ -704,8 +723,8 @@ class ProjectStore {
 
   /** Show new activity in its rows, and read the list if it is time to. */
   private refreshWorkers() {
-    const fresh = [...this.activity.values()].filter((a) => !a.shown);
-    if (fresh.length) this.showWorkers(this.withActivity(this.workers, fresh));
+    const ended = [...this.ended].filter(([, a]) => !a.shown), fresh = [...this.activity.values()].filter((a) => !a.shown);
+    if (ended.length || fresh.length) this.showWorkers(this.withActivity(this.workers, ended, fresh));
     // A failed read is tried again. Until then the last list stays.
     if (performance.now() >= this.nextRead()) void this.readWorkers().catch(() => {});
     else this.planRefresh();
@@ -726,24 +745,27 @@ class ProjectStore {
   }
 
   /** Workers report activity on every step, and it changes only these two fields. */
-  private withActivity(workers: WorkerRow[], activity: Activity[]): WorkerRow[] {
-    if (!activity.length) return workers;
+  private withActivity(workers: WorkerRow[], ended: [string, Ended][], activity: Activity[]): WorkerRow[] {
+    if (!ended.length && !activity.length) return workers;
     const rows = new Map(workers.map((w, i) => [w.thread.id, i]));
     const next = workers.slice();
     // Used only to sort. Counting on from the newest keeps the order of the
     // events without comparing this device's clock with the computer's.
     let newest = Math.max(0, ...workers.map((w) => w.thread.updated_at ?? 0));
+    const set = (i: number, last_activity: string | null) => {
+      next[i] = { ...next[i], thread: { ...next[i].thread, last_activity, updated_at: ++newest } };
+    };
+    for (const [id, a] of ended) {
+      a.shown = true;
+      const i = rows.get(id);
+      if (i !== undefined && next[i].thread.last_activity && (next[i].thread.generation ?? 0) <= a.generation) set(i, null);
+    }
     for (const a of activity) {
       a.shown = true;
-      const i = rows.get(a.event.thread_id), t = i === undefined ? undefined : next[i].thread;
-      // The end of a turn also ends what an earlier run was doing.
-      const fits = t && (matchesRun(t, a.event) || (a.text === null && (t.generation ?? -1) <= (a.event.generation ?? Infinity)));
-      if (fits) {
-        next[i!] = { ...next[i!], thread: { ...t, last_activity: a.text, updated_at: ++newest } };
-      } else if (a.text !== null && a.request === this.workerRequest) {
-        // A worker or run this list doesn't have yet, and no read has begun since.
-        this.readDue = 0;
-      }
+      const i = rows.get(a.event.thread_id);
+      if (i !== undefined && matchesRun(next[i].thread, a.event)) set(i, a.event.text);
+      // A worker or run this list doesn't have yet, and no read has begun since.
+      else if (a.request === this.workerRequest) this.readDue = 0;
     }
     return next;
   }

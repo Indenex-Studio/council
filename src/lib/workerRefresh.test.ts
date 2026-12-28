@@ -498,3 +498,56 @@ it("shows what was missed when a device is paired and connected again", async ()
   expect(list).toHaveBeenCalledTimes(2);
   expect(projects.workers).toEqual(saved);
 });
+
+it.each(["restarted", "requeued at generation 0"])("keeps an ended run's activity away while a new run reports, through a late reply and a failed read (%s)", async how => {
+  row("w5").generation = 4;
+  await projects.loadWorkers();
+  const reads = slowly();
+  activity("w5", "of the old run");
+  status("w0", "waiting_for_you");
+  await settle(300);
+  const t = row("w5");
+  if (how === "restarted") {
+    t.generation = 5;
+    status("w5", "starting");
+  } else {
+    Object.assign(t, { generation: 0, status: "queued", last_activity: null });
+    emit({ thread_id: "w5", kind: "process", generation: 0, running: false, requeued: true });
+    emit({ thread_id: "w5", kind: "status", status: "queued", project_id: t.project_id });
+  }
+  status("w5", "working");
+  activity("w5", "of the new run");
+  // Asked for before the restart: its row is still the old run's.
+  reads[0].arrive();
+  await settle(0);
+  expect(shown("w5")).toMatchObject({ generation: 4, last_activity: null });
+  await settle(300);
+  reads[1].fail();
+  await settle(0);
+  expect(shown("w5")).toMatchObject({ generation: 4, last_activity: null });
+  activity("w5", "more of the new run");
+  await settle(1000);
+  expect(shown("w5")?.last_activity).toBeNull();
+  reads[2].arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+  expect(shown("w5")?.last_activity).toBe("more of the new run");
+  await settle(3300);
+  for (const read of reads) read.arrive();
+});
+
+it("takes a new run's activity as the end of the old one, even when the start was missed", async () => {
+  const reads = slowly();
+  activity("w5", "of the old run");
+  status("w0", "waiting_for_you");
+  await settle(300);
+  row("w5").generation = 2;
+  activity("w5", "of the new run");
+  reads[0].arrive();
+  await settle(0);
+  expect(shown("w5")).toMatchObject({ generation: 1, last_activity: null });
+  await settle(300);
+  reads[1].arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+});
