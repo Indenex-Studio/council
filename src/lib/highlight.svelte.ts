@@ -11,7 +11,7 @@ export function highlighter(): Highlighter | null {
 }
 
 /** Starts loading unless it is loaded or under way. Never rejects: without it code stays readable,
- *  just uncoloured, and the next preview tries again (a paired device can lose its connection). */
+ *  just uncoloured, and the next code shown tries again (a paired device can lose its connection). */
 export function loadHighlighter(): Promise<void> {
   return (loading ??= import("highlight.js/lib/common").then(
     (m) => void (ready = m.default),

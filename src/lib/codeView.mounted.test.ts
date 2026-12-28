@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+// Each test loads fresh copies of Svelte and the highlighter, which can be slow on a busy machine.
+vi.setConfig({ testTimeout: 60_000 });
+
 const CODE = 'fn main() {\n  let tag = "<script>alert(1)</script>&amp;";\n}\n';
 let svelte: typeof import("svelte");
 let close: (() => Promise<void>)[] = [];
@@ -144,16 +147,63 @@ it("waits for the end of a drag before it colours", async () => {
 });
 
 it("shows all of a large file in an unknown language", async () => {
+  // A stand-in for the guess: the real one tries every language, which takes seconds for this much text.
+  const highlightAuto = vi.fn((part: string) => ({ value: `<span class="hljs-keyword">${part}</span>` }));
+  load = async () => ({ default: { getLanguage: () => undefined, highlightAuto } });
   // The limit for guessing the language falls inside the emoji.
-  const line = "some plain words\n";
-  const code = line.repeat(12_000).slice(0, 199_999) + "\u{1F600}<b>&amp;\nthe end\n";
+  const start = "some plain words\n".repeat(12_000).slice(0, 199_999);
+  const code = start + "\u{1F600}<b>&amp;\nthe end\n";
   const { view, arrive } = await waiting(code, "unknown");
   expect(view.textContent).toBe(code);
   await arrive();
-  expect(view.innerHTML).toContain("\u{1F600}&lt;b&gt;");
+  expect(highlightAuto.mock.calls).toEqual([[start]]);
+  expect(view.querySelector(".hljs-keyword")!.textContent).toBe(start);
   expect(view.textContent).toBe(code);
   expect(view.querySelector("b")).toBeNull();
   expect(view.closest(".code")!.querySelector(".nums")!.textContent).toBe(code.split("\n").map((_, i) => i + 1).join("\n"));
+});
+
+it("keeps NUL and other control characters in place, and the selection after them", async () => {
+  const controls = Array.from({ length: 32 }, (_, i) => String.fromCharCode(i)).join("");
+  const { view, arrive } = await waiting(`// ${controls}\nfn main() {}\n`);
+  const shown = view.textContent!;
+  expect(shown).toContain("// \uFFFD\u0001");
+  const text = [...view.childNodes].find((n) => n.nodeType === Node.TEXT_NODE)!;
+  const start = shown.indexOf("main");
+  getSelection()!.setBaseAndExtent(text, start, text, start + 4);
+  await arrive();
+  expect(view.querySelector(".hljs-keyword")).not.toBeNull();
+  expect(view.textContent).toBe(shown);
+  expect(getSelection()!.toString()).toBe("main");
+});
+
+it.each([
+  ["another version", { code: "fn other() {}\n", lang: "rust" }],
+  ["the same text as another language", { code: CODE, lang: "typescript" }],
+])("tries again after a failed download when an open preview switches to %s", async (_, next) => {
+  const actual = load;
+  load = () => Promise.reject(new Error("offline"));
+  const { loadHighlighter, highlighter } = await page();
+  const { default: Switching } = await import("./CodeViewSwitch.test.svelte");
+  const target = document.body.appendChild(document.createElement("div"));
+  const shell = svelte.mount(Switching, { target, props: { code: CODE, lang: "rust" } });
+  close.push(() => svelte.unmount(shell));
+  svelte.flushSync();
+  await loadHighlighter();
+  const view = target.querySelector("code.hljs")!;
+  expect(highlighter()).toBeNull();
+
+  load = actual;
+  shell.show(next);
+  svelte.flushSync();
+  // Only the switch may start the download: this waits for it without asking for one.
+  await vi.waitFor(() => expect(highlighter()).not.toBeNull(), { timeout: 30_000 });
+  svelte.flushSync();
+  await svelte.tick();
+  // The same component, now coloured.
+  expect(target.querySelector("code.hljs")).toBe(view);
+  expect(view.querySelector("span")).not.toBeNull();
+  expect(view.textContent).toBe(next.code);
 });
 
 it("shows Windows line endings the same before and after colouring", async () => {

@@ -1,7 +1,7 @@
 <script lang="ts">
   // Code with syntax highlighting and line numbers. highlight.js escapes the text; its output is
   // only spans with classes. The text shows at once; colours follow when the highlighter has loaded.
-  import { onMount, tick } from "svelte";
+  import { tick } from "svelte";
   import DOMPurify from "dompurify";
   import { highlighter, loadHighlighter } from "./highlight.svelte";
   import { keepSelection } from "./keepSelection";
@@ -12,7 +12,13 @@
   let selecting = $state(false);
   // Null while the text is plain.
   let hljs = $state.raw(highlighter());
-  onMount(() => void loadHighlighter());
+  // Again for each new code, not only on opening: switching files or versions keeps this component, and
+  // an earlier download may have failed.
+  $effect(() => {
+    void code;
+    void lang;
+    void loadHighlighter();
+  });
   // Colouring replaces the text's nodes: not in the middle of a drag, and what is selected stays selected.
   $effect(() => {
     const ready = highlighter();
@@ -22,8 +28,9 @@
     void tick().then(restore);
   });
 
-  // HTML reads every line ending as \n. Doing the same here keeps plain and coloured text identical.
-  const text = $derived(code.replace(/\r\n?/g, "\n"));
+  // HTML reads every line ending as \n and drops NUL characters. Settling both here, with the usual
+  // stand-in for NUL, keeps plain and coloured text identical, so places in one are places in the other.
+  const text = $derived(code.replace(/\r\n?/g, "\n").replaceAll("\0", "\uFFFD"));
   const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   // Guessing the language tries each of them, so only the start is coloured. The rest follows as plain text.
   const GUESS_LIMIT = 200_000;
