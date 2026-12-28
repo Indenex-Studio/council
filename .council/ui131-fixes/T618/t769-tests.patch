@@ -48,7 +48,7 @@ index 607219eeecf1ed2503f0b52b83985194da954237..5b80d66cff5e5e1f446da3193f3175c8
          return not errors and all(value <= 1 for value in metrics.values())
      except Exception as error:
 diff --git a/scripts/search-jump/fixture.js b/scripts/search-jump/fixture.js
-index b0ef7637f136ef3e8fcf1301f536d39c880e24d9..9a3312574dfd80dd37529c09acf334bae8823cc7 100644
+index b0ef7637f136ef3e8fcf1301f536d39c880e24d9..cf9739165f0db2e41ecc884176cbf5d70f2317f3 100644
 --- a/scripts/search-jump/fixture.js
 +++ b/scripts/search-jump/fixture.js
 @@ -47,11 +47,22 @@ const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
@@ -75,21 +75,38 @@ index b0ef7637f136ef3e8fcf1301f536d39c880e24d9..9a3312574dfd80dd37529c09acf334ba
    const fixed = () => [find(".chat > header"), find(".chat > .composer")].flatMap(el => {
      const { x, y, width, height } = el.getBoundingClientRect();
      return [x, y, width, height];
-@@ -82,6 +93,8 @@ window.measureJump = async (query, id) => {
+@@ -82,19 +93,33 @@ window.measureJump = async (query, id) => {
    }
    if (hits.length !== 1) throw Error(`${hits.length} hits for ${query}`);
    sample();
 +  const who = hits[0].querySelector(".who").textContent;
 +  if (who !== label) throw Error(`The result is from ${who}, not ${label}`);
    const from = scroller.scrollTop;
++  // The highlight fades after 2.2 s, which can be over before a slow computer has drawn enough still frames.
++  // Record it when it is set.
++  const marked = new Set();
++  const marks = new MutationObserver(records => {
++    for (const { target } of records) if (target.classList.contains("flash")) marked.add(target.dataset.item);
++  });
++  marks.observe(scroller, { subtree: true, attributeFilter: ["class"] });
    hits[0].click();
    // A reply jump scrolls smoothly. Watch every frame until it has been still for a while.
-@@ -95,6 +108,8 @@ window.measureJump = async (query, id) => {
+   let still = 0, last = NaN;
+   for (let i = 0; i < 600 && still < 30; i++) {
+     await frame();
+     sample();
+-    still = scroller.scrollTop === last && find(`[data-item="${id}"]`) ? still + 1 : 0;
++    still = scroller.scrollTop === last && marked.size ? still + 1 : 0;
+     last = scroller.scrollTop;
+   }
++  marks.disconnect();
++  if (!marked.size) throw Error("The jump did not mark its target");
    if (still < 30) throw Error("Jump did not settle");
++  if ([...marked].join() !== id) throw Error(`The jump marked ${[...marked]}, not ${id}`);
    if (Math.abs(last - from) < 100) throw Error("The conversation did not scroll");
    const target = find(`[data-item="${id}"]`);
++  if (!target) throw Error(`${id} is gone after the jump`);
 +  if (!isRole(target)) throw Error(`${id} is not a ${role} row`);
-+  if (!target.classList.contains("flash")) throw Error("The jump did not mark its target");
    const row = target.getBoundingClientRect();
    // A row counts as reached when its middle shows in every box that clips it.
    const middle = (row.top + row.bottom) / 2;
