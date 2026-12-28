@@ -55,7 +55,7 @@ pub(crate) fn none_left(st: &AppState, project: &Project, author: &Thread, requi
     let mut each = vec![];
     for a in allowed(st, project)? {
         let why = if used.contains(&a.id) {
-            "already had a review of this commit"
+            "already has a review of this commit"
         } else if require && a.kind.as_str() == author.backend {
             "same provider as the author, and the review policy requires another"
         } else if (require || critical) && Some(a.id.as_str()) == author.account_id.as_deref() {

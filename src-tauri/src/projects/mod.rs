@@ -2092,7 +2092,7 @@ impl Account {
 
 #[cfg(test)]
 mod tests {
-    mod worker_accounts_tests;
+    pub(in crate::projects) mod worker_accounts_tests;
     mod merge_keeper_tests;
     mod publication_tests;
     mod review_routing_tests;

@@ -180,8 +180,8 @@ automatic review and no work that Council moves off another account. With none t
   that moves off an account at its usage limit. The second seat of the project chat is no worker account.
 - Among the allowed accounts the rules stay the same: another provider first, never the author's account
   when that can be avoided, always another provider when the review policy requires it, and two accounts
-  other than the author's for critical work. An account that already passed a commit never gets the
-  retry of its other review.
+  other than the author's for critical work. For critical work, an account that passed a commit, or whose
+  review of it waits or runs, gets no other review of that commit from Council.
 - When no allowed account can take a review, it stays pending. The coordinator hears once which account
   can't and why, and the review starts on a later heartbeat when one can. Nothing runs on an account left out.
 - A review still waiting in the queue is checked again before it starts. When its account was left out

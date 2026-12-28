@@ -1814,3 +1814,34 @@ async fn work_at_a_usage_limit_moves_only_to_an_allowed_account() {
     r.ticks(r.st(), 1).await;
     until("the move", LIMIT, || (r.st().store.thread(&a).unwrap().account_id.as_deref() == Some(r.reviewers[1].id.as_str())).then_some(())).await;
 }
+
+/// One pass from the coordinator's review and one queued review of Council's own: repeated
+/// heartbeats and a restart on the same database start no other one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_critical_review_stays_the_only_one_after_an_outside_pass() {
+    use super::tests::worker_accounts_tests::{critical_on, outside_pass};
+    let mut r = rig(1, 1);
+    let first = r.codex();
+    let second = r.st().store.add_account(BackendKind::Codex, "codex-2", Some(&r._root.path().join("acct-codex-2"))).unwrap();
+    let third = r.st().store.add_account(BackendKind::Codex, "codex-3", Some(&r._root.path().join("acct-codex-3"))).unwrap();
+    let (a, _) = r.finished_and_full().await;
+    let t = r.st().store.thread(&a).unwrap();
+    critical_on(r.st(), &t, &[&first, &second, &third], "local");
+    outside_pass(r.st(), &t, &current_head(r.st(), &t).await.unwrap(), &first);
+    r.ticks(r.st(), 3).await;
+    let queued = r.reviewers_of(&a);
+    assert_eq!(queued.len(), 1, "{:?}", r.summary());
+    assert_eq!(queued[0].status, "queued");
+    assert_ne!(queued[0].account_id.as_ref(), Some(&first.id));
+
+    *r.st().status_tx.lock().unwrap() = None;
+    let root = r._root.path().to_path_buf();
+    r.h = host(&root, &root.join("council.db"), &root.join("claude"));
+    {
+        let mut s = r.st().settings.write().unwrap();
+        (s.max_workers, s.cloud_first) = (1, false);
+    }
+    r.ticks(r.st(), 3).await;
+    let now = r.reviewers_of(&a);
+    assert_eq!((now.len(), &now[0].id, now[0].status.as_str()), (1, &queued[0].id, "queued"), "{:?}", r.summary());
+}

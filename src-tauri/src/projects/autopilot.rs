@@ -417,6 +417,8 @@ pub(crate) struct Facts {
     pub verdicts: Vec<Verdict>,
     /// Reviewers already started for this head.
     pub reviewers: usize,
+    /// Their threads, as far as they have one. A verdict by anyone else answers for none of them.
+    pub reviewer_threads: Vec<String>,
     /// Reviewers started for this head that ended without a verdict.
     pub silent_reviewers: usize,
     /// Cloud reviewers started for this head without a verdict whose outcome is unknown.
@@ -480,7 +482,8 @@ pub(crate) fn decide(f: &Facts) -> Step {
         return Step::Done;
     }
     // Someone else's verdict never stands in for a review that may still be running.
-    let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers + f.blocked_reviewers.len()).max(f.unknown_reviewers);
+    let answered = latest.iter().filter(|v| f.reviewer_threads.contains(&v.by_thread)).count();
+    let outstanding = f.reviewers.saturating_sub(answered + f.silent_reviewers + f.blocked_reviewers.len()).max(f.unknown_reviewers);
     if outstanding > 0 {
         return Step::Wait;
     }
@@ -1040,6 +1043,7 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         dirty,
         verdicts,
         reviewers: reviews.len(),
+        reviewer_threads: reviews.iter().filter_map(|c| c.detail.clone()).collect(),
         silent_reviewers,
         unknown_reviewers,
         // Only this module's own reviewers hold a slot that `reviewers` counts.
@@ -1389,11 +1393,11 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
 /// coordinator already sent this commit for review, so the worker's own finish isn't waited for.
 async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, count: usize, live: usize, asked: bool) -> Result<()> {
     let project = st.store.project(&t.project_id)?;
-    let used = reviewed_by(st, &t.id, head)?;
+    let used = reviewed_by(st, t, head)?;
     // Whatever cut one review off from Codex may do it to the next one too.
     let found = match lost_at(st, &t.id, head)?.then(|| other_provider(st, &project, t, count, &used)).flatten() {
         Some(accounts) => Ok(accounts),
-        None => cloud_reviewer_accounts(st, &project, t, count, &used, &passed_by(st, &t.id, head)?),
+        None => cloud_reviewer_accounts(st, &project, t, count, &used, &taken(st, t, head)?),
     };
     // Local work is pushed to its branch on GitHub first, so a cloud reviewer can fetch it.
     let cloud_accounts = match found {
@@ -1413,6 +1417,14 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
             }
             match reviewer_accounts(st, &project, t, count, &used) {
                 Ok(a) => (a, false),
+                // The coordinator's own review of it ends first. What is missing then starts on a later pass.
+                Err(e) if !reviewing(st, t, head)?.is_empty() => {
+                    if claim(st, &t.id, head, "review-under-way", None)? {
+                        complete(st, &t.id, head, "review-under-way");
+                        super::note(st, sink, &t.id, &format!("Council starts no other review of {} while one is under way: {e:#}", &head[..8.min(head.len())]));
+                    }
+                    return Ok(());
+                }
                 Err(e) => return no_reviewer(st, sink, t, head, &format!("{e:#}"), asked).await,
             }
         }
@@ -1538,7 +1550,7 @@ pub(super) async fn replace_unstarted(st: &Arc<AppState>, sink: &Sink, r: &Threa
     let t = st.store.thread(&target)?;
     let Some(slot) = history(st, &target)?.into_iter().find(|c| c.action.starts_with("review:") && c.detail.as_deref() == Some(r.id.as_str())) else { return Ok(()) };
     let project = st.store.project(&t.project_id)?;
-    if let Err(none) = reviewer_accounts(st, &project, &t, 1, &reviewed_by(st, &t.id, &slot.sha)?) {
+    if let Err(none) = reviewer_accounts(st, &project, &t, 1, &reviewed_by(st, &t, &slot.sha)?) {
         let text = format!("The review of thread {} \"{}\" at {} by thread {} waits: {why}, and {none:#}.", t.number, t.title, &slot.sha[..8.min(slot.sha.len())], r.number);
         report_once(st, sink, &t, &slot.sha, &format!("account-left-out:{}", r.id), &text)?;
         return Ok(());
@@ -1555,22 +1567,43 @@ pub(super) async fn replace_unstarted(st: &Arc<AppState>, sink: &Sink, r: &Threa
     Ok(())
 }
 
-/// The accounts that Council's reviews of this commit were given to, and those that passed it for
-/// someone else.
-fn reviewed_by(st: &AppState, thread: &str, head: &str) -> Result<Vec<String>> {
-    Ok(history(st, thread)?
+/// The accounts that Council's reviews of this commit were given to, and the ones [`taken`].
+fn reviewed_by(st: &AppState, t: &Thread, head: &str) -> Result<Vec<String>> {
+    Ok(history(st, &t.id)?
         .into_iter()
         .filter(|c| c.sha == head && c.action.starts_with("review:"))
         .filter_map(|c| c.detail)
         .filter_map(|id| st.store.thread(&id).ok().and_then(|r| r.account_id))
-        .chain(passed_by(st, thread, head)?)
+        .chain(taken(st, t, head)?)
         .collect())
 }
 
-/// The accounts whose pass of this commit counts. Another review by one of them adds nothing:
-/// critical work needs two different ones.
-fn passed_by(st: &AppState, thread: &str, head: &str) -> Result<Vec<String>> {
-    Ok(verdicts(&st.store.items(thread, None)?).into_iter().filter(|v| v.passed && v.sha == head).filter_map(|v| v.by_account).collect())
+/// The accounts another review of this commit would add nothing on: their pass counts already, or
+/// their review is still to come. Critical work needs two different ones.
+fn taken(st: &AppState, t: &Thread, head: &str) -> Result<Vec<String>> {
+    let passed = verdicts(&st.store.items(&t.id, None)?).into_iter().filter(|v| v.passed && v.sha == head).filter_map(|v| v.by_account);
+    Ok(passed.chain(reviewing(st, t, head)?).collect())
+}
+
+/// The accounts with a review of this critical work that waits in the queue, runs, or may still run
+/// unseen, whoever started it. One that Council gave up on isn't waited for any more. A review on
+/// this computer has no saved commit, so any of this worker counts.
+fn reviewing(st: &AppState, t: &Thread, head: &str) -> Result<Vec<String>> {
+    if !crate::orchestration::dispatch::critical(&st.store, t)? {
+        return Ok(vec![]);
+    }
+    let (now, done) = (now_ms(), history(st, &t.id)?);
+    let here = |r: &Thread| {
+        let own = done.iter().any(|c| c.sha == head && c.action.starts_with("review:") && c.detail.as_deref() == Some(r.id.as_str()));
+        own || (r.created_by != ORIGIN && (!r.cloud || history(st, &r.id).is_ok_and(|h| h.iter().any(|c| c.sha == head && c.action == "review-head"))))
+    };
+    let given_up = |r: &Thread| done.iter().any(|c| c.sha == head && c.action == lost_step(&r.id));
+    Ok(st.store.review_targets()?.into_iter()
+        .filter(|(_, target)| *target == t.id)
+        .filter_map(|(id, _)| st.store.thread(&id).ok())
+        .filter(|r| here(r) && (under_way(r, now) || (review_unknown(st, r) && !given_up(r))))
+        .filter_map(|r| r.account_id)
+        .collect())
 }
 
 /// A finished worker needs no review any more, unless the coordinator asked for one of this commit
@@ -2597,8 +2630,8 @@ fn web_reviewer_accounts(st: &AppState, project: &crate::store::Project, author:
 /// Codex, or Claude on the web when Codex can't review it or is nearly out of usage. Cloud reviews need cloud first on, a cloud author (its commit is already on GitHub) or
 /// local work Council can push, and Codex accounts that independence rules allow: never the author's account when
 /// another exists (always for critical work), and not at all when policy requires another provider.
-/// One in `used` that gave no verdict may try again when no other can. One in `passed` never does.
-pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String], passed: &[String]) -> std::result::Result<Vec<Account>, String> {
+/// One in `used` that gave no verdict may try again when no other can. One in `taken` never does.
+pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String], taken: &[String]) -> std::result::Result<Vec<Account>, String> {
     if !st.settings().cloud_first {
         return Err("cloud first is off".into());
     }
@@ -2649,7 +2682,7 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
         }
     }
     pick_reviewers(&codex, &[], preferred, "", &author_account, false, critical, count, used)
-        .or_else(|_| pick_reviewers(&codex, &limited, preferred, "", &author_account, false, critical, count, passed))
+        .or_else(|_| pick_reviewers(&codex, &limited, preferred, "", &author_account, false, critical, count, taken))
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -3155,7 +3188,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], corrections: 0, corrected: false, correction_limit: 2, required: 1 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, reviewer_threads: vec![], silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], corrections: 0, corrected: false, correction_limit: 2, required: 1 }
     }
 
     #[test]
@@ -3227,11 +3260,26 @@ mod tests {
         assert_eq!(decide(&f), Step::Review { count: 2 });
         f.reviewers = 2;
         f.verdicts = vec![v("h1", true, "r1", "a2")];
+        f.reviewer_threads = vec!["r1".into(), "r2".into()];
         assert_eq!(decide(&f), Step::Wait);
         f.verdicts.push(v("h1", true, "r2", "a2"));
         assert_eq!(decide(&f), Step::Review { count: 1 }, "same account twice is one pass");
         f.verdicts.push(v("h1", true, "r3", "a3"));
         f.reviewers = 3;
+        assert_eq!(decide(&f), Step::Done);
+    }
+
+    #[test]
+    fn an_outside_verdict_answers_for_no_reviewer_of_councils() {
+        let mut f = facts();
+        f.required = 2;
+        f.verdicts = vec![v("h1", true, "coordinators", "a2")];
+        assert_eq!(decide(&f), Step::Review { count: 1 });
+        f.reviewers = 1;
+        assert_eq!(decide(&f), Step::Wait, "its launch has no thread yet");
+        f.reviewer_threads = vec!["r1".into()];
+        assert_eq!(decide(&f), Step::Wait);
+        f.verdicts.push(v("h1", true, "r1", "a3"));
         assert_eq!(decide(&f), Step::Done);
     }
 
@@ -3272,6 +3320,7 @@ mod tests {
         let mut f = facts();
         f.required = 2;
         f.reviewers = 2;
+        f.reviewer_threads = vec!["r1".into(), "r2".into()];
         f.blocked_reviewers = vec!["no cargo".into()];
         assert_eq!(decide(&f), Step::Wait);
         f.verdicts = vec![v("h1", true, "r2", "a2")];
