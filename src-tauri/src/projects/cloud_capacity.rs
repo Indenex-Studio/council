@@ -4,15 +4,14 @@
 //! stderr, with no task ID on stdout. Before this module Council launched every waiting cloud
 //! worker at once, so past that limit each launch failed for good ("No cloud task ID received").
 //!
-//! * A new cloud task starts only while its project runs fewer than `cloud_task_limit` Codex
-//!   cloud tasks on its account (Settings → Workers). Other projects' tasks don't count: that limit is
-//!   the user's choice for each project, not the provider's. A task whose stream was lost stops counting after 45 silent
+//! * A new cloud task starts only while its account runs fewer than `cloud_task_limit` of its project's Codex
+//!   cloud tasks (Settings → Workers). A task whose stream was lost stops counting after 45 silent
 //!   minutes, because nothing would ever report its end. The rest wait in the queue, as local work does for a slot.
 //! * A launch that Codex refused outright (no output on stdout and an explicit concurrency or
 //!   rate-limit error, so nothing was created) puts its account in a cooldown that doubles with
 //!   each further refusal (1, 2, 4 … 30 min). New launches on that account wait until it ends.
 //!   The limit it hit is remembered for half an hour after the last refusal. Both are the
-//!   provider's, so they hold every project on that account.
+//!   provider's, so they hold every project on that account. The setting is the user's, for each project.
 //! * The refused worker goes back into the cloud queue as the same worker (`cloud_rescue`) and
 //!   launches again after the cooldown, as often as it takes. It never falls back to this
 //!   computer: local is a last resort, for work that has no cloud path at all.

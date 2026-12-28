@@ -68,6 +68,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
+use super::computers::{Place, Places};
 
 /// Who started a reviewer this module owns.
 pub const ORIGIN: &str = "autopilot";
@@ -3428,8 +3429,6 @@ fn still_waiting(st: &AppState, id: &str) -> bool {
     })
 }
 
-use super::computers::{Place, Places};
-
 /// Council turns waiting for a local slot (oldest first), and turns granted one that haven't
 /// started yet.
 #[derive(Default)]
@@ -3527,13 +3526,6 @@ fn place_of(st: &AppState, places: &Places, id: &str) -> Place {
     st.store.thread(id).map_or(Place::Here, |t| places.of(&t))
 }
 
-/// Slots of this computer promised to Council turns, waiting or granted. New work there counts them
-/// as taken.
-pub(crate) fn reserved_slots(st: &AppState, places: &Places, place: &Place) -> usize {
-    let b = book(st);
-    b.waiting.iter().chain(&b.granted).filter(|id| place_of(st, places, id) == *place).count()
-}
-
 /// Whether the waiting turn at `i` finds a slot free on its computer, after those granted there and
 /// those that waited longer for it.
 fn turn_fits(st: &AppState, places: &Places, b: &SlotBook, i: usize) -> bool {
@@ -3542,9 +3534,15 @@ fn turn_fits(st: &AppState, places: &Places, b: &SlotBook, i: usize) -> bool {
     places.running(st, &place, None) + ahead < st.settings().max_workers as usize
 }
 
-/// Run waiting Council turns, oldest first, while their computers have a slot free. A full computer
-/// holds only its own turns. Called on every slot release and heartbeat pass, before the queue starts
-/// new work.
+/// Slots of this computer promised to Council turns, waiting or granted. New work there counts them
+/// as taken.
+pub(crate) fn reserved_slots(st: &AppState, places: &Places, place: &Place) -> usize {
+    let b = book(st);
+    b.waiting.iter().chain(&b.granted).filter(|id| place_of(st, places, id) == *place).count()
+}
+
+/// Run waiting Council turns, oldest first, while local slots are free. Called on every slot
+/// release and heartbeat pass, before the queue starts new work.
 pub(crate) async fn run_waiting(st: &Arc<AppState>, sink: &Sink) {
     let mut tried = std::collections::HashSet::new();
     loop {
@@ -3556,6 +3554,7 @@ pub(crate) async fn run_waiting(st: &Arc<AppState>, sink: &Sink) {
             b.waiting.clear();
             return;
         }
+        // A full computer holds only its own turns.
         let places = Places::read(st);
         let next = {
             let b = book(st);

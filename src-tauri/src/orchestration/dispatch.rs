@@ -12,7 +12,6 @@ pub fn facts(store: &Store, id: &str) -> Result<Value> {
 }
 
 use crate::{projects::{cloud_capacity::lost, status::RUNNING, web_turns}, state::AppState, store::{now_ms, Thread}};
-use crate::projects::computers::Places;
 use std::collections::HashMap;
 
 pub fn validate_task(
@@ -401,7 +400,7 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
     }
     let mut tasks = vec![];
     let mut other_local = 0usize;
-    let places = Places::read(st);
+    let places = crate::projects::computers::Places::read(st);
     let place = places.of(t);
     // Silent work can't hold back a writer that declared no files: any one file would do, while
     // nothing says that both touch it.
