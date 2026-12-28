@@ -172,14 +172,25 @@ export class Visit {
     let asked = false;
     let stopped = false;
 
+    const save = (position?: ReadingPosition) => {
+      wanted = undefined;
+      if (stopped || !this.current) return;
+      memoryOf(this.place).reading = position && { ...position, ...around(scroller, position.id) };
+    };
+    // follow reports after each layout, so by then it has moved to the row if that is there.
+    const report = (bottom: boolean, any: boolean) => {
+      if (stopped) return;
+      const row = wanted && rowOf(scroller, wanted);
+      if (row && wanted === jump) {
+        const offset = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+        if (offset < scroller.clientHeight && offset + row.offsetHeight > 0) save({ id: jump!, offset });
+      } else if (row) wanted = undefined;
+      c.refresh(bottom, any);
+    };
     const start = (saved: ReadingPosition | undefined, focus: string | null) =>
-      follow(scroller, c.mine, focus, (bottom, any) => { if (!stopped) c.refresh(bottom, any); }, {
+      follow(scroller, c.mine, focus, report, {
         saved,
-        save: position => {
-          wanted = undefined;
-          if (stopped || !this.current) return;
-          memoryOf(this.place).reading = position && { ...position, ...around(scroller, position.id) };
-        },
+        save,
         reveal: () => {
           if (stopped || c.history() === "complete") return;
           asked = asking = true;
@@ -199,10 +210,8 @@ export class Visit {
     return {
       settle: () => {
         if (stopped || !this.current || !wanted) return;
-        if (rowOf(scroller, wanted)) {
-          wanted = undefined;
-          return;
-        }
+        // follow goes there at its next layout.
+        if (rowOf(scroller, wanted)) return;
         const history = c.history();
         // Older rows that are still there after asking for them failed to load.
         if (history === "loading" || (history === "older" && !asked)) return;
