@@ -11,7 +11,9 @@ branch was changed.
 | Tree after applying | `34d93d7861d421f38b43d2af8229d1b97e53236c` | `71b730160d36f22a4d0dbc8d5c8253baf466885f` |
 | Full proof | pass | pass |
 
-**To go on, use T789's candidate with `t789-increment.patch`.** It has T789's five newer increments, including T780's appearance
+**With T765's newer increment for T789, use `t789-t765-increment.patch` instead of `t789-increment.patch`: see [T789-T765.md](T789-T765.md).**
+
+**Without it, use T789's candidate with `t789-increment.patch`.** It has T789's five newer increments, including T780's appearance
 saves, which `combined.patch` lacks. Exact inputs are in `inputs.txt`.
 
 ## Apply it
