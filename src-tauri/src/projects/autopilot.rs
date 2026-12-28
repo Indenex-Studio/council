@@ -352,6 +352,10 @@ pub(crate) async fn passed(st: &AppState, t: &Thread) -> Result<bool> {
     let items = st.store.items(&t.id, None)?;
     let last = items.iter().rev().find_map(|i| verdicts(std::slice::from_ref(i)).pop().filter(|v| v.sha == head).map(|v| (i.created_at, v.passed)));
     let Some((at, true)) = last else { return Ok(false) };
+    // One reviewer's pass doesn't outweigh what another confirmed.
+    if review_rounds::held(&st.store, &t.id, &head)?.is_some() {
+        return Ok(false);
+    }
     Ok(!web || super::web_turns::finished(&st.store, t)? || last_message(&st.store, &t.id)?.is_none_or(|m| m <= at))
 }
 

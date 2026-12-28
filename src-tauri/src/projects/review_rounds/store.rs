@@ -397,6 +397,17 @@ pub fn numbers(store: &Store, report: &str) -> Result<Vec<i64>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The blocking findings that stand in the way of this commit, whoever passed it: what a reviewer of this
+/// very commit says is there, also when a later commit settled it and the branch went back since, and
+/// what is still open from another commit because no complete review has looked at it here.
+pub fn standing(store: &Store, target: &str, head: &str) -> Result<Vec<i64>> {
+    let c = store.conn();
+    let mut q = c.prepare("SELECT n FROM review_opinions WHERE target=?1 AND head=?2 AND there AND severity IS NOT 'follow_up'
+         UNION SELECT n FROM review_findings WHERE target=?1 AND state='open' AND severity<>'follow_up' ORDER BY 1")?;
+    let rows = q.query_map([target, head], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Every finding of this job, by number.
 pub fn findings(store: &Store, target: &str) -> Result<Vec<Known>> {
     let c = store.conn();

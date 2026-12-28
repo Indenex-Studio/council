@@ -17,9 +17,12 @@ pub struct Required {
     /// The commit's own rules no longer ask for it. It still has to run: a commit can't excuse itself.
     #[serde(default)]
     pub dropped: bool,
-    /// Where the user's own instructions say that it isn't needed.
+    /// Where the user says that it isn't needed, judged on the user's full words.
     #[serde(default)]
     pub waived: Option<String>,
+    /// The user asked for this very command, so the project's whole proof can't stand in for it.
+    #[serde(default)]
+    pub must: bool,
 }
 
 /// What a command shows about a commit.
@@ -153,7 +156,8 @@ fn steps(line: &str, at: &str) -> Option<(Vec<Step>, String)> {
             }
             // A Python environment. Anything else that is read in can set variables.
             Some("source" | ".") if words.len() == 2 && words[1].ends_with("bin/activate") => continue,
-            Some("source" | "." | "pushd" | "popd" | "set" | "unset" | "alias" | "eval" | "declare" | "typeset" | "env") => return None,
+            // The shell can end there, or do something else for a name that follows.
+            Some("source" | "." | "pushd" | "popd" | "set" | "unset" | "alias" | "eval" | "declare" | "typeset" | "env" | "exit" | "exec" | "return" | "trap" | "shopt" | "enable" | "hash" | "function" | "builtin" | "command" | "!") => return None,
             _ => {}
         }
         plain(&mut words);
@@ -190,34 +194,128 @@ fn script(path: &str, rest: &[&str]) -> Shows {
     }
 }
 
-fn shows_one(w: &[String]) -> Shows {
+/// Options that list, plan, compile or explain tests and run none.
+const LISTS: [&str; 27] = ["--help", "-h", "--version", "-V", "--dry-run", "--dryrun", "--dry", "--collect-only", "--co", "--collectOnly", "--show-only", "--show-config", "--showConfig", "--just-print", "--recon", "--question",
+    "--touch", "--if-present", "--passWithNoTests", "--pass-with-no-tests", "--setup-plan", "--setup-only", "--notest", "--install-only", "--print-labels", "--test-dry-run", "--summary-only"];
+
+/// Whether this option of `program` makes it run nothing.
+fn lists(program: &str, w: &str) -> bool {
+    let name = w.split('=').next().unwrap_or(w);
+    // `--list`, `--listTests`, `--list-tests`, `--listenvs`, `--collect`.
+    if LISTS.contains(&name) || name.starts_with("--list") || name.starts_with("--collect") && program != "npm" {
+        return true;
+    }
+    // Several short options in one word, up to the first one that takes a value.
+    let short = |any: &str, valued: &str| name.starts_with('-') && !name.starts_with("--") && name[1..].chars().take_while(|c| !valued.contains(*c)).any(|c| any.contains(c));
+    match program {
+        "make" | "gmake" => short("nqtpv", "CfIjloWEO"),
+        "just" => short("nls", "dfE") || matches!(name, "--show" | "--evaluate" | "--summary" | "--choose"),
+        "task" => short("nla", "dtoC") || matches!(name, "--status" | "--summary"),
+        "rake" => short("nTPDW", "fIrRe") || matches!(name, "--tasks" | "--prereqs" | "--describe" | "--where"),
+        "gradle" | "gradlew" => name == "-m",
+        "ctest" => name == "-N",
+        "go" => matches!(name, "-list" | "-n"),
+        "tox" => short("lan", "ecxp") || name == "--showconfig",
+        "nox" => name == "-l",
+        "dotnet" => name == "-t",
+        "swift" => name == "-l",
+        "pytest" | "py.test" => matches!(name, "--fixtures" | "--funcargs" | "--fixtures-per-test" | "--markers" | "--cache-show"),
+        "jest" => matches!(name, "--init" | "--clearCache"),
+        _ => false,
+    }
+}
+
+/// Whether a variable makes a run list or skip its tests: by an option in its value
+/// (`PYTEST_ADDOPTS=--collect-only`), or by its name (`DRY_RUN=1`).
+fn variable_lists(program: &str, name: &str, value: &str) -> bool {
+    let low = name.to_lowercase();
+    let off = matches!(value.trim().to_lowercase().as_str(), "" | "0" | "false" | "no" | "off");
+    if matches!(low.as_str(), "makeflags" | "gnumakeflags" | "mflags") {
+        // Its first word can go without the dash.
+        return value.split_whitespace().enumerate().any(|(i, w)| lists("make", w) || i == 0 && !w.starts_with('-') && !w.contains('=') && lists("make", &format!("-{w}")));
+    }
+    !off && low.split('_').any(|p| matches!(p, "dry" | "dryrun" | "list" | "listonly" | "collect" | "skip" | "notest" | "norun" | "noop"))
+        || value.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ',')).any(|w| w.starts_with('-') && (lists(program, w) || skips(w)))
+}
+
+/// Options that build and leave the tests out.
+fn skips(w: &str) -> bool {
+    ["-DskipTests", "-DskipITs", "-Dmaven.test.skip"].iter().any(|p| w.starts_with(p)) && !w.ends_with("=false")
+}
+
+/// The words without what only starts another program: `npx`, `uv run`, `python3 -m`.
+fn unwrapped(w: &[String]) -> &[String] {
+    let mut w = w;
+    loop {
+        let v: Vec<&str> = w.iter().take(3).map(String::as_str).collect();
+        let n = match v.as_slice() {
+            ["npx" | "bunx", ..] => 1,
+            ["npm" | "pnpm" | "yarn", "exec" | "dlx" | "x", ..] | ["bun", "x", ..] | ["uv" | "poetry" | "pipenv" | "pdm" | "hatch" | "rye", "run", ..] | ["bundle", "exec", ..] => 2,
+            ["yarn" | "pnpm" | "bun", "vitest" | "jest" | "playwright" | "mocha" | "cypress" | "ava", ..] => 1,
+            ["python3", "-m", "pytest" | "unittest" | "nose2" | "tox" | "nox", ..] => 2,
+            _ => return w,
+        };
+        w = &w[n..];
+        while w.first().is_some_and(|x| x.starts_with('-')) && !w.first().is_some_and(|x| lists("", x)) {
+            w = &w[1..];
+        }
+    }
+}
+
+fn shows_one(step: &Step) -> Shows {
     use Shows::*;
-    let v: Vec<&str> = w.iter().map(String::as_str).collect();
-    let tests = |w: &str| part_of(w, &["test", "tests", "e2e", "spec", "proof", "verify", "ci"]);
-    let builds = |w: &str| part_of(w, &["build", "check", "lint", "typecheck", "types"]);
-    let task = |w: &str| if tests(w) { Tests } else if builds(w) { Builds } else { Nothing };
-    if v.iter().any(|w| matches!(*w, "--help" | "-h" | "--version" | "-V" | "--list" | "--dry-run" | "--collect-only" | "--co" | "--listTests" | "--if-present" | "--passWithNoTests")) {
+    let whole: Vec<&str> = step.words.iter().map(String::as_str).collect();
+    let w = unwrapped(&step.words);
+    let mut v: Vec<&str> = w.iter().map(String::as_str).collect();
+    let Some(first) = v.first().copied() else { return Nothing };
+    let program = base(first).to_string();
+    if whole.iter().skip(1).any(|w| lists(&program, w)) || step.env.iter().any(|(n, value)| variable_lists(&program, n, value)) {
         return Nothing;
     }
+    // `cargo +nightly -q test`
+    if program == "cargo" {
+        while v.get(1).is_some_and(|w| w.starts_with(['+', '-'])) {
+            let valued = matches!(v[1], "--config" | "--color" | "-Z" | "-C");
+            v.drain(1..if valued { 3.min(v.len()) } else { 2 });
+        }
+    }
+    let listed = |w: &str| part_of(w, &["list", "dry", "collect", "plan"]);
+    let tests = |w: &str| part_of(w, &["test", "tests", "e2e", "spec", "proof", "verify", "ci"]) && !listed(w);
+    let builds = |w: &str| part_of(w, &["build", "check", "lint", "typecheck", "types"]);
+    let task = |w: &str| if tests(w) { Tests } else if builds(w) { Builds } else { Nothing };
+    // The first word that isn't an option: what a program with several tasks is told to do.
+    let told = v.iter().skip(1).find(|w| !w.starts_with(['-', '+'])).copied().unwrap_or_default();
     match v.as_slice() {
-        ["cargo", "test" | "nextest", rest @ ..] => if rest.contains(&"--no-run") { Builds } else { Tests },
-        ["cargo", "build" | "check" | "clippy" | "doc" | "fmt", ..] => Builds,
+        ["cargo", "test" | "t", rest @ ..] => if rest.contains(&"--no-run") { Builds } else { Tests },
+        ["cargo", "nextest", rest @ ..] => if rest.contains(&"--no-run") { Builds } else if matches!(rest.iter().find(|w| !w.starts_with('-')), Some(&"run" | &"r")) { Tests } else { Nothing },
+        ["cargo", "build" | "b" | "check" | "c" | "clippy" | "doc" | "fmt", ..] => Builds,
         ["npm" | "pnpm" | "yarn" | "bun", "test" | "t", ..] => Tests,
         ["npm" | "pnpm" | "yarn" | "bun", "run" | "run-script", name, ..] => task(name),
-        ["yarn" | "pnpm" | "make" | "just" | "task" | "rake" | "tox" | "nox" | "gradle" | "./gradlew" | "mvn" | "./mvnw" | "deno" | "bazel" | "mix" | "swift" | "dotnet", rest @ ..] => {
-            let found = rest.iter().filter(|w| !w.starts_with('-')).map(|w| task(w)).fold(Nothing, |a, b| if b > a { b } else { a });
+        ["bazel" | "bazelisk", ..] => match told { "test" | "coverage" if !v.contains(&"--nobuild") => Tests, "build" => Builds, _ => Nothing },
+        ["swift", ..] => match told { "test" if !v.contains(&"list") => Tests, "build" => Builds, _ => Nothing },
+        ["deno", "test", ..] if v.contains(&"--no-run") => Builds,
+        ["yarn" | "pnpm" | "make" | "gmake" | "just" | "task" | "rake" | "tox" | "nox" | "gradle" | "./gradlew" | "mvn" | "./mvnw" | "deno" | "mix" | "dotnet", rest @ ..] => {
+            if matches!(program.as_str(), "tox") && matches!(told, "list" | "l" | "config" | "c" | "devenv" | "d" | "depends" | "quickstart") || matches!(program.as_str(), "gradle" | "gradlew") && matches!(told, "tasks" | "help" | "projects") {
+                return Nothing;
+            }
+            let mut left_out = false;
+            let found = rest.iter().filter(|w| {
+                // `gradle build -x test`
+                let out = std::mem::replace(&mut left_out, matches!(**w, "-x" | "--exclude-task"));
+                !out && !w.starts_with('-')
+            }).map(|w| task(w)).fold(Nothing, |a, b| if b > a { b } else { a });
+            if rest.iter().any(|w| skips(w)) { return if found == Nothing { Nothing } else { Builds }; }
             if found == Nothing && matches!(v[0], "tox" | "nox") { Tests } else if found == Nothing && v[0] == "make" && rest.is_empty() { Builds } else { found }
         }
-        ["npx" | "bunx", rest @ ..] => match rest.iter().find(|w| !w.starts_with('-')).copied().unwrap_or_default() {
-            "vitest" | "jest" | "playwright" | "mocha" | "cypress" | "ava" => if rest.contains(&"install") { Nothing } else { Tests },
-            "tsc" | "svelte-check" | "eslint" | "prettier" | "vue-tsc" | "biome" => Builds,
-            "vite" | "tauri" | "next" if rest.contains(&"build") => Builds,
-            _ => Nothing,
-        },
-        ["pytest" | "ctest" | "phpunit" | "rspec" | "vitest" | "jest", ..] => Tests,
-        ["go", "test", ..] => Tests,
+        ["vitest", ..] => if matches!(told, "list" | "init" | "bench") { Nothing } else { Tests },
+        ["playwright", ..] => if told == "test" { Tests } else { Nothing },
+        ["cypress", ..] => if told == "run" { Tests } else { Nothing },
+        ["jest" | "mocha" | "ava" | "pytest" | "py.test" | "unittest" | "nose2" | "ctest" | "phpunit" | "rspec", ..] => Tests,
+        ["tsc" | "svelte-check" | "eslint" | "prettier" | "vue-tsc" | "biome", ..] => Builds,
+        ["vite" | "tauri" | "next", rest @ ..] if rest.contains(&"build") => Builds,
+        // `-c` only compiles them.
+        ["go", "test", rest @ ..] => if rest.contains(&"-c") { Builds } else { Tests },
         ["go", "build" | "vet", ..] => Builds,
-        ["python3", "-m", "pytest" | "unittest", ..] => Tests,
         ["python3" | "bash" | "sh" | "node" | "ruby" | "perl", file, rest @ ..] if !file.starts_with('-') => script(file, rest),
         [file, rest @ ..] if file.contains('/') => script(file, rest),
         _ => Nothing,
@@ -226,7 +324,7 @@ fn shows_one(w: &[String]) -> Shows {
 
 /// What the best part of this command line shows.
 pub fn shows(line: &str) -> Shows {
-    parts(line).unwrap_or_default().iter().map(|s| shows_one(&s.words)).fold(Shows::Nothing, |a, b| if b > a { b } else { a })
+    parts(line).unwrap_or_default().iter().map(shows_one).fold(Shows::Nothing, |a, b| if b > a { b } else { a })
 }
 
 /// Whether running `ran` runs all of `wanted`, each part in its own folder. A filter, another option
@@ -240,6 +338,28 @@ pub fn runs(ran: &str, wanted: &str) -> bool {
 /// an interrupt, a kill or a request to end (as 128 + signal, or the signal below zero).
 pub fn cut_off(exit_code: i64) -> bool {
     matches!(exit_code, 124 | 130 | 137 | 143 | -2 | -9 | -15)
+}
+
+/// Whether this line joins several builds or tests with `&&`. If it fails, nobody can tell which of
+/// them did, and those behind it never started.
+pub fn chained(command: &str) -> bool {
+    parts(command).unwrap_or_default().iter().filter(|s| shows_one(s) > Shows::Nothing).count() > 1
+}
+
+/// Whether a failed run only says that the project's proof couldn't run there. Such a proof ends with 2
+/// when it knows nothing about the commit (docs/proof.md), or says so. For `make` and most other
+/// programs 2 is an ordinary failure.
+pub fn not_run(command: &str, exit_code: i64, summary: &str) -> bool {
+    if format!(" {} ", plain_words(summary).join(" ")).contains(" council proof not run ") {
+        return true;
+    }
+    let proof = parts(command).unwrap_or_default().iter().any(|s| {
+        let w = unwrapped(&s.words);
+        !matches!(w.first().map(|p| base(p)), None | Some("make" | "gmake" | "just" | "task")) && w.iter().filter(|w| !w.starts_with('-')).take(3).any(|w| part_of(base(w), &["proof"]))
+    });
+    let said = plain_words(summary).join(" ");
+    let says = ["not run", "cant run it", "cannot run it", "couldnt run", "could not run", "nothing is known"].iter().any(|p| format!(" {said} ").contains(&format!(" {p} ")));
+    proof && exit_code == 2 || says && shows(command) == Shows::Whole
 }
 
 /// How a run ended that Council made itself.
@@ -261,12 +381,17 @@ pub fn backed(ran: &str, end: End, seen: &[(String, String, End)]) -> bool {
         let at = if dir.is_empty() { String::new() } else { folder("", dir)? };
         Some((steps(command, &at)?.0, *end))
     }).collect();
-    let mut ends = ran.iter().map(|part| seen.iter().rev().find(|(steps, _)| steps.contains(part)).map(|(_, end)| *end));
-    if matches!(end, End::Failed(_)) { ends.any(|e| e == Some(end)) } else { ends.all(|e| e == Some(end)) }
+    let mut newest = ran.iter().map(|part| seen.iter().rev().find(|(steps, _)| steps.contains(part)));
+    if matches!(end, End::Failed(_)) {
+        // A chain that failed doesn't say which of its commands did, so it backs only a claim of all of it.
+        newest.any(|r| r.is_some_and(|(steps, e)| *e == end && steps.iter().all(|s| ran.contains(s))))
+    } else {
+        newest.all(|r| r.is_some_and(|(_, e)| *e == end))
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Word { Number(i64), Pass, Skip, Fail, Error, Tests, Of, All, Sign, Stop, Other }
+enum Word { Number(i64), Pass, Skip, Fail, Error, Tests, Of, All, Sign, Stop, Listed, Never, Ok, Other }
 use Word::*;
 
 /// The words of a summary that matter. `suites` also takes the counts of test files.
@@ -293,6 +418,10 @@ fn lex(summary: &str, suites: bool) -> Vec<Word> {
                 "fail" | "failed" | "fails" | "failing" | "failure" | "failures" | "broken" | "crashed" | "aborted" | "panicked" | "red" => Fail,
                 "error" | "errors" | "errored" => Error,
                 "test" | "tests" | "spec" | "specs" | "case" | "cases" | "example" | "examples" => Tests,
+                // Found, and maybe never run.
+                "collected" | "collect" | "collecting" | "listed" | "list" | "listing" | "selected" | "found" | "discovered" | "available" | "planned" | "enumerated" | "compiled" => Listed,
+                "would" | "dry" | "dryrun" => Never,
+                "ok" => Ok,
                 "of" | "out" => Of,
                 "all" | "every" | "each" => All,
                 "and" | "but" | "in" => Stop,
@@ -361,17 +490,25 @@ pub fn tells_of_failure(summary: &str) -> bool {
     })
 }
 
-/// Whether a summary says that at least one test passed. "0 passed, 12 skipped" doesn't, and neither
-/// does "12 tests, 12 skipped".
+/// Whether a summary says that at least one test ran and passed. "0 passed, 12 skipped" doesn't, and
+/// neither does "12 tests, 12 skipped", "12 tests" or "12 tests collected".
 pub fn tests_passed(summary: &str) -> bool {
     let words = lex(summary, false);
+    if words.contains(&Never) {
+        return false;
+    }
     let of = |kind: &[Word]| (0..words.len()).filter(|i| kind.contains(&words[*i])).filter_map(|i| number(&words, i)).collect::<Vec<i64>>();
     let passed = of(&[Pass]);
     if !passed.is_empty() {
         return passed.iter().any(|n| *n > 0);
     }
-    // No number of passed tests: all of them, less those that didn't run or didn't pass.
+    // No number of passed tests: all of them, less those that didn't run or didn't pass, if it also says
+    // that they ran and none failed: "12 tests, 0 failed", "Ran 12 tests OK".
     let not = [Skip, Fail, Error];
+    let bad = of(&[Fail, Error]);
+    if words.contains(&Listed) || !words.contains(&Ok) && (bad.is_empty() || bad.iter().any(|n| *n != 0)) {
+        return false;
+    }
     if words.windows(2).any(|w| w[0] == All && not.contains(&w[1])) || words.windows(3).any(|w| w[0] == All && not.contains(&w[2])) {
         return false;
     }
@@ -387,12 +524,18 @@ struct Block {
     text: String,
 }
 
+/// Whether a line opens or closes a block of code. "```make test```" on one line does neither.
+fn fence(line: &str) -> bool {
+    let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+    line.starts_with("```") && !line.trim_start_matches('`').contains('`') || line.starts_with("~~~")
+}
+
 fn blocks(text: &str) -> Vec<Block> {
     let mut out: Vec<Block> = vec![];
     let (mut fenced, mut apart) = (false, true);
     for line in text.lines() {
         let (body, indent) = (line.trim(), line.len() - line.trim_start().len());
-        if body.starts_with("```") {
+        if fence(line) {
             fenced = !fenced;
             apart = true;
         } else if fenced || body.is_empty() {
@@ -471,9 +614,14 @@ fn cut(text: &str) -> Vec<&str> {
 
 /// The words of prose or code in small letters, without the signs around them.
 fn tokens(text: &str) -> Vec<String> {
-    let text = text.replace('’', "'").to_lowercase();
-    text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '“' | '”' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '|' | '&' | '=' | '$'))
-        .map(|w| w.trim_matches(['*', '_', ':', '!', '?', '…']).trim_end_matches(['.', ':', '!', '?'])).filter(|w| !w.is_empty()).map(String::from).collect()
+    let text = text.to_lowercase();
+    text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '’' | '“' | '”' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '|' | '&' | '=' | '$' | '*' | '!' | '?' | '…' | '—' | '–'))
+        .map(|w| w.trim_matches(['_', ':', '~']).trim_end_matches(['.', ':'])).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// Only the letters and digits: "don't" is one word, and Markdown, dashes and paths come apart.
+fn plain_words(text: &str) -> Vec<String> {
+    text.to_lowercase().replace(['\'', '’', '\u{ad}', '\u{200b}'], "").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
 }
 
 /// The last part of a path, without a line number behind it.
@@ -490,9 +638,6 @@ enum Name {
 }
 
 fn name(step: &Step) -> Option<Name> {
-    if shows_one(&step.words) == Shows::Nothing {
-        return None;
-    }
     let mut words = step.words.iter().map(|w| w.to_lowercase()).peekable();
     let mut started = false;
     while words.peek().is_some_and(|w| matches!(w.as_str(), "python3" | "bash" | "sh" | "node" | "ruby" | "perl" | "npx" | "bunx") || started && w.starts_with('-')) {
@@ -550,81 +695,136 @@ fn found(name: &Name, words: &[String]) -> bool {
     }
 }
 
-/// Whether a text names a build or test of this command: whole or in part, alone or in a longer line, by
-/// another path or with other options, as code or not. It only ever takes a waiver back, so it is wide.
-fn named(text: &str, command: &str) -> bool {
-    parts(command).unwrap_or_default().iter().any(|step| name(step).is_some_and(|n| found(&n, &tokens(text))))
-}
-
-/// The same for a piece of code. One that says it runs in another folder is another command, but a
-/// script is the same from everywhere.
+/// Whether a piece of code runs this command or a part of it: in a longer line, by another path or with
+/// other options. One that says it runs in another folder is another command, but a script is the same
+/// from everywhere.
 fn code_names(code: &str, command: &str) -> bool {
-    let Some(ran) = parts(code) else { return named(code, command) };
-    parts(command).unwrap_or_default().iter().any(|want| {
+    let Some(ran) = parts(code) else { return parts(command).unwrap_or_default().iter().any(|step| name(step).is_some_and(|n| found(&n, &tokens(code)))) };
+    parts(command).unwrap_or_default().iter().filter(|s| !setup(s)).any(|want| {
         name(want).is_some_and(|n| ran.contains(want) || ran.iter().any(|s| {
             (matches!(n, Name::Script(_)) || s.folder.is_empty() || s.folder == want.folder) && found(&n, &tokens(&s.words.join(" ")))
         }))
     })
 }
 
-/// A text read as a whole, code and all, so that "run make `old-test`" is one mention. Code that is the
-/// same command in another folder is left out: that is another one.
-fn readable(text: &str, command: &str) -> String {
-    text.split('`').enumerate().map(|(i, p)| if i % 2 == 1 && named(p, command) && !code_names(p, command) { " " } else { p }).collect::<Vec<_>>().join(" ")
-}
-
 /// The lines inside blocks of code.
 fn fenced(text: &str) -> impl Iterator<Item = &str> {
     let mut inside = false;
     text.lines().filter(move |l| {
-        let fence = l.trim_start().starts_with("```");
-        inside ^= fence;
-        inside && !fence
+        let mark = fence(l);
+        inside ^= mark;
+        inside && !mark
     })
 }
 
-/// One sentence of a block. `form` has `\u{1}` for the command, `\u{3}` for another way to run it or a
-/// part of it, and `\u{2}` for other code. `text` is as written.
-struct Sentence {
-    form: String,
-    text: String,
-}
+/// A sentence of a block: `\u{1}` stands for the command, `\u{3}` for another way to run it or a part
+/// of it, and `\u{2}` for code that is another build or test. Other code stays as words.
+struct Sentence(String);
 
 impl Sentence {
-    /// It says, whole, that this command or one like it isn't needed.
+    /// It says, whole, that a command isn't needed.
     fn exempts(&self) -> bool {
-        exempts(self.form.replace('\u{3}', "\u{1}").trim().trim_end_matches('.'))
+        exempts(self.0.replace(['\u{2}', '\u{3}'], "\u{1}").trim().trim_end_matches('.'))
+    }
+
+    fn words(&self) -> Vec<String> {
+        plain_words(&self.0.replace('\u{2}', " "))
     }
 }
 
 fn sentences(block: &str, command: &str) -> Vec<Sentence> {
+    let block: String = block.chars().filter(|c| !matches!(c, '\u{1}'..='\u{3}')).collect();
+    // With a mark missing nobody can tell what is code.
+    let paired = block.matches('`').count() % 2 == 0;
     let mut form = String::new();
-    let mut code = vec![];
     for (n, part) in block.split('`').enumerate() {
-        if n % 2 == 0 {
-            form.push_str(part);
-        } else {
-            form.push(if same(part, command) { '\u{1}' } else if code_names(part, command) { '\u{3}' } else { '\u{2}' });
-            code.push(part);
+        match (paired && n % 2 == 1, part) {
+            (true, "") => {}
+            (true, p) if same(p, command) => form.push('\u{1}'),
+            (true, p) if code_names(p, command) => form.push('\u{3}'),
+            (true, p) if another(p, command) => form.push('\u{2}'),
+            (_, p) => form.push_str(&format!("{}{p}", if n > 0 { " " } else { "" })),
         }
     }
-    let form = form.replace('’', "'").replace("(\u{1})", "\u{1}").replace("(\u{3})", "\u{3}").replace(['!', ';'], ".").replace('?', "?.").to_lowercase();
-    let mut code = code.into_iter();
-    cut(&form).into_iter().map(|s| {
-        let mut text = String::new();
-        for c in s.chars() {
-            match c {
-                '\u{1}'..='\u{3}' => text.push_str(&format!(" `{}` ", code.next().unwrap_or_default())),
-                c => text.push(c),
-            }
+    let form = form.replace('’', "'").replace("(\u{1} )", "\u{1}").replace("(\u{3} )", "\u{3}").replace(['!', ';'], ".").replace('?', "?.").to_lowercase();
+    cut(&form).into_iter().map(|s| Sentence(s.into())).collect()
+}
+
+fn setup(s: &Step) -> bool {
+    matches!(s.words.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["npm" | "pnpm" | "yarn" | "bun", "ci" | "install" | "i"])
+}
+
+/// Whether this code is plainly another build, test or set-up than the command.
+fn another(code: &str, command: &str) -> bool {
+    let Some(steps) = parts(code).filter(|s| !s.is_empty()) else { return false };
+    steps.iter().all(|s| shows_one(s) > Shows::Nothing || setup(s)) && !code_names(code, command) && !plain_words(code).iter().any(|w| own_words(command).contains(w))
+}
+
+/// The words only this command has: `smoke` of `python3 scripts/smoke.py`.
+fn own_words(command: &str) -> Vec<String> {
+    const COMMON: [&str; 42] = ["python3", "python", "bash", "sh", "node", "ruby", "perl", "npx", "bunx", "npm", "pnpm", "yarn", "bun", "cargo", "make", "just", "task", "go", "rake", "gradle", "gradlew", "mvn", "mvnw", "deno", "mix",
+        "dotnet", "swift", "bazel", "uv", "poetry", "exec", "scripts", "script", "tools", "bin", "src", "py", "js", "ts", "mjs", "rb", "m"];
+    parts(command).unwrap_or_default().iter().flat_map(|s| s.words.iter().filter(|w| !w.starts_with(['-', '+'])).flat_map(|w| plain_words(w)).collect::<Vec<_>>())
+        .filter(|w| !COMMON.contains(&w.as_str()) && !topic(w) && w.len() > 1 && !w.bytes().all(|b| b.is_ascii_digit())).collect()
+}
+
+/// A word about builds, tests, or running something.
+fn topic(w: &str) -> bool {
+    matches!(w, "test" | "tests" | "tested" | "testing" | "retest" | "proof" | "proofs" | "prove" | "proves" | "proved" | "proven" | "proving" | "check" | "checks" | "checked" | "checking" | "recheck" | "build" | "builds" | "building" | "rebuild"
+        | "built" | "run" | "runs" | "running" | "ran" | "rerun" | "reruns" | "rerunning" | "ci" | "e2e" | "suite" | "suites" | "smoke" | "lint" | "linting" | "regression" | "regressions" | "pytest" | "unittest" | "vitest" | "jest" | "ctest"
+        | "playwright" | "cargo" | "npm" | "skip" | "skips" | "skipped" | "skipping" | "omit" | "omitted" | "waive" | "waived" | "waiver" | "exempt" | "exemption" | "excuse" | "excused")
+        || ["verif", "validat", "execut"].iter().any(|p| w.starts_with(p))
+}
+
+/// Words with which a sentence says nothing of its own. One made only of them answers or takes back
+/// what was said before: "Yes, always.", "No, keep it.", "I changed my mind."
+const ANSWERS: &[&str] = &["no", "nope", "nah", "yes", "yeah", "yep", "do", "does", "did", "dont", "doing", "done", "it", "its", "that", "thats", "this", "them", "they", "these", "those", "keep", "keeps", "kept", "still", "again", "anyway",
+    "anyways", "always", "never", "nevermind", "not", "isnt", "wasnt", "true", "right", "correct", "false", "back", "please", "i", "im", "ive", "we", "you", "my", "your", "our", "me", "the", "a", "an", "is", "are", "was", "were", "be", "been", "to",
+    "of", "on", "in", "as", "at", "about", "and", "or", "but", "so", "then", "now", "after", "before", "all", "every", "everything", "both", "each", "time", "must", "need", "needs", "needed", "require", "required", "mandatory", "necessary",
+    "should", "will", "would", "have", "has", "had", "want", "id", "rather", "sorry", "mistake", "wrong", "mind", "changed", "forget", "ignore", "disregard", "scratch", "undo", "revert", "cancel", "stop", "wait", "actually", "second",
+    "thought", "thoughts", "last", "previous", "earlier", "message", "what", "said", "usual", "put", "take", "bring", "leave", "drop", "really", "definitely", "stays", "stands", "remains", "applies", "too", "also", "just", "without",
+    "exceptions", "exception"];
+
+/// Whether a sentence could ask for the command, for tests in general, or take a waiver back. It only ever
+/// ends a waiver, so it is as wide as it can be: what is left out is about something else.
+fn unsettles(s: &Sentence, command: &str) -> bool {
+    if s.0.contains(['\u{1}', '\u{3}']) {
+        return true;
+    }
+    // "Don't run it": the same as before.
+    let all = s.words();
+    let v: Vec<&str> = all.iter().map(String::as_str).collect();
+    let it = |w: &str| matches!(w, "it" | "that" | "this" | "them" | "they" | "these" | "those" | "everything" | "all" | "both" | "thats" | "its");
+    if !s.0.contains('?') && matches!(v.as_slice(), ["dont" | "never", "run", w] | ["do", "not", "run", w] if it(w)) {
+        return false;
+    }
+    // "Run `npm test`" and "use `npm test`" are about that one.
+    let mut words: Vec<String> = vec![];
+    for (i, piece) in s.0.split('\u{2}').enumerate() {
+        if i > 0 && words.last().is_some_and(|w| matches!(w.as_str(), "run" | "rerun" | "running" | "execute")) {
+            words.pop();
         }
-        Sentence { form: s.into(), text }
-    }).collect()
+        words.extend(plain_words(piece));
+    }
+    let own = own_words(command);
+    let any = |f: &dyn Fn(&str) -> bool| words.iter().any(|w| f(w));
+    let need = |w: &str| matches!(w, "need" | "needs" | "needed" | "require" | "requires" | "required" | "mandatory" | "necessary" | "must" | "obligatory" | "compulsory");
+    let phrase = |p: &str| format!(" {} ", words.join(" ")).contains(&format!(" {p} "));
+    any(&|w| topic(w) || own.iter().any(|o| o == w)) || any(&it) && any(&need) || !words.is_empty() && !s.0.contains('\u{2}') && words.iter().all(|w| ANSWERS.contains(&w.as_str()))
+        || ["after all", "not true", "isnt true", "changed my mind", "take that back", "take it back", "bring it back", "put it back", "scratch that", "forget that", "ignore that", "ignore my", "was wrong", "a mistake", "second thought", "second thoughts", "undo that",
+            "as before", "no exceptions"].iter().any(|p| phrase(p))
+}
+
+/// Whether a line in a block of code is anything but plainly another command.
+fn line_unsettles(line: &str, command: &str) -> bool {
+    let line = line.trim().trim_start_matches("$ ").split(" #").next().unwrap_or_default().trim();
+    let own = own_words(command);
+    code_names(line, command) || !another(line, command) && plain_words(line).iter().any(|w| topic(w) || own.contains(w))
 }
 
 /// Whether the user says here, in so many words and without a condition, that this command isn't
-/// needed. Every mention of it, in whatever form, has to say so: with another one next to it, or with
-/// words around it that limit it or take it back, the text isn't clear.
+/// needed. Nothing else in the text may be about it, about tests in general, or limit what was said:
+/// then the text isn't clear.
 pub fn waives(text: &str, command: &str) -> bool {
     let all = blocks(text);
     let parsed: Vec<Vec<Sentence>> = all.iter().map(|b| sentences(&b.text, command)).collect();
@@ -632,105 +832,40 @@ pub fn waives(text: &str, command: &str) -> bool {
     for (i, b) in all.iter().enumerate() {
         for (at, s) in parsed[i].iter().enumerate() {
             if !s.exempts() {
-                // It names the command and says something else about it.
-                if s.form.contains(['\u{1}', '\u{3}']) || named(&readable(&s.text, command), command) {
+                if unsettles(s, command) {
                     return false;
                 }
                 continue;
             }
-            if !s.form.contains('\u{1}') {
+            if !s.0.contains('\u{1}') {
                 continue;
             }
             // What comes before a list, above it or after the sentence can limit it.
-            let next = parsed[i].get(at + 1).is_some_and(|n| limits(&n.form));
-            let later = parsed[i][at + 1..].iter().any(|n| limits_back(&n.form));
-            let around = parsed[i].iter().any(|n| !n.exempts() && asks_for(&n.text, command, true));
+            let next = parsed[i].get(at + 1).is_some_and(|n| limits(&n.0));
+            let later = parsed[i][at + 1..].iter().any(|n| limits_back(&n.0));
             let heading = all[..i].iter().rev().find(|x| x.kind == '#').is_some_and(|h| limits(&h.text));
             let above = all[..i].iter().rev().find(|x| !(x.kind == '-' && b.kind == '-' && x.indent == b.indent));
             let under = above.is_some_and(|x| x.kind != '#' && (x.text.ends_with(':') || (x.kind == '-' && x.indent < b.indent)));
             let below = all.get(i + 1).filter(|n| n.kind != '#').is_some_and(|n| {
                 let child = n.indent > b.indent || n.kind == '-' && b.kind != '-';
-                parsed[i + 1].iter().filter(|s| !s.exempts()).any(|s| child && limits(&s.form) || limits_back(&s.form) || asks_for(&s.text, command, false))
+                parsed[i + 1].iter().filter(|s| !s.exempts()).any(|s| child && limits(&s.0) || limits_back(&s.0))
             });
-            if next || later || around || heading || under || below {
+            if next || later || heading || under || below {
                 return false;
             }
             waived = true;
         }
     }
-    waived && !shown(text, command) && !fenced(text).any(|l| code_names(l, command))
+    waived && !fenced(text).any(|l| line_unsettles(l, command))
 }
 
-/// Whether a text asks for the command without naming it: "Do run it after all", "Run the tests", "Not
-/// true", or any word about the proof. What says plainly that something isn't needed doesn't count.
-pub fn asks(text: &str, command: &str) -> bool {
-    blocks(text).iter().flat_map(|b| sentences(&b.text, command)).any(|s| !s.exempts() && asks_for(&s.text, command, true))
-        || shows(command) == Shows::Whole && fenced(text).any(|l| tokens(l).iter().any(|w| w == "proof"))
-}
-
-/// `all` also takes "the tests" and "the proof". Without it, only a word about what was just said counts.
-fn asks_for(sentence: &str, command: &str, all: bool) -> bool {
-    let words = tokens(sentence);
-    let v: Vec<&str> = words.iter().map(String::as_str).collect();
-    let it = |w: &str| matches!(w, "it" | "that" | "this" | "them" | "they" | "these" | "those" | "everything" | "all" | "both");
-    // "Don't run it": the same as before.
-    if let ["don", "t", "run", w] | ["do", "not", "run", w] | ["never", "run", w] | ["don", "t", "run", w, "anymore" | "again"] | ["don", "t", "run", w, "any", "more"] = v.as_slice() {
-        if it(w) {
-            return false;
-        }
-    }
-    let whole = shows(command) == Shows::Whole;
-    if all && whole && v.iter().any(|w| matches!(*w, "proof" | "proofs" | "prove")) {
-        return true;
-    }
-    let stems: Vec<String> = parts(command).unwrap_or_default().iter().filter_map(name).filter_map(|n| match n { Name::Script(f) => Some(stem(&f)), _ => None }).collect();
-    let thing = |w: &str| all && (matches!(w, "test" | "tests" | "check" | "checks" | "build" | "builds" | "command" | "commands" | "suite" | "suites" | "script" | "scripts") || stems.iter().any(|s| s == w));
-    let run = (0..v.len()).filter(|i| matches!(v[*i], "run" | "rerun" | "re-run" | "running" | "execute")).any(|i| {
-        let filler = |w: &str| matches!(w, "the" | "every" | "each" | "full" | "whole" | "entire" | "complete" | "project" | "s" | "our" | "your" | "my" | "required" | "same" | "old" | "usual" | "just" | "of" | "all" | "this" | "that" | "these" | "those" | "both");
-        let rest = &v[i + 1..];
-        let n = rest.iter().take_while(|w| filler(w)).count();
-        match rest.get(n) {
-            Some(w) if thing(w) || matches!(*w, "it" | "them" | "everything") => true,
-            // "Run that", "Run this again", but not "Run this migration".
-            Some(w) => n > 0 && it(rest[n - 1]) && matches!(*w, "again" | "after" | "anyway" | "too" | "always" | "first" | "before" | "now" | "on" | "in" | "for" | "with" | "and" | "still" | "as" | "when" | "whenever" | "if" | "instead" | "please"),
-            None => n > 0 && it(rest[n - 1]),
-        }
-    });
-    let pair = |a: &str, b: &str| v.windows(2).any(|w| w[0] == a && w[1] == b);
-    let refers = v.iter().any(|w| it(w));
-    let not = v.iter().any(|w| matches!(*w, "not" | "never" | "t" | "cannot")) || pair("no", "longer") || pair("no", "need");
-    let need = |w: &str| matches!(w, "need" | "needed" | "require" | "required" | "necessary" | "mandatory" | "want" | "keep" | "run");
-    let after_all = pair("after", "all");
-    let again = after_all || v.iter().any(|w| matches!(*w, "still" | "again" | "anyway" | "always" | "back"));
-    let keeps = not && refers && v.iter().any(|w| matches!(*w, "skip" | "skipping" | "omit" | "forget" | "drop"));
-    let needed = !not && refers && again && v.iter().any(|w| need(w));
-    let is = !not && (0..v.len()).any(|i| it(v[i]) && v.get(i + 1).is_some_and(|w| matches!(*w, "is" | "are" | "s" | "remains" | "stays")) && v[i + 2..].iter().take(3).any(|w| matches!(*w, "needed" | "required" | "necessary" | "mandatory")));
-    let anyway = (pair("do", "it") || pair("use", "it") || pair("do", "that")) && (after_all || v.contains(&"anyway"));
-    let phrase = |p: &[&str]| v.windows(p.len()).any(|w| w == p);
-    let denied = [&["not", "true"][..], &["isn", "t", "true"], &["not", "correct"], &["changed", "my", "mind"], &["take", "that", "back"], &["take", "it", "back"], &["bring", "it", "back"], &["never", "mind"], &["nevermind"],
-        &["scratch", "that"], &["forget", "that"], &["ignore", "that"], &["was", "wrong"], &["a", "mistake"], &["second", "thought"], &["second", "thoughts"], &["undo", "that"]].iter().any(|p| phrase(p));
-    run || keeps || needed || is || anyway || denied
-}
-
-/// Whether a text names this command or a part of it, as code or not, whatever it says about it.
-pub fn mentions(text: &str, command: &str) -> bool {
-    let whole = shows(command) == Shows::Whole;
-    let prose = |t: &str| named(t, command) || whole && tokens(t).iter().any(|w| w == "proof");
-    text.split('`').skip(1).step_by(2).any(|p| code_names(p, command)) || prose(&readable(text, command)) || shown(text, command)
-}
-
-/// Whether a text gives the command on a line of its own or in a code block.
-fn shown(text: &str, command: &str) -> bool {
-    let mut fenced = false;
-    let mut code = String::new();
-    for line in text.lines() {
-        fenced ^= line.trim_start().starts_with("```");
-        if fenced || line.trim_start().starts_with("```") {
-            code.push_str(line);
-            code.push('\n');
-        }
-    }
-    commands(&code, "").iter().any(|c| same(&c.command, command)) || text.lines().any(|l| same(l.trim().trim_start_matches("$ "), command))
+/// Whether a later text ends a waiver of this command: it names it in any way, could be about running
+/// tests, or answers, limits or takes back what was said before.
+pub fn touches(text: &str, command: &str) -> bool {
+    blocks(text).iter().flat_map(|b| sentences(&b.text, command)).filter(|s| !s.exempts()).any(|s| unsettles(&s, command) || s.words().len() <= 6 && limits_back(&s.0))
+        // Another command that isn't needed says nothing about this one, but a part of this one does.
+        || blocks(text).iter().flat_map(|b| sentences(&b.text, command)).any(|s| s.exempts() && s.0.contains(['\u{1}', '\u{3}']))
+        || fenced(text).any(|l| line_unsettles(l, command))
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -751,13 +886,13 @@ pub fn commands(text: &str, source: &str) -> Vec<Required> {
         let line = if at.is_empty() { line.to_string() } else { format!("cd {} && {line}", if at.contains(' ') { format!("\"{at}\"") } else { at.into() }) };
         let what = shows(&line);
         if what != Shows::Nothing && !out.iter().any(|r| r.command == line) {
-            out.push(Required { command: line, source: source.into(), whole: what == Shows::Whole, dropped: false, waived: None });
+            out.push(Required { command: line, source: source.into(), whole: what == Shows::Whole, dropped: false, waived: None, must: false });
         }
     };
     let mut before = String::new();
     // A command can go on after a backslash at the end of a line.
     for line in text.replace("\\\n", " ").lines() {
-        if line.trim_start().starts_with("```") {
+        if fence(line) {
             fenced = if fenced.is_some() { None } else { Some(String::new()) };
             continue;
         }
@@ -791,6 +926,192 @@ pub fn commands(text: &str, source: &str) -> Vec<Required> {
     out
 }
 
+/// Programs that look, fetch, move or remove, and prove nothing.
+const NO_PROOF: [&str; 31] = ["git", "gh", "ls", "cat", "echo", "cd", "curl", "wget", "rm", "cp", "mv", "mkdir", "chmod", "sudo", "ssh", "kill", "docker", "podman", "apt", "apt-get", "dnf", "brew", "pip", "pip3", "which", "true", "sleep", "export", "council", "claude", "codex"];
+
+/// A command the user asks for by name can have any name. What installs, starts or releases something is
+/// left to the reviewer: nobody runs that because a list says so.
+fn demandable(command: &str) -> bool {
+    let Some(steps) = parts(command).filter(|s| !s.is_empty()) else { return false };
+    steps.iter().all(|s| {
+        let w = unwrapped(&s.words);
+        let Some(first) = w.first() else { return false };
+        let program = base(first);
+        let acts = s.words.iter().any(|w| part_of(w, &["release", "deploy", "publish", "push", "upload", "install", "uninstall", "setup", "login", "delete", "remove", "clean", "reset", "destroy", "serve", "server", "dev", "watch", "start", "preview", "migrate"]));
+        let named = first.chars().all(|c| c.is_ascii_alphanumeric() || "._-/@+".contains(c)) && first.chars().any(char::is_alphabetic);
+        // `src/lib.rs` is a file to read.
+        let file = first.contains('/') && base(first).rsplit_once('.').is_some_and(|(_, e)| !matches!(e, "sh" | "bash" | "py" | "js" | "mjs" | "cjs" | "ts" | "rb" | "pl" | "ps1"));
+        named && !file && !acts && !NO_PROOF.contains(&program) && !(packages(program) && matches!(w.get(1).map(String::as_str), None | Some("ci" | "i" | "add")))
+            && !s.words.iter().skip(1).any(|w| lists(program, w) || matches!(w.as_str(), "--check" | "--setup" | "--result" | "--landed" | "--fetch"))
+    })
+}
+
+/// Whether these words tell somebody to run what they name.
+fn demands(text: &str) -> bool {
+    let words = plain_words(text);
+    words.iter().any(|w| matches!(w.as_str(), "run" | "runs" | "rerun" | "running" | "execute" | "pass" | "passes" | "must" | "required" | "requires" | "require" | "mandatory" | "always"))
+}
+
+/// Whether they leave no choice, not even that of a proof that covers it.
+fn insists(text: &str) -> bool {
+    plain_words(text).iter().any(|w| matches!(w.as_str(), "must" | "always" | "also" | "every" | "each" | "required" | "mandatory" | "has" | "needs"))
+}
+
+/// Whether these words say that something isn't to be run, or isn't needed.
+fn declines(text: &str) -> bool {
+    let said = format!(" {} ", plain_words(text).join(" "));
+    let turned = ["skip", "without", "omit", "forget", "optional", "before", "until", "unless"].iter().any(|w| said.contains(&format!(" {w} ")));
+    !turned && ["never", "dont", "do not", "must not", "not run", "avoid", "instead of", "rather than", "no longer", "not needed", "isnt needed", "not required", "isnt required", "not necessary", "isnt necessary", "no need"].iter().any(|n| said.contains(&format!(" {n} ")))
+}
+
+/// A line of code as one command: without a prompt, a comment, or what only shows its output.
+fn one_line(code: &str) -> Option<String> {
+    let line = code.trim().trim_start_matches("$ ").split(" #").next().unwrap_or_default().trim();
+    let line = if parts(line).is_some() { line } else { line.split(['|', ';', '>']).next().unwrap_or_default().trim().trim_end_matches(" 2").trim() };
+    (!line.is_empty() && !line.contains(['<', '>', '[', '…', '*']) && !line.replace("./...", "").contains("...")).then(|| line.to_string())
+}
+
+/// The commands of one line, each with the `cd` before it. Whole when a variable in it can matter for the rest.
+fn singles(line: &str) -> Vec<String> {
+    if !parts(line).is_some_and(|p| p.iter().all(|s| s.env.is_empty())) {
+        return vec![line.into()];
+    }
+    let (mut before, mut out) = (vec![], vec![]);
+    for part in line.split("&&").map(str::trim) {
+        if part.starts_with("cd ") {
+            before.push(part);
+        } else {
+            out.push(before.iter().copied().chain([part]).collect::<Vec<_>>().join(" && "));
+        }
+    }
+    out
+}
+
+/// A command written without code marks right after "run": "must also run make e2e on every commit".
+fn bare(sentence: &str) -> Option<String> {
+    let sentence = sentence.replace(['—', '–'], " , ");
+    let sign = |c: char| "*_\"',;:()“”!?".contains(c);
+    let words: Vec<&str> = sentence.split_whitespace().map(|w| w.trim_start_matches(sign).trim_end_matches(|c| sign(c) || c == '.')).filter(|w| !w.is_empty()).collect();
+    let low: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    let at = (0..words.len()).find(|i| matches!(low[*i].as_str(), "run" | "rerun" | "execute"))? + 1;
+    let rest = &words[at..];
+    let mut take = match rest {
+        ["python3" | "python" | "bash" | "sh" | "node" | "ruby" | "perl", "-m", _, ..] => 3,
+        ["python3" | "python" | "bash" | "sh" | "node" | "ruby" | "perl", file, ..] if file.contains(['.', '/']) => 2,
+        ["npm" | "pnpm" | "yarn" | "bun", "run" | "run-script", _, ..] | ["cargo", "nextest", _, ..] => 3,
+        ["cargo", first, ..] if first.starts_with('+') => 3,
+        ["npm" | "pnpm" | "yarn" | "bun" | "cargo" | "npx" | "bunx" | "make" | "just" | "task" | "go" | "rake" | "tox" | "nox" | "gradle" | "./gradlew" | "mvn" | "dotnet" | "swift" | "mix" | "deno" | "bazel", _, ..] => 2,
+        ["pytest" | "vitest" | "jest" | "ctest" | "phpunit" | "rspec", ..] => 1,
+        [file, ..] if file.contains('/') && demandable(file) => 1,
+        _ => return None,
+    }.min(rest.len());
+    while rest.get(take).is_some_and(|w| w.starts_with('-') && w.len() > 1) {
+        take += 1;
+    }
+    let line = rest[..take].join(" ");
+    // "Run, make sure ..." and "it must run just fine" name none.
+    let english = matches!(rest[0], "make" | "just" | "task" | "go");
+    (if english { shows(&line) > Shows::Nothing || rest.get(1).is_some_and(|w| w.contains(['-', '_', ':'])) } else { shows(&line) > Shows::Nothing || demandable(&line) }).then_some(line)
+}
+
+/// The builds and tests the user asks a reviewer for: every one written as code, whatever its name when
+/// the sentence or the list it is in says to run it, and one without code marks after "run".
+pub fn wanted(text: &str, source: &str) -> Vec<Required> {
+    let mut out: Vec<Required> = vec![];
+    let mut add = |command: String, must: bool| match out.iter_mut().find(|r| r.command == command) {
+        Some(r) => r.must |= must,
+        None => {
+            let whole = shows(&command) == Shows::Whole;
+            out.push(Required { command, source: source.into(), whole, dropped: false, waived: None, must });
+        }
+    };
+    // "Reviewers must run:", for the list or the block of code below it.
+    let (mut inside, mut intro, mut strict) = (false, false, false);
+    let mut prose = String::new();
+    let flush = |prose: &mut String, intro: &mut bool, strict: &mut bool, add: &mut dyn FnMut(String, bool)| {
+        for b in blocks(prose) {
+            let asked = *intro && b.kind == '-';
+            let paired = b.text.matches('`').count() % 2 == 0;
+            // Code out of the way, so that a stop inside it ends no sentence.
+            let mut codes = vec![];
+            let form: String = b.text.split('`').enumerate().map(|(n, p)| if paired && n % 2 == 1 { codes.push(p); "\u{2}".to_string() } else { p.replace('\u{2}', "") }).collect();
+            let mut codes = codes.into_iter();
+            for s in cut(&form) {
+                let no = declines(&s.replace('\u{2}', " x "));
+                for before in s.split('\u{2}').take(s.matches('\u{2}').count()) {
+                    // One word alone is a command only right after "run": `council-test` can be a folder.
+                    let told = matches!(plain_words(before).last().map(String::as_str), Some("run" | "rerun" | "execute")) || asked && plain_words(before).is_empty();
+                    let Some(line) = codes.next().and_then(one_line) else { continue };
+                    for line in singles(&line) {
+                        if !no && (shows(&line) > Shows::Nothing || (asked || demands(s)) && demandable(&line) && (told || line.contains([' ', '/']))) {
+                            add(line, asked && *strict || insists(s));
+                        }
+                    }
+                }
+                if let Some(line) = bare(s).filter(|_| !no && !s.contains('?') && plain_words(s).iter().any(|w| matches!(w.as_str(), "must" | "always" | "required" | "reviewer" | "reviewers" | "every" | "each" | "has" | "have" | "need" | "needs" | "also" | "should" | "please") || w == "run" && plain_words(s)[0] == "run")) {
+                    add(line, insists(s));
+                }
+            }
+            if b.kind != '-' {
+                *intro = b.text.trim_end().ends_with(':') && demands(&b.text) && !declines(&b.text);
+                *strict = *intro && insists(&b.text);
+            }
+        }
+        prose.clear();
+    };
+    for line in text.replace("\\\n", " ").lines() {
+        if fence(line) {
+            if !inside { flush(&mut prose, &mut intro, &mut strict, &mut add); }
+            inside = !inside;
+        } else if inside {
+            // Known builds and tests in a block of code come from `commands`, with their folder.
+            if let Some(line) = one_line(line).filter(|l| intro && shows(l) == Shows::Nothing && demandable(l)) {
+                add(line, strict);
+            }
+        } else {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    flush(&mut prose, &mut intro, &mut strict, &mut add);
+    // Blocks of code, where a `cd` line holds for the lines below it.
+    let code: String = { let mut inside = false; text.lines().filter(|l| { let mark = fence(l); inside ^= mark; inside || mark }).map(|l| format!("{l}\n")).collect() };
+    for r in commands(&code, source) {
+        add(r.command, false);
+    }
+    out
+}
+
+/// A script by its path from the top of the checkout, however it is started, and other commands as they are.
+fn canonical(s: &Step) -> Step {
+    let mut s = s.clone();
+    if s.words.len() > 1 && matches!(s.words[0].as_str(), "python3" | "bash" | "sh" | "node" | "ruby" | "perl") && !s.words[1].starts_with('-') {
+        s.words.remove(0);
+        if !s.words[0].contains('/') { s.words[0] = format!("./{}", s.words[0]); }
+    }
+    if s.words[0].contains('/') && !s.words[0].starts_with('/') {
+        if let Some(at) = folder(&s.folder, &s.words[0]) {
+            s.words[0] = at;
+            s.folder.clear();
+        }
+    }
+    match s.words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["cargo", "t", ..] => s.words[1] = "test".into(),
+        [p, "t", ..] if packages(p) => s.words[1] = "test".into(),
+        [p, "run" | "run-script", "test", ..] if packages(p) => { s.words.remove(1); }
+        _ => {}
+    }
+    s
+}
+
+/// Whether the commands in `have` already run every part of `command`, maybe started another way.
+pub fn covered<'a>(command: &str, have: impl Iterator<Item = &'a str>) -> bool {
+    let have: Vec<Step> = have.flat_map(|c| parts(c).unwrap_or_default()).map(|s| canonical(&s)).collect();
+    parts(command).filter(|p| !p.is_empty()).is_some_and(|p| p.iter().map(canonical).all(|s| have.iter().any(|h| *h == s
+        // The same script by its full path on the user's computer.
+        || s.words[0].starts_with('/') && s.words[0].ends_with(&format!("/{}", h.words[0])) && h.words[0].contains('/') && s.words[1..] == h.words[1..] && s.env == h.env)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,6 +1131,48 @@ mod tests {
         for c in ["COUNCIL_PROOF_CLOUD=1 python3 scripts/proof.py --base abc", "./verify.sh"] {
             assert_eq!(shows(c), Shows::Whole, "{c}");
         }
+    }
+
+    /// A run that only lists, collects, plans or compiles tests shows nothing about them.
+    #[test]
+    fn listing_tests_runs_none() {
+        for c in ["PYTEST_ADDOPTS=--collect-only pytest", "PYTEST_ADDOPTS='-q --co' pytest", "export PYTEST_ADDOPTS=--collect-only && pytest", "pytest --collectonly", "pytest --co -q", "python3 -m pytest --collect-only", "uv run pytest --collect-only", "pytest --setup-plan", "pytest --fixtures",
+            "npx vitest list", "vitest list", "yarn vitest list", "pnpm exec vitest list", "npx vitest --list", "npx jest --listTests", "npx jest --showConfig", "npx playwright test --list", "npx playwright show-report", "npm run test:list", "npm test -- --list", "npm test --dry-run",
+            "cargo nextest list", "cargo +nightly nextest list", "cargo nextest show-config test-groups", "cargo test -- --list", "cargo -q test -- --list", "go test -list .", "go test -list=. ./...", "go test -n ./...", "make -n test", "make -kn test", "make --just-print test", "make --recon test", "make -q test", "make -t test",
+            "MAKEFLAGS=n make test", "MAKEFLAGS=-n make test", "MAKEFLAGS=--dry-run make test", "GNUMAKEFLAGS=-n make test", "just -n test", "just --list test", "task --dry test", "task -n test", "rake -n test", "rake -T test", "ctest -N", "ctest --show-only", "ctest --show-only=json-v1", "ctest --print-labels",
+            "gradle test -m", "./gradlew test --dry-run", "./gradlew check --test-dry-run", "gradle tasks --all test", "mvn test -DskipTests", "mvn verify -DskipITs -DskipTests", "MAVEN_OPTS=-DskipTests mvn test", "dotnet test -t", "dotnet test --list-tests", "phpunit --list-tests", "rspec --dry-run", "SPEC_OPTS=--dry-run rspec",
+            "npx mocha --dry-run", "tox -l", "tox list", "tox -a", "tox --notest", "nox -l", "nox --list", "bazel query //x:test", "bazel test --nobuild //x:test", "swift test list", "swift test --list-tests", "npx cypress verify", "deno task test --dry-run", "DRY_RUN=1 scripts/test.sh", "SKIP_TESTS=1 npm test", "scripts/test.sh --list", "make list-tests", "make test-list"] {
+            assert!(shows(c) < Shows::Tests, "{c}: {:?}", shows(c));
+        }
+        for c in ["cargo test --no-run", "cargo nextest run --no-run", "go test -c ./x", "deno test --no-run"] {
+            assert_eq!(shows(c), Shows::Builds, "{c}");
+        }
+        for c in ["pytest -v", "cargo +nightly test --lib", "cargo -q test", "cargo --config x=1 test", "cargo nextest run", "make -j 4 test", "make -C ui test", "npx vitest run", "go test -v ./...", "ctest --output-on-failure", "MAKEFLAGS=-j4 make test", "PYTEST_ADDOPTS=-v pytest", "DRY_RUN=0 npm test", "tox -e unit",
+            "tox", "npx playwright test", "bazel test //...", "swift test", "gradle test", "uv run pytest", "dotnet test", "just test", "npm run e2e", "rspec -fd", "make LIST=x test"] {
+            assert_eq!(shows(c), Shows::Tests, "{c}");
+        }
+    }
+
+    /// What the user asks a reviewer to run is one of its runs, whatever its name.
+    #[test]
+    fn what_the_user_asks_for_is_wanted() {
+        let found = |t: &str| wanted(t, "x").into_iter().map(|r| r.command).collect::<Vec<_>>();
+        for (text, command) in [("Reviewers must also run `make e2e` on every commit.", "make e2e"), ("Reviewers must also run make e2e on every commit.", "make e2e"), ("Always run `python3 scripts/smoke.py`.", "python3 scripts/smoke.py"), ("Reviewers run `scripts/smoke.sh` too", "scripts/smoke.sh"),
+            ("Reviewers must run scripts/smoke.sh.", "scripts/smoke.sh"), ("Run `cargo +nightly test --lib`", "cargo +nightly test --lib"), ("Run `cargo -q test`", "cargo -q test"), ("Also run `npm run smoke`.", "npm run smoke"), ("`npm run smoke` must pass", "npm run smoke"), ("Reviewers must run npm run smoke.", "npm run smoke"),
+            ("Reviewers must run:\n- `make smoke`", "make smoke"), ("Always run `e2e-all`.", "e2e-all"), ("Reviewers must run:\n- `e2e-all`", "e2e-all"), ("Reviewers must run:\n\n```\nmake smoke\n```", "make smoke"), ("Never merge unless `make smoke` passes; run it always.", "make smoke"), ("Please run\n`make smoke | tail`", "make smoke"), ("Should reviewers also run `make smoke`?", "make smoke"), ("Run `cd ui && npm ci && npm run smoke`.", "cd ui && npm run smoke")] {
+            assert_eq!(found(text), [command], "{text}");
+        }
+        assert_eq!(found("Do run `python3 scripts/proof.py && make test`."), ["python3 scripts/proof.py", "make test"]);
+        for none in ["Don't run `make smoke` here.", "Read `src/lib.rs`.", "`make smoke` isn't needed any more.", "Run `git push` when done.", "Make sure it runs just fine.", "Use `make it-shine` sometimes.", "Run `npm ci` first.", "Run `scripts/release.sh 1.2.3` when the user asks.", "It must run fast and make people happy.",
+            "Run `make <target>`.", "Run `rm -rf build`.", "Always run `npm run dev` to look at it."] {
+            assert!(found(none).is_empty(), "{none}: {:?}", found(none));
+        }
+        // Instructions as people write them ask for nothing odd.
+        assert_eq!(found("Build and check\n- Front end: `npm ci`, `npx svelte-check --threshold error`, dev preview `npx vite --port 1420` (uses src/lib/devmock.ts, no backend).\n- Rust: `cd src-tauri && cargo test --lib`. If /tmp is full (disk quota), run tests with TMPDIR set to a folder under ~/.cache.\n\
+            - Real-CLI tests are `#[ignore]`d; run one with `cargo test --lib <name> -- --ignored`.\n\nReleasing (only when the user asks for a new version)\n- `scripts/release.sh X.Y.Z` bumps, tags and pushes; it always runs in the cloud. Check the build once with `gh run list -R X/y -L 1` after waiting; don't poll.\n\
+            Hard rules\n- Models run only through the signed-in `claude` and `codex` CLIs. Must run in `council-test`.\n- No shells built from strings: run programs with argument lists. Never use skip-permissions flags."), ["npx svelte-check --threshold error", "cd src-tauri && cargo test --lib"]);
+        assert!(covered("./scripts/smoke.py", ["python3 scripts/smoke.py"].into_iter()) && covered("npm run test", ["npm test"].into_iter()) && !covered("cargo test", ["cargo test --lib"].into_iter()) && !covered("make e2e", ["make test"].into_iter()));
+        assert!(covered("/home/x/council/scripts/proof.py", ["python3 scripts/proof.py"].into_iter()));
     }
 
     #[test]
@@ -845,12 +1208,12 @@ mod tests {
 
     #[test]
     fn a_summary_needs_a_test_that_passed() {
-        for yes in ["12 tests", "212 tests, 0 failed", "1 test", "12 passed", "12 passed, 3 skipped", "1,237 tests passed, 14 skipped", "3 of 12 passed, 9 skipped", "12/12 passed", "All 12 tests passed", "Passed: 12, Skipped: 1",
+        for yes in ["212 tests, 0 failed", "12 passed", "12 passed, 3 skipped", "1,237 tests passed, 14 skipped", "3 of 12 passed, 9 skipped", "12/12 passed", "All 12 tests passed", "Passed: 12, Skipped: 1",
             "test result: ok. 22 passed; 0 failed; 0 ignored", "# tests 12\n# pass 12\n# fail 0", "Test Suites: 2 passed, 2 total\nTests: 12 passed, 12 total", "Test Files 2 passed (2)\nTests 12 passed (12)", "Ran 12 tests in 0.5s OK",
-            "Tests run: 12, Failures: 0, Errors: 0, Skipped: 3", "no failures, 12 passed", "Council proof: PASS. 1237 tests passed, 14 skipped", "12 front-end tests, 3 skipped", "12 passed in 3.5s", "490 passed and 103 passed", "0 passed in a, 5 passed in b"] {
+            "Tests run: 12, Failures: 0, Errors: 0, Skipped: 3", "no failures, 12 passed", "Council proof: PASS. 1237 tests passed, 14 skipped", "12 front-end tests, 3 skipped, 0 failed", "ok, 12 tests", "collected 12 items, 12 passed in 0.1s", "FAILED (0)\n12 passed", "12 passed in 3.5s", "490 passed and 103 passed", "0 passed in a, 5 passed in b"] {
             assert!(tests_passed(yes), "{yes}");
         }
-        for no in ["0 passed, 12 skipped", "0 tests passed, 12 skipped", "12 tests, 12 skipped", "12 tests: 0 passed, 12 skipped", "12 skipped", "12 tests skipped", "0/12 passed", "0 of 12 tests passed", "Passed: 0, Skipped: 12", "passed=0 skipped=12",
+        for no in ["12 tests", "1 test", "12 tests collected", "12 tests collected in 0.1s", "collected 12 tests, 0 errors", "Total Tests: 12", "Total Tests: 12, 0 failed to load, listed", "12 tests listed", "Found 12 tests, 0 failed", "12 tests would run, 0 failed", "Would run 12 tests: ok", "dry run: 12 passed", "12 tests discovered OK", "12 tests selected", "0 passed, 12 skipped", "0 tests passed, 12 skipped", "12 tests, 12 skipped", "12 tests: 0 passed, 12 skipped", "12 skipped", "12 tests skipped", "0/12 passed", "0 of 12 tests passed", "Passed: 0, Skipped: 12", "passed=0 skipped=12",
             "no tests ran", "No tests passed, 12 skipped", "12 tests, none passed", "12 tests, all skipped", "All passed, 12 skipped", "Tests run: 12, Failures: 0, Errors: 0, Skipped: 12", "0 passed; 0 failed; 12 ignored", "12 failed", "0 tests", "Passed",
             "Test Suites: 2 passed, 2 total\nTests: 0 passed, 12 skipped", "Test Files 2 passed (2)\nTests 12 skipped (12)", "in 3.5s 0 passed", "# tests 12\n# pass 0\n# skipped 12", "0 passed, 1,200 skipped", "exit 0", "12 tests did not run, 12 pending", "all 12 skipped", "12 tests have not passed", ""] {
             assert!(!tests_passed(no), "{no}");
@@ -870,6 +1233,9 @@ mod tests {
         assert!(backed("cd ui && npm test", End::Failed(1), &red) && backed("cd ui && npm test && cd ../api && npm test", End::Failed(1), &red));
         assert!(!backed("cd api && npm test", End::Failed(1), &red) && !backed("npm test", End::Failed(1), &red) && !backed("cd ui && npm test", End::Failed(1), &seen(&[("npm test", "ui", false), ("npm test", "ui", true)])));
         assert!(!backed("cd ui && npm test", End::Failed(2), &red), "another exit code is another run");
+        // The second one may never have started.
+        let chain = seen(&[("make lint && npm test", "", false)]);
+        assert!(!backed("npm test", End::Failed(1), &chain) && !backed("make lint", End::Failed(1), &chain) && backed("make lint && npm test", End::Failed(1), &chain));
         for end in [End::Passed, End::Failed(1)] {
             assert!(!backed("npm test", end, &[("npm test".into(), String::new(), end), ("npm test".into(), String::new(), End::Neither)]));
         }
@@ -879,7 +1245,7 @@ mod tests {
     #[test]
     fn arguments_and_variables_are_part_of_a_command() {
         for less in ["PYTEST_ADDOPTS=\"-k one\" pytest", "PYTEST_ADDOPTS='-k one' pytest", "PYTEST_ADDOPTS=--co pytest", "export PYTEST_ADDOPTS=-kone && pytest", "PYTEST_ADDOPTS=-kone && pytest", "env PYTEST_ADDOPTS=-kone pytest",
-            "pytest -k one", "pytest -k 'one or two'", "pytest --base x", "pytest -B", "pytest --offline", "pytest --trace on", "pytest tests/one.py", "source ./env && pytest", "set -- x && pytest", "eval x && pytest", "pytest \\ x"] {
+            "pytest -k one", "pytest -k 'one or two'", "pytest --base x", "pytest -B", "pytest --offline", "pytest --trace on", "pytest tests/one.py", "source ./env && pytest", "set -- x && pytest", "exit 0 && pytest", "exec true && pytest", "! pytest", "pytest || pytest", "pytest & true", "true; pytest", "eval x && pytest", "pytest \\ x"] {
             assert!(!runs(less, "pytest"), "{less}");
         }
         for same in ["pytest", " pytest ", "TMPDIR=/x/y NO_COLOR=1 pytest", "export RUST_BACKTRACE=1 && pytest", "source .venv/bin/activate && pytest", "\"pytest\""] {
@@ -910,7 +1276,7 @@ mod tests {
         let c = "python3 scripts/proof.py";
         let x = "`python3 scripts/proof.py`";
         for yes in ["X is no longer needed.", "X isn't required any more", "The proof X is not necessary.", "The proof (X)\n  isn't required", "Reviewers don't need to run X any more. Use `make test`.", "You no longer need X.", "The reviewer does not need to run X!",
-            "Be brief.\n- Use `make test`.\n- X is no longer needed.\n- Test well.", "# Rules\n\nX is no longer required.", "X is no longer needed. X isn't required."] {
+            "Be brief.\n- Use `make test`.\n- X is no longer needed.\n- Write well.", "# Rules\n\nX is no longer required.", "X is no longer needed. X isn't required."] {
             assert!(waives(&yes.replace('X', x), c), "{yes}");
         }
         for no in ["X is no longer optional.", "X is no longer optional: it is required.", "X is not optional", "X isn't optional any more", "X is no longer skipped", "You no longer need to skip X.", "You don't need to ask before you run X.", "You do not need approval to run X.",
@@ -935,36 +1301,45 @@ mod tests {
         for later in ["Do run `python3 scripts/proof.py && make test` after all.", "Do run `make lint && python3 scripts/proof.py`.", "Do run `python3 ./scripts/proof.py` after all.", "Do run `./scripts/proof.py` after all.", "`scripts/proof.py`",
             "`cd scripts && ./proof.py`", "`python scripts/proof.py --base abc | tail`", "`python3 -m scripts.proof`", "Do run python3 scripts/proof.py after all.", "Please run ./scripts/proof.py again", "Run scripts/proof.py, then push.", "**scripts/proof.py** has to pass",
             "I was wrong about proof.py.", "Is proof.py needed?", "```\nmake lint\n./scripts/proof.py\n```", "python3 scripts/proof.py is not needed", "Run python3 `scripts/proof.py`"] {
-            assert!(mentions(later, c), "{later}");
+            assert!(touches(later, c), "{later}");
             assert!(!waives(later, c) && !waives(&format!("{free} {later}"), c) && !waives(&format!("{later}\n\n{free}"), c) && !waives(&format!("- {free}\n- Be brief.\n\n{later}"), c), "{later}");
         }
         for later in ["Not true: always run it.", "Do run it after all.", "Run the tests.", "Rerun that, please", "It is still needed.", "No, it's required.", "Never skip it.", "Always run the full proof.", "I changed my mind."] {
-            assert!(asks(later, c) && !waives(&format!("{free} {later}"), c), "{later}");
+            assert!(touches(later, c) && !waives(&format!("{free} {later}"), c), "{later}");
         }
         for limit in ["- Only on Windows.", "- Windows only", "  - For documentation", "\nOnly on Windows.", "\n- Only on Windows."] {
             assert!(!waives(&format!("{free}\n{limit}"), c) && !waives(&format!("- {free}\n{limit}"), c), "{limit}");
         }
         assert!(!waives(&format!("{free} Be brief. Only on Windows, though."), c));
         // What is about something else leaves it alone.
-        for other in ["Make it round.", "Use `make test`.", "Update docs/proof.md.", "Run `npm test`.", "Don't run it."] {
-            assert!(!mentions(other, c), "{other}");
-            assert!(other.contains("docs/") || !asks(other, c) && waives(&format!("{free} {other}"), c), "{other}");
+        for other in ["Make it round.", "Use `make test`.", "Don't run it.", "`make old-test` is no longer needed.", "Keep the sidebar as it is now.", "Use the blue icon instead."] {
+            assert!(!touches(other, c) && waives(&format!("{free} {other}"), c), "{other}");
         }
-        assert!(!asks("Run this migration first.", c) && !asks("Make it red again.", c));
-        assert!(waives(&format!("- {free}\n- `make old-test` is no longer needed.\n- Run the tests before you push."), c));
+        assert!(!touches("Run `npm test`.", c) && !touches("Make it red again.", c));
+        // Anything about tests in general could mean it, whatever stands around it.
+        for later in ["Run **python3 scripts/proof.py**.", "Run python3 scripts/proof.py—no exceptions.", "Run __scripts/proof.py__!", "~~skip~~ run _proof.py_.", "```python3 scripts/proof.py```", "Run:\n\n```python3 scripts/proof.py```\n", "It must be run.", "Run /home/x/council/scripts/proof.py.",
+            "Run `/home/x/council/scripts/proof.py`.", "No, run the tests.", "Run the tests before you push.", "- Always run the full proof.", "Every check has to pass", "Validate everything.", "Verification is mandatory again", "Yes, always.", "No.", "Nope, keep it", "I changed my mind about that one.",
+            "Take that back.", "proof", "Run `python3 scripts/proof.py", "`` python3 scripts/proof.py ``", "[proof](scripts/proof.py) please", "Run\u{a0}python3\u{a0}scripts/proof.py", "Use `python3 $PWD/scripts/proof.py`", "> python3 scripts/proof.py", "~~~\npython3 scripts/proof.py\n~~~", "```sh\nmake all && scripts/proof.py\n```"] {
+            assert!(touches(later, c), "{later}");
+            assert!(!waives(&format!("{free} {later}"), c) && !waives(&format!("{free}\n\n{later}"), c) && !waives(&format!("{later}\n\n{free}"), c), "{later}");
+        }
+        assert!(waives(&format!("- {free}\n- `make old-test` is no longer needed.\n- Be brief."), c));
+        for (text, c) in [("Run **cargo test**.", "cargo test --lib"), ("Run **make old-test**.", "make old-test"), ("Run cargo +nightly test", "cargo test --lib"), ("npm t—always", "npm test")] {
+            assert!(touches(text, c) && !waives(&format!("`{c}` is no longer needed. {text}"), c), "{text}");
+        }
     }
 
     #[test]
     fn a_command_is_known_by_what_it_starts() {
         for (c, yes, no) in [
-            ("make old-test", vec!["make old-test", "`make lint old-test`", "`make -j 4 old-test && make lint`", "Bring old-test back", "make `old-test`", "`CI=1 make old-test`"], vec!["Use `make test`.", "`make lint`", "The old test"]),
-            ("cargo test --lib", vec!["Run cargo test.", "`cargo t`", "`cargo +nightly test`", "`cd src-tauri && cargo test --lib`; cargo test", "`cargo --locked test -p x`", "`cargo test > log`"], vec!["`cargo build`", "Test it", "`cd src-tauri && cargo test --lib`"]),
+            ("make old-test", vec!["make old-test", "`make lint old-test`", "`make -j 4 old-test && make lint`", "Bring old-test back", "The old test", "make `old-test`", "`CI=1 make old-test`"], vec!["Use `make test`.", "`make lint`"]),
+            ("cargo test --lib", vec!["Run cargo test.", "`cargo t`", "`cargo +nightly test`", "`cd src-tauri && cargo test --lib`; cargo test", "`cargo --locked test -p x`", "`cargo test > log`"], vec!["`cargo build`", "`cd src-tauri && cargo test --lib`"]),
             ("cd ui && npm test", vec!["`npm test`", "`npm run test`", "`cd ./ui && npm t`", "cd ui, then npm test"], vec!["`cd api && npm test`", "Run `cd api && npm test`.", "`npm run test:unit`", "`npm ci`"]),
             ("npm ci && npm run test:unit", vec!["npm run test:unit", "`yarn test:unit`"], vec!["`npm ci`", "`npm test`"]),
             ("python3 -m pytest", vec!["pytest", "`pytest -k one`"], vec!["`python3 x.py`"]),
         ] {
-            for t in yes { assert!(mentions(t, c), "{c}: {t}"); }
-            for t in no { assert!(!mentions(t, c), "{c}: {t}"); }
+            for t in yes { assert!(touches(t, c), "{c}: {t}"); }
+            for t in no { assert!(!touches(t, c), "{c}: {t}"); }
         }
         // Two waivers next to each other don't take each other back.
         let both = "`cargo test --lib` is no longer needed. `cargo test --doc` isn't needed.";

@@ -37,8 +37,8 @@ impl Note {
 }
 
 /// Decisions of this job, oldest first. `known` holds the ones this round started
-/// with: they keep their numbers, and only the user's own messages are added to them.
-pub fn collect(store: &Store, t: &Thread, user: &str, cloud: bool, known: Option<&[Note]>) -> Result<Vec<Note>> {
+/// with: they keep their numbers, and only the user's own messages are added to them. The texts are whole.
+pub fn collect(store: &Store, t: &Thread, user: &str, known: Option<&[Note]>) -> Result<Vec<Note>> {
     let mut found: Vec<Note> = vec![];
     let answered = super::store::answered(store)?;
     for d in store.decisions(&t.project_id)? {
@@ -70,14 +70,16 @@ pub fn collect(store: &Store, t: &Thread, user: &str, cloud: bool, known: Option
     number(&mut found, known.unwrap_or_default());
     // On the full texts: two questions can look the same once their private parts are gone.
     supersede(&mut found);
-    if cloud {
-        for n in &mut found {
-            n.question = cloud_safe(&n.question);
-            n.said = cloud_safe(&n.said);
-            n.options.iter_mut().for_each(|o| *o = cloud_safe(o));
-        }
-    }
     Ok(found)
+}
+
+/// The same notes as a cloud may see them. Everything is judged on the full ones first.
+pub fn redact(notes: &mut [Note]) {
+    for n in notes {
+        n.question = cloud_safe(&n.question);
+        n.said = cloud_safe(&n.said);
+        n.options.iter_mut().for_each(|o| *o = cloud_safe(o));
+    }
 }
 
 /// A message from a person or the coordinator that reached the worker after its assignment. One that
@@ -218,27 +220,30 @@ fn judge(word: &str, before: &str, next: Next) -> (bool, Next) {
     };
     match next {
         Next::Line => return (true, next),
-        Next::Quoted(c) => return (true, if word.contains(c) { Next::Anything } else { next }),
+        Next::Quoted(c) => return (true, match word.split_once(c) {
+            // Another name can follow in the same word: `x","token":`.
+            Some((_, rest)) => names_value(rest, &secret, &value).1,
+            None => next,
+        }),
         Next::Value if matches!(word, "=" | ":" | "=>" | ":=" | "==" | "is") => return (false, Next::Value),
-        Next::Value => return (true, value(word)),
+        Next::Value => {
+            let (_, after) = names_value(word, &secret, &value);
+            return (true, if after == Next::Anything { value(word) } else { after });
+        }
         Next::Named if matches!(word, "=" | ":" | "=>" | ":=" | "==") => return (false, Next::Value),
         Next::Named if matches!(low.as_str(), "is" | "was" | "ist" | "to") => return (false, Next::Named),
         Next::Named if word.chars().any(|c| c.is_ascii_digit()) || bare.contains(['-', '_', '!', '$', '%', '#']) && !secret_name(bare) => return (true, Next::Anything),
         _ => {}
     }
-    // The name and its value in one word: `TOKEN=abc`, `"password":"x`, `--token=abc`.
-    if let Some((at, sign)) = low.char_indices().find(|(_, c)| matches!(c, '=' | ':')) {
-        let name = low[..at].trim_matches(|c: char| !c.is_alphanumeric());
-        if secret(name) {
-            if name.ends_with("cookie") {
-                return (at + sign.len_utf8() < word.len(), Next::Line);
-            }
-            let rest = word.get(at + sign.len_utf8()..).unwrap_or_default().trim_start_matches(['=', '>', ':']);
-            return if rest.trim_matches(['*', '_']).is_empty() { (false, Next::Value) } else { (true, value(rest)) };
-        }
+    // Names and their values in one word: `TOKEN=abc`, `{"user":"x","token":"y"}`, `?a=1&token=y`.
+    let (hidden, after) = names_value(word, &secret, &value);
+    let open = unescaped(word);
+    let escaped = open != word && (names_value(&open, &secret, &value).0 || private(&open));
+    if hidden || private(word) || escaped {
+        return (true, after);
     }
-    if private(word) {
-        return (true, Next::Anything);
+    if after != Next::Anything {
+        return (false, after);
     }
     if scheme && bare != "basic" && bare != "digest" {
         return (false, Next::Named);
@@ -246,6 +251,103 @@ fn judge(word: &str, before: &str, next: Next) -> (bool, Next) {
     let ends = word.ends_with(['.', ',', ';', '?', '!']);
     // `--password abc` is a value whatever it looks like.
     (false, if !secret(bare) || ends { Next::Anything } else if word.starts_with("--") { Next::Value } else { Next::Named })
+}
+
+/// Look at every name with a sign behind it in one word. Whether a secret's value is in it, and what
+/// the last such name says about the next word.
+fn names_value(word: &str, secret: &dyn Fn(&str) -> bool, value: &dyn Fn(&str) -> Next) -> (bool, Next) {
+    let (mut hide, mut next) = (false, Next::Anything);
+    for (at, sign) in word.char_indices().filter(|(_, c)| matches!(c, '=' | ':')) {
+        let name = word[..at].to_lowercase();
+        let name = name.trim_matches(|c: char| !c.is_alphanumeric());
+        if !secret(name) {
+            continue;
+        }
+        let rest = word[at + sign.len_utf8()..].trim_start_matches(['=', '>', ':']);
+        if name.ends_with("cookie") {
+            return (hide || !rest.is_empty(), Next::Line);
+        }
+        if rest.trim_matches(['*', '_', '\\', '"', '\'']).is_empty() && !rest.contains(['"', '\'']) {
+            next = Next::Value;
+        } else {
+            (hide, next) = (true, value(rest));
+        }
+    }
+    (hide, next)
+}
+
+/// A word without the escapes that hide its signs: `%2Fhome%2Fx`, `token%3Dx`, `\/home\/x`.
+fn unescaped(word: &str) -> String {
+    let mut out = word.replace("\\/", "/");
+    for (from, to) in [("%2f", "/"), ("%3d", "="), ("%3a", ":"), ("%22", "\""), ("%26", "&"), ("%40", "@")] {
+        out = out.replace(from, to).replace(&from.to_uppercase(), to);
+    }
+    out
+}
+
+/// The private details of some texts, to find them again in another one that quotes only a part of them.
+#[derive(Default)]
+pub struct Hidden {
+    words: std::collections::BTreeSet<String>,
+    /// What stays readable in those texts.
+    open: std::collections::BTreeSet<String>,
+}
+
+fn core(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+impl Hidden {
+    pub fn add(&mut self, text: &str) {
+        let safe = cloud_safe(text);
+        if safe == text {
+            return;
+        }
+        let mut kept: std::collections::BTreeMap<&str, usize> = Default::default();
+        for w in safe.split_whitespace() {
+            *kept.entry(w).or_default() += 1;
+        }
+        self.open.extend(safe.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase));
+        for w in text.split_whitespace() {
+            match kept.get_mut(w) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => { self.words.insert(core(w).to_lowercase()); }
+            }
+        }
+        self.words.remove("");
+    }
+
+    /// Whether this word is one of them or a piece of one.
+    fn holds(&self, word: &str) -> bool {
+        let w = core(word).to_lowercase();
+        let plain = w.chars().all(char::is_alphanumeric);
+        // Every folder has these.
+        let common = ["home", "users", "user", "work", "root", "media", "system", "host", "token", "password", "secret", "session", "cookie", "https", "http", "file"].contains(&w.as_str()) || secret_name(&w) || self.open.contains(&w);
+        w.chars().count() >= 3 && !(plain && common) && self.words.iter().any(|h| {
+            h.chars().count() >= 4 && w.contains(h.as_str()) || if plain {
+                h.split(|c: char| !c.is_alphanumeric()).any(|p| p == w || !h.contains('/') && w.len() >= 5 && p.starts_with(&w))
+            } else {
+                h.contains(&w)
+            }
+        })
+    }
+
+    pub fn remove(&self, text: &str) -> String {
+        if self.words.is_empty() {
+            return text.into();
+        }
+        let mut out = String::new();
+        for piece in cloud_safe(text).split_inclusive(char::is_whitespace) {
+            let word = piece.trim_end();
+            if word.contains("[withheld]") || !self.holds(word) {
+                out.push_str(piece);
+            } else {
+                out.push_str(&word.replacen(core(word), "[withheld]", 1));
+                out.push_str(&piece[word.len()..]);
+            }
+        }
+        out
+    }
 }
 
 fn secret_name(name: &str) -> bool {
@@ -257,9 +359,12 @@ fn secret_name(name: &str) -> bool {
 fn private(word: &str) -> bool {
     let low = word.to_lowercase();
     let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
-    // Only from the root: `src/home/page.ts` is in the repository.
-    let folder = ["/home/", "/users/", "/root/", "/run/media/", "/run/user/", "/mnt/", "/media/", "/volumes/", "\\users\\"].iter().any(|p| {
-        low.match_indices(p).any(|(at, _)| low[..at].chars().last().is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_') || p.starts_with('\\') || low[..at].ends_with("file://")))
+    // Only from the root: `src/home/page.ts` is in the repository. Some systems keep the root's folders
+    // in another one, and a container sees the computer's below `/run/host`.
+    const ROOTS: [&str; 12] = ["/var", "/usr", "/export", "/sysroot", "/host", "/hostfs", "/rootfs", "/private", "/private/var", "/c", "/d", "/data"];
+    let rooted = |at: usize| ROOTS.iter().any(|r| low[..at].strip_suffix(r).is_some_and(|b| b.chars().last().is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_'))));
+    let folder = ["/run/host/", "/var/roothome/", "/cygdrive/", "/home/", "/users/", "/root/", "/run/media/", "/run/user/", "/mnt/", "/media/", "/volumes/", "\\users\\"].iter().any(|p| {
+        low.match_indices(p).any(|(at, _)| low[..at].chars().last().is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_') || p.starts_with('\\') || low[..at].ends_with("file://")) || rooted(at))
     }) || word.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '~').starts_with("~/") || low.contains("=~/");
     let mail = word.match_indices('@').any(|(at, _)| {
         let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-');

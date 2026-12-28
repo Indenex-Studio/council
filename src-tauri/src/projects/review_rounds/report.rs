@@ -4,7 +4,7 @@
 //! in a fenced `council-review` block above its `COUNCIL_VERDICT` line.
 
 use super::checklist::{Kind, Spec};
-use super::proof::{cut_off, runs, shows, tells_of_failure, tests_passed, Shows};
+use super::proof::{chained, cut_off, not_run, runs, runs as runs_all, shows, tells_of_failure, tests_passed, Shows};
 use crate::projects::cloud::{Outcome, VERDICT_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -366,7 +366,17 @@ fn proof(spec: &Spec, r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<St
     if !stopped.is_empty() {
         out.push(format!("Stopped from outside (a time limit or a kill), which says nothing about the commit: {}. Leave it out and mark its item blocked with what happened. If the commit itself makes it hang, report that as a finding with steps that show it.", list(&stopped)));
     }
-    let red: Vec<String> = runs.iter().filter(|x| x.passed() && shows(&x.command) > Shows::Nothing && tells_of_failure(&x.summary)).map(|x| format!("`{}`", x.command.trim())).collect();
+    let unknown: Vec<String> = runs.iter().filter(|x| x.result == "failed" && x.exit_code.is_some_and(|c| not_run(&x.command, c, &x.summary))).map(|x| format!("`{}`", x.command.trim())).collect();
+    if !unknown.is_empty() {
+        out.push(format!("The proof couldn't run there, which says nothing about the commit: {}. Leave the run out, mark its item and `proof` blocked with what is missing, and give BLOCKED, or FAIL only for another finding that must change.", list(&unknown)));
+    }
+    let asked = |c: &str| spec.commands.iter().flatten().any(|n| runs_all(c, &n.command));
+    let whole = |c: &str| spec.commands.iter().flatten().any(|n| runs_all(c, &n.command) && runs_all(&n.command, c));
+    let chains: Vec<String> = runs.iter().filter(|x| x.result == "failed" && chained(&x.command) && !whole(&x.command)).map(|x| format!("`{}`", x.command.trim())).collect();
+    if !chains.is_empty() {
+        out.push(format!("Several commands in one failed run: {}. Nobody can tell which of them failed, and those after it never started. Run each on its own and list each.", list(&chains)));
+    }
+    let red: Vec<String> = runs.iter().filter(|x| x.passed() && (shows(&x.command) > Shows::Nothing || asked(&x.command)) && tells_of_failure(&x.summary)).map(|x| format!("`{}`", x.command.trim())).collect();
     if !red.is_empty() {
         out.push(format!("Called passed, but the summary tells of a failure: {}. A run with a failure in it is a failed run. If nothing failed, say \"0 failed\".", list(&red)));
     }
@@ -381,19 +391,23 @@ fn proof(spec: &Spec, r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<St
 
 /// Every build and test the project asks for was run whole, or says why it doesn't apply.
 fn required(spec: &Spec, r: &Report, verdict: Outcome, out: &mut Vec<String>) {
-    let (mut unrun, mut skipped, mut parts) = (vec![], vec![], vec![]);
+    let (mut unrun, mut skipped, mut parts, mut named) = (vec![], vec![], vec![], vec![]);
     let done = |command: &str, ok: bool| r.proof.runs.iter().any(|x| (!ok || x.passed()) && runs(&x.command, command));
-    let needed: Vec<_> = spec.commands.iter().flatten().filter(|c| spec.waived(c).is_none()).collect();
+    let needed: Vec<_> = spec.commands.iter().flatten().filter(|c| c.waived.is_none()).collect();
     let whole = needed.iter().any(|c| c.whole && done(&c.command, verdict == Outcome::Pass));
     for need in spec.commands.iter().flatten() {
         let id = format!("run:{}", need.command);
         match r.checks.iter().find(|e| e.id.trim() == id).map(|e| e.status.as_str()) {
             Some("checked") if !done(&need.command, verdict == Outcome::Pass) => unrun.push(id),
-            Some("not_applicable") if spec.waived(need).is_some() => {}
+            Some("not_applicable") if need.waived.is_some() => {}
             Some("not_applicable") if need.whole => skipped.push(id),
+            Some("not_applicable") if need.must => named.push(id),
             Some("not_applicable") if !whole => parts.push(id),
             _ => {}
         }
+    }
+    if !named.is_empty() {
+        out.push(format!("The user asked for exactly this, so nothing else stands in for it: {}. Run it, or mark it blocked with what is missing. Only the user can say that it isn't needed.", list(&named)));
     }
     if !unrun.is_empty() {
         out.push(format!("Marked checked, but the proof has no such run of the whole command: {}. A part of it, a filter, a variable that can choose the tests, a preflight or the same command in another folder doesn't count.", list(&unrun)));

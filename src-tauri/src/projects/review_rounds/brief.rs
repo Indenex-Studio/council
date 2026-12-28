@@ -59,7 +59,7 @@ The report is one JSON object:
  \"proof\": {\"tree\": \"<git rev-parse <commit>^{tree}, where you ran it>\", \"runs\": [{\"command\": \"exactly what you ran, as cd <folder> && <command> when it ran below the top folder\", \"result\": \"passed\" | \"failed\", \"exit_code\": 0, \"summary\": \"e.g. 212 passed, 0 failed, 3 skipped\"}]},
  \"findings\": [{\"id\": \"F1\", \"check\": \"REQ-1\", \"severity\": \"blocking\" | \"follow_up\", \"kind\": \"crash\", \"title\": \"...\", \"locations\": [\"src/a.rs:12\", \"src/b.rs:40\"],
                \"reproduction\": \"steps or input, what happens, what should happen\", \"acceptance\": \"what must be true for this to be fixed\"}]}
-Every id of the checklist appears in `checks` exactly once, with its own evidence, and no other id does. Changed files, the proof and the project's own proof command are checked or blocked, never not_applicable. Another command may be not_applicable when you ran the project's own proof whole and it covers that command. Only the user can say that a build or test isn't needed; a commit that takes one out of the rules can't. A set-up or preflight command, a filter, a variable that can choose the tests or a part of a command is no proof, and a run with a failure in it is a failed run. A blocking finding you reported on this commit before stays until you say what became of it, under its R number. `check` names the checklist item a finding belongs to, and that item is `checked`: you found it by looking. Council gives each finding of a complete report a lasting number (R1, R2 ...); to report an earlier one again, use its R number as `id`. Council checks the report against the checklist and the commit. An incomplete or contradictory one doesn't count, and Council tells you what is missing.
+Every id of the checklist appears in `checks` exactly once, with its own evidence, and no other id does. Changed files, the proof and the project's own proof command are checked or blocked, never not_applicable. A command the user asked for by name is one of these too. Another command may be not_applicable when you ran the project's own proof whole and it covers that command. Only the user can say that a build or test isn't needed; a commit that takes one out of the rules can't. A set-up or preflight command, a filter, a variable that can choose the tests or a part of a command is no proof, and a run with a failure in it is a failed run. Listing, collecting, compiling or planning tests runs none, so the summary says how many passed. When the project's proof says that it can't run here (exit code 2, NOT RUN), that is no failure: leave the run out, mark its item blocked with what is missing, and give FAIL only for another finding. A blocking finding you reported on this commit before stays until you say what became of it, under its R number. `check` names the checklist item a finding belongs to, and that item is `checked`: you found it by looking. Council gives each finding of a complete report a lasting number (R1, R2 ...); to report an earlier one again, use its R number as `id`. Council checks the report against the checklist and the commit. An incomplete or contradictory one doesn't count, and Council tells you what is missing.
 ";
 
 fn quote(round: &str, name: &str, text: &str) -> String {
@@ -93,7 +93,7 @@ pub fn text(round: &str, t: &Thread, spec: &Spec, route: Route, back: &Backgroun
         s.push_str(&quote(round, "decisions", &lines.join("\n")));
     }
     if spec.cloud {
-        let withheld = spec.task.matches("[withheld]").count() + spec.visual.matches("[withheld]").count() + spec.acceptance.matches("[withheld]").count() + spec.notes.iter().map(|n| n.text().matches("[withheld]").count()).sum::<usize>();
+        let withheld = spec.task.matches("[withheld]").count() + spec.visual.matches("[withheld]").count() + spec.acceptance.matches("[withheld]").count() + spec.commands.iter().flatten().map(|r| r.command.matches("[withheld]").count()).sum::<usize>() + spec.notes.iter().map(|n| n.text().matches("[withheld]").count()).sum::<usize>();
         if withheld > 0 {
             s.push_str(&format!("Council withheld {withheld} private detail(s) (folders, addresses, secrets) from these texts. Say so in the reason if an item can't be judged without one.\n"));
         }
@@ -143,9 +143,9 @@ pub fn text(round: &str, t: &Thread, spec: &Spec, route: Route, back: &Backgroun
         Some([]) => s.push_str("\nNeither the user's instructions nor the repository's rules name a build or test as a command. Find out what the project has, and run it for `proof`.\n"),
         Some(all) => {
             s.push_str("\nBuilds and tests the project asks for. Each is an item: run it whole on this commit, as written here and in the folder it names (the top folder when it names none), and list it in the proof:\n");
-            let rows: Vec<String> = all.iter().map(|r| format!("[run:{}] from {}{}", r.command, r.source, match spec.waived(r) {
+            let rows: Vec<String> = all.iter().map(|r| format!("[run:{}] from {}{}", r.command, r.source, match &r.waived {
                 Some(by) => format!(", which isn't needed any more by {by}"),
-                None => format!("{}{}", if r.dropped { ", before this commit changed it: still needed" } else { "" }, if r.whole { ", the project's own proof: never not_applicable" } else { "" }),
+                None => format!("{}{}", if r.dropped { ", before this commit changed it: still needed" } else { "" }, if r.whole { ", the project's own proof: never not_applicable" } else if r.must { ", asked for by the user: never not_applicable" } else { "" }),
             })).collect();
             s.push_str(&quote(round, "runs", &rows.join("\n")));
         }

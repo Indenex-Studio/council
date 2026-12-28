@@ -101,7 +101,7 @@ fn a_pass_needs_its_own_proof_of_this_tree() {
     let base = complete(&s, "PASS", "");
     let with = |proof: Value| { let mut v = base.clone(); v["proof"] = proof; v };
     refused(&with(json!({"tree": TREE, "runs": []})), Outcome::Pass, "lists no run");
-    refused(&with(json!({"tree": "8".repeat(40), "runs": [{"command": "make test", "result": "passed", "exit_code": 0, "summary": "3 tests"}]})), Outcome::Pass, "isn't the tree of this commit");
+    refused(&with(json!({"tree": "8".repeat(40), "runs": [{"command": "make test", "result": "passed", "exit_code": 0, "summary": "3 passed"}]})), Outcome::Pass, "isn't the tree of this commit");
     refused(&with(json!({"tree": TREE, "runs": [{"command": "make test", "result": "failed", "exit_code": 1, "summary": "1 of 3 failed"}]})), Outcome::Pass, "contradicts a failed run");
     refused(&with(json!({"tree": TREE, "runs": [{"command": "make test", "result": "should pass"}]})), Outcome::Pass, "Every run in the proof needs");
     let mut v = with(json!({}));
@@ -109,11 +109,11 @@ fn a_pass_needs_its_own_proof_of_this_tree() {
     refused(&v, Outcome::Pass, "always apply: proof");
     // Set-up, a preflight, an empty run and a result that contradicts itself prove nothing.
     for (command, code, summary, why) in [("python3 scripts/proof.py --check", 0, "All 9 tools are there", "really ran"), ("npm ci", 0, "Installed 300 packages", "really ran"),
-        ("cargo test", 0, "ok, 0 passed", "No test passed"), ("cargo test", 0, "0 passed, 12 skipped", "No test passed"), ("cargo test", 0, "It works fine", "No test passed"), ("cargo test", 101, "12 tests", "exit_code"),
+        ("cargo test", 0, "ok, 0 passed", "No test passed"), ("cargo test", 0, "0 passed, 12 skipped", "No test passed"), ("cargo test", 0, "It works fine", "No test passed"), ("cargo test", 101, "12 passed", "exit_code"),
         ("cargo test", 0, "11 passed, 1 failed", "tells of a failure"), ("cargo build", 0, "2 errors", "tells of a failure")] {
         refused(&with(json!({"tree": TREE, "runs": [{"command": command, "result": "passed", "exit_code": code, "summary": summary}]})), Outcome::Pass, why);
     }
-    refused(&with(json!({"tree": TREE, "runs": [{"command": "cargo test", "result": "passed", "summary": "12 tests"}]})), Outcome::Pass, "exit_code");
+    refused(&with(json!({"tree": TREE, "runs": [{"command": "cargo test", "result": "passed", "summary": "12 passed"}]})), Outcome::Pass, "exit_code");
     // Council not knowing the tree or the files is no reason to believe a report.
     for unknown in [Spec { commands: None, ..spec() }, Spec { files: None, ..spec() }, Spec { tree: None, ..spec() }] {
         assert!(!check(&unknown, &base, Outcome::Pass).is_empty());
@@ -132,6 +132,14 @@ fn a_run_counts_for_its_own_folder() {
     assert!(p.contains("run:cd api && npm test") && !p.contains("run:cd ui && npm test"), "{p}");
 }
 
+/// Judge the waivers again, as Council does for each verdict.
+fn settled(mut s: Spec) -> Spec {
+    for r in s.commands.iter_mut().flatten() {
+        r.waived = checklist::waived(&r.command, r.waived.take(), &s.notes);
+    }
+    s
+}
+
 /// What the project asks for has to be run whole: a preflight, a part or another command isn't it.
 #[test]
 fn the_projects_own_proof_cant_be_replaced() {
@@ -141,7 +149,7 @@ fn the_projects_own_proof_cant_be_replaced() {
     s.commands = Some(all);
     let base = complete(&s, "PASS", "");
     assert!(check(&s, &base, Outcome::Pass).is_empty());
-    let run = |c: &str| json!({"command": c, "result": "passed", "exit_code": 0, "summary": "12 tests"});
+    let run = |c: &str| json!({"command": c, "result": "passed", "exit_code": 0, "summary": "12 passed"});
     let with = |runs: &[&str]| { let mut v = base.clone(); v["proof"]["runs"] = json!(runs.iter().map(|c| run(c)).collect::<Vec<_>>()); v };
     let says = |v: &Value, o: Outcome, why: &str| { let p = check(&s, v, o).join("\n"); assert!(p.contains(why), "{why}: {p}"); };
     for less in [&["python3 scripts/proof.py --check", "cargo test --lib", "npx tsc"][..], &["cargo test --lib", "npx tsc"]] {
@@ -177,21 +185,25 @@ fn the_projects_own_proof_cant_be_replaced() {
         (vec![note("MSG-1", decisions::USER, free), note("MSG-2", decisions::USER, "Do run `python3 scripts/proof.py` after all.")], false),
         // A newer word that isn't clear takes the older one back.
         (vec![note("MSG-1", decisions::USER, free), note("MSG-2", decisions::USER, "Don't skip `python3 scripts/proof.py`.")], false)] {
-        let of = Spec { notes, ..s.clone() };
+        let of = settled(Spec { notes, ..s.clone() });
         assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), ok, "{:?}", check(&of, &v, Outcome::Pass));
         assert_eq!(brief::text("x", &job().1, &of, Route::Local, &Default::default()).contains("isn't needed any more by MSG-1"), ok);
     }
     let ask = |id: &str, q: &str, said: &str| Note { question: q.into(), ..note(id, decisions::USER, said) };
     for (later, excused) in [(note("MSG-2", decisions::USER, "Do run `python3 scripts/proof.py && make test` after all."), false), (note("MSG-2", decisions::USER, "Do run it after all."), false),
         (note("MSG-2", decisions::USER, &format!("{free} Not true: always run it.")), false), (ask("DEC-1", "Should scripts/proof.py still run?", "Yes"), false),
-        (ask("DEC-1", "May I run the migration?", "Yes, run it"), true), (note("MSG-2", decisions::USER, "Also make it round."), true)] {
-        let of = Spec { notes: vec![note("MSG-1", decisions::USER, free), later.clone()], ..s.clone() };
+        (ask("DEC-1", "May I run the migration?", "Yes, run it"), false), (ask("DEC-1", "Round or square?", "Round"), true), (note("MSG-2", decisions::USER, "Also make it round."), true)] {
+        let of = settled(Spec { notes: vec![note("MSG-1", decisions::USER, free), later.clone()], ..s.clone() });
         assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), excused, "{later:?}");
         // The same after a waiver in the user's instructions, and until the user waives it again.
         let mut of = Spec { notes: vec![later.clone()], ..s.clone() };
         of.commands.as_mut().unwrap()[0].waived = Some("the user's instructions".into());
+        let raw = of.clone();
+        let of = settled(raw.clone());
         assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), excused, "{later:?}");
+        let mut of = raw;
         of.notes.push(note("MSG-3", decisions::USER, free));
+        let of = settled(of);
         assert!(check(&of, &v, Outcome::Pass).is_empty(), "{later:?}");
     }
     // Something else can't stand in for all of it.
@@ -234,6 +246,14 @@ fn contradictions_are_refused() {
         let mut v = fail.clone();
         v["proof"]["runs"] = json!([{"command": "make test", "result": "failed", "exit_code": code, "summary": "1 of 3 failed"}]);
         assert!(check(&s, &v, Outcome::Fail).is_empty(), "{code}");
+    }
+    // The project's own proof that can't run there knows nothing about the commit. `make` ends with 2 as well.
+    for (command, code, summary, why) in [("python3 scripts/proof.py", 2, "Council proof: NOT RUN. Missing: glslc", "says nothing about the commit"), ("COUNCIL_PROOF_CLOUD=1 python3 ./scripts/proof.py", 2, "It stopped", "says nothing about the commit"),
+        ("python3 scripts/proof.py", 1, "**Council proof: NOT RUN.** This container can't run it", "says nothing about the commit"), ("make test", 2, "1 of 3 failed", ""), ("pytest", 2, "1 error", ""), ("python3 scripts/proof.py", 1, "FAIL: 1 of 3 failed", ""), ("npm ci && npm test", 1, "1 of 3 failed", ""), ("make lint && npm test", 1, "1 of 3 failed", "Several commands in one failed run")] {
+        let mut v = fail.clone();
+        v["proof"]["runs"] = json!([{"command": command, "result": "failed", "exit_code": code, "summary": summary}]);
+        let p = check(&s, &v, Outcome::Fail).join("\n");
+        assert!(if why.is_empty() { p.is_empty() } else { p.contains(why) }, "{command} {code}: {p}");
     }
     // A finding against something that doesn't apply, or that nobody looked at.
     for (status, reason) in [("not_applicable", "Nothing is saved by this change"), ("blocked", "No old database to try it with")] {
@@ -359,8 +379,15 @@ fn cloud_excerpts_hold_no_private_details() {
     for gone in ["/Users/ana/x", "file:///home/ana/x", "C:\\Users\\ana\\x", "192.168.1.20", "http://10.0.0.5:8080/x", "(ana@example.org)", "~/x"] {
         assert!(cloud_safe(gone).contains("[withheld]"), "{gone}");
     }
+    // Every name and value in one word, folders below another root, and escapes.
+    for text in [r#"{"user":"x","token":"demo-value"}"#, r#"{"a":{"api_key":"demo-value"}}"#, r#"{"a":[{"b":1},{"password":"demo-value"}],"c":2}"#, "https://h/x?a=1&token=demo-value", "https://h/x?a=1&b=2&api_key=demo-value&c=3", "--env=API_TOKEN=demo-value",
+        "-eAPI_TOKEN=demo-value", "a=1;password=demo-value", r#"{"user":"x","token": "demo-value"}"#, r#"{"user":"x","token" : "demo-value"}"#, "https://h/x?a%3D1%26token%3Ddemo-value", "/var/home/demo-value/x", "/run/host/home/demo-value/x", "/run/host/var/home/demo-value/x",
+        "Open(/var/home/demo-value/x)", "file:///var/home/demo-value/x", "PATH=/usr/bin:/var/home/demo-value/bin", "%2Fhome%2Fdemo-value%2Fx", "/export/home/demo-value/x", r"\/home\/demo-value\/x", "/sysroot/home/demo-value/x", "/c/Users/demo-value/x"] {
+        let safe = cloud_safe(&format!("{text}\nKeep this line."));
+        assert!(!safe.contains(secret) && safe.contains("[withheld]") && safe.ends_with("Keep this line."), "{text}: {safe}");
+    }
     // What the reviewer needs stays readable.
-    for keep in ["src/home/page.ts and app/mnt/x.rs", "icons/icon@2x.png", "@types/node", "git@github.com:X/H.git", "Add a password field to the form. Users type it twice", "Store each token in the queue and count tokens per run", "127.0.0.1 and 1.2.3.4",
+    for keep in [r#"{"user":"x","tokens":12}"#, "https://h/x?a=1&page=2", "--env=CI=1", "src/var/home/page.ts", "https://example.com/home/page", "docs/run/host.md", "src/home/page.ts and app/mnt/x.rs", "icons/icon@2x.png", "@types/node", "git@github.com:X/H.git", "Add a password field to the form. Users type it twice", "Store each token in the queue and count tokens per run", "127.0.0.1 and 1.2.3.4",
         "Handle the secret santa list", "npm run token-check", "The key is red. Press any key: go on", "version 10.2.3", "Reject a token without an expiry"] {
         assert_eq!(cloud_safe(keep), keep);
     }
@@ -406,7 +433,7 @@ fn decisions_are_scoped_dated_and_superseded() {
     say("Ana", "Also make it round");
     say("Coordinator", "Rebase on main");
     say("Council", "An independent review of your commit failed");
-    let notes = decisions::collect(&s, &t, "Ana", false, None).unwrap();
+    let notes = decisions::collect(&s, &t, "Ana", None).unwrap();
     let rows: Vec<(&str, &str, Option<&str>)> = notes.iter().map(|n| (n.id.as_str(), n.said.as_str(), n.superseded_by.as_deref())).collect();
     assert_eq!(rows, [("DEC-1", "Dark", Some("DEC-2")), ("DEC-2", "Either is fine", None), ("DEC-3", "No border", None), ("DEC-4", "Yes, drop it", None), ("MSG-1", "Also make it round", None), ("MSG-2", "Rebase on main", None)]);
     assert!(notes[1].text().contains(" UTC, the user decided: Either is fine") && notes[1].text().contains("offered: Dark | Bright"));
@@ -425,7 +452,7 @@ fn decisions_are_scoped_dated_and_superseded() {
     ask(&t.id, "Which red?", &[], "Crimson");
     say("Coordinator", "How far are you?");
     say("Ana", "And a shadow");
-    let later = decisions::collect(&s, &t, "Ana", false, Some(&round.notes)).unwrap();
+    let later = decisions::collect(&s, &t, "Ana", Some(&round.notes)).unwrap();
     round.add_notes(later);
     assert_eq!(ids(&round), ["DEC-3", "DEC-4", "MSG-1", "MSG-2", "DEC-5", "MSG-3"]);
     assert_eq!(round.superseded("DEC-2"), Some("DEC-5"));
@@ -455,7 +482,7 @@ fn an_id_names_no_other_worker() {
         let d = s.add_decision(&t.project_id, &other.id, "Worker", &q, &[], None).unwrap();
         s.answer_decision(&d.id, a).unwrap();
     }
-    let said = |t: &Thread| decisions::collect(&s, t, "Ana", false, None).unwrap().into_iter().map(|n| n.said).collect::<Vec<_>>();
+    let said = |t: &Thread| decisions::collect(&s, t, "Ana", None).unwrap().into_iter().map(|n| n.said).collect::<Vec<_>>();
     assert_eq!(said(&t), ["Ours"]);
 }
 
@@ -474,7 +501,7 @@ fn the_newest_answer_wins() {
     s.answer_decision(&second.id, "Bright").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(3));
     s.answer_decision(&first.id, "Dark after all").unwrap();
-    let notes = decisions::collect(&s, &t, "Ana", false, None).unwrap();
+    let notes = decisions::collect(&s, &t, "Ana", None).unwrap();
     assert_eq!(notes.iter().map(|n| (n.said.as_str(), n.superseded_by.is_some())).collect::<Vec<_>>(), [("Bright", true), ("Dark after all", false)]);
     assert!(notes[0].at > second.ts && notes[1].at > notes[0].at, "dated by the answer");
 }
@@ -498,7 +525,8 @@ fn decisions_are_compared_whole_and_only_what_arrived_counts() {
         s.add_item(&t.id, "user", "Ana", &format!("Message {n}"), None, status, None).unwrap();
     }
     for cloud in [false, true] {
-        let notes = decisions::collect(&s, &t, "Ana", cloud, None).unwrap();
+        let mut notes = decisions::collect(&s, &t, "Ana", None).unwrap();
+        if cloud { decisions::redact(&mut notes); }
         assert_eq!(notes.iter().filter(|n| !n.question.is_empty()).map(|n| n.superseded_by.as_deref()).collect::<Vec<_>>(), [Some("DEC-4"), None, None, None], "cloud: {cloud}");
         assert_eq!(notes.iter().filter(|n| n.question.is_empty()).map(|n| n.said.as_str()).collect::<Vec<_>>(), ["Message 0", "Message 1", "Message 2", "Message 3"]);
         assert_eq!(notes.iter().any(|n| n.text().contains("ana")), !cloud);
@@ -592,7 +620,7 @@ fn one_reviewer_cant_clear_what_another_confirmed() {
             save(who, &next, v);
         }
         assert_eq!(state(), [(1, true, true, "Still loses a line".to_string(), next.clone())], "swapped: {swapped}");
-        assert!(held(&s, &t.id, &next).unwrap().unwrap().contains("R1") && held(&s, &t.id, HEAD).unwrap().is_none());
+        assert!(held(&s, &t.id, &next).unwrap().unwrap().contains("R1") && held(&s, &t.id, HEAD).unwrap().unwrap().contains("R1"));
         let mut small = still.clone();
         small["findings"][0]["severity"] = json!("follow_up");
         small["findings"][0]["title"] = json!("A detail");
@@ -613,6 +641,46 @@ fn one_reviewer_cant_clear_what_another_confirmed() {
     v["findings"] = complete(&s, "FAIL", "A detail")["findings"].clone();
     for (k, x) in [("id", "R1"), ("severity", "follow_up"), ("kind", "other")] { v["findings"][0][k] = json!(x); }
     assert!(check(&s, &v, Outcome::Pass).join("\n").contains("R1 was confirmed as blocking"));
+}
+
+/// A branch that goes back to an older commit gets its findings back with it, and a finding of a later
+/// commit holds an older one until a complete review has looked.
+#[test]
+fn an_old_pass_doesnt_outlive_a_confirmed_finding() {
+    let next = "d".repeat(40);
+    let (s, t) = job();
+    let save = |reviewer: &str, head: &str, v: &Value| {
+        let r = report::parse(&v.to_string()).unwrap();
+        store::save(&s, &store::New { round: None, reviewer, target: &t.id, head, state: "complete", verdict: &r.verdict, source: None, body: "raw", report: Some(&r), problems: &[] }).unwrap();
+    };
+    let holds = |head: &str| held(&s, &t.id, head).unwrap().is_some();
+    let mut fixed = complete(&spec(), "PASS", "");
+    fixed["checks"].as_array_mut().unwrap().push(json!({"id": "R1", "status": "checked", "evidence": "Ran its reproduction again"}));
+    // Passed first, and a later commit is broken.
+    save("r1", HEAD, &complete(&spec(), "PASS", ""));
+    save("r1", &next, &complete(&spec(), "FAIL", "Loses a line"));
+    assert!(holds(&next) && holds(HEAD));
+    save("r2", HEAD, &fixed);
+    assert!(holds(&next) && !holds(HEAD), "a complete review looked at it there");
+    // A pass of another commit settles nothing for the one it was found in.
+    save("r2", HEAD, &fixed);
+    assert!(holds(&next));
+    save("r1", &next, &fixed);
+    assert!(!holds(&next));
+}
+
+/// A part of a review's words is as private as the whole line.
+#[test]
+fn a_piece_of_a_private_detail_is_found_again() {
+    let mut h = decisions::Hidden::default();
+    h.add("Loses the last line of /home/ana/taxes/2025.csv when saving.\nRun it with token: hunter2x and API_KEY=demo-value.\nThe parser drops the end.");
+    for part in ["see taxes/2025.csv", "in ana/taxes", "ana's folder: ana", "the file 2025.csv", "try hunter2x", "try \"hunter2x\"", "with demo-value", "key=demo-value.", "/home/ana/tax", "`taxes/2025.csv`", "hunter2", "…/taxes/2025.csv,", "**taxes**", "X/home/ana/taxes/2025.csvX", "HUNTER2X"] {
+        let safe = h.remove(&format!("Fix this: {part}\n  Then push."));
+        assert!(safe.contains("[withheld]") && !["taxes", "2025", "hunter", "demo", "HUNTER"].iter().any(|x| safe.contains(x)) && safe.starts_with("Fix this: ") && safe.ends_with("\n  Then push."), "{part}: {safe}");
+    }
+    for keep in ["The parser drops the last line when saving.", "Use /opt/tools as I said.", "Keep the token count, run `cargo test`, and look at src/home/page.ts."] {
+        assert_eq!(h.remove(keep), keep);
+    }
 }
 
 /// A finding that couldn't be checked stays as it was, whatever the verdict and whoever says so.

@@ -13,8 +13,7 @@ pub async fn round(st: &AppState, reviewer: &str, target: &str, head: &str) -> O
     }
     let mut round = find()?;
     resolve(st, &t, &mut round.spec).await.inspect_err(|e| eprintln!("no report for {head}: {e:#}")).ok()?;
-    let notes = decisions::collect(&st.store, &t, &st.settings().user_name, round.spec.cloud, Some(&round.spec.notes)).unwrap();
-    round.spec.add_notes(notes);
+    settle(st, &t, &mut round.spec, true).unwrap();
     // It answers for what it found on this commit before.
     for k in store::own_open(&st.store, &r.id, target, head).unwrap().iter().filter(|k| k.finding.blocking()) {
         if round.spec.check(&format!("R{}", k.n)).is_none() {
@@ -36,7 +35,7 @@ fn runs(spec: &Spec) -> Vec<Value> {
     if all.is_empty() {
         all.push("cargo test");
     }
-    all.into_iter().map(|c| json!({"command": c, "result": "passed", "exit_code": 0, "summary": "12 tests"})).collect()
+    all.into_iter().map(|c| json!({"command": c, "result": "passed", "exit_code": 0, "summary": "12 passed"})).collect()
 }
 
 /// A run in Council's own records.

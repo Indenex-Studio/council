@@ -2,7 +2,7 @@
 //! file, earlier findings, and what applies to any change.
 
 use super::decisions::Note;
-use super::proof::Required;
+use super::proof::{self, Required};
 use serde::{Deserialize, Serialize};
 
 /// More requirements than this are grouped, never dropped.
@@ -65,6 +65,9 @@ pub struct Spec {
     /// Council couldn't read the rules.
     #[serde(default)]
     pub commands: Option<Vec<Required>>,
+    /// Those of them that the repository's own rule files name. The user's are read again for the verdict.
+    #[serde(default)]
+    pub rules: Option<Vec<Required>>,
     /// The user's rules for graphical work, when the reviewed work is graphical.
     #[serde(default)]
     pub visual: String,
@@ -97,24 +100,6 @@ impl Spec {
         self.checks.iter().map(|c| c.id.clone()).chain(file_ids(files)).chain(runs).collect()
     }
 
-    /// Where the user says that this build or test isn't needed. Only the user can: a commit that takes
-    /// it out of the rules can't. The newest word about it counts, and only a clear one excuses it: a later
-    /// one that names the command in any way, or asks for "it" or the tests, takes the excuse back.
-    pub fn waived(&self, need: &Required) -> Option<String> {
-        let mut by = need.waived.clone();
-        for n in self.notes.iter().filter(|n| n.from == super::decisions::USER && n.superseded_by.is_none()) {
-            // "Yes, run it" belongs to its question, which can be about something else.
-            let about = super::proof::mentions(&n.question, &need.command);
-            let asked = (n.question.is_empty() || about) && super::proof::asks(&n.said, &need.command);
-            if super::proof::waives(&n.said, &need.command) && !asked {
-                by = Some(n.id.clone());
-            } else if about || asked || super::proof::mentions(&n.said, &need.command) {
-                by = None;
-            }
-        }
-        by
-    }
-
     /// What replaced this decision, if it was replaced.
     pub fn superseded(&self, id: &str) -> Option<&str> {
         self.notes.iter().find(|n| n.id == id)?.superseded_by.as_deref()
@@ -134,6 +119,79 @@ impl Spec {
         }
         self.notes = notes;
     }
+}
+
+/// Where the user says that this build or test isn't needed. Only the user can: a commit that takes it
+/// out of the rules can't. The newest word counts, and only a clear one excuses it: whatever could be
+/// about running it, or about tests at all, takes the excuse back. `notes` are the full texts, before
+/// anything is withheld, and `by` is where the user's instructions excuse it.
+pub fn waived(command: &str, by: Option<String>, notes: &[Note]) -> Option<String> {
+    let mut by = by;
+    for n in notes.iter().filter(|n| n.from == super::decisions::USER && n.superseded_by.is_none()) {
+        if proof::waives(&n.said, command) {
+            by = Some(n.id.clone());
+        } else if proof::touches(&n.said, command) || proof::touches(&n.question, command) {
+            by = None;
+        }
+    }
+    by
+}
+
+/// Every build and test this review needs: what the repository's rules name, what the user's
+/// instructions name, and what the user asked for since. `before` are the ones this round already listed.
+/// Everything is judged on the full texts, and `safe` is what may be shown of a command.
+pub fn needed(own: &str, notes: &[Note], rules: &[Required], before: &[Required], safe: impl Fn(&str) -> String) -> Vec<Required> {
+    const OWN: &str = "the user's instructions";
+    let mut all: Vec<Required> = proof::commands(own, OWN);
+    for r in proof::wanted(own, OWN) {
+        // What `commands` knows can be a part of the whole proof. The rest was asked for by name.
+        if let Some(known) = all.iter_mut().find(|a| proof::covered(&r.command, std::iter::once(a.command.as_str()))) {
+            known.must |= r.must;
+        } else {
+            all.push(r);
+        }
+    }
+    for r in rules {
+        if !all.iter().any(|a| a.command == r.command) {
+            all.push(r.clone());
+        }
+    }
+    // Another way to write a command of the repository's rules is no second one.
+    let named: Vec<String> = rules.iter().map(|r| r.command.clone()).collect();
+    let again: Vec<Required> = all.iter().filter(|r| !named.contains(&r.command) && proof::covered(&r.command, named.iter().map(String::as_str))).cloned().collect();
+    all.retain(|r| !again.iter().any(|a| a.command == r.command));
+    for r in again.iter().filter(|r| r.must) {
+        all.iter_mut().filter(|a| proof::covered(&r.command, std::iter::once(a.command.as_str()))).for_each(|a| a.must = true);
+    }
+    for n in notes.iter().filter(|n| n.from == super::decisions::USER && n.superseded_by.is_none()) {
+        let mut asked = proof::wanted(&n.said, &n.id);
+        // "Should reviewers also run `make e2e`?" "Yes"
+        let no = n.said.to_lowercase().split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).is_some_and(|w| matches!(w, "no" | "not" | "never" | "don" | "dont" | "nope"));
+        if !no {
+            asked.extend(proof::wanted(&n.question, &n.id));
+        }
+        for r in asked {
+            if let Some(known) = all.iter_mut().find(|a| proof::covered(&r.command, std::iter::once(a.command.as_str()))) {
+                known.must = true;
+            } else if !proof::covered(&r.command, all.iter().map(|a| a.command.as_str())) {
+                all.push(Required { must: true, ..r });
+            }
+        }
+    }
+    for r in &mut all {
+        let by = proof::waives(own, &r.command).then(|| OWN.to_string());
+        r.waived = waived(&r.command, by, notes);
+        r.command = safe(&r.command);
+    }
+    // The reviewer already has these. Instructions that no longer name one don't excuse it.
+    for r in before {
+        if !all.iter().any(|a| a.command == r.command) {
+            all.push(Required { waived: waived(&r.command, None, notes), ..r.clone() });
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    all.retain(|r| seen.insert(r.command.clone()));
+    all
 }
 
 /// `file:<path>` for each changed file, or `file:<folder>/` when there are very many.

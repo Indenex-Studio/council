@@ -97,11 +97,11 @@ async fn plan(st: &AppState, t: &Thread, head: &str, cloud: bool, reviewer: Opti
     if !spec.visual.is_empty() {
         spec.checks.push(Check { id: checklist::VISUAL.into(), kind: Kind::Standing, text: "The user's rules for graphical work.".into() });
     }
-    spec.add_notes(decisions::collect(&st.store, t, &st.settings().user_name, cloud, None)?);
     // Without GitHub now, the reviewer lists the files itself and Council reads them for the verdict.
     if let Err(e) = resolve(st, t, &mut spec).await {
         eprintln!("council: the changed files of thread {} at {head} aren't known yet: {e:#}", t.number);
     }
+    settle(st, t, &mut spec, false)?;
     if let Some(r) = lost {
         let covered = r.report.as_ref().map(|x| report::covered(&spec, x)).unwrap_or_default();
         back.unfinished = Some((r.clone(), covered));
@@ -129,16 +129,18 @@ pub(crate) fn outgoing(store: &Store, t: &Thread, text: &str) -> Result<String> 
     if t.profile == "read_only" {
         return Ok(cloud_safe(text));
     }
-    let mut out = text.to_string();
+    let mut hidden = decisions::Hidden::default();
     for i in store.items(&t.id, None)?.iter().filter(|i| i.kind == "review") {
-        for part in std::iter::once(i.text.trim()).chain(i.text.lines().map(str::trim)) {
-            let safe = cloud_safe(part);
-            if safe != part && out.contains(part) {
-                out = out.replace(part, &safe);
-            }
+        hidden.add(&i.text);
+    }
+    // The coordinator reads unfinished and refused reports too.
+    for r in store::reports(store, &t.id)? {
+        hidden.add(&r.body);
+        for f in r.report.iter().flat_map(|x| &x.findings) {
+            hidden.add(&[&f.title, &f.locations.join("\n"), &f.reproduction, &f.acceptance].map(|s| s.to_string()).join("\n"));
         }
     }
-    Ok(out)
+    Ok(hidden.remove(text))
 }
 
 /// The item for a blocking finding of an earlier report.
@@ -160,7 +162,7 @@ struct Facts {
 /// Read the commit's tree, its changed files and the repository's rules, from the worker's folder
 /// or from GitHub. An error may be gone later.
 async fn resolve(st: &AppState, t: &Thread, spec: &mut Spec) -> Result<()> {
-    if spec.files.is_some() && spec.tree.is_some() && spec.commands.is_some() {
+    if spec.files.is_some() && spec.tree.is_some() && spec.rules.is_some() {
         return Ok(());
     }
     let head = spec.head.clone();
@@ -175,10 +177,7 @@ async fn resolve(st: &AppState, t: &Thread, spec: &mut Spec) -> Result<()> {
         in_checkout(Path::new(wt), base, &head)?
     };
     ensure!(facts.tree.len() == 40 && facts.tree.bytes().all(|b| b.is_ascii_hexdigit()), "Unexpected tree of {head}");
-    let settings = st.settings();
-    let own = [settings.worker_rules.as_str(), &settings.reviewer_rules, &visual_rules(st, t)?, &project.instructions].join("\n\n");
-    let own = if spec.cloud { cloud_safe(&own) } else { own };
-    let mut all = proof::commands(&own, "the user's instructions");
+    let mut all = vec![];
     for (name, text) in &facts.rules {
         all.extend(proof::commands(text, name));
     }
@@ -188,12 +187,33 @@ async fn resolve(st: &AppState, t: &Thread, spec: &mut Spec) -> Result<()> {
     }
     let mut seen = BTreeSet::new();
     all.retain(|r| seen.insert(r.command.clone()));
-    for r in all.iter_mut().filter(|r| proof::waives(&own, &r.command)) {
-        r.waived = Some("the user's instructions".into());
-    }
-    spec.commands = Some(all);
+    spec.rules = Some(all);
     spec.tree = Some(facts.tree);
     spec.files = Some(facts.files.into_iter().collect());
+    Ok(())
+}
+
+/// Bring the decisions, and the builds and tests, up to what the user says now. `again` is for a round
+/// that is under way. Everything is judged on the full texts, and a cloud's checklist keeps only what
+/// it may see.
+fn settle(st: &AppState, t: &Thread, spec: &mut Spec, again: bool) -> Result<()> {
+    let settings = st.settings();
+    let project = st.store.project(&t.project_id)?;
+    let known = again.then(|| spec.notes.clone());
+    let mut notes = decisions::collect(&st.store, t, &settings.user_name, known.as_deref())?;
+    if let Some(rules) = &spec.rules {
+        // The checkout's own folder is the top of every reviewer's checkout.
+        let roots: Vec<String> = t.worktree_path.iter().chain(&project.repo_path).map(|p| p.trim_end_matches('/').to_string()).filter(|p| p.len() > 1).collect();
+        let here = |text: &str| roots.iter().fold(text.to_string(), |s, r| s.replace(&format!("{r}/"), "").replace(&format!("cd {r} "), "cd . "));
+        let own = here(&[settings.worker_rules.as_str(), &settings.reviewer_rules, &visual_rules(st, t)?, &project.instructions].join("\n\n"));
+        let full: Vec<decisions::Note> = notes.iter().map(|n| decisions::Note { question: here(&n.question), said: here(&n.said), ..n.clone() }).collect();
+        let cloud = spec.cloud;
+        spec.commands = Some(checklist::needed(&own, &full, rules, spec.commands.as_deref().unwrap_or_default(), |c| if cloud { cloud_safe(c) } else { c.into() }));
+    }
+    if spec.cloud {
+        decisions::redact(&mut notes);
+    }
+    spec.add_notes(notes);
     Ok(())
 }
 
@@ -330,9 +350,9 @@ pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &s
         eprintln!("council: the changed files of thread {} at {head} can't be read: {e:#}", t.number);
     }
     // Something the user decided while the review ran belongs to it too.
-    let notes = decisions::collect(&st.store, t, &st.settings().user_name, round.spec.cloud, Some(&round.spec.notes))?;
     let before: BTreeSet<String> = round.spec.checks.iter().map(|c| c.id.clone()).collect();
-    round.spec.add_notes(notes);
+    let listed: Option<BTreeSet<String>> = round.spec.commands.as_ref().map(|all| all.iter().map(|r| r.command.clone()).collect());
+    settle(st, t, &mut round.spec, true)?;
     // The numbers its own complete reports were given.
     for r in store::reports(&st.store, &t.id)?.iter().filter(|r| r.reviewer == reviewer.id && r.state == "complete") {
         for n in store::numbers(&st.store, &r.id)? {
@@ -381,6 +401,12 @@ pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &s
         let answered: BTreeSet<&str> = r.checks.iter().map(|e| e.id.trim()).collect();
         for c in spec.checks.iter().filter(|c| c.kind == Kind::Decision && !answered.contains(c.id.as_str())) {
             problems.push(format!("{}{} {}", c.id, if before.contains(&c.id) { ":" } else { " is new, decided while you reviewed:" }, c.text));
+        }
+        for c in spec.commands.iter().flatten().filter(|c| listed.as_ref().is_some_and(|l| !l.contains(&c.command))) {
+            let id = format!("run:{}", c.command);
+            if !answered.contains(id.as_str()) {
+                problems.push(format!("{id} is new, asked for by {} while you reviewed.", c.source));
+            }
         }
         if given.outcome == Outcome::Pass && super::autopilot::builds_held(reviewer) {
             problems.push("PASS needs a proof you ran, and nothing may be built or tested where this review runs. If nothing must change, mark `proof` blocked and give BLOCKED.".into());
@@ -457,7 +483,7 @@ fn unseen(st: &AppState, reviewer: &str, head: &str, r: &Report) -> Vec<String> 
             "passed" if r.note.is_none() && r.exit_code == Some(0) => proof::End::Passed,
             // Without an exit code of its own it was killed, and a run out of time never ended.
             "failed" => match r.exit_code.map(i64::from) {
-                Some(c) if c != 0 && !proof::cut_off(c) => proof::End::Failed(c),
+                Some(c) if c != 0 && !proof::cut_off(c) && !proof::not_run(&r.command, c, "") => proof::End::Failed(c),
                 _ => proof::End::Neither,
             },
             _ => proof::End::Neither,
@@ -504,13 +530,13 @@ pub(crate) fn missing(st: &AppState, target: &str, report: &str) -> Option<Strin
 /// blocking finding on it, or said that something must change in a report that doesn't count yet. The
 /// first is settled by its own reviewer or by a new commit, the second by a later complete verdict.
 pub(crate) fn held(store: &Store, target: &str, head: &str) -> Result<Option<String>> {
-    let there: Vec<String> = store::findings(store, target)?.iter().filter(|k| k.open && k.head == head && k.finding.blocking()).map(|k| format!("R{}", k.n)).collect();
+    let there: Vec<String> = store::standing(store, target, head)?.iter().map(|n| format!("R{n}")).collect();
     if !there.is_empty() {
-        return Ok(Some(format!("A reviewer confirmed that this commit must change: {}. It takes a new commit, or that reviewer's own word that it isn't so.", there.join(", "))));
+        return Ok(Some(format!("A reviewer confirmed that something must change, and nobody has settled it for this commit: {}. It takes a new commit with a complete review, or that reviewer's own word that it isn't so.", there.join(", "))));
     }
     let failed = |r: &store::Saved| r.verdict == "FAIL" || r.report.as_ref().is_some_and(|x| x.findings.iter().any(|f| f.blocking()));
     let Some(open) = store::reports(store, target)?.into_iter().rev().find(|r| r.head == head && r.state == "incomplete" && failed(r)) else { return Ok(None) };
-    let settled = store.items(target, None)?.iter().any(|i| i.kind == "review" && i.created_at >= open.at && i.data.as_ref().is_some_and(|d| d["expected_sha"] == head && d["invalidated"] != true));
+    let settled = store.items(target, None)?.iter().any(|i| i.kind == "review" && i.created_at >= open.at && i.data.as_ref().is_some_and(|d| d["expected_sha"] == head && d["invalidated"] != true && d["report"]["id"].is_string()));
     Ok((!settled).then(|| "A reviewer reported that this commit must change, but the report is incomplete. It needs a complete review first.".into()))
 }
 

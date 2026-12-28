@@ -742,7 +742,7 @@ async fn a_blocked_recheck_leaves_the_blocker_open() {
             assert_eq!(verdicts(&h.st, &h.t).last().unwrap().0, "passed", "{route}, {word}");
             assert!(h.held().unwrap().contains("R1"), "{route}, {word}");
             let e = review_gate(&h.st, &h.t).await.err().unwrap().to_string();
-            assert!(e.contains("must change: R1"), "{route}, {word}: {e}");
+            assert!(e.contains("must change, and nobody has settled it for this commit: R1"), "{route}, {word}: {e}");
             assert_eq!(h.corrections().await, 1, "{route}, {word}");
             // The next commit is asked about it.
             let next = "d".repeat(40);
@@ -829,13 +829,14 @@ async fn a_newer_request_takes_the_waiver_back() {
             let mut report = v.report("PASS", "").await;
             *report["checks"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == "run:python3 scripts/proof.py").unwrap() =
                 json!({"id": "run:python3 scripts/proof.py", "status": "not_applicable", "reason": "The user said that nobody needs it"});
-            report["proof"]["runs"] = json!([{"command": "cargo test", "result": "passed", "exit_code": 0, "summary": "12 tests"}]);
+            report["proof"]["runs"] = json!(["cargo test", "make test"].map(|c| json!({"command": c, "result": "passed", "exit_code": 0, "summary": "12 passed"})));
             let given = crate::projects::review_rounds::Given::arguments(true, "All good.", Some(&report));
             crate::mcp::tools::record_verdict(&v.st, &v.r, &mut v.st.store.thread(&v.t.id).unwrap(), &given, &v.head, &v.r.backend, "Reviewer").await.map_err(|e| e.to_string())
         };
         let later = ["Do run `python3 scripts/proof.py && make test` after all.", "Do run `python3 ./scripts/proof.py` after all.", "Do run `./scripts/proof.py` after all.", "`scripts/proof.py`", "Do run python3 scripts/proof.py after all.",
-            "Do run scripts/proof.py after all.", "Do run it after all."].map(String::from);
-        let same = ["X Run `python3 scripts/proof.py && make test`.", "X Not true: always run it.", "X\n\n- Only on Windows.", "X Do run ./scripts/proof.py on Fridays."].map(|t| t.replace('X', FREE));
+            "Do run scripts/proof.py after all.", "Do run it after all.",
+            "Run **python3 scripts/proof.py**.", "Run python3 scripts/proof.py—no exceptions.", "```python3 scripts/proof.py```", "It must be run.", "Run /home/ana/council/scripts/proof.py.", "Run `/home/ana/council/scripts/proof.py`.", "- Always run the full proof.", "Run the tests again."].map(String::from);
+        let same = ["X Run `python3 scripts/proof.py && make test`.", "X Not true: always run it.", "X\n\n- Only on Windows.", "X Do run ./scripts/proof.py on Fridays.", "X Run **python3 scripts/proof.py**.", "X\n\n```python3 scripts/proof.py```", "- X\n- Always run the full proof."].map(|t| t.replace('X', FREE));
         for text in later.iter().chain(&same) {
             say(FREE);
             say(text);
@@ -843,6 +844,22 @@ async fn a_newer_request_takes_the_waiver_back() {
             assert!(e.contains("Only the user can say that it isn't needed"), "{route}, {text}: {e}");
             v.counts_for_nothing(text).await;
         }
+        // An answer to a question that names no command.
+        say(FREE);
+        let d = v.st.store.add_decision(&v.t.project_id, &v.t.id, "Worker", "May we skip the tests for this one?", &[], None).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        v.st.store.answer_decision(&d.id, "No, run the tests.").unwrap();
+        assert!(pass().await.is_err(), "{route}");
+        v.counts_for_nothing("an answer").await;
+        // The same in the user's instructions, which are read again for each verdict.
+        let instruct = |text: &str| v.st.store.conn().execute("UPDATE projects SET instructions=?2 WHERE id=?1", [&v.t.project_id, text]).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        if route != "local" {
+            // What was judged and what a cloud sees are two texts: the private folder stays here.
+            let spec = fixture::round(&v.st, &v.r.id, &v.t.id, &v.head).await.unwrap().spec;
+            assert!(!serde_json::to_string(&spec).unwrap().contains("/home/ana"), "{route}");
+        }
+        instruct(FREE);
         say(FREE);
         pass().await.unwrap();
         assert_eq!(v.verdicts(), ["passed"], "{route}");
@@ -974,5 +991,150 @@ async fn a_proof_in_one_folder_is_none_for_another() {
         v.answer("PASS", &v.head, "All good.", Some(&whole)).await;
         assert_eq!(v.verdicts(), ["passed"], "{route}");
         v.end().await;
+    }
+}
+
+/// A run that only collects or lists the tests is no proof, however it is told to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_lists_tests_passes_nothing() {
+    for route in ROUTES {
+        let h = Handoff::start(route).await;
+        for (command, summary) in [("PYTEST_ADDOPTS=--collect-only pytest", "12 tests collected"), ("pytest", "12 tests collected in 0.1s"), ("npx vitest list", "12 tests"), ("cargo nextest list", "12 tests"), ("go test -list .", "12 tests"), ("make -n test", "12 tests"),
+            ("ctest -N", "Total Tests: 12"), ("ctest", "Total Tests: 12"), ("cargo test", "12 tests")] {
+            let mut v = fixture::report(&h.spec, "PASS", "");
+            v["proof"]["runs"] = json!([{"command": command, "result": "passed", "exit_code": 0, "summary": summary}]);
+            if route == "local" { fixture::seen(&h.st, &h.r.id, &h.head, command, "passed"); }
+            assert!(h.verdict("PASS", &v).await.is_err(), "{route}: {command}, {summary}");
+        }
+        assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (0, 0), "{route}");
+        assert!(review_gate(&h.st, &h.t).await.is_err());
+        h.verdict("PASS", &fixture::report(&h.spec, "PASS", "")).await.unwrap();
+        review_gate(&h.st, &h.t).await.unwrap();
+    }
+}
+
+/// The project's proof that can't run where the reviewer is says nothing about the commit: no verdict,
+/// no charge, and the commit stays unpublished. A failure for another reason still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_that_couldnt_run_charges_nobody() {
+    for route in ROUTES {
+        let h = Handoff::start(route).await;
+        const PROOF: &str = "python3 scripts/proof.py";
+        let claim = |code: i64, summary: &str| {
+            let mut v = fixture::report(&h.spec, "FAIL", "The proof fails");
+            v["findings"][0]["kind"] = json!("broken_build");
+            v["proof"]["runs"] = json!([{"command": PROOF, "result": "failed", "exit_code": code, "summary": summary}]);
+            v
+        };
+        if route == "local" { fixture::seen(&h.st, &h.r.id, &h.head, PROOF, "failed"); }
+        for (code, summary) in [(2, "Council proof: NOT RUN. This container can't run it. Missing: glslc"), (2, "It ended"), (101, "Council proof: NOT RUN. Missing: glslc")] {
+            let e = h.verdict("FAIL", &claim(code, summary)).await.unwrap_err();
+            assert!(e.contains("says nothing about the commit"), "{route}, {code}: {e}");
+            assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (0, 0), "{route}, {code}");
+            assert!(fixture::confirmed(&h.st.store, &h.t.id).is_empty() && review_gate(&h.st, &h.t).await.is_err(), "{route}");
+        }
+        let blocked = h.verdict("BLOCKED", &fixture::report(&h.spec, "BLOCKED", "glslc")).await;
+        if route != "local" || blocked.is_ok() {
+            assert!(blocked.unwrap().contains("neither a pass nor a failure"), "{route}");
+        }
+        assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (0, 0), "{route}");
+        assert!(review_gate(&h.st, &h.t).await.is_err(), "{route}");
+        // Another problem, without that run.
+        let mut real = fixture::report(&h.spec, "FAIL", "Loses the last line");
+        real["proof"] = json!({});
+        *real["checks"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == "proof").unwrap() = json!({"id": "proof", "status": "blocked", "reason": "The proof needs glslc, which is missing here"});
+        h.verdict("FAIL", &real).await.unwrap();
+        assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (1, 1), "{route}");
+        assert!(h.held().is_some());
+    }
+}
+
+/// What the user asks reviewers to run, in a message or in changed instructions, is a run the review
+/// needs, also when it is under way.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_user_newly_asks_for_has_to_run() {
+    for route in ROUTES {
+        for how in ["before", "message", "instructions", "bare", "answer"] {
+            let ask = |st: &AppState, t: &Thread| match how {
+                "before" | "message" => { st.store.add_item(&t.id, "user", &st.settings().user_name, "Reviewers must also run `make e2e` on every commit. Its log is in /home/ana/log.", None, None, None).unwrap(); }
+                "answer" => {
+                    let d = st.store.add_decision(&t.project_id, &t.id, "Worker", "Should reviewers also run `make e2e`?", &[], None).unwrap();
+                    st.store.answer_decision(&d.id, "Yes").unwrap();
+                }
+                _ => { st.store.conn().execute("UPDATE projects SET instructions=?2 WHERE id=?1", [t.project_id.as_str(), if how == "bare" { "Reviewers must also run make e2e on every commit." } else { "Reviewers must also run `make e2e`." }]).unwrap(); }
+            };
+            let v = start_on(route, "Review it", |_, st, t| if how == "before" { ask(st, t) }).await;
+            assert_eq!(v.r.task.contains("[run:make e2e]"), how == "before", "{route}, {how}");
+            let mut old = v.report("PASS", "").await;
+            if how == "before" {
+                old["proof"]["runs"] = json!([{"command": "cargo test", "result": "passed", "exit_code": 0, "summary": "12 passed"}]);
+                if route == "local" { fixture::seen(&v.st, &v.r.id, &v.head, "cargo test", "passed"); }
+            } else {
+                ask(&v.st, &v.t);
+            }
+            let told = v.answer("PASS", &v.head, "All good.", Some(&old)).await.unwrap();
+            assert!(told.contains("run:make e2e") && (how == "before" || told.contains("is new")) && !(route != "local" && told.contains("/home/ana")), "{route}, {how}: {told}");
+            v.counts_for_nothing(route).await;
+            // Nothing else stands in for it.
+            let now = v.report("PASS", "").await;
+            if route == "local" {
+                let mut skip = now.clone();
+                *skip["checks"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == "run:make e2e").unwrap() = json!({"id": "run:make e2e", "status": "not_applicable", "reason": "The unit tests cover the same ground"});
+                assert!(v.answer("PASS", &v.head, "All good.", Some(&skip)).await.unwrap().contains("The user asked for exactly this"));
+                v.counts_for_nothing(route).await;
+            }
+            assert_eq!(v.answer("PASS", &v.head, "All good.", Some(&now)).await, None, "{route}, {how}");
+            assert_eq!(v.verdicts(), ["passed"], "{route}, {how}");
+            v.end().await;
+        }
+    }
+}
+
+/// A pass doesn't release work that waits for this one while another reviewer's finding stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_commit_releases_no_dependent() {
+    for route in ROUTES {
+        let h = Handoff::start(route).await;
+        let (st, t) = (&h.st, &h.t);
+        let g = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: t.project_id.clone(), thread_id: "fixture".into() };
+        let ready = json!({"id": t.id, "reason": "ready"});
+        h.verdict("FAIL", &fixture::report(&h.spec, "FAIL", "Loses the last line")).await.unwrap();
+        assert_eq!(h.corrections().await, 1, "{route}");
+        std::thread::sleep(Duration::from_millis(3));
+        let other = st.store.create_thread(&t.project_id, "Review", "Inspect", "codex", t.account_id.as_deref().unwrap(), None, "read_only", "user").unwrap();
+        let o = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: other.id.clone(), project_id: t.project_id.clone() };
+        fixture::record(st, &o, &json!({"id": t.id, "expected_sha": h.head, "passed": true, "summary": "All good."})).await.unwrap();
+        assert_eq!(verdicts(st, t).last().unwrap().0, "passed", "{route}");
+        assert!(!autopilot::passed(st, t).await.unwrap(), "{route}");
+        let next = st.store.create_thread(&t.project_id, "Next", "Go on", "claude", t.account_id.as_deref().unwrap(), None, "edit_in_worktree", "user").unwrap();
+        st.store.conn().execute("INSERT OR REPLACE INTO orchestration_tasks(id,body) VALUES(?1,json_object('dependencies',json_array(?2)))", [&next.id, &t.id]).unwrap();
+        let e = crate::mcp::tools::call(st, &g, "mark_worker_done", &ready).await.unwrap_err().to_string();
+        assert!(e.contains("no review passed its newest commit"), "{route}: {e}");
+        assert_eq!(h.corrections().await, 1, "{route}");
+        assert!(st.store.thread(&t.id).unwrap().status != "done", "{route}");
+        std::thread::sleep(Duration::from_millis(3));
+        let spec = fixture::round(st, &h.r.id, &t.id, &h.head).await.unwrap().spec;
+        h.verdict("PASS", &fixture::report(&spec, "PASS", "")).await.unwrap();
+        assert!(h.held().is_none(), "{route}");
+    }
+}
+
+/// The coordinator quotes a piece of a review to a cloud worker: a piece of a private path is private too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_quotation_holds_no_private_details() {
+    for route in ROUTES {
+        let h = Handoff::start(route).await;
+        let e = h.verdict("PASS", &fixture::report(&h.spec, "FAIL", "Reads /home/ana/taxes/2025.csv")).await.unwrap_err();
+        assert!(e.contains("PASS"), "{route}: {e}");
+        let out = |text: &str| crate::projects::review_rounds::outgoing(&h.st.store, &h.t, text).unwrap();
+        // From an unfinished report as well as a recorded one.
+        for _ in 0..2 {
+            for text in ["It reads ana/taxes/2025.csv.", "See taxes/2025.csv there", "It reads /home/ana/taxes"] {
+                let safe = out(text);
+                assert!(safe.contains("[withheld]") && !safe.contains("taxes") && !safe.contains("ana"), "{route}: {safe}");
+            }
+            assert_eq!(out("Use /opt/tools and src/lib.rs."), "Use /opt/tools and src/lib.rs.");
+            h.verdict("FAIL", &fixture::report(&h.spec, "FAIL", "Reads /home/ana/taxes/2025.csv")).await.unwrap();
+        }
     }
 }
