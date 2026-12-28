@@ -2771,7 +2771,7 @@ pub(crate) async fn file_at_cloud_head(st: &AppState, t: &Thread, path: &str) ->
     let rel = path.trim_start_matches("./");
     anyhow::ensure!(
         !rel.is_empty() && !rel.starts_with('/') && !rel.starts_with('-') && !rel.split('/').any(|p| p == ".." || p.is_empty()) && !rel.contains(':'),
-        "Give the image's path in the worker's repository, e.g. .council/visuals/concept.png"
+        "Give the image's path in the worker's repository, e.g. .council/visuals/<worker id>/concept.png"
     );
     let project = st.store.project(&t.project_id)?;
     let repo = project.repo_path.clone().context("The project needs its local repository to read a cloud worker's images")?;

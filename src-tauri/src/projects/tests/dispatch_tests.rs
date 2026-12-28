@@ -938,6 +938,33 @@ async fn followup_rechecks_route_after_claim_and_respects_planner_hold() {
     assert!(!dir.path().join("calls").exists() && !dir.path().join("launches").exists());
 }
 
+/// A session from before each graphical worker had its own folder hears of it with its next message.
+/// The message on its timeline stays what was written, and other work is told nothing.
+#[tokio::test]
+async fn a_graphical_followup_names_the_workers_own_folder() {
+    for visual in [true, false] {
+        let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+        st.store.set_thread_visual(&t.id, visual).unwrap();
+        fake_launcher(dir.path());
+        let launch = worker::CloudLaunch {
+            program: fake("fake_codex_cloud.sh").into(),
+            account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+            cwd: dir.path().to_owned(), env: None, model: None,
+        };
+        worker::spawn_cloud(st.clone(), sink, t.id.clone(), t.generation, launch, Some("go on".into()), false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !dir.path().join("calls").exists() { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.unwrap();
+        stop_and_wait(&st, &t.id).await;
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.starts_with("exec resume --cloud --json cloud-thread-1 go on"), "{calls}");
+        assert_eq!(calls.contains(&format!(".council/visuals/{}/", t.id)), visual, "{calls}");
+        assert_eq!(calls.contains("Leave images you already committed"), visual, "{calls}");
+        let sent: Vec<_> = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.kind == "user").map(|i| i.text).collect();
+        assert_eq!(sent, ["go on"]);
+    }
+}
+
 async fn wait_for_fake(root: &Path) {
     tokio::time::timeout(Duration::from_secs(8), async {
         while !root.join("waiting").exists() {

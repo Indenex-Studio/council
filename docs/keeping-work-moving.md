@@ -72,6 +72,16 @@ Each cloud worker writes only its own branch, so letting go too early costs a me
 work. A web session whose check-ins Council reads counts as silent only once they were read too, or after that day. A message to the worker makes it count as running again. Whether it finished stays open: its
 review, its dependents and an unconfirmed launch's entry for the owner don't change.
 
+**Graphical work.** Each graphical cloud worker commits its images under `.council/visuals/<worker ID>/` and
+reserves only that folder there (`projects/visual_output.rs`), whether its `files` name `.council/visuals`
+or nothing in it. So one that went silent holds back no other graphical work. This is worked out each time
+a reservation is read, also for workers queued by an older version. What was saved doesn't change.
+`.council/visuals` in the `files` of work that isn't graphical, or `.council` in anyone's, still reserves
+all of it. Images that were committed straight into `.council/visuals/` stay where they are.
+
+**Replacements.** A title that says "(replaces T12)" lets go of a silent Claude web session only. A Codex worker
+that lost contact keeps the source files it declared until `stop_worker`, `mark_worker_done` or the end of the day.
+
 Coordinators are asked to give every writer its `files`. `spawn_worker` says so when they are missing,
 and a `file_conflict` names the side that declared none.
 

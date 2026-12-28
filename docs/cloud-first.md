@@ -43,7 +43,7 @@ and local hardware.
    Everything else goes to the cloud, including what used to stay here:
    - **Reviews and read-only work** run as read-only Codex cloud tasks (see below).
    - **Graphical work** (`visual=true`) that doesn't name a GPU or desktop app: the cloud worker
-     captures screenshots or CPU renders headlessly and commits them under `.council/visuals/` on
+     captures screenshots or CPU renders headlessly and commits them under `.council/visuals/<worker ID>/` on
      its branch. The coordinator shares them with `share_media` (the worker's id and the file's
      repository path; Council reads it from the pushed branch at its head), and the usual concept
      and final sign-offs follow with `request_visual_signoff`.

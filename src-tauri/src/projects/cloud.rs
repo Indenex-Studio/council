@@ -232,8 +232,8 @@ pub(super) fn brief_from(project: &Project, thread: &Thread, rules: &str, takeov
     if let Some(n) = thread.issue {
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }
-    if thread.visual {
-        s.push_str("- This is graphical work that the user signs off. Capture what it looks like headlessly in your environment (for example Playwright screenshots, or CPU rendering), and commit the images (PNG or JPEG, under 20 MB each) under `.council/visuals/` on your branch, then push. Start with concept images only, push them, and stop so the user can approve the concept before you build. List each image's path in your summary.\n");
+    if let Some(own) = super::visual_output::of(thread) {
+        s.push_str(&format!("- This is graphical work that the user signs off. Capture what it looks like headlessly in your environment (for example Playwright screenshots, or CPU rendering), and commit the images (PNG or JPEG, under 20 MB each) under `{own}/` on your branch, then push. That folder is yours alone: other workers have their own in `{shared}/`, so commit no new image elsewhere in it, even when the task names `{shared}/` itself. Start with concept images only, push them, and stop so the user can approve the concept before you build. List each image's path in your summary.\n", shared = super::visual_output::SHARED));
     }
     s.push_str(if thread.backend == "claude" {
         "- If you need a decision from the user, check in as `waiting:` with one short question and end your turn. A question asked only in this session reaches nobody.\n"
