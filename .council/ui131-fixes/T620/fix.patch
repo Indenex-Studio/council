@@ -1,0 +1,459 @@
+diff --git a/src/views/ReviewDashboard.svelte b/src/views/ReviewDashboard.svelte
+index 1de0ad5a909d64a7923b09a22dad3588f9e99d03..56849d195646a400e97b4f8876a9b2902c199375 100644
+--- a/src/views/ReviewDashboard.svelte
++++ b/src/views/ReviewDashboard.svelte
+@@ -1,9 +1,11 @@
+ <script lang="ts">
+-  import { onEvent, visualUrl, type Project, type ThreadEvent, type Decision } from "../lib/api.svelte";
++  import { onEvent, visualUrl, type Item, type Project, type ThreadEvent, type Decision } from "../lib/api.svelte";
+   import { app } from "../lib/state.svelte";
+   import { readQueue, readEvidence, stillOpen, type Queue, type SharedReview } from "./reviewEvidence";
+ 
+   let { project, reviewFor }: { project: Project; reviewFor?: (id: string) => SharedReview | null } = $props();
++  // The project list is replaced as a whole when it reloads. Only another project starts over.
++  const projectId = $derived(project.id);
+   let queue = $state.raw<Queue>();
+   let evidence = $state.raw<Awaited<ReturnType<typeof readEvidence>>>();
+   let selection = $state("");
+@@ -23,19 +25,20 @@
+   });
+   const hold = $derived(queue?.holds?.find(h => h.hold.id === worker?.id));
+   const held = $derived(hold || shared?.worker.hold.state === "held");
+-  const outdated = $derived(stale || !!evidence?.uncertain || !!evidence?.askedSince || !!shared && (
++  // The selector describes the worker's latest review. Once newer work is shown, that review says nothing about it.
++  const superseded = $derived(!!evidence && !evidence.latest && !!evidence.latestCommit && evidence.latestCommit !== evidence.commit &&
++    shared?.evidence.latest?.revision === evidence.latestCommit);
++  const outdated = $derived(stale || !!evidence?.uncertain || !!evidence?.askedSince || !!shared && !superseded && (
+     shared.evidence.askedSince || ["stale", "unknown", "unbound"].includes(shared.evidence.binding) ||
+     !!shared.evidence.latest && (shared.evidence.latest.revision !== evidence?.commit ||
+-      shared.evidence.latest.outcome !== evidence?.review?.status)));
+-  const reviewer = $derived(queue?.workers.find(t => t.id === evidence?.review?.data?.by_thread && t.id !== worker?.id));
+-  const reviewFailed = $derived(evidence?.review?.status === "failed" && evidence.review.data?.passed === false);
+-  const reviewPassed = $derived(evidence?.review?.data?.by_thread !== worker?.id && evidence?.review?.status === "passed" && evidence.review.data?.passed === true);
++      shared.evidence.latest.outcome !== evidence?.latest?.status)));
++  const reviewFailed = $derived(!!evidence?.failures.length);
+   const blocked = $derived(held || reviewFailed || task?.blocked_by.length || task?.stage === "blocked");
+   const safeStages = { failed: "Failed", limited: "Usage limit", stopped: "Stopped", needs_you: "Needs you", correcting: "Correcting" };
+ 
+   let visit = 0;
+   $effect(() => {
+-    const id = project.id;
++    const id = projectId;
+     selection = "";
+     limit = 100;
+     const invalidate = () => { stale = true; };
+@@ -58,7 +61,7 @@
+     queue = undefined;
+     failed = stale = false;
+     let active = true;
+-    readQueue(project.id).then(result => {
++    readQueue(projectId).then(result => {
+       if (active) queue = result;
+     }, () => { if (active) failed = true; });
+     return () => { active = false; };
+@@ -105,6 +108,21 @@
+   <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 13 13 3M4 3h9v9"/></svg>
+ {/snippet}
+ 
++{#snippet verdicts(title: string, items: Item[])}
++  {#if items.length}
++    <h2>{title}</h2>
++    <section>
++      {#each items as item (item.id)}
++        {@const reviewer = queue?.workers.find(t => t.id === item.data?.by_thread)}
++        <div class="label">{item.label} · {new Date(item.created_at).toLocaleString()}</div>
++        <!-- Keep T567's numbered findings, runs and report ID intact. -->
++        <p>{item.text || "No summary recorded."}</p>
++        {#if reviewer}<button class="link" onclick={() => openThread(reviewer.id)}>Open reviewer thread {@render arrow()}</button>{/if}
++      {/each}
++    </section>
++  {/if}
++{/snippet}
++
+ <div class="review" role="region" aria-label="Review dashboard">
+   <article>
+     <header>
+@@ -138,13 +156,13 @@
+         </div>
+         <div class="meta">Recorded revision · <code>{e.commit ?? "Unknown"}</code></div>
+         <div class="meta">{worker.branch ?? "Branch unknown"} · Live head unconfirmed</div>
+-        {#if outdated && !stale}<p class="wait">Review evidence is unconfirmed. Check the latest worker messages.</p>{/if}
++        {#if (outdated || e.unresolved) && !stale}<p class="wait">Review evidence is unconfirmed. Check the latest worker messages.</p>{/if}
+         <div class="checks">
+           <div>Author proof
+             <strong>{e.proof && !outdated ? "Reported " + e.proof.result : "Unconfirmed"}</strong>
+           </div>
+           <div>Independent review
+-            <strong class:bad={reviewFailed}>{reviewFailed ? "Failed" : reviewPassed && !outdated ? "Recorded pass" : "Unconfirmed"}</strong>
++            <strong class:bad={reviewFailed}>{reviewFailed ? "Failed" : e.passed && !outdated ? "Recorded pass" : "Unconfirmed"}</strong>
+           </div>
+           <div>Visual sign-off
+             <strong class:wait={e.pending.length > 0}>{e.pending.length ? "Pending" : e.signoff?.status === "changes" ? "Changes requested" : "Unconfirmed"}</strong>
+@@ -172,15 +190,8 @@
+             {/each}
+           </section>
+         {/if}
+-        {#if e.review}
+-          <h2>{reviewFailed ? "Blocking findings" : "Review notes"}</h2>
+-          <section>
+-            <div class="label">{e.review.label} · {new Date(e.review.created_at).toLocaleString()}</div>
+-            <!-- Keep T567's numbered findings, runs and report ID intact. -->
+-            <p>{e.review.text || "No summary recorded."}</p>
+-            {#if reviewer}<button class="link" onclick={() => openThread(reviewer!.id)}>Open reviewer thread {@render arrow()}</button>{/if}
+-          </section>
+-        {/if}
++        {@render verdicts("Blocking findings", e.failures)}
++        {@render verdicts("Review notes", e.passes)}
+         {#if e.pending.length || e.signoff}
+           <h2>Visual decision</h2>
+           <section>
+@@ -221,7 +232,7 @@
+           {/each}
+           {#each e.history as record (record.item.id)}
+             <details>
+-              <summary>{record.proof ? "Worker report" : record.item.label} · <code>{record.commit?.slice(0, 10) ?? "Unknown"}</code> · {record.invalid ? "Unconfirmed or invalidated" : "Excluded"}</summary>
++              <summary>{record.proof ? "Worker report" : record.item.label} · <code>{record.commit?.slice(0, 10) ?? "Unknown"}</code> · {record.invalid || record.unidentified ? "Unconfirmed or invalidated" : "Excluded"}</summary>
+               <code>{record.commit ?? "No revision"}</code>
+               <p>{record.item.text}</p>
+               <button class="link" onclick={() => openThread(worker!.id, record.item.id)}>Open source {@render arrow()}</button>
+diff --git a/src/views/reviewDashboard.mounted.test.ts b/src/views/reviewDashboard.mounted.test.ts
+index 6b7c98fc9c9e921152064566c25b24b86a6cdc7d..8ea25b364f24f01ff69baef7b6a094f174524420 100644
+--- a/src/views/reviewDashboard.mounted.test.ts
++++ b/src/views/reviewDashboard.mounted.test.ts
+@@ -40,7 +40,7 @@ const body = () => target.textContent!;
+ const button = (prefix: string) => [...target.querySelectorAll("button")].find(b => b.textContent.trim().startsWith(prefix))!;
+ const settle = async () => { await new Promise(done => setTimeout(done, 0)); flushSync(); };
+ let mounted: ReturnType<typeof mount>;
+-let items: unknown[], decisions: unknown[];
++let items: unknown[], decisions: unknown[], threads: (projectId: string) => unknown[], task: object;
+ let page: (id: string) => Promise<unknown>;
+ let open: () => Promise<unknown>;
+ const start = async (reviewFor?: (id: string) => SharedReview | null) => {
+@@ -53,15 +53,17 @@ beforeEach(() => {
+   app.view = { kind: "ask" };
+   decisions = [request];
+   items = [review(old, true, 1), review(head, false)];
++  threads = id => [worker(id + "1"), worker(id + "2"), worker("x3")];
++  task = {};
+   page = async id => ({ thread: worker(id), items });
+   open = async () => decisions;
+   ipc.mockReset().mockImplementation(async (cmd, args) => {
+     const { projectId, id } = (args ?? {}) as { projectId: string; id: string };
+     switch (cmd) {
+-      case "threads_list": return [worker(projectId + "1"), worker(projectId + "2"), worker("x3")];
++      case "threads_list": return threads(projectId);
+       case "decisions_open": return open();
+       case "orchestration_holds": return { holds: [{ hold: { id: "p1", project: "p", phase: "uncertain", attempt: 3 }, next_action: "Check dispatch" }], next: null };
+-      case "orchestration_dashboard": return { project_id: projectId, tasks: [{ id: projectId + "1", blocked_by: [projectId + "2"], untracked: "Manual hold" }] };
++      case "orchestration_dashboard": return { project_id: projectId, tasks: [{ id: projectId + "1", blocked_by: [projectId + "2"], untracked: "Manual hold", ...task }] };
+       case "thread_get": return { revision: "snapshot", unchanged: !!(args as { known?: string }).known, ...await page(id) as object };
+       case "visual_get": return { id, project_id: "x", mime: "image/png", caption: "Private" };
+       default: throw Error(cmd);
+@@ -191,3 +193,210 @@ it("keeps concept approval separate from a revision and excludes foreign items",
+   expect(body()).not.toMatch(/Earlier pass|Recorded pass|Pending/);
+   expect(button("View decision")).toBeUndefined();
+ });
++
++// Independent review: each reviewer's latest verdict at the shown commit counts.
++const third = (id: string) => [worker(id + "1"), worker(id + "2"), worker(id + "3")];
++const verdict = (by: unknown, passed: boolean, at: number, text: string, commit = head) => {
++  const row = review(commit, passed, at);
++  return { ...row, text, data: { ...row.data, by_thread: by } };
++};
++const message = (at: number) => ({ id: "m" + at, kind: "user", thread_id: "p1", label: "Coordinator", created_at: at, data: null, text: "Please correct R12", status: null });
++const report = (commit: string, at: number) => ({ id: "proof" + at, kind: "assistant", thread_id: "p1", created_at: at,
++  text: "**Council proof: PASS**\n\nCommit `" + commit + "`, tree `" + old + "`, on top of main.\n" });
++const check = (name: string) => [...target.querySelectorAll(".checks > div")].find(d => d.textContent!.trim().startsWith(name))!.querySelector("strong")!.textContent;
++const section = (title: string) => [...target.querySelectorAll("h2")].find(h => h.textContent === title)?.nextElementSibling?.textContent ?? "";
++const calls = (cmd: string) => ipc.mock.calls.filter(c => c[0] === cmd);
++
++it.each([
++  ["before", [verdict("p2", false, 1, "R1 Overlap"), verdict("p3", true, 2, "Looks right")]],
++  ["after", [verdict("p3", true, 1, "Looks right"), verdict("p2", false, 2, "R1 Overlap")]],
++])("keeps a standing failure and its findings when it was recorded %s another reviewer's pass", async (_, rows) => {
++  threads = third;
++  items = rows;
++  await start();
++  expect(check("Independent review")).toBe("Failed");
++  expect(section("Blocking findings")).toContain("R1 Overlap");
++  expect(section("Blocking findings")).not.toContain("Looks right");
++  expect(section("Review notes")).toContain("Looks right");
++  expect(body()).not.toMatch(/Recorded pass|Excluded/);
++  button("Open reviewer").click();
++  expect(app.view).toEqual({ kind: "thread", projectId: "p", id: "p2" });
++});
++
++it("shows every reviewer's standing failure", async () => {
++  threads = third;
++  items = [verdict("p2", false, 1, "R1 Overlap"), verdict("p3", false, 2, "R2 Contrast")];
++  await start();
++  expect(section("Blocking findings")).toMatch(/R2 Contrast[^]*R1 Overlap/);
++});
++
++it("lets only a reviewer's own later verdict at the same commit replace its failure", async () => {
++  threads = third;
++  items = [verdict("p2", false, 1, "R1 Overlap"), verdict("p3", true, 2, "Looks right"), verdict("p2", true, 3, "R1 is fixed")];
++  await start();
++  expect(check("Independent review")).toBe("Recorded pass");
++  expect(section("Blocking findings")).toBe("");
++  expect(section("Review notes")).toMatch(/R1 is fixed[^]*Looks right/);
++  expect(section("Review notes")).not.toContain("R1 Overlap");
++  items = [verdict("p2", false, 1, "R1 Overlap"), verdict("p2", true, 2, "Other commit", old), verdict("p3", true, 3, "Looks right")];
++  button("Refresh").click();
++  await settle();
++  expect(check("Independent review")).toBe("Failed");
++});
++
++it("does not count another commit's failure against the shown commit", async () => {
++  threads = third;
++  items = [verdict("p2", false, 1, "R1 Overlap", old), verdict("p3", true, 2, "Looks right")];
++  await start();
++  expect(check("Independent review")).toBe("Recorded pass");
++  expect(section("Blocking findings")).toBe("");
++});
++
++it.each([undefined, null, "", 7, "p1", "gone", "x3"])("leaves a pass by reviewer %j unconfirmed", async by => {
++  items = [verdict(by, true, 2, "Looks right")];
++  await start();
++  expect(check("Independent review")).toBe("Unconfirmed");
++  expect(section("Review notes")).toBe("");
++  expect(target.querySelector("details")?.textContent).toMatch(/Unconfirmed or invalidated[^]*Looks right/);
++});
++
++it("does not let an unknown reviewer replace a known verdict", async () => {
++  items = [verdict("p2", false, 1, "R1 Overlap"), verdict(undefined, true, 2, "Looks right")];
++  await start();
++  expect(check("Independent review")).toBe("Failed");
++  items = [verdict("p2", true, 1, "Looks right"), verdict(undefined, false, 2, "R1 Overlap")];
++  button("Refresh").click();
++  await settle();
++  expect(check("Independent review")).toBe("Unconfirmed");
++  expect(body()).toContain("R1 Overlap");
++  items = [verdict("p2", true, 1, "Looks right"), verdict(undefined, true, 2, "Fine")];
++  button("Refresh").click();
++  await settle();
++  expect(check("Independent review")).toBe("Recorded pass");
++});
++
++it("keeps a failure whose reviewer thread is gone", async () => {
++  items = [verdict("gone", false, 1, "R1 Overlap"), verdict("p2", true, 2, "Looks right")];
++  await start();
++  expect(check("Independent review")).toBe("Failed");
++  expect(section("Blocking findings")).toContain("R1 Overlap");
++});
++
++it("does not pass over an invalidated or unloaded failure", async () => {
++  threads = third;
++  const revoked = verdict("p2", false, 1, "R1 Overlap");
++  revoked.status = "stale";
++  revoked.data.invalidated = true;
++  items = [revoked, verdict("p3", true, 2, "Looks right")];
++  await start();
++  expect(check("Independent review")).toBe("Unconfirmed");
++  // The page starts after the failure. Loading it settles the question.
++  const all = [verdict("p2", false, 1, "R1 Overlap"), verdict("p3", true, 2, "Looks right")];
++  task = { reviews_failed: 1 };
++  page = async id => {
++    const limit = (calls("thread_get").at(-1)![1] as { limit: number }).limit;
++    return { thread: worker(id), items: limit > 100 ? all : all.slice(1), has_older: limit <= 100 };
++  };
++  button("Refresh").click();
++  await settle();
++  expect(check("Independent review")).toBe("Unconfirmed");
++  button("Load earlier").click();
++  await settle();
++  expect(check("Independent review")).toBe("Failed");
++  expect(section("Blocking findings")).toContain("R1 Overlap");
++});
++
++// The ordinary correction: a failed review, a message, then a new commit with its own evidence.
++const corrected = () => [verdict("p2", false, 1, "R12 Overlap", old), message(2), report(head, 3)];
++const usable = () => {
++  expect(target.querySelector("code")?.textContent).toBe(head);
++  expect(check("Author proof")).toBe("Reported PASS");
++  expect(check("Visual sign-off")).toBe("Pending");
++  expect(button("View decision").disabled).toBe(false);
++};
++
++it("keeps the new commit's proof and sign-off usable after a correction", async () => {
++  items = corrected();
++  await start();
++  usable();
++  expect(check("Independent review")).toBe("Unconfirmed");
++  expect(section("Blocking findings")).toBe("");
++  button("View decision").click();
++  await settle();
++  expect(app.view).toEqual({ kind: "project", id: "p", section: "chat" });
++});
++
++it("ignores an earlier commit's invalidated or unloaded review and its shared evidence", async () => {
++  const [failed, ...rest] = corrected();
++  items = [{ ...failed, status: "stale", data: { ...(failed as ReturnType<typeof review>).data, invalidated: true } }, ...rest];
++  await start(id => ({
++    worker: { id, projectId: "p", generation: null, hold: { state: "none" } },
++    evidence: { workerId: id, binding: "stale", askedSince: true, latest: { revision: old, outcome: "stale" } },
++  }));
++  usable();
++  items = rest;
++  task = { latest_review: { passed: false, commit: old, summary: "", by_thread: "p2", at: 1 } };
++  button("Refresh").click();
++  await settle();
++  usable();
++});
++
++it.each([[true, "Unconfirmed"], [false, "Failed"]])("invalidates evidence by a message after the shown commit's own review (passed: %s)", async (passed, state) => {
++  items = [...corrected(), verdict("p2", passed, 4, "Second review")];
++  await start();
++  usable();
++  expect(check("Independent review")).toBe(passed ? "Recorded pass" : "Failed");
++  items.push(message(5));
++  button("Refresh").click();
++  await settle();
++  expect(check("Independent review")).toBe(state);
++  expect(check("Author proof")).toBe("Unconfirmed");
++  expect(button("View decision").disabled).toBe(true);
++});
++
++it("stays unconfirmed when the latest review is about a commit that isn't shown", async () => {
++  items = [...corrected(), verdict("p2", true, 4, "No commit", "")];
++  await start();
++  expect(check("Author proof")).toBe("Unconfirmed");
++  expect(button("View decision").disabled).toBe(true);
++  items = corrected();
++  task = { latest_review: { passed: false, commit: "c".repeat(40), summary: "", by_thread: "p2", at: 9 } };
++  button("Refresh").click();
++  await settle();
++  expect(button("View decision").disabled).toBe(true);
++});
++
++it("keeps the selected worker, its evidence and the page limit when the same project is reloaded", async () => {
++  page = async id => ({ thread: worker(id), items: [{ ...review(head, false), thread_id: id, text: "Finding for " + id }], has_older: true });
++  await start();
++  const select = () => target.querySelector("select")!;
++  select().value = "p2";
++  select().dispatchEvent(new Event("change", { bubbles: true }));
++  await settle();
++  button("Load earlier").click();
++  await settle();
++  expect(ipc).toHaveBeenLastCalledWith("thread_get", expect.objectContaining({ id: "p2", limit: 200 }));
++  const before = ipc.mock.calls.length;
++  const heading = target.querySelector("h1");
++  project.set({ id: "p", name: "Print, renamed" } as Project);
++  flushSync();
++  expect(target.querySelector("h1")).toBe(heading);
++  await settle();
++  expect(body()).toContain("Print, renamed");
++  expect(select().value).toBe("p2");
++  expect(body()).toContain("Finding for p2");
++  expect(ipc.mock.calls.length).toBe(before);
++  button("Refresh").click();
++  await settle();
++  expect(select().value).toBe("p2");
++  expect(ipc).toHaveBeenLastCalledWith("thread_get", expect.objectContaining({ id: "p2", limit: 200 }));
++
++  project.set({ id: "q", name: "New" } as Project);
++  await settle();
++  expect(select().value).toBe("q1");
++  expect(ipc).toHaveBeenLastCalledWith("thread_get", expect.objectContaining({ id: "q1", limit: 100 }));
++  expect(body()).not.toContain("Finding for p2");
++  project.set({ id: "p", name: "Print" } as Project);
++  await settle();
++  expect(select().value).toBe("p1");
++});
+diff --git a/src/views/reviewEvidence.ts b/src/views/reviewEvidence.ts
+index be45d30e4a5b64ed7e4591c03c387d1ed6b3da7a..f260537170d42c3a02698ff75a85320a56c789c8 100644
+--- a/src/views/reviewEvidence.ts
++++ b/src/views/reviewEvidence.ts
+@@ -32,7 +32,9 @@ export async function readQueue(projectId: string) {
+     return task?.latest_review || t.visual ? 2 : 3;
+   }
+   workers.sort((a, b) => priority(a) - priority(b) || b.number - a.number);
+-  return { workers, tasks, requests, projectId,
++  // Who can give an independent verdict (`eligible_reviewer`): a worker or the project's second seat.
++  const reviewers = new Set(threads.filter(t => t.project_id === projectId && t.kind !== "coordinator").map(t => t.id));
++  return { workers, reviewers, tasks, requests, projectId,
+     holds: holds?.holds.filter(h => h.hold.project === projectId), moreHolds: holds?.next != null };
+ }
+ 
+@@ -69,33 +71,61 @@ export async function readEvidence(queue: Queue, worker: Thread, limit: number)
+   }
+   const items = view.items.filter(i => i.thread_id === worker.id);
+   const requests = queue.requests.filter(d => d.signoff_for === worker.id);
+-  const records = items.flatMap(item => {
++  const records = items.flatMap((item, index) => {
+     const proof = authorReport(item);
+     if (!proof && item.kind !== "review" && item.kind !== "signoff") return [];
+     const data = item.data;
+     const commit = proof?.commit ?? sha(data?.commit);
+     const invalid = !proof && (item.status === "stale" || data?.invalidated || !worker.branch || data?.branch !== worker.branch ||
+       (item.kind === "review" && data?.expected_sha !== commit));
+-    return [{ item, proof, commit, invalid: !!invalid, at: item.created_at }];
++    const by = item.kind === "review" ? data?.by_thread : null;
++    const reviewer: string | null = typeof by === "string" && by && by !== worker.id ? by : null;
++    // A pass needs a reviewer that is still known. Without one it is shown, but never counts.
++    const unidentified = item.kind === "review" && (!reviewer || (data?.passed === true && !queue.reviewers.has(reviewer)));
++    return [{ item, index, proof, commit, reviewer, unidentified, invalid: !!invalid, at: item.created_at }];
+   });
+   // A recorded revision is a scope for reading, never a claim about live HEAD.
+   const reviews = records.filter(r => r.item.kind === "review");
+   const last = reviews.at(-1);
+   const timeValid = (at: number) => Number.isSafeInteger(at) && at > 0 && at <= Date.now() + 5000;
+-  const conflict = last && reviews.some(r => !timeValid(r.at) || r.at > last.at);
+-  const dashboardReview = queue.tasks.get(worker.id)?.latest_review;
+-  const ahead = dashboardReview && (!last || dashboardReview.at > last.at);
+-  const askedSince = last && items.slice(items.indexOf(last.item) + 1).some(i => i.kind === "user" && i.status !== "failed");
+   const recent = [...records.filter(r => !r.proof),
+     ...requests.filter(d => !d.concept_only).map(d => ({ commit: sha(d.signoff_sha), at: d.ts }))]
+     .filter(r => r.commit && timeValid(r.at)).reverse().sort((a, b) => b.at - a.at);
+   const commit = recent[0]?.commit ?? records.filter(r => r.proof).at(-1)?.commit ?? null;
+-  // Never fall back to a previous pass when a later verdict was invalidated.
+   const matching = records.filter(r => commit && r.commit === commit).reverse();
+-  const review = last && !ahead && !conflict && !last.invalid && commit && last.commit === commit ? last.item : undefined;
++  // Newest first, like `matching`. Only this commit's own reviews say anything about its evidence:
++  // one of an earlier commit, and the correction that followed it, are history.
++  const own = matching.filter(r => r.item.kind === "review");
++  const task = queue.tasks.get(worker.id);
++  const dashboardReview = task?.latest_review;
++  const ahead = dashboardReview && (!last || dashboardReview.at > last.at) ? dashboardReview : null;
++  const latestCommit = ahead ? sha(ahead.commit) : last?.commit ?? null;
++  const newest = recent[0]?.at ?? 0;
++  const conflict = own.some(o => !timeValid(o.at) || reviews.some(r => r.index > o.index && r.at < o.at));
++  // A review that can't be placed before this commit's evidence may be about a newer commit.
++  const unplaced = !!last && last.commit !== commit && (!timeValid(last.at) || last.at > newest);
++  const unread = !!ahead && (!latestCommit || latestCommit === commit || ahead.at >= newest);
++  const uncertain = !!(conflict || unplaced || unread || own[0]?.invalid);
++  const askedAfter = (r: { index: number }) => items.slice(r.index + 1).some(i => i.kind === "user" && i.status !== "failed");
++  const askedSince = own.length > 0 && askedAfter(own[0]);
++
++  // As `critical_verdicts`: each reviewer's latest verdict counts, so nobody erases somebody else's
++  // failure. The identity is used up before the verdict is checked, so an invalidated one never
++  // brings back that reviewer's previous pass.
++  const seen = new Set<string>();
++  const latest = own.filter(r => !r.reviewer || (!seen.has(r.reviewer) && seen.add(r.reviewer)));
++  const failures = latest.filter(r => r.reviewer && !r.invalid && r.item.status === "failed" && r.item.data?.passed === false);
++  const passes = latest.filter(r => !r.unidentified && !r.invalid && r.item.status === "passed" && r.item.data?.passed === true);
++  // A failure that can't be attributed, was invalidated or isn't loaded doesn't count as one, but no pass outweighs it.
++  const failedVerdict = (i: Item) => i.data?.passed !== true || i.status === "failed";
++  const loadedFailures = reviews.filter(r => r.item.data?.invalidated !== true && failedVerdict(r.item)).length;
++  const unresolved = latest.some(r => !failures.includes(r) && failedVerdict(r.item)) ||
++    (view.has_older && (!task || task.reviews_failed > loadedFailures));
++  const passed = !failures.length && !unresolved && last?.commit === commit && passes.some(r => !askedAfter(r));
+   const proof = matching.find(r => r.proof)?.proof;
+   const signoff = matching.find(r => !r.invalid && r.item.kind === "signoff")?.item;
+-  const history = records.filter(r => r.item !== review && r.item !== signoff && (!proof || r.proof !== proof));
++  const shown = new Set([...failures, ...passes]);
++  const history = records.filter(r => !shown.has(r) && r.item !== signoff && (!proof || r.proof !== proof));
+   const pending = requests.filter(d => commit && !d.concept_only && d.signoff_sha === commit && timeValid(d.ts));
+   const other = requests.filter(d => !pending.includes(d));
+   const decision = pending.length === 1 && requests.length === 1 && pending[0].images.length > 0 ? pending[0] : null;
+@@ -103,8 +133,8 @@ export async function readEvidence(queue: Queue, worker: Thread, limit: number)
+   const preview = image && image.project_id === queue.projectId && image.thread_id === worker.id && image.id === decision?.images[0] &&
+     image.mime.startsWith("image/") ? image : null;
+ 
+-  const uncertain = !!(conflict || ahead || last?.invalid || (last && !last.commit));
+-  return { revision: view.revision, commit, proof, review, askedSince, uncertain, signoff, history, pending, other, decision, preview, older: view.has_older };
++  return { revision: view.revision, commit, proof, latest: own[0]?.item, latestCommit, failures: failures.map(r => r.item),
++    passes: passes.map(r => r.item), passed, unresolved, askedSince, uncertain, signoff, history, pending, other, decision, preview, older: view.has_older };
+ }
+ 
+ export async function stillOpen(d: Decision, worker: Thread, limit: number, revision: string) {
