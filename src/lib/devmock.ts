@@ -17,6 +17,9 @@ const mockThreads: Thread[] = [
   { ...baseThread, id: "t6", number: 6, title: "CI migration · cloud check runner with real exit codes", task: "Move CI", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "idle", worktree_path: "/w/6", branch: "claude/hw-t6-ci-migration", started_at: Date.now() - 900_000, last_activity: null, plan: null },
   { ...baseThread, id: "t7", number: 7, title: "CI migration · verify proof reports", task: "Move CI", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "done", worktree_path: "/w/7", branch: "claude/hw-t7-ci-migration-proof", started_at: Date.now() - 9_900_000, last_activity: null, plan: null },
 ];
+const coordinator: Thread = { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 };
+const reviewer: Thread = { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 };
+const allThreads = [coordinator, reviewer, ...mockThreads];
 const card = (n: number, title: string, status: string, labels: string[] = [], assignees: string[] = []) => ({ id: `PVTI_${n}`, kind: "issue" as const, number: n, title, state: "OPEN", url: `https://github.com/Indenex-Studio/Hearthwood/issues/${n}`, repo: "Indenex-Studio/Hearthwood", assignees, labels, status, updated_at: "2026-12-1" + (n % 9) });
 const mockBoard = {
   owner: "Indenex-Studio", number: 1, title: "Team board", url: "https://github.com/orgs/Indenex-Studio/projects/1", project_id: "PVT_1", status_field_id: "F1",
@@ -63,7 +66,7 @@ const SAMPLE = [
   "That should cover it.",
 ];
 function addMsg(m: Partial<Message> & { chat_id: string; speaker: Message["speaker"] }): Message {
-  const msg: Message = { id: crypto.randomUUID(), seat_id: null, label: "", text: "", status: "done", elapsed_ms: null, error: null, exchange: 0, created_at: Date.now(), ...m };
+  const msg: Message = { id: m.id ?? crypto.randomUUID(), seat_id: null, label: "", text: "", status: "done", elapsed_ms: null, error: null, exchange: 0, created_at: Date.now(), ...m };
   messages.push(msg);
   return msg;
 }
@@ -150,10 +153,81 @@ const kn: KnowledgeEntry[] = [
   knE("doc", "Hearthwood", "# Hearthwood\n\nA cozy MMORPG.", { source_kind: "file", source_id: "README.md" }),
 ];
 
-const parkedMock: Parked[] = [
-  { id: "pk1", project_id: "p1", title: "Day/night cycle for the hub town", detail: "Came up while fixing lantern lighting; would change the mood a lot.", status: "parked", source_kind: "thread", source_id: "t1", source_item: null, by_label: "Caught automatically", created_at: Date.now() - 3_600_000, updated_at: Date.now() - 3_600_000 },
-  { id: "pk2", project_id: "p1", title: "Guild bank tabs", detail: "You mentioned wanting per-rank permissions later.", status: "next", source_kind: "chat", source_id: "c1", source_item: null, by_label: "Coordinator", created_at: Date.now() - 7_200_000, updated_at: Date.now() - 7_200_000 },
-  { id: "pk3", project_id: "p1", title: "Check netcode budget on 100 players", detail: "", status: "doing", source_kind: null, source_id: null, source_item: null, by_label: "You", created_at: Date.now() - 9_000_000, updated_at: Date.now() - 9_000_000 },
+// Parking lot examples point to the same history the regular chat and thread views read.
+const demoTime = (days: number, minute = 0) => Date.now() - days * 86_400_000 - (60 - minute) * 60_000;
+function excerpt(thread_id: string, days: number, lines: [string, string, string][]) {
+  lines.forEach(([id, label, text], n) => {
+    mockItems.push(item(id, label === "You" ? "user" : "assistant", label, text, { thread_id, created_at: demoTime(days, n) }));
+  });
+}
+excerpt("c1", 2, [
+  ["square", "You", "How does the town square look now?"],
+  ["fountain", "Coordinator", "The fountain is in place and the market stalls are lit."],
+  ["lights", "You", "Are those lanterns always on?"],
+  ["lamps", "Coordinator", "Yes. The whole town uses the same lighting all day."],
+  ["dusk", "You", "Could we add a day/night cycle? I’d love to see the lanterns come on at dusk as I walk through town."],
+  ["clock", "Coordinator", "Should sunset follow real time or the game clock?"],
+  ["game", "You", "The game clock. Give everyone a few minutes of twilight before it gets dark."],
+  ["fade", "Coordinator", "I’ll park that. A gradual fade would also keep the paths easy to see."],
+  ["path", "You", "Keep the path to the inn lit all night."],
+]);
+mockItems.push(
+  item("c0", "user", "You", "Fix the login bug and document the save system.", { thread_id: "c1", created_at: demoTime(1) }),
+  item("c2", "tool", "mcp", "council.spawn_worker", { thread_id: "c1", status: "ok", created_at: demoTime(1, 1) }),
+  item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish.", { thread_id: "c1", created_at: demoTime(1, 2) }),
+  item("c3a", "assistant", "Claude", "**The login fix (T1) needs you:** open it and answer its request. The docs (T2) carry on, and threads 2 and 3 don't wait for it.", { thread_id: "c1", created_at: demoTime(1, 3) }),
+  item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite", { thread_id: "c1" }),
+  item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer.", { thread_id: "r1" }),
+);
+excerpt("t2", 5, [
+  ["files", "You", "How do I tell which save slot to load?"],
+  ["names", "Codex", "Right now you only see the character name and time played."],
+  ["slots", "You", "Show a small preview of the last campsite on each save slot."],
+  ["picture", "Codex", "We could capture that when the player rests."],
+  ["size", "You", "Keep it small enough to fit three slots on screen."],
+  ["timer", "You", "Can we also show when the next autosave will run?"],
+]);
+chats.push({ id: "g1", project_id: "p1", association_generation: 1, kind: "group", title: "Hearthwood: Guilds", created_at: demoTime(4), updated_at: demoTime(4, 11) });
+seats.push(
+  { id: "gs1", chat_id: "g1", account_id: "a1", backend: "claude", label: "Claude", role: "group", session_id: null },
+  { id: "gs2", chat_id: "g1", account_id: "a3", backend: "codex", label: "Codex", role: "group", session_id: null },
+);
+const guild: [string, string, string][] = [
+  ["guild", "You", "How do we keep the guild bank tidy?"],
+  ["sort", "Claude", "We could split crafting materials from equipment."],
+  ["tabs", "You", "Let’s add guild bank tabs and set withdrawal limits for each rank."],
+  ["access", "Codex", "Officers could choose who can use each tab."],
+  ["lost", "You", "What if someone deletes an item by mistake?"],
+  ["history", "Claude", "The log records withdrawals, but it doesn’t keep the item itself."],
+  ["restore", "Codex", "I’ll write up how officers can restore deleted items and send you the steps."],
+  ["notice", "You", "Before I forget, can we show the guild notice on login?"],
+  ["login", "Claude", "Yes, the notice can go below the welcome message."],
+  ["audit", "You", "Could you also check who can see the withdrawal log?"],
+  ["name", "You", "What should we call the guild hall?"],
+  ["hall", "Claude", "How about the Lantern Hall?"],
+];
+guild.forEach(([id, label, text], n) => {
+  const seat = seats.find(s => s.chat_id === "g1" && s.label === label);
+  addMsg({ id, chat_id: "g1", speaker: seat ? "seat" : "user", seat_id: seat?.id ?? null, label, text, created_at: demoTime(4, n) });
+});
+function parked(id: string, category: Parked["category"], status: Parked["status"], days: number, title: string, detail: string,
+    source?: [NonNullable<Parked["source_kind"]>, string, string]): Parked {
+  const at = demoTime(days, 15);
+  return { id, project_id: "p1", category, status, title, detail, by_label: category === "mine" ? "You" : "Caught automatically",
+    source_kind: source?.[0] ?? null, source_id: source?.[1] ?? null, source_item: source?.[2] ?? null, created_at: at, updated_at: at };
+}
+const parkedMock = [
+  parked("pk1", "mine", "parked", 2, "Day/night cycle", "Light the town lanterns at dusk and keep the paths visible.", ["thread", "c1", "dusk"]),
+  parked("pk2", "mine", "next", 4, "Guild bank tabs", "Set withdrawal limits for each guild rank.", ["chat", "g1", "tabs"]),
+  parked("pk3", "mine", "doing", 6, "Netcode budget", "Check the tick rate with 100 players online."),
+  parked("pk4", "mine", "next", 5, "Save slot previews", "Show a thumbnail of the last campsite.", ["thread", "t2", "slots"]),
+  parked("pk5", "mine", "parked", 3, "Autosave timer", "Show the time until the next autosave.", ["thread", "t2", "timer"]),
+  parked("pk6", "mine", "done", 4, "Guild notice", "Show the notice below the welcome message.", ["chat", "g1", "notice"]),
+  parked("pk7", "missed", "parked", 1, "Restore deleted items", "The promised recovery steps for officers are still missing.", ["chat", "g1", "restore"]),
+  parked("pk8", "missed", "next", 2, "Withdrawal log", "Check which guild members can see the log.", ["chat", "g1", "audit"]),
+  parked("pk9", "legacy", "doing", 2, "Market lighting", "Check the stalls next to the town fountain.", ["thread", "c1", "fountain"]),
+  parked("pk10", undefined, "done", 9, "Town map", "Mark the entrance to the old market.", ["chat", "old-market", "map"]),
+  parked("pk11", "mine", "dropped", 10, "Inn menu", "Serve seasonal dishes at the inn."),
 ];
 const indexMock: IndexTopic[] = [
   { id: "ix1", project_id: "p1", source_kind: "thread", source_id: "t1", item_id: null, title: "How loot rarity should roll per zone level", category: "Gameplay", tags: ["loot", "economy"], created_at: Date.now() - 600_000, updated_at: 0, source_label: "Project chat", project_name: "Hearthwood", open_as: "project_chat" },
@@ -273,11 +347,30 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "voice_status": return { ready: true, downloading: false, progress: 0, error: null, model_bytes: 3_095_033_483, loaded: false };
       case "voice_arm": case "voice_download": return null;
       case "voice_transcribe": return "This is dictated text from the mock.";
-      case "parked_list": return parkedMock;
-      case "parked_add": { const p = { id: crypto.randomUUID(), project_id: String(args.projectId), title: String(args.title), detail: String(args.detail), status: "parked", source_kind: args.sourceKind ?? null, source_id: args.sourceId ?? null, source_item: args.sourceItem ?? null, by_label: "You", created_at: Date.now(), updated_at: Date.now() } as Parked; parkedMock.unshift(p); return p; }
-      case "parked_update": { const p = parkedMock.find((x) => x.id === args.id)!; Object.assign(p, { title: args.title, detail: args.detail, status: args.status, updated_at: Date.now() }); return { ...p }; }
-      case "parked_delete": parkedMock.splice(parkedMock.findIndex((x) => x.id === args.id), 1); return null;
-      case "parked_scan": return 1;
+      case "parked_list": return parkedMock.filter(p => p.project_id === args.projectId).sort((a, b) => b.updated_at - a.updated_at).map(p => ({ ...p }));
+      case "parked_add": {
+        if (args.sourceKind === "thread" && !allThreads.some(t => t.id === args.sourceId && t.project_id === args.projectId)) throw Error("Thread is not in this project");
+        if (args.sourceItem && !(args.sourceKind === "chat"
+          ? messages.some(m => m.id === args.sourceItem && m.chat_id === args.sourceId)
+          : mockItems.some(m => m.id === args.sourceItem && m.thread_id === args.sourceId))) throw Error("Message is not in this conversation");
+        const p = { id: crypto.randomUUID(), project_id: String(args.projectId), category: "mine", title: String(args.title), detail: String(args.detail),
+          status: "parked", source_kind: args.sourceKind ?? null, source_id: args.sourceId ?? null, source_item: args.sourceItem ?? null,
+          by_label: settings.user_name, created_at: Date.now(), updated_at: Date.now() } as Parked;
+        parkedMock.unshift(p);
+        fire("parked-changed", { project_id: p.project_id });
+        return { ...p };
+      }
+      case "parked_update":
+      case "parked_delete": {
+        const index = parkedMock.findIndex(p => p.id === args.id);
+        if (index < 0) throw Error("Parking lot card unavailable");
+        const p = parkedMock[index];
+        if (cmd === "parked_delete") parkedMock.splice(index, 1);
+        else Object.assign(p, { title: args.title, detail: args.detail, status: args.status, updated_at: Date.now() });
+        fire("parked-changed", { project_id: p.project_id });
+        return cmd === "parked_delete" ? null : { ...p };
+      }
+      case "parked_scan": return 0;
       case "index_list": {
         const f = args.filter as { q: string; category?: string | null; tag?: string | null };
         const items = indexMock.filter((t) => (!f.category || t.category === f.category) && (!f.tag || t.tags.includes(f.tag)) && (t.title + " " + t.category + " " + t.tags.join(" ")).toLowerCase().includes((f.q || "").toLowerCase()));
@@ -366,18 +459,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "project_chat": return args.projectId !== "p1" ? {
         coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, ...timeline([]), decisions: [],
       } : {
-        coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
-        reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
+        coordinator, reviewer,
         coordinator_running: true, reviewer_running: false,
-        ...timeline([
-          { ...item("c0", "user", "You", "Fix the login bug and document the save system.", { created_at: Date.now() - 26 * 3_600_000 }), thread_id: "c1" },
-          { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok", created_at: Date.now() - 26 * 3_600_000 + 40_000 }), thread_id: "c1" },
-          { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish.", { created_at: Date.now() - 26 * 3_600_000 + 60_000 }), thread_id: "c1" },
-          { ...item("c3a", "assistant", "Claude", "**The login fix (T1) needs you:** open it and answer its request. The docs (T2) carry on, and threads 2 and 3 don't wait for it.", { created_at: Date.now() - 26 * 3_600_000 + 80_000 }), thread_id: "c1" },
-          { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
-          ...mockItems.filter(i => i.thread_id === "c1"),
-          { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
-        ]),
+        ...timeline(mockItems.filter(i => i.thread_id === coordinator.id || i.thread_id === reviewer.id)),
         decisions: mockDecisions.filter(d => d.project_id === args.projectId && (!args.limit || !d.answer)),
       };
       case "chat_image_add": return crypto.randomUUID();
@@ -408,8 +492,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "thread_running": return mockThreads.some(t => t.id === args.id && ["working", "waiting_for_you"].includes(t.status));
       case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status), review_of: ["t4", "t5"].includes(t.id) ? "t1" : null }));
+      case "threads_list": return allThreads.filter(t => t.project_id === args.projectId);
       case "thread_get": {
-        const thread = mockThreads.find(t => t.id === args.id)!;
+        const thread = allThreads.find(t => t.id === args.id);
+        if (!thread) throw Error("Thread unavailable");
         const ids = Array.isArray(args.messageIds) ? args.messageIds : args.messageId ? [args.messageId] : null;
         return {
           decisions: mockDecisions.filter(d => !d.answer && d.thread_id === thread.id),
@@ -482,9 +568,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
   if (cmd === "project_chat" || cmd === "thread_get" || cmd === "chat_get") {
     const view = r as Record<string, unknown>;
     const rows = cmd === "chat_get" ? "messages" : "items";
-    // Mock project rows are generated with a fresh timestamp on every call.
-    const revision = JSON.stringify([cmd, args.id ?? args.projectId, args.limit, (view.chat as Chat | undefined)?.association_generation, view[rows]],
-      (key, value) => cmd === "project_chat" && key === "created_at" ? undefined : value);
+    const revision = JSON.stringify([cmd, args.id ?? args.projectId, args.limit, (view.chat as Chat | undefined)?.association_generation, view[rows]]);
     const unchanged = args.known === revision;
     return { ...view, revision, unchanged, [rows]: unchanged ? [] : view[rows] } as T;
   }

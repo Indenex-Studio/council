@@ -68,7 +68,7 @@ async function snapshot(source: Source, limit: number) {
       more: view.has_older,
     };
   }
-  if (kind === "worker") {
+  if (source.kind === "worker") {
     const view = await api.threadGet(id, limit);
     const t = view.thread;
     if (t.id !== id || t.project_id !== project || t.kind !== kind) throw Error("Unexpected worker");
@@ -76,7 +76,7 @@ async function snapshot(source: Source, limit: number) {
   }
   const view = await api.projectChat(project, limit);
   const seats = [view.coordinator, view.reviewer].filter((t): t is Thread => !!t);
-  if (view[kind]?.id !== id || seats.some(t => t.project_id !== project) ||
+  if (view[source.kind]?.id !== id || seats.some(t => t.project_id !== project) ||
       (view.coordinator && view.coordinator.kind !== "coordinator") || (view.reviewer && view.reviewer.kind !== "reviewer"))
     throw Error("Project seats changed");
   return { rows: lines(view.items, seats), more: view.has_older };
