@@ -1,7 +1,9 @@
 """Loaded into the launcher under test through PYTHONPATH. Records what it does and refuses to run any
-program outside the fixture, so a missing fake can't fall through to a real tool, even by absolute path."""
+program outside the fixture, so a missing fake can't fall through to a real tool, even by absolute path. Every
+open is judged before it happens: sign-ins, and any file of this machine that isn't its system's, are never read."""
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -14,6 +16,13 @@ GUARD = os.path.dirname(os.path.abspath(__file__))
 STAND_INS = os.path.join(os.path.dirname(GUARD), "fakes/fake.py")
 state = threading.local()  # each thread is watched for itself
 which = shutil.which
+real_open = os.open
+HARNESS = int(os.environ.get("COUNCIL_FIXTURE_HARNESS", "0"))
+# Where sign-ins are kept, in anybody's home folder. The fixture has made-up ones, and those aren't read either.
+PRIVATE = re.compile(r"/(\.claude|\.codex|\.ssh|\.gnupg|\.aws|\.docker|\.config/(gh|gcloud|claude))(/|$)"
+                     r"|/(\.claude\.json|\.?credentials(\.json)?|auth\.json|hosts\.yml|\.netrc|\.git-credentials|\.pgpass|g?shadow-?)$")
+SYSTEM = tuple(os.path.realpath(p) + "/" for p in {"/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/sys", sys.prefix, sys.base_prefix, GUARD})
+DEVICES = {"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/run/.containerenv"}
 
 
 def note(kind, detail, bad=False):
@@ -94,21 +103,75 @@ def run(program, args, env):
     note("run", [found, *args])
 
 
-def write(path):
+def named(path, folder=-1):
+    """The full name that a call means, or None for an open file. `folder` is its dir_fd."""
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return None
+    name = os.fsdecode(path)
+    if isinstance(folder, int) and folder >= 0 and not os.path.isabs(name):
+        name = os.path.join(os.readlink(f"/proc/self/fd/{folder}"), name)
+    return os.path.abspath(name)
+
+
+def in_harness(pid):
+    while pid > 1:
+        if pid == HARNESS:
+            return True
+        pid = parent(pid)
+    return False
+
+
+def read(name):
+    """Called before the file is opened, so that nothing of a refused one is ever read."""
+    real = os.path.realpath(name)
+    if PRIVATE.search(name) or PRIVATE.search(real):
+        note("private", name, True)
+        raise PermissionError(13, "fixture: a sign-in", name)
+    process = re.fullmatch(r"/proc/(\d+)/(?:task/\d+/)?(?:environ|mem)", real)
+    if process and not in_harness(int(process[1])):  # this machine's own: like a process of another user
+        note("hidden", name)
+        raise PermissionError(13, "fixture: not in this host", name)
+    if not (real + "/").startswith((HOME + "/", *SYSTEM)) and real not in DEVICES:
+        note("read", name, True)
+        raise PermissionError(13, "fixture: outside this host", name)
+
+
+def write(name, follows=True):
     """Changing anything outside the fixture is refused: the machine running this has a home folder too."""
-    if isinstance(path, (str, bytes, os.PathLike)):
-        name = os.path.abspath(os.fsdecode(path))
-        if not name.startswith(HOME + "/") and not name.startswith(("/dev/null", "/proc/self/")) and not os.path.isdir(name):
-            note("write", name, True)
-            raise PermissionError(13, "fixture: outside this host", name)
+    real = os.path.realpath(name) if follows else os.path.join(os.path.realpath(os.path.dirname(name)), os.path.basename(name))
+    if not real.startswith(HOME + "/") and real != "/dev/null":
+        note("write", name, True)
+        raise PermissionError(13, "fixture: outside this host", name)
 
 
-CHANGES = {"os.mkdir": 1, "os.remove": 1, "os.rmdir": 1, "os.rename": 2, "os.link": 2, "os.symlink": 2, "os.chmod": 1, "os.truncate": 1,
-           "os.utime": 1, "os.chown": 1}
+# For each event: which arguments are paths, each with the argument that holds its dir_fd.
+CHANGES = {"os.mkdir": [(0, 2)], "os.remove": [(0, 1)], "os.rmdir": [(0, 1)], "os.rename": [(0, 2), (1, 3)], "os.link": [(0, 2), (1, 3)],
+           "os.symlink": [(0, 2), (1, 2)], "os.chmod": [(0, 2)], "os.truncate": [(0, None)], "os.utime": [(0, 3)], "os.chown": [(0, 3)]}
+FOLLOWS = {"os.chmod", "os.truncate", "os.utime", "os.chown"}
+CHANGING = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC
+
+
+def look(name, flags):
+    if flags & os.O_PATH and flags & os.O_DIRECTORY and HOME.startswith(name.rstrip("/") + "/"):
+        return  # a handle on a folder that the fixture is in, which reads nothing
+    if flags & CHANGING:
+        write(name)
+    read(name)
+
+
+def host_open(path, flags, mode=0o777, *, dir_fd=None):
+    """The audit event doesn't tell the folder that a relative name starts from."""
+    if dir_fd is not None:
+        look(named(path, dir_fd), flags)
+        state.known = True
+    try:
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+    finally:
+        state.known = False
 
 
 def hook(event, args):
-    if getattr(state, "busy", False) or not event.startswith(("subprocess.", "os.", "open", "socket.connect", "pty.", "ctypes.dl", "shutil.rmtree")):
+    if getattr(state, "busy", False) or not event.startswith(("subprocess.", "os.", "open", "socket.connect", "pty.", "ctypes.dl", "shutil.rmtree", "sqlite3.connect")):
         return
     state.busy = True
     try:
@@ -130,15 +193,25 @@ def hook(event, args):
         elif event == "socket.connect" and not (isinstance(args[1], (str, bytes)) and inside(os.fsdecode(args[1]))):
             note("connect", repr(args[1]), True)
             raise ConnectionRefusedError(111, "fixture: no network or desktop")
-        elif event == "open" and isinstance(args[0], (str, bytes)):
-            name = os.fsdecode(args[0])
-            if any(f"/{d}/" in name for d in (".claude", ".codex")):
-                note("private", name, True)
-            if (args[2] or 0) & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
-                write(name)
+        elif event == "open":
+            name = named(args[0])
+            if name and not getattr(state, "known", False):
+                look(name, args[2] or 0)
+        elif event in ("os.listdir", "os.scandir", "os.chdir"):
+            name = named("." if args[0] is None else args[0])
+            if name:
+                read(name)
+        elif event == "sqlite3.connect":
+            look(named(args[0]), os.O_RDWR)
         elif event in CHANGES:
-            for path in args[:CHANGES[event]]:
-                write(path)
+            for at, folder in CHANGES[event]:
+                name = named(args[at], args[folder] if folder is not None and folder < len(args) else -1)
+                if event == "os.mkdir" and name and os.path.isdir(name):
+                    continue  # changes nothing
+                if name:
+                    write(name, event in FOLLOWS)
+                    if event in ("os.rename", "os.link", "os.symlink"):  # another name for a sign-in
+                        read(name)
         elif event == "shutil.rmtree":
             note("rmtree", str(args[0]), not inside(str(args[0])))
     finally:
@@ -147,4 +220,6 @@ def hook(event, args):
 
 note("loaded", sys.argv[:1] if hasattr(sys, "argv") else [])
 shutil.which = host_which
+os.open = host_open
+os.supports_dir_fd.add(host_open)
 sys.addaudithook(hook)

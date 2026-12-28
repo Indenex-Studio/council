@@ -9,6 +9,11 @@ fixture, setup, crash = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
 began, child = time.time(), None
 while os.path.exists(fixture + "/host.json"):
     up = time.time() - began
+    try:
+        with open(fixture + "/finish-at") as f:  # the user put right what held it up
+            setup = float(f.read()) - began
+    except FileNotFoundError:
+        pass
     if 0 <= crash < up:
         break
     if up >= setup and (child is None or child.poll() is not None):

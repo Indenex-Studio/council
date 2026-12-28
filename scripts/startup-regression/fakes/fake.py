@@ -2,6 +2,7 @@
 the fixture's bin folder. It keeps its state in FIXTURE. Of this machine's programs it starts only Python, for
 these stand-ins, and `sleep`, in the container's main process."""
 import fcntl
+import html
 import json
 import os
 import re
@@ -27,8 +28,8 @@ def add(name, record):
         f.write(json.dumps(record) + "\n")
 
 
-def call(kind="ok"):
-    add("calls.jsonl", {"t": time.time(), "pid": os.getpid(), "program": PROGRAM, "args": ARGS, "kind": kind})
+def call(kind="ok", **more):
+    add("calls.jsonl", {"t": time.time(), "pid": os.getpid(), "program": PROGRAM, "args": ARGS, "kind": kind, **more})
 
 
 def unmodelled(what):
@@ -141,11 +142,26 @@ def render(template, data):
     return re.sub(r"\{\{\s*(.*?)\s*\}\}", value, template)
 
 
+def parent(pid):
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def in_harness(pid, top):
+    """Started by the harness, which orphans go back to. Nothing of another process is looked at."""
+    while pid > 1 and pid != top:
+        pid = parent(pid)
+    return pid == top
+
+
 def in_container():
     """Real fixture processes that `podman exec` started: (pid, argv)."""
+    top = host()["harness"]
     for p in Path("/proc").glob("[0-9]*"):
         try:
-            if f"COUNCIL_FAKE_CONTAINER={FIX}".encode() in (p / "environ").read_bytes().split(b"\0"):
+            if in_harness(int(p.name), top) and f"COUNCIL_FAKE_CONTAINER={FIX}".encode() in (p / "environ").read_bytes().split(b"\0"):
                 yield int(p.name), (p / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
         except OSError:
             continue
@@ -177,6 +193,10 @@ def plain_words(text):
 
 
 def own(path):
+    """The fixture's, and not one of its made-up sign-ins."""
+    if re.search(r"/\.(claude|codex)(/|$)", os.path.realpath(path)):
+        call("private")
+        return False
     return os.path.realpath(path).startswith(str(FIX) + "/")
 
 
@@ -450,22 +470,48 @@ def dialog():
     values = dict(zip(ARGS[::2], ARGS[1::2]))
     log = values.get("--diagnostics", "")
     try:
-        text, mode = Path(log).read_text(errors="replace"), os.stat(log).st_mode & 0o777
+        text, mode = (Path(log).read_text(errors="replace"), os.stat(log).st_mode & 0o777) if own(log) else (None, "not the fixture's")
     except OSError as e:
         text, mode = None, str(e)
+    add("dialog.jsonl", {"t": time.time(), "args": ARGS, "log": log, "text": text, "mode": mode})
+    real = FIX / "real-dialog/council-startup-dialog.py"
+    if real.exists():  # the commit's own window program. What it shows goes to kdialog, which `window` plays.
+        code = subprocess.run([sys.executable, str(real), *ARGS], stdin=subprocess.DEVNULL).returncode
+    else:
+        code = answer()
+    add("answers.jsonl", {"t": time.time(), "code": code})
+    return code
+
+
+def answer():
+    """What the user does with the window, after the time they take, and what they put right meanwhile."""
     with Host() as h:
-        answer = h.d["answers"].pop(0) if h.d["answers"] else {"code": 0}
-        h.d.update(answer.get("change", {}))
-        if answer.get("restore_app"):
+        a = h.d["answers"].pop(0) if h.d["answers"] else {"code": 0}
+    time.sleep(a.get("after", 0))
+    with Host() as h:
+        h.d.update(a.get("change", {}))
+        if "finish_in" in a:
+            (FIX / "finish-at.new").write_text(str(time.time() + a["finish_in"]))
+            os.rename(FIX / "finish-at.new", FIX / "finish-at")
+            h.d["init"] = time.time() + a["finish_in"] - h.d["started"]
+        if a.get("restore_app"):
             os.rename(FIX / "app.away", h.d["app"])
-    add("dialog.jsonl", {"t": time.time(), "args": ARGS, "log": log, "text": text, "mode": mode, "code": answer["code"]})
-    return answer["code"]
+    return a["code"]
+
+
+def window(text):
+    """The failure window's own kdialog: the user opens its diagnostics once, then answers."""
+    call("window", text=re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]*>", " ", text))).strip())
+    print("winId: 7", flush=True)
+    if "\u25b8" in " ".join(ARGS):
+        return 1
+    return {10: 0, 0: 2}[answer()]
 
 
 def confined_rm():
     """`rm` for the shell scripts under test: only files and folders of the fixture's."""
     flags = "".join(a[1:] for a in ARGS if a.startswith("-"))
-    for path in (Path(a) for a in ARGS if not a.startswith("-")):
+    for path in (Path(a) for a in ARGS if a and not a.startswith("-")):
         if set(flags) - set("rf") or not own(path.parent):
             call("destructive")
             return 1
@@ -536,11 +582,13 @@ def shown_text():
 def other():
     """Desktop messages are kept. Looking at systemd or the journal is allowed, changing them isn't."""
     if PROGRAM in ("kdialog", "zenity", "notify-send", "xmessage"):
-        if PROGRAM in host().get("broken_messages", ()) or "Council" not in shown_text():
+        if PROGRAM in host().get("broken_messages", ()) or not shown_text() or "Council" not in " ".join(ARGS):  # its title counts too
             call("invisible")
             print(f"{PROGRAM}: nothing shown", file=sys.stderr)
             return 1
-        call("message")
+        if "--print-winid" in ARGS:
+            return window(shown_text())
+        call("message", text=shown_text())
         return 1 if re.search("yesno|continuecancel|question|yes-label|ok-label", " ".join(ARGS)) else 0
     verb = next((a for a in ARGS if not a.startswith("-")), "")
     reads = PROGRAM == "systemctl" and verb in ("show", "status", "is-active", "is-failed", "is-system-running", "list-units") \

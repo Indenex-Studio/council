@@ -27,12 +27,12 @@ ROOT = HERE.parents[1]
 CONTROLS = {"old": HERE / "controls/old_flow.py", "reference": HERE / "controls/reference.py"}
 
 
-def one(name, function, target, bounds, package=None, real_distrobox=None, council=None):
+def one(name, function, target, bounds, package=None, real_distrobox=None, council=None, dialog=None):
     """Judge one scenario. An error in the scenario itself is never a pass."""
     made, began = [], time.monotonic()
 
     def new(**state):
-        made.append(fakehost.Host(target, real_distrobox=real_distrobox, **state))
+        made.append(fakehost.Host(target, real_distrobox=real_distrobox, real_dialog=dialog, **state))
         made[-1].package, made[-1].council = package, council
         return made[-1]
     error = None
@@ -53,7 +53,7 @@ def one(name, function, target, bounds, package=None, real_distrobox=None, counc
     return result
 
 
-def run(target, bounds, only=None, package=None, council=None, real_distrobox=None, jobs=10, tell=lambda r: None):
+def run(target, bounds, only=None, package=None, council=None, real_distrobox=None, dialog=None, jobs=10, tell=lambda r: None):
     chosen = {**scenarios.ALL, **(scenarios.PACKAGING if council else {})}
     if real_distrobox:  # that one is a shell script itself, so it never gets a path that a shell would interpret
         chosen.pop("odd_characters_are_never_a_command")
@@ -67,7 +67,7 @@ def run(target, bounds, only=None, package=None, council=None, real_distrobox=No
     results = {}
 
     def judge(name):
-        results[name] = one(name, chosen[name], target, bounds, package, real_distrobox, council)
+        results[name] = one(name, chosen[name], target, bounds, package, real_distrobox, council, dialog)
         tell(results[name])
     with ThreadPoolExecutor(jobs) as pool:
         list(pool.map(judge, [n for n in chosen if n not in alone]))
@@ -109,6 +109,7 @@ def report(about, control, a, results, counts):
             + "; ".join([*r["notes"], *(f"**{n}**" for n in dict.fromkeys(n for n, _ in r["failed"])), *r["gaps"], *([r["error"]] if r["error"] else [])]).replace("|", "/").replace("\n", " ")
             + " |" for r in results]
     return "\n".join([f"# {about}", "", kind, "", f"Limits: open {a.open:g} s, fail {a.fail:g} s. Real distrobox script: {'yes' if a.real_distrobox else 'no'}. "
+                      f"Real failure window program: {'yes' if a.dialog else 'no'}. "
                       + packaging_line(results) + " "
                       + ", ".join(f"{n} {v}" for v, n in counts.items()) + ".", "", "| Scenario | Result | Seconds | Notes and failed checks |", "|---|---|---|---|", *rows, ""])
 
@@ -125,6 +126,7 @@ def main():
     p.add_argument("--only", nargs="+", metavar="SCENARIO", choices=[*scenarios.ALL, *scenarios.PACKAGING])
     p.add_argument("--council", type=Path, help="with --rev or --tree: Council as built from it, to test installing and the menu entry")
     p.add_argument("--real-distrobox", type=Path, help="folder with a distribution's own distrobox scripts")
+    p.add_argument("--dialog", type=Path, help="the real failure window program: its words and buttons go to a stand-in for kdialog")
     p.add_argument("--json", type=Path)
     p.add_argument("--report", type=Path, help="write the results as a Markdown table")
     p.add_argument("--jobs", type=int, default=10)
@@ -149,7 +151,7 @@ def main():
             sys.exit(print(f"No scripts/council-launcher.py in {about}: nothing to test.", file=sys.stderr) or 2)
         print(f"Testing {about}", flush=True)
         results = run(target, SimpleNamespace(open=a.open, fail=a.fail), a.only, package, a.council and a.council.resolve(),
-                      a.real_distrobox, a.jobs, say)
+                      a.real_distrobox, a.dialog, a.jobs, say)
     counts = {v: sum(r["verdict"] == v for r in results) for v in ("PASS", "FAIL", "UNKNOWN")}
     print(", ".join(f"{n} {v}" for v, n in counts.items()))
     packaged = packaging_line(results)

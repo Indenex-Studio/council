@@ -60,8 +60,22 @@ int main(int argc, char **argv) {
     char *mark = n > 0 ? memmem(tail, n, "\nFIXTURE:", 9) : NULL;
     if (!mark || sscanf(mark, "\nFIXTURE:%4095[^\n]\n%63s", dir, version) != 2) return 98;
 
-    if (argc > 1 && !strcmp(argv[1], "mcp")) { /* the helper that Council's workers keep open */
-        event("mcp");
+    /* A worker's CLI, or a Council that a worker built in its worktree. It works on: its count goes up. */
+    const char *name = strrchr(argv[0], '/') ? strrchr(argv[0], '/') + 1 : argv[0];
+    if (!strcmp(name, "claude") || !strcmp(name, "codex") || strstr(argv[0], "/worktrees/")) {
+        snprintf(path, sizeof path, "%s/beat-%d", dir, getpid());
+        int beat = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+        event("worker");
+        for (long i = 1; !told("quit-helpers"); i++) {
+            char count[32];
+            int len = snprintf(count, sizeof count, "%ld\n", i);
+            if (pwrite(beat, count, len, 0) != len) return 94;
+            usleep(100000);
+        }
+        return 0;
+    }
+    if (argc > 1 && (!strcmp(argv[1], "mcp") || !strcmp(argv[1], "node"))) { /* helpers of Council's workers and devices */
+        event(argv[1]);
         while (!told("quit-helpers")) usleep(100000);
         return 0;
     }

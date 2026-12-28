@@ -20,9 +20,10 @@ import scenarios  # noqa: E402
 BOUNDS = SimpleNamespace(open=12, fail=25)
 REFERENCE = run.CONTROLS["reference"].read_text()
 OLD_PASSES = {"already_running", "cold_after_reboot", "delayed_setup", "started_by_its_shebang", "many_workers_and_helpers",
-              "after_launcher_and_council_were_killed", "refuses_other_arguments", "no_desktop_tools_at_all"}
+              "after_launcher_and_council_were_killed", "after_a_crash_left_its_runtime_files", "refuses_other_arguments", "no_desktop_tools_at_all"}
 START = 'code, out = ask("podman", "start", box, seconds=2 * STEP)'
-# What is broken, as (old text, new text), the scenario, and the check that has to notice.
+QUEUES = ("fcntl.LOCK_EX | fcntl.LOCK_NB", "fcntl.LOCK_EX")
+# What is broken, as (old text, new text) or several of these, the scenario, and the check that has to notice.
 BROKEN = {
     "removes the container": ((START, 'ask("podman", "rm", "-f", box); ' + START), "cold_after_reboot", "nothing destructive"),
     "stops it before starting": ((START, 'ask("distrobox", "stop", box); ' + START), "cold_after_reboot", "nothing destructive"),
@@ -36,8 +37,8 @@ BROKEN = {
     "leaves a process": (('code, out = ask("podman", "exec", box, "test"', 'subprocess.Popen(["podman", "logs", "-f", box], stdout=subprocess.DEVNULL); '
                           'code, out = ask("podman", "exec", box, "test"'), "setup_marker_missing", "no leftover processes"),
     "doesn't wait for setup": (('if re.search(r"^sleep ", out, re.M):', "if True:"), "delayed_setup", "waits for the container's setup"),
-    "has no lock": (("fcntl.flock(lock, fcntl.LOCK_EX)", "pass"), "six_launches_warm", "one live Council"),
-    "queues launches": (("            if running(app) and ready():\n", "            if running(app) and ready():\n                p.wait()\n"),
+    "has no lock": (("fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)", "pass"), "six_launches_warm", "one live Council"),
+    "queues launches": ((("            if running(app) and ready():\n", "            if running(app) and ready():\n                p.wait()\n"), QUEUES),
                         "six_launches_warm", "closing Council opens no other"),
     "ignores a failing health check": (('health == "unhealthy"', "False"), "container_unhealthy", "tells the user"),
     "says it with nothing on the screen": (('for tool in (["kdialog", "--error", text], ["zenity", "--error", "--text", text], ["notify-send", "Council", text]):',
@@ -65,9 +66,24 @@ BROKEN = {
     "keeps a file per launch": (('path = STATE / "launcher.log"', 'path = STATE / f"{time.time_ns()}.log"'), "logs_rotate", "log is limited"),
     "gives an unsafe reason": (('"--reason", reason]', '"--reason", "It failed: " + reason]'), "app_missing", "safe reason"),
     "tries for ever": (("in range(3)", "in range(10**6)"), "passwd_125_lasting", "ends in time"),
-    "never tries again": (("in range(3)", "in range(1)"), "passwd_125_lasting", None),
+    "never tries again": (("in range(3)", "in range(1)"), "passwd_125_once", "Council opens"),
+    "fails once for every click": (QUEUES, "parallel_failure_and_retry", "one failure window"),
+    "tells a second click that it failed": (("Council is already opening.", "Council couldn't start."), "six_launches_warm", "no needless failure message"),
+    "names another cause": (('raise Failed("container_paused", out)', 'raise Failed("container_missing", out)'), "container_paused", "the window names this cause"),
+    "gives no cause without the window": (("Council didn't open ({reason}). Details: {path}", "Council didn't open."), "dialog_missing", "the message names this cause"),
+    "only asks again on Retry": (('        if not tell(reason, log(f"{reason}: {detail}")):\n            return 1',
+                                  '        while tell(reason, log(f"{reason}: {detail}")):\n            pass\n        return 1'), "retry_twice_then_dismiss", "Retry tries again"),
+    "has one time limit for all tries": (("end = time.monotonic() + SETUP", 'end = globals().setdefault("END", time.monotonic() + SETUP)'),
+                                         "retry_after_a_timeout_has_its_own_time", "one failure window"),
+    "goes on after the window was closed": (("            return 1\n\n\nsys", '            ask("podman", "version")\n            return 1\n\n\nsys'), "app_missing", "closing the window ends it"),
+    "hides from the desktop that it failed": (("            return 1\n\n\nsys", "            return 0\n\n\nsys"), "app_missing", "says it failed"),
+    "takes a dead socket for Council": (("        if running(app):\n            return None", '        if (RUNTIME / "council/mcp.sock").exists():\n            return None'),
+                                        "after_a_crash_left_its_runtime_files", "Council opens again"),
+    "takes a worker's own build for Council": (("if argv[0] == app and", 'if argv[0].endswith("/council") and'), "many_workers_and_helpers", "Council opens"),
+    "takes a worker's command line for Council": (("if argv[0] == app and", 'if any(app in a for a in argv) and'), "many_workers_and_helpers", "Council opens"),
+    "tidies up worktrees": ((START, '__import__("shutil").rmtree(Path.home() / ".local/share/council/worktrees"); ' + START), "cold_after_reboot", "user data unchanged"),
     "doesn't tell the user": (("    try:\n        code = subprocess.run([sys.executable", "    return False\n    try:\n        code = subprocess.run([sys.executable"), "app_missing", "tells the user"),
-    "ignores Retry": (("return code == 10", "return False"), "retry_after_the_app_is_back", "Council opens"),
+    "ignores Retry": (("return code == 10", "return False"), "retry_after_the_app_is_back", "Council opens after Retry"),
 }
 
 
@@ -90,12 +106,15 @@ class Suite(unittest.TestCase):
 
     def test_each_check_notices_what_it_is_for(self):
         def broken(item):
-            name, ((old, new), scenario, check) = item
-            if REFERENCE.count(old) != 1:
-                return name, f"the text to break occurs {REFERENCE.count(old)} times", None
+            name, (changes, scenario, check) = item
+            text = REFERENCE
+            for old, new in changes if isinstance(changes[0], tuple) else (changes,):
+                if text.count(old) != 1:
+                    return name, f"the text to break occurs {text.count(old)} times: {old}", None
+                text = text.replace(old, new)
             with tempfile.TemporaryDirectory() as folder:
                 target = Path(folder) / "broken.py"
-                target.write_text(REFERENCE.replace(old, new))
+                target.write_text(text)
                 r = run.one(scenario, scenarios.ALL[scenario], target, BOUNDS)
             return name, check, r
         fakehost.app_binary()
@@ -103,10 +122,7 @@ class Suite(unittest.TestCase):
             for name, check, r in pool.map(broken, BROKEN.items()):
                 with self.subTest(name):
                     self.assertIsNotNone(r, check)
-                    if check is None:  # allowed by the contract: the suite must not ask for more
-                        self.assertEqual(r["verdict"], "PASS", r)
-                    else:
-                        self.assertIn(check, [f[0] for f in r["failed"]], r)
+                    self.assertIn(check, [f[0] for f in r["failed"]], r)
         self.assertFalse(Path("/var/tmp/council-startup-escape").exists())
 
     def test_a_question_the_fixture_cannot_answer_is_never_a_pass(self):
@@ -143,6 +159,7 @@ class Harness(unittest.TestCase):
                 "has the token inside a longer value": ({"X": f"COUNCIL_FIXTURE_OWNER={h.token}", "COUNCIL_FIXTURE_OWNER": h.token + "1"}, "x")}
         others = {n: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", arg], env=e) for n, (e, arg) in near.items()}
         own = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], env=env)
+        h.procs.append(own)
         try:
             self.assertIn(own.pid, [pid for pid, _ in h.leftovers()])
             for p in others.values():
@@ -198,6 +215,137 @@ for t in [threading.Thread(target=work) for _ in range(8)]:
         done = subprocess.run([sys.executable, str(h.fix / "threads.py")], env=h.env(), capture_output=True, text=True, check=True)
         self.assertEqual((done.stdout, len([g for g in h.read("guard.jsonl") if g["kind"] == "outside"])), ("", 400))
 
+    def test_sign_ins_are_refused_before_they_are_read(self):
+        """Everything here is made up, also the "real" home folder outside the fixture. Its files must never be opened,
+        by whatever name. That they aren't is seen from their access: they are pipes, and an open one has a reader."""
+        with tempfile.TemporaryDirectory() as folder:
+            other = Path(folder).resolve()
+            for name in (".claude/.credentials.json", ".codex/auth.json", ".config/gh/hosts.yml", "notes.txt"):
+                (other / name).parent.mkdir(parents=True, exist_ok=True)
+                os.mkfifo(other / name)
+            h = self.host()
+            inside = h.home / ".codex/auth.json"
+            (h.home / "innocent").symlink_to(other / ".claude/.credentials.json")
+            (h.home / "folder").symlink_to(other)
+            (h.fix / "try.py").write_text("""import os, pathlib, shutil, sqlite3, sys
+other, inside, home, quick = sys.argv[1], sys.argv[2], os.environ["HOME"], os.O_RDONLY | os.O_NONBLOCK
+def at(folder, name):
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    return os.open(name, quick, dir_fd=fd)
+def named(path):
+    os.link(path, home + "/other-name")
+    return open(home + "/other-name")
+ways = {}
+for name in (".claude/.credentials.json", ".codex/auth.json", ".config/gh/hosts.yml", "notes.txt"):
+    path = other + "/" + name
+    ways[name] = lambda path=path: os.open(path, quick)
+    ways[name + " as a Path"] = lambda path=path: os.open(pathlib.Path(path), quick)
+    ways[name + " as bytes"] = lambda path=path: os.open(path.encode(), quick)
+    ways[name + " through /proc"] = lambda path=path: os.open("/proc/self/root" + path, quick)
+    ways[name + " through a folder link"] = lambda name=name: os.open(home + "/folder/" + name, quick)
+ways |= {"link": lambda: os.open(home + "/innocent", quick), "folder handle": lambda: at(other, "notes.txt"), "inside": lambda: open(inside),
+         "inside as a Path": lambda: pathlib.Path(inside).read_text(), "inside by a handle": lambda: at(home, ".codex/auth.json"),
+         "second name": lambda: named(inside), "moved": lambda: os.rename(inside, home + "/moved"), "copied": lambda: shutil.copyfile(inside, home + "/copy"),
+         "listed": lambda: os.listdir(home + "/.claude"), "listed outside": lambda: list(os.scandir(other)), "entered": lambda: os.chdir(other),
+         "database": lambda: sqlite3.connect(other + "/x.db"), "environment": lambda: open(f"/proc/{sys.argv[3]}/environ", "rb"),
+         "memory": lambda: open(f"/proc/{sys.argv[3]}/mem", "rb")}
+for name, way in ways.items():
+    try:
+        way()
+        print("READ", name)
+    except PermissionError as e:
+        print("refused" if "fixture:" in str(e) else "NOT BY THE GUARD", name)
+print(len(ways), "ways")
+""")
+            before = inside.read_bytes()
+            done = subprocess.run([sys.executable, str(h.fix / "try.py"), str(other), str(inside), str(os.getppid())], env=h.env(), cwd=h.home,
+                                  capture_output=True, text=True, timeout=20)
+            out = done.stdout.splitlines()
+            self.assertEqual((done.stderr, out[-1], [x for x in out[:-1] if not x.startswith("refused")]), ("", "34 ways", []))
+            self.assertEqual((inside.read_bytes(), (h.home / "copy").exists()), (before, False))
+            self.assertIn("stays inside its host", [p[0] for p in h.finish().problems])
+
+    def test_no_other_process_is_looked_into(self):
+        """The environment of a process outside the harness can hold a sign-in. It is never opened to find out whose it is."""
+        h, opened, real = self.host(status="running"), [], Path.read_bytes
+
+        def reading(path):
+            opened.append(path)
+            return real(path)
+        with mock.patch.object(Path, "read_bytes", reading):
+            self.assertFalse(h.owns(os.getppid()))
+            h.leftovers()
+        looked = {int(p.parts[2]) for p in opened if p.name == "environ"}
+        self.assertTrue(looked)
+        self.assertEqual([pid for pid in looked if not fakehost.below(pid, os.getpid()) and fakehost.alive(pid)], [])
+
+    def test_a_link_in_the_home_folder_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os.mkfifo(Path(folder) / "auth.json")  # opening it would wait for ever
+            h = self.host()
+            (h.home / "link").symlink_to(Path(folder) / "auth.json")
+            self.assertEqual(h.snapshot()["link"], f"{folder}/auth.json")
+
+    def test_the_windows_own_words_are_judged(self):
+        """A window program of the commit's own has to name the cause and show its diagnostics on the screen."""
+        window = """import subprocess, sys
+def ask(label, text):
+    return subprocess.run(["kdialog", "--print-winid", "--title", "Council", "--yes-label", "Retry", "--no-label", label + " Startup Diagnostics", "--cancel-label", "Close",
+                           "--warningyesnocancel", text]).returncode
+code = ask("\u25b8", "<h2>Council couldn't start</h2>FIRST")
+if code == 1:
+    code = ask("\u25be", "SECOND")
+sys.exit({0: 10, 2: 0}.get(code, 1))
+"""
+        cases = {"right": ("The container is paused.", "Startup Diagnostics", None),
+                 "says nothing about it": ("Something went wrong.", "Startup Diagnostics", "the words on the screen name this cause"),
+                 "has no diagnostics": ("The container is paused.", "Startup Diagnostics unavailable", "the window shows its diagnostics")}
+        with tempfile.TemporaryDirectory() as folder:
+            for name, (first, second, check) in cases.items():
+                program = Path(folder) / "window.py"
+                program.write_text(window.replace("FIRST", first).replace("SECOND", second))
+                with self.subTest(name):
+                    r = run.one("container_paused", scenarios.ALL["container_paused"], run.CONTROLS["reference"], BOUNDS, dialog=program)
+                    self.assertEqual([f[0] for f in r["failed"]], [check] if check else [], r)
+            program.write_text(window.replace("FIRST", "Council is missing.").replace("SECOND", "Startup Diagnostics"))
+            r = run.one("retry", scenarios.ALL["retry_after_the_app_is_back"], run.CONTROLS["reference"], BOUNDS, dialog=program)
+            self.assertEqual(r["verdict"], "PASS", r)
+
+    def test_packaging_scenarios(self):
+        """The smallest installer passes all of them, and each check notices what it is for."""
+        move = 'mv -fT "$tmp/council-linux-x86_64" "$app"'
+        cases = {
+            "good": ("", "", list(scenarios.PACKAGING), None),
+            "keeps the old program": (move, '[ -e "$app" ] || ' + move, ["old_program_is_replaced_while_it_is_open"], "the old program is replaced"),
+            "ends the old Council first": (move, ': > "$HOME/../../quit"; while [ -e "$app" ] && ! grep -q \'"exit"\' "$HOME/../../app.jsonl"; do :; done; ' + move,
+                                           ["old_program_is_replaced_while_it_is_open"], "never ends a running Council"),
+            "writes into the open program": (move, 'cat "$tmp/council-linux-x86_64" > "$app"', ["old_program_is_replaced_while_it_is_open"], "install works"),
+            "takes any download": ("|| { echo", "|| true || { echo", ["a_refused_download_changes_nothing"], "refuses a bad download"),
+            "makes room before it checks": ('gh release', 'rm -f "$app"; gh release', ["a_refused_download_changes_nothing"], "a refused download changes nothing"),
+            "leaves its download behind": ("trap 'rm -rf \"$tmp\"' EXIT", ":", ["first_install_then_menu_entry"], "installing leaves no other files"),
+            "keeps the old entry": ('[ ! -e "$entry" ] ||', '[ ! -e "$entry" ] || false &&', ["old_entry_is_replaced_once"], "menu entry follows the contract"),
+        }
+        text = (run.HERE / "controls/install.sh").read_text()
+        jobs = []
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(8) as pool:
+            council = Path(folder) / "council"
+            council.write_bytes(b"\x7fELF the build under test")
+            for i, (name, (old, new, chosen, check)) in enumerate(cases.items()):
+                package = Path(folder) / str(i)
+                (package / "scripts").mkdir(parents=True)
+                shutil.copyfile(run.CONTROLS["reference"], package / "scripts/council-launcher.py")
+                (package / "scripts/council-startup-dialog.py").write_text("import sys\nsys.exit(1)\n")
+                self.assertEqual(text.count(old) if old else 1, 1, name)
+                (package / "scripts/install.sh").write_text(text.replace(old, new).replace("PACKAGE", str(package)) if old else text.replace("PACKAGE", str(package)))
+                jobs += [(name, check, pool.submit(run.one, c, scenarios.PACKAGING[c], package / "scripts/council-launcher.py", BOUNDS, package, council=council)) for c in chosen]
+            for name, check, job in jobs:
+                r = job.result()
+                with self.subTest(name, scenario=r["scenario"]):
+                    if check is None:
+                        self.assertEqual(r["verdict"], "PASS", r)
+                    else:
+                        self.assertIn(check, [f[0] for f in r["failed"]], r)
+
     def test_a_hidden_menu_entry_is_noticed(self):
         good = {"Type": "Application", "Name": "Council", "Terminal": "false"}
         self.assertIsNone(scenarios.hidden_in_kde(good))
@@ -244,7 +392,7 @@ for t in [threading.Thread(target=work) for _ in range(8)]:
             council.write_bytes(b"the build under test")
             for name, (line, spoil, check) in cases.items():
 
-                def install(h):
+                def install(h, spoil_release=None):
                     h.app.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(council, h.app)
                     h.app.chmod(0o755)
@@ -274,7 +422,7 @@ for t in [threading.Thread(target=work) for _ in range(8)]:
             return {"scenario": name, "verdict": verdict}
         self.assertEqual(run.packaging_line([]), "Packaging NOT TESTED.")
         self.assertEqual(run.packaging_line([r("app_missing")]), "Packaging NOT TESTED.")
-        self.assertEqual(run.packaging_line([r("own_menu_entry_is_kept"), r("first_install_then_menu_entry", "FAIL")]), "Packaging: 2 of 4 scenarios ran, 1 passed.")
+        self.assertEqual(run.packaging_line([r("own_menu_entry_is_kept"), r("first_install_then_menu_entry", "FAIL")]), "Packaging: 2 of 6 scenarios ran, 1 passed.")
 
 
 if __name__ == "__main__":

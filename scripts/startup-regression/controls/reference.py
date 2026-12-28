@@ -44,13 +44,13 @@ def ask(*command, seconds=STEP):
     try:
         p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     except FileNotFoundError:
-        raise Failed("dependency_missing", f"{command[0]} not found")
+        raise Failed(f"{command[0]}_missing", f"{command[0]} not found")
     try:
         out = p.communicate(timeout=seconds)[0].decode(errors="replace")
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         p.communicate()
-        raise Failed("podman_unresponsive", f"{command[:2]} gave no answer in {seconds} s")
+        raise Failed("container_start_timeout" if command[1] == "start" else "podman_unresponsive", f"{command[:2]} gave no answer in {seconds} s")
     log(f"{command[:2]} exit code {p.returncode}: {out[-2000:]}")
     return p.returncode, out
 
@@ -105,13 +105,20 @@ def prepare(box, app):
         time.sleep(.3)
     code, out = ask("podman", "exec", box, "test", "-x", app)
     if code:
-        raise Failed("app_missing" if code == 1 else "container_unhealthy", f"{app} not found, exit code {code}: {out}")
+        raise Failed("app_missing" if code == 1 else "app_check_failed", f"{app} not found, exit code {code}: {out}")
+    code, out = ask("podman", "exec", box, "ldd", app)
+    if "not found" in out:
+        raise Failed("app_dependency_missing", out)
 
 
 def launch(box, app):
     """Start Council and return its process once it is up. The lock is held only until then."""
     with open(RUNTIME / "council-launcher.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:  # the other launcher opens Council, or says why it can't
+            subprocess.run(["notify-send", "Council", "Council is already opening."], check=False)
+            return None
         if running(app):
             return None
         prepare(box, app)
@@ -119,7 +126,7 @@ def launch(box, app):
         try:
             p = subprocess.Popen(["distrobox", "enter", box, "--", app], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
         except FileNotFoundError:
-            raise Failed("dependency_missing", "distrobox not found")
+            raise Failed("distrobox_missing", "distrobox not found")
         end = time.monotonic() + READY
         while time.monotonic() < end:
             if p.poll() is not None:
