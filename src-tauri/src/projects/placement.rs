@@ -169,9 +169,20 @@ fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegate
     if ["model", "effort", "speed"].iter().any(|k| args.get(*k).is_some()) {
         notes.push("its model, effort or speed choice was dropped, because cloud tasks can't honor it".to_string());
     }
+    let is_review = super::worker_accounts::is_review(task) || super::worker_accounts::is_review(args);
+    // The project left Codex out, so its review stays with Claude: on the web when that can take it.
+    // Critical work keeps its routing, which a web session can't enforce.
+    if is_review && delegated.kind == BackendKind::Claude && super::worker_accounts::no_codex(st, project)? {
+        let critical = args["review_of"].as_str().map(|id| st.store.thread(id).and_then(|t| crate::orchestration::dispatch::critical(&st.store, &t))).transpose()?;
+        if critical == Some(false) && args["visual"] != true && claude_web_takes(st, project, args, task, delegated) {
+            return Ok(Placement::Cloud(delegated.clone(), (!notes.is_empty()).then(|| notes.join("; "))));
+        }
+        return local("this project's worker accounts include no Codex account, and Claude on the web can't take this review");
+    }
+    let low = if is_review { overflow::nearly_out_among(st, &super::worker_accounts::allowed(st, project)?) } else { overflow::codex_nearly_out(st)? };
     // Usage is a reason to change provider, not to wait: when Codex is out or nearly out and
     // routing picked a Claude account that isn't, the work goes there.
-    if delegated.kind == BackendKind::Claude && args["visual"] != true && overflow::codex_nearly_out(st)? && !crate::chats::nearly_out(st, &delegated.id) {
+    if delegated.kind == BackendKind::Claude && args["visual"] != true && low && !crate::chats::nearly_out(st, &delegated.id) {
         // A web session has no reply Council can read: only a review comes back (as a commit).
         let review = args["review_of"].is_string();
         if (!review && args["permission_profile"] == "read_only") || (review && !claude_web_takes(st, project, args, task, delegated)) {

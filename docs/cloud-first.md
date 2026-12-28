@@ -169,3 +169,22 @@ that wasn't already open) ends with it too, so local workers' .NET builds don't 
 MSBuild or compiler servers (`MSBUILDDISABLENODEREUSE=1`, `DOTNET_CLI_USE_MSBUILD_SERVER=0`,
 `UseSharedCompilation=false`). Code: [projects/lifecycle.rs](../src-tauri/src/projects/lifecycle.rs)
 (Linux 5.3 or later, for pidfd).
+
+## The accounts a project allows
+
+With accounts ticked under **Default worker accounts** in a project's settings, the ones left out get no
+automatic review and no work that Council moves off another account. With none ticked nothing is restricted.
+
+- It covers Council's own reviews, the coordinator's reviews (`spawn_worker` with `review_of`), the
+  replacement of a silent, failed or lost review, a fresh session for a silent Claude web worker, and work
+  that moves off an account at its usage limit. The second seat of the project chat is no worker account.
+- Among the allowed accounts the rules stay the same: another provider first, never the author's account
+  when that can be avoided, always another provider when the review policy requires it, and two accounts
+  other than the author's for critical work.
+- When no allowed account can take a review, it stays pending. The coordinator hears once which account
+  can't and why, and the review starts on a later heartbeat when one can. Nothing runs on an account left out.
+- A review still waiting in the queue is checked again before it starts. When its account was left out
+  since, Council replaces its own review with one on an allowed account. The coordinator's stays queued with
+  the reason. A turn that already started goes on, and its verdict counts.
+- Not restricted: where a coordinator's other new work starts, cloud overflow, and an account the user picks
+  by hand.

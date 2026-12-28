@@ -1389,12 +1389,7 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
 /// coordinator already sent this commit for review, so the worker's own finish isn't waited for.
 async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, count: usize, live: usize, asked: bool) -> Result<()> {
     let project = st.store.project(&t.project_id)?;
-    let used: Vec<String> = history(st, &t.id)?
-        .into_iter()
-        .filter(|c| c.sha == head && c.action.starts_with("review:"))
-        .filter_map(|c| c.detail)
-        .filter_map(|id| st.store.thread(&id).ok().and_then(|r| r.account_id))
-        .collect();
+    let used = reviewed_by(st, &t.id, head)?;
     // Whatever cut one review off from Codex may do it to the next one too.
     let found = match lost_at(st, &t.id, head)?.then(|| other_provider(st, &project, t, count, &used)).flatten() {
         Some(accounts) => Ok(accounts),
@@ -1535,6 +1530,41 @@ async fn replace_lost(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, r
     report_once(st, sink, t, head, &lost_step(&r.id), &text)
 }
 
+/// A queued review of Council's own whose account the project left out since (see
+/// `worker_accounts`): take it back, so that the next step starts one on an allowed account. Without
+/// such an account it stays where it is, and says why once.
+pub(super) async fn replace_unstarted(st: &Arc<AppState>, sink: &Sink, r: &Thread, why: &str) -> Result<()> {
+    let Some(target) = review_target(st, r) else { return Ok(()) };
+    let t = st.store.thread(&target)?;
+    let Some(slot) = history(st, &target)?.into_iter().find(|c| c.action.starts_with("review:") && c.detail.as_deref() == Some(r.id.as_str())) else { return Ok(()) };
+    let project = st.store.project(&t.project_id)?;
+    if let Err(none) = reviewer_accounts(st, &project, &t, 1, &reviewed_by(st, &t.id, &slot.sha)?) {
+        let text = format!("The review of thread {} \"{}\" at {} by thread {} waits: {why}, and {none:#}.", t.number, t.title, &slot.sha[..8.min(slot.sha.len())], r.number);
+        report_once(st, sink, &t, &slot.sha, &format!("account-left-out:{}", r.id), &text)?;
+        return Ok(());
+    }
+    super::remove_unstarted_of(st, &r.id, &[ORIGIN]).await?;
+    // The next review may get the same number, and with it the same branch name.
+    if let (false, Some(repo), Some(branch)) = (r.cloud, project.repo_path.as_deref(), r.branch.as_deref()) {
+        super::overflow::drop_empty_branch(Path::new(repo), branch, r);
+    }
+    sink("history-removed", json!({"kind": "thread", "id": r.id}));
+    sink("projects-changed", json!({}));
+    release(st, &t.id, &slot.sha, &slot.action);
+    super::note(st, sink, &t.id, &format!("Council took back the review by thread {}, which never started: {why}. It starts one on another account.", r.number));
+    Ok(())
+}
+
+/// The accounts that Council's reviews of this commit were given to.
+fn reviewed_by(st: &AppState, thread: &str, head: &str) -> Result<Vec<String>> {
+    Ok(history(st, thread)?
+        .into_iter()
+        .filter(|c| c.sha == head && c.action.starts_with("review:"))
+        .filter_map(|c| c.detail)
+        .filter_map(|id| st.store.thread(&id).ok().and_then(|r| r.account_id))
+        .collect())
+}
+
 /// A finished worker needs no review any more, unless the coordinator asked for one of this commit
 /// and it has no verdict yet. Finished doesn't mean reviewed: the coordinator can mark a worker done
 /// by itself, and the older pull requests that `clear_sweep` has it send to review are all of
@@ -1639,7 +1669,10 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
     let done: Vec<_> = history(st, &t.id)?.into_iter().filter(|c| c.sha == head).collect();
     let gave_up = done.iter().find(|c| c.action == lost_step(&r.id)).map(|c| c.created_at);
     // Council then said that it can't start another one. Not over and over.
-    let refused = gave_up.is_some_and(|at| done.iter().any(|c| c.action == "escalate" && c.created_at >= at));
+    // One the project's choice of accounts kept back starts once that allows another account.
+    let kept_back = |c: &Claimed| c.detail.as_deref().is_some_and(super::worker_accounts::barred)
+        && st.store.project(&t.project_id).and_then(|p| reviewer_accounts(st, &p, &t, 1, &[])).is_ok();
+    let refused = gave_up.is_some_and(|at| done.iter().any(|c| c.action == "escalate" && c.created_at >= at && !kept_back(c)));
     if refused || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == head) || is_blocked(st, &t.id, &r.id)
         || over(st, &t, &head)? || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
         || super::current_head(st, &t).await? != head
@@ -1747,27 +1780,29 @@ const LIMIT_WAIT_MS: i64 = 30 * 60_000;
 /// Times one hit limit's turn is tried again before the coordinator and the user decide.
 const LIMIT_TRIES: usize = 3;
 
-/// The account a worker cut off by its usage limit can go on with, or None to wait for the reset.
+/// The account a worker cut off by its usage limit can go on with, or None to wait for the reset, and
+/// then whether one could have taken it that the project leaves out.
 /// An account that is nearly out too is no help. Critical work, work on another computer (its own
 /// sign-in) and a model the other provider doesn't have stay where they are.
-fn limit_fallback(st: &AppState, t: &Thread, account: &str) -> Result<Option<Account>> {
+fn limit_fallback(st: &AppState, t: &Thread, account: &str) -> Result<(Option<Account>, bool)> {
     let elsewhere = t.worktree_path.as_deref().is_some_and(|w| crate::devices::split(w).is_some());
     if elsewhere || crate::orchestration::dispatch::critical(&st.store, t)? {
-        return Ok(None);
+        return Ok((None, false));
     }
     let now = now_ms();
     let reset = crate::chats::limits(st).into_iter().find(|l| l.account_id == account && l.limited).and_then(|l| l.resets_at).map(|r| r.saturating_mul(1000));
     if reset.is_some_and(|r| r > now && r - now <= LIMIT_WAIT_MS) {
-        return Ok(None);
+        return Ok((None, false));
     }
-    let mut others: Vec<Account> = st.store.accounts()?.into_iter()
+    let project = st.store.project(&t.project_id)?;
+    let (mut others, left_out): (Vec<Account>, Vec<Account>) = st.store.accounts()?.into_iter()
         .filter(|a| a.id != account && !crate::chats::nearly_out(st, &a.id))
         .filter(|a| t.model.is_none() || a.kind.as_str() == t.backend)
         // A route the policies, a pinned account or routing refuse for this work is no way out.
         .filter(|a| crate::orchestration::launch(&st.store, &st.settings(), a, Some(&t.project_id), Some(&t.id), t.model.as_deref(), None).is_ok())
-        .collect();
+        .partition(|a| super::worker_accounts::allows(&project, &a.id));
     others.sort_by_key(|a| a.kind.as_str() != t.backend);
-    Ok(others.into_iter().next())
+    Ok((others.into_iter().next(), !left_out.is_empty()))
 }
 
 /// A local worker whose turn was cut off by its account's usage limit: move it to an account with
@@ -1781,8 +1816,12 @@ async fn continue_after_limit(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Re
         || (remote && now_ms() < hit + crate::orchestration::UNDATED_HOLD_MS);
     let prefix = format!("limit:{hit}:");
     let tries = history(st, &t.id)?.iter().filter(|c| c.action.starts_with(&prefix) && c.completed).count();
-    let other = if held { limit_fallback(st, t, account)? } else { None };
+    let (other, left_out) = if held { limit_fallback(st, t, account)? } else { (None, false) };
     if held && (other.is_none() || tries > 0) {
+        if other.is_none() && left_out {
+            let text = format!("Thread {} \"{}\" hit its account's usage limit and waits for the reset: {}.", t.number, t.title, super::worker_accounts::no_move());
+            report_once(st, sink, t, "", &format!("account-left-out:{hit}"), &text)?;
+        }
         return Ok(());
     }
     if tries >= LIMIT_TRIES {
@@ -1995,7 +2034,11 @@ fn schedule(st: &Arc<AppState>, sink: &Sink, thread_id: &str, ms: u64) {
 
 async fn escalate(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reason: &str) -> Result<()> {
     if claim(st, &t.id, head, "escalate", Some(reason))? {
-        let text = format!("Council stopped handing off thread {} \"{}\" at {}: {reason}. It needs a decision.", t.number, t.title, &head[..8.min(head.len())]);
+        let text = if super::worker_accounts::barred(reason) {
+            format!("Council can't start the review of thread {} \"{}\" at {} yet: {reason}.", t.number, t.title, &head[..8.min(head.len())])
+        } else {
+            format!("Council stopped handing off thread {} \"{}\" at {}: {reason}. It needs a decision.", t.number, t.title, &head[..8.min(head.len())])
+        };
         super::note(st, sink, &t.id, &text);
         coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
         coordinator::notify_desktop(st, "Work needs a decision", &text);
@@ -2386,7 +2429,7 @@ fn tell_unreviewed(st: &AppState, sink: &Sink, r: &Thread, target: &str) {
 /// Independent accounts for `count` more reviewers. Prefers the project's reviewer account, then
 /// another provider, then another account; never the author's account when it can be avoided.
 pub(crate) fn reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String]) -> Result<Vec<Account>> {
-    let accounts = st.store.accounts()?;
+    let accounts = super::worker_accounts::allowed(st, project)?;
     let having = |held: &dyn Fn(&str) -> bool| accounts.iter().filter(|a| held(&a.id)).map(|a| a.id.clone()).collect::<Vec<_>>();
     let limited = having(&|id| crate::chats::exhausted(st, id));
     let low = having(&|id| crate::chats::nearly_out(st, id));
@@ -2398,7 +2441,10 @@ pub(crate) fn reviewer_accounts(st: &AppState, project: &crate::store::Project, 
     let pick = |limited: &[String]| pick_reviewers(&accounts, limited, project.reviewer_account_id.as_deref(), &author.backend, &author_account, require, critical, count, used);
     match pick(&low) {
         Ok(picked) if picked.iter().all(|a| a.id != author_account) => Ok(picked),
-        _ => pick(&limited),
+        _ => pick(&limited).or_else(|e| match super::worker_accounts::restricted(project) {
+            true => Err(anyhow::Error::msg(super::worker_accounts::none_left(st, project, author, require, critical, count, used)?)),
+            false => Err(e),
+        }),
     }
 }
 
@@ -2527,7 +2573,7 @@ fn web_reviewer_accounts(st: &AppState, project: &crate::store::Project, author:
     // A routing policy that a web session can't enforce keeps the review off the web.
     let options = json!({"cloud":true,"task":{"task_kind":"review","review_of":author.id,"routing_fallback":true}});
     let allowed = |a: &Account| crate::orchestration::launch(&st.store, &st.settings(), a, Some(&project.id), None, None, Some(&options)).is_ok();
-    let claude: Vec<Account> = st.store.accounts()?.into_iter()
+    let claude: Vec<Account> = super::worker_accounts::allowed(st, project)?.into_iter()
         .filter(|a| a.kind == crate::backends::BackendKind::Claude && !crate::chats::nearly_out(st, &a.id) && allowed(a)).collect();
     pick_reviewers(&claude, &[], project.reviewer_account_id.as_deref(), &author.backend, author.account_id.as_deref().unwrap_or_default(), require, false, count, used)
 }
@@ -2558,7 +2604,7 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
         return Err("review policy requires a provider other than Codex, and only Codex reviews in the cloud".into());
     }
     let limited: Vec<String> = crate::chats::limits(st).into_iter().filter(|l| l.limited).map(|l| l.account_id).collect();
-    let codex: Vec<Account> = st.store.accounts().map_err(|e| format!("{e:#}"))?.into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex).collect();
+    let codex: Vec<Account> = super::worker_accounts::allowed(st, project).map_err(|e| format!("{e:#}"))?.into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex).collect();
     if codex.is_empty() || codex.iter().all(|a| crate::chats::nearly_out(st, &a.id)) {
         // The author's own account only once no Codex account has anything left.
         let own = |a: &Account| Some(a.id.as_str()) == author.account_id.as_deref();
@@ -2568,10 +2614,10 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
         }
     }
     if codex.is_empty() {
-        return Err("no Codex account is set up".into());
+        return Err(if super::worker_accounts::restricted(project) { "this project's worker accounts include no Codex account" } else { "no Codex account is set up" }.into());
     }
     // Waiting there would hold the work until Codex resets. What the web can't take reviews here.
-    if super::overflow::codex_nearly_out(st).map_err(|e| format!("{e:#}"))?
+    if super::overflow::nearly_out_among(st, &codex)
         && reviewer_accounts(st, project, author, count, used).is_ok_and(|picked| picked.iter().all(|a| !crate::chats::nearly_out(st, &a.id)))
     {
         return Err(OUT_OF_CODEX.into());
@@ -2580,6 +2626,12 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
     let author_account = author.account_id.clone().unwrap_or_default();
     // A usage-limited account still reviews in the cloud: the task waits there for it.
     let preferred = project.reviewer_account_id.as_deref();
+    // The project's choice may leave only the author's Codex account, while Claude could review too.
+    if super::worker_accounts::restricted(project) && codex.iter().all(|a| a.id == author_account) {
+        if let Some(accounts) = web().ok().filter(|picked| picked.iter().all(|a| a.id != author_account)) {
+            return Ok(accounts);
+        }
+    }
     pick_reviewers(&codex, &[], preferred, "", &author_account, false, critical, count, used)
         .or_else(|_| pick_reviewers(&codex, &limited, preferred, "", &author_account, false, critical, count, &[]))
         .map_err(|e| format!("{e:#}"))
@@ -3016,6 +3068,13 @@ fn fetch_cloud_commit(repo: &Path, t: &Thread, head: &str) -> Result<String> {
 /// One pass over every non-done worker. Runs on each heartbeat tick, so the lifecycle continues
 /// after a restart or a missed status event.
 pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
+    for r in st.store.threads(None).unwrap_or_default() {
+        if r.status == "queued" && (r.created_by != ORIGIN || enabled(st)) {
+            if let Err(e) = super::worker_accounts::requeue(st, sink, &r).await {
+                eprintln!("council: couldn't replace the queued review by thread {}: {e:#}", r.number);
+            }
+        }
+    }
     for r in st.store.threads(None).unwrap_or_default() {
         // Autopilot's own reviewers only while it is on; the coordinator's always.
         if is_cloud_reviewer(&r) && codex_cloud(&r) && (r.created_by != ORIGIN || enabled(st)) {

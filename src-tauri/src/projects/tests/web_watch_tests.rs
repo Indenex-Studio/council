@@ -389,3 +389,31 @@ async fn a_session_whose_check_ins_are_never_read_frees_its_slot() {
         assert_eq!(held, [Some("parallel_limit".to_string()), None], "{change}");
     }
 }
+
+/// A silent session's replacement never goes to an account the project left out, its own included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_keeps_to_the_projects_accounts() {
+    let (f, _) = corrected().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    let allow = |ids: Vec<String>| {
+        let mut p = project_input(&st.store.project(&t.project_id).unwrap());
+        p.default_worker_accounts = ids;
+        st.store.update_project(&t.project_id, &p).unwrap();
+    };
+    allow(vec![codex.id.clone()]);
+    after(&f, 50).await;
+    for _ in 0..3 {
+        after(&f, 50).await;
+    }
+    assert_eq!((lines(root, "launches"), notes(st, t, "waits for a fresh session")), (1, 1), "said once, nothing launched");
+    let e = web_watch::restart_now(st, &f.2, &st.store.thread(&t.id).unwrap()).await.unwrap_err().to_string();
+    assert!(e.contains("this project's worker accounts"), "{e}");
+    let folder = root.join("second");
+    fs::create_dir(&folder).unwrap();
+    let second = st.store.add_account(BackendKind::Claude, "Second", Some(&folder)).unwrap();
+    allow(vec![second.id.clone()]);
+    after(&f, 50).await;
+    assert_eq!(lines(root, "launches"), 2);
+    assert_eq!(st.store.thread(&t.id).unwrap().account_id, Some(second.id));
+}

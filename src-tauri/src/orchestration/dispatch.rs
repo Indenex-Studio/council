@@ -532,6 +532,9 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
 }
 
 pub fn hold(st: &AppState, t: &Thread) -> Result<Option<String>> {
+    if let Some(reason) = crate::projects::worker_accounts::hold(st, t)? {
+        return Ok(Some(reason));
+    }
     let Some(plan) = snapshot(st, t)? else {
         return Ok(None);
     };

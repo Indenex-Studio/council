@@ -4,7 +4,7 @@ use super::*;
 use std::fs;
 
 /// A pushed Codex cloud worker with both "run on the web" project settings and cloud first on.
-async fn pushed() -> (tempfile::TempDir, Arc<AppState>, Thread, String) {
+pub(super) async fn pushed() -> (tempfile::TempDir, Arc<AppState>, Thread, String) {
     let (d, mut st, _sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
     Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
     let root = d.path();
@@ -38,7 +38,7 @@ async fn pushed() -> (tempfile::TempDir, Arc<AppState>, Thread, String) {
     (d, st, t, head)
 }
 
-async fn spawn(st: &Arc<AppState>, t: &Thread, args: serde_json::Value) -> Result<(Thread, serde_json::Value)> {
+pub(super) async fn spawn(st: &Arc<AppState>, t: &Thread, args: serde_json::Value) -> Result<(Thread, serde_json::Value)> {
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: t.project_id.clone(), thread_id: "fixture".into() };
     let row: serde_json::Value = serde_json::from_str(&crate::mcp::tools::call(st, &grant, "spawn_worker", &args).await?)?;
     Ok((st.store.thread(row["id"].as_str().unwrap())?, row))
@@ -61,17 +61,17 @@ async fn a_read_only_claude_worker_on_the_branch_can_review_without_routing_evid
     stop_and_wait(&st, &r.id).await;
 }
 
-fn weekly_left(st: &AppState, account: &Account, pct: f64) {
+pub(super) fn weekly_left(st: &AppState, account: &Account, pct: f64) {
     let row = json!({"account_id":account.id,"provider":account.kind.as_str(),"observed_at_ms":crate::store::now_ms(),
         "weekly_remaining_pct":pct,"weekly_reset_at_ms":crate::store::now_ms() + 86_400_000,"thread_id":null});
     st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", rusqlite::params![account.id, row.to_string()]).unwrap();
 }
 
-fn account(st: &AppState, kind: BackendKind) -> Account {
+pub(super) fn account(st: &AppState, kind: BackendKind) -> Account {
     st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap()
 }
 
-fn review(t: &Thread, extra: serde_json::Value) -> serde_json::Value {
+pub(super) fn review(t: &Thread, extra: serde_json::Value) -> serde_json::Value {
     let mut a = json!({"title":"Review","task":"Review it","permission_profile":"read_only","review_of":t.id,"task_kind":"review","risk":"high"});
     a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     a
@@ -98,7 +98,7 @@ async fn an_assigned_review_starts_without_confirmed_coverage() {
 }
 
 /// Each branch gets its own head on the fake GitHub, and Claude its web sessions.
-fn web(d: &tempfile::TempDir, st: &AppState, head: &str) {
+pub(super) fn web(d: &tempfile::TempDir, st: &AppState, head: &str) {
     fs::create_dir(d.path().join("branches")).unwrap();
     fs::create_dir(d.path().join("messages")).unwrap();
     fs::write(d.path().join("branches/codex+work"), head).unwrap();
@@ -113,7 +113,7 @@ fn commit(d: &tempfile::TempDir, branch: &str, sha: &str, message: &str) {
     fs::write(d.path().join("branches").join(branch.replace('/', "+")), sha).unwrap();
 }
 
-fn verdicts(st: &AppState, t: &Thread) -> Vec<(String, String)> {
+pub(super) fn verdicts(st: &AppState, t: &Thread) -> Vec<(String, String)> {
     st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.kind == "review")
         .map(|i| (i.status.unwrap(), i.data.unwrap()["by_thread"].as_str().unwrap().to_string())).collect()
 }

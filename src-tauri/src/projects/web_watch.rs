@@ -384,7 +384,17 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
         return Ok(true);
     }
     // With its account's usage gone and nowhere else to go, it waits for the reset.
-    let Some(account) = next_account(st, t)? else { return Ok(true) };
+    // Nor to an account that the project leaves out, which it says once.
+    let account = match next_account(st, t)? {
+        Ok(account) => account,
+        Err(why) => {
+            if super::worker_accounts::barred(&why) {
+                let text = format!("Thread {} \"{}\" waits for a fresh session: {why}.", t.number, t.title);
+                autopilot::report_once(st, sink, t, sha, "account-left-out", &text)?;
+            }
+            return Ok(true);
+        }
+    };
     let why = format!("The session has shown nothing for {} minutes", (now - last_sign(&st.store, t)?) / 60_000);
     if let Err(e) = Box::pin(restart(st, sink, t, &account, sha, &why)).await {
         eprintln!("council: no new session for thread {} yet: {e:#}", t.number);
@@ -432,8 +442,10 @@ async fn give_up(st: &Arc<AppState>, sink: &Sink, t: &Thread, why: &str) -> Resu
 }
 
 /// Where a fresh session goes. The same account, unless it is out of usage or other sessions went
-/// silent there too: the cause isn't visible, and it may be the account.
-fn next_account(st: &AppState, t: &Thread) -> Result<Option<Account>> {
+/// silent there too: the cause isn't visible, and it may be the account. Never one that the project
+/// leaves out. Else why there is none.
+fn next_account(st: &AppState, t: &Thread) -> Result<std::result::Result<Account, String>> {
+    let project = st.store.project(&t.project_id)?;
     let own = t.account_id.as_deref().context("Missing Claude account")?;
     let troubled: bool = {
         let c = st.store.conn();
@@ -441,17 +453,27 @@ fn next_account(st: &AppState, t: &Thread) -> Result<Option<Account>> {
         c.query_row("SELECT EXISTS(SELECT 1 FROM web_restarts WHERE account_id=?1 AND at>?2 AND outcome<>'unsent')", params![own, now_ms() - TROUBLED_MS], |r| r.get(0))?
     };
     let spent = crate::chats::exhausted(st, own);
-    if troubled || crate::chats::nearly_out(st, own) {
+    let left_out = !super::worker_accounts::allows(&project, own);
+    let mut other_left_out = false;
+    if troubled || left_out || crate::chats::nearly_out(st, own) {
         // Critical work keeps the route it was given.
         if !crate::orchestration::dispatch::critical(&st.store, t)? {
-            let other = st.store.accounts()?.into_iter().find(|a| a.id != own && a.kind == BackendKind::Claude
-                && !crate::chats::nearly_out(st, &a.id) && allowed(st, t, a).is_ok());
-            if other.is_some() {
-                return Ok(other);
+            let (mine, others): (Vec<Account>, Vec<Account>) = st.store.accounts()?.into_iter()
+                .filter(|a| a.id != own && a.kind == BackendKind::Claude && !crate::chats::nearly_out(st, &a.id) && allowed(st, t, a).is_ok())
+                .partition(|a| super::worker_accounts::allows(&project, &a.id));
+            if let Some(other) = mine.into_iter().next() {
+                return Ok(Ok(other));
             }
+            other_left_out = !others.is_empty();
         }
     }
-    if spent { Ok(None) } else { Ok(Some(st.store.account(own)?)) }
+    if left_out || (spent && other_left_out) {
+        return Ok(Err(super::worker_accounts::no_move()));
+    }
+    if spent {
+        return Ok(Err("Every Claude account that could take it is out of usage. Try again after the reset".into()));
+    }
+    Ok(Ok(st.store.account(own)?))
 }
 
 fn allowed(st: &AppState, t: &Thread, a: &Account) -> Result<()> {
@@ -474,7 +496,7 @@ pub(crate) async fn restart_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> 
     };
     ensure!(head.is_some() || pushed_at(&st.store, &t.id)?.is_none(),
         "The work thread {} had pushed is no longer on its branch, most likely because it was merged. A fresh session would start over. Use mark_worker_done if it was merged, or spawn_worker for what is left", t.number);
-    let account = next_account(st, t)?.context("Every Claude account that could take it is out of usage. Try again after the reset")?;
+    let account = next_account(st, t)?.map_err(anyhow::Error::msg)?;
     Box::pin(restart(st, sink, t, &account, head.as_deref().unwrap_or_default(), "The coordinator asked for a fresh session")).await
 }
 

@@ -1628,3 +1628,187 @@ async fn baseline_throughput_and_handoff_latency() {
     assert_eq!(reviewers, all.len() + 1, "one review per task plus the corrected Parser, nothing duplicated");
     r.assert_everything_kept();
 }
+
+// The accounts a project allows (see `worker_accounts`).
+
+impl Rig {
+    fn allow(&self, st: &AppState, accounts: &[&Account]) {
+        let mut p = project_input(&st.store.project(&self.project.id).unwrap());
+        p.default_worker_accounts = accounts.iter().map(|a| a.id.clone()).collect();
+        st.store.update_project(&self.project.id, &p).unwrap();
+    }
+
+    fn codex(&self) -> Account {
+        self.st().settings.write().unwrap().cloud_first = false;
+        self.st().store.add_account(BackendKind::Codex, "codex", Some(&self._root.path().join("acct-codex"))).unwrap()
+    }
+
+    fn told(&self, text: &str) -> usize {
+        self.st().store.coordinator_notes().unwrap().iter().filter(|n| n.text.contains(text)).count()
+    }
+
+    /// A worker that finished while handoffs were off, with every worker slot taken since: its
+    /// review waits in the queue as soon as handoffs are on.
+    async fn finished_and_full(&mut self) -> (String, String) {
+        self.st().store.create_thread_kind(&self.project.id, "Coordinator", "Project chat", "claude", &self.author.id, None, "read_only", "user", "coordinator").unwrap();
+        self.st().settings.write().unwrap().autonomous_handoffs = false;
+        let a = self.spawn("Parser", "Implement the parser.", &[]).await;
+        until("the worker to finish", LIMIT, || (self.status(&a) == "idle").then_some(())).await;
+        let busy = self.st().store.insert_thread(&self.project.id, "Busy", "occupied", "claude", &self.author.id, None, "read_only", "user", "worker", false).unwrap();
+        self.st().store.set_thread_status(&busy.id, "working", None).unwrap();
+        self.st().settings.write().unwrap().autonomous_handoffs = true;
+        autopilot::sync_enabled(self.st());
+        autopilot::history(self.st(), &a).unwrap();
+        self.st().store.conn().execute("UPDATE autopilot_actions SET created_at=1 WHERE action='enabled_since'", []).unwrap();
+        (a, busy.id)
+    }
+
+    async fn ticks(&self, st: &Arc<AppState>, n: usize) {
+        for _ in 0..n {
+            heartbeat::tick(st, &st.sink(), crate::store::now_ms(), false).await;
+        }
+    }
+}
+
+/// The reported fault: a project with only Claude accounts ticked still had its reviews, and the
+/// replacement of a silent one, go to Codex, which other-provider-first prefers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviews_and_replacements_keep_to_the_projects_accounts() {
+    let mut r = rig(3, 3);
+    let codex = r.codex();
+    let author = r.st().store.insert_thread(&r.project.id, "Author", "task", "claude", &r.author.id, None, "edit_in_worktree", "user", "worker", false).unwrap();
+    let pick = |r: &Rig| autopilot::reviewer_accounts(r.st(), &r.st().store.project(&r.project.id).unwrap(), &author, 1, &[]).unwrap()[0].id.clone();
+    assert_eq!(pick(&r), codex.id, "nothing ticked: as before");
+    r.allow(r.st(), &[&r.author, &r.reviewers[0], &codex]);
+    assert_eq!(pick(&r), codex.id, "mixed: another provider first, as before");
+    r.st().store.delete_thread(&author.id).unwrap();
+    r.allow(r.st(), &[&r.author, &r.reviewers[0], &r.reviewers[1]]);
+
+    let a = r.spawn("Parser", "Implement the parser.", &[]).await;
+    let log = Mutex::new(vec![]);
+    let mut policy = |_: &Thread, n: usize| if n == 0 { Act::Silent } else { Act::Pass };
+    r.drive("the parser to be done", true, &mut policy, &log, |r| r.status(&a) == "done").await;
+    let mut used: Vec<_> = r.reviewers_of(&a).into_iter().filter_map(|t| t.account_id).collect();
+    used.sort();
+    let mut expected = vec![r.reviewers[0].id.clone(), r.reviewers[1].id.clone()];
+    expected.sort();
+    assert_eq!(used, expected);
+    r.assert_everything_kept();
+}
+
+/// An account left out after its review was queued: the review is replaced before it starts, also
+/// across a restart, and waits with the reason while nobody can take it. Never two at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_review_whose_account_is_left_out_never_starts_there() {
+    let mut r = rig(1, 2);
+    let (a, busy) = r.finished_and_full().await;
+    r.ticks(r.st(), 1).await;
+    let first = r.reviewers_of(&a).remove(0);
+    assert_eq!(first.status, "queued", "{:?}", first.error);
+    let (left_out, other) = if first.account_id.as_deref() == Some(r.reviewers[0].id.as_str()) { (0, 1) } else { (1, 0) };
+
+    // Nobody left who may: only an account that was removed since is ticked.
+    let mut p = project_input(&r.st().store.project(&r.project.id).unwrap());
+    p.default_worker_accounts = vec!["removed".into()];
+    r.st().store.update_project(&r.project.id, &p).unwrap();
+
+    // Council exits, and a fresh process opens the same database with a free slot.
+    *r.st().status_tx.lock().unwrap() = None;
+    let root = r._root.path().to_path_buf();
+    let h2 = host(&root, &root.join("council.db"), &root.join("claude"));
+    h2.st.settings.write().unwrap().max_workers = 1;
+    h2.st.store.set_thread_status(&busy, "done", None).unwrap();
+    r.ticks(&h2.st, 3).await;
+    let waiting = r.reviewers_of(&a);
+    assert_eq!((waiting.len(), &waiting[0].id, waiting[0].status.as_str(), waiting[0].generation), (1, &first.id, "queued", 0));
+    let why = queue::waiting_for(&h2.st, &waiting[0]).unwrap()["reason"].as_str().unwrap().to_string();
+    assert!(why.contains(&r.reviewers[left_out].name) && why.contains("no longer among this project's worker accounts"), "{why}");
+    assert_eq!(r.told("none of them is set up any more"), 1, "said once");
+
+    // Another account is allowed: one review there, and the old one is gone.
+    r.allow(&h2.st, &[&r.reviewers[other]]);
+    r.ticks(&h2.st, 2).await;
+    let now = r.reviewers_of(&a);
+    assert_eq!(now.len(), 1, "{:?} {:?} {:?}", r.summary(), autopilot::history(&h2.st, &a), h2.st.store.items(&a, None).unwrap().iter().map(|i| &i.text).collect::<Vec<_>>());
+    assert_ne!(now[0].id, first.id);
+    assert_eq!(now[0].account_id.as_deref(), Some(r.reviewers[other].id.as_str()));
+    assert!(r.st().store.thread(&first.id).is_err());
+
+    // Leaving its account out now changes nothing: it runs, and its verdict counts.
+    until("the review to run", LIMIT, || (r.status(&now[0].id) == "working").then_some(())).await;
+    r.allow(&h2.st, &[&r.reviewers[left_out]]);
+    let deadline = Instant::now() + LIMIT;
+    while r.status(&a) != "done" {
+        for e in std::fs::read_dir(r.control()).unwrap().flatten() {
+            if let Some(pid) = e.file_name().to_string_lossy().strip_prefix("ready.") {
+                let head = current_head(&h2.st, &h2.st.store.thread(&a).unwrap()).await.unwrap();
+                let grant = Grant { owner: Owner::Worker, project_id: r.project.id.clone(), thread_id: now[0].id.clone() };
+                let _ = crate::mcp::tools::call(&h2.st, &grant, "record_review", &json!({"id":a,"passed":true,"summary":"ok","expected_sha":head})).await;
+                std::fs::write(r.control().join(format!("release.{pid}")), "").unwrap();
+            }
+        }
+        r.ticks(&h2.st, 1).await;
+        assert!(Instant::now() < deadline, "{:?}", r.summary());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(r.reviewers_of(&a).len(), 1);
+}
+
+/// Critical work still needs two accounts other than its author's. With too few allowed it waits,
+/// says once who can't and why, and starts nothing on the ones left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn critical_work_waits_for_two_allowed_reviewers() {
+    let mut r = rig(1, 2);
+    r.codex();
+    let (a, _) = r.finished_and_full().await;
+    r.st().store.conn().execute("INSERT OR REPLACE INTO orchestration_tasks(id,body) VALUES(?1,?2)", rusqlite::params![a, json!({"risk":"critical"}).to_string()]).unwrap();
+    r.allow(r.st(), &[&r.author, &r.reviewers[0]]);
+    r.ticks(r.st(), 3).await;
+    assert!(r.reviewers_of(&a).is_empty(), "{:?}", r.summary());
+    assert_eq!(r.told("critical work needs two accounts other than the author's"), 1);
+    assert_eq!((r.told("author: wrote this work"), r.told("reviewer-0: available"), r.told("codex")), (1, 1, 0));
+    assert_eq!(r.status(&a), "idle", "still pending");
+    r.allow(r.st(), &[&r.author, &r.reviewers[0], &r.reviewers[1]]);
+    let t = r.st().store.thread(&a).unwrap();
+    let picked = autopilot::reviewer_accounts(r.st(), &r.st().store.project(&r.project.id).unwrap(), &t, 2, &[]).unwrap();
+    let mut ids: Vec<_> = picked.into_iter().map(|a| a.id).collect();
+    ids.sort();
+    let mut two: Vec<_> = r.reviewers.iter().map(|a| a.id.clone()).collect();
+    two.sort();
+    assert_eq!(ids, two);
+}
+
+/// Pending work starts by itself once an account is allowed, without a second report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_kept_back_starts_once_an_account_is_allowed() {
+    let mut r = rig(1, 1);
+    let (a, _) = r.finished_and_full().await;
+    let mut p = project_input(&r.st().store.project(&r.project.id).unwrap());
+    p.default_worker_accounts = vec!["removed".into()];
+    r.st().store.update_project(&r.project.id, &p).unwrap();
+    r.ticks(r.st(), 3).await;
+    assert!(r.reviewers_of(&a).is_empty());
+    assert_eq!((r.told("can't start the review"), r.told("It needs a decision")), (1, 0));
+    r.allow(r.st(), &[&r.reviewers[0]]);
+    r.ticks(r.st(), 3).await;
+    assert_eq!(r.reviewers_of(&a).len(), 1);
+}
+
+/// Work at a usage limit moves only to an allowed account, and else waits and says so once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_at_a_usage_limit_moves_only_to_an_allowed_account() {
+    let mut r = rig(3, 2);
+    let reset = crate::store::now_ms() / 1000 + 86_400;
+    std::fs::write(r.control().join("reset"), reset.to_string()).unwrap();
+    r.allow(r.st(), &[&r.author]);
+    let a = r.spawn("Parser", "Implement the parser. [limit]", &[]).await;
+    until("the limit", LIMIT, || (r.status(&a) == "usage_limit").then_some(())).await;
+    r.st().store.conn().execute("UPDATE orchestration_policy SET body=json_set(body,'$.pinned',json('false')) WHERE scope=json_array('agent',?1,'')", [&a]).unwrap();
+    r.ticks(r.st(), 3).await;
+    assert_eq!((r.status(&a).as_str(), r.launches_in(&a)), ("usage_limit", 1));
+    let said = r.st().store.items(&a, None).unwrap().iter().filter(|i| i.text.contains("waits for the reset: no account among this project's worker accounts")).count();
+    assert_eq!(said, 1);
+    r.allow(r.st(), &[&r.author, &r.reviewers[1]]);
+    r.ticks(r.st(), 1).await;
+    until("the move", LIMIT, || (r.st().store.thread(&a).unwrap().account_id.as_deref() == Some(r.reviewers[1].id.as_str())).then_some(())).await;
+}

@@ -39,6 +39,7 @@ pub mod status;
 mod steps;
 pub(crate) mod throughput;
 pub mod worker;
+pub(crate) mod worker_accounts;
 pub(crate) mod web_turns;
 pub(crate) mod web_watch;
 pub(crate) mod lifecycle;
@@ -1858,6 +1859,11 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
 /// Remove a worker that never got going, for its coordinator: still queued, or a cloud launch that
 /// ended without a session a while ago. Anything else, or that the user started, stays the user's to remove.
 pub async fn remove_unstarted(st: &AppState, thread_id: &str) -> Result<Thread> {
+    remove_unstarted_of(st, thread_id, &["coordinator", "cloud-review"]).await
+}
+
+/// [`remove_unstarted`], for a worker that one of `origins` started.
+async fn remove_unstarted_of(st: &AppState, thread_id: &str, origins: &[&str]) -> Result<Thread> {
     // Every start from the queue holds this lock from its check to its claim.
     let _queue = st.queue_lock.lock().await;
     let _removal = worker::claim_removal(st, thread_id).await?;
@@ -1869,7 +1875,7 @@ pub async fn remove_unstarted(st: &AppState, thread_id: &str) -> Result<Thread> 
     if crate::optimization::holds::outlives_removal(&st.store.conn(), &t.id)? {
         bail!("Not removed: thread {} ({}) may have reached its provider. It takes no slot any more. Its record shows the user what may still run", t.number, t.title);
     }
-    if !matches!(t.created_by.as_str(), "coordinator" | "cloud-review") {
+    if !origins.contains(&t.created_by.as_str()) {
         bail!("Not removed: a coordinator didn't start thread {} ({}). Only the user can remove it", t.number, t.title);
     }
     let mut waiting = vec![];
@@ -2089,6 +2095,7 @@ mod tests {
     mod merge_keeper_tests;
     mod publication_tests;
     mod review_routing_tests;
+    mod worker_accounts_tests;
     mod cloud_autopilot_tests;
     mod web_watch_tests;
     mod cloud_launch_tests;

@@ -718,7 +718,7 @@ fn delegate_once(
     options: &Value,
     reroutable: &mut Option<&'static str>,
 ) -> Result<crate::backends::Account> {
-    use crate::projects::coordinator::pick_account;
+    use crate::projects::{coordinator::pick_account, worker_accounts};
     let named = args
         .get("account")
         .map(|v| v.as_str().context("Expected account"))
@@ -734,7 +734,9 @@ fn delegate_once(
     if let Some(p) = backend {
         BackendKind::parse(p)?;
     }
-    let all = st.store.accounts()?;
+    // A review only goes to an account the project allows.
+    let assigned = worker_accounts::is_review(args) || worker_accounts::is_review(&options["task"]);
+    let mut all = st.store.accounts()?;
     let named = if let Some(n) = named {
         ensure!(!n.trim().is_empty(), "Expected account");
         let mut matches = all.iter().filter(|a| {
@@ -743,10 +745,20 @@ fn delegate_once(
         });
         let a = matches.next().context("No matching account")?;
         ensure!(matches.next().is_none(), "Ambiguous account name");
-        Some(a)
+        if assigned {
+            worker_accounts::check_named(project, a)?;
+        }
+        Some(a.clone())
     } else {
         None
     };
+    let named = named.as_ref();
+    if assigned {
+        all.retain(|a| worker_accounts::allows(project, &a.id));
+        if let Some(p) = backend.filter(|p| !all.iter().any(|a| a.kind.as_str() == *p) && worker_accounts::restricted(project)) {
+            bail!("No {p} account is among this project's worker accounts, so none can review here. Start the review without naming a provider, or tick one in the project's settings");
+        }
+    }
     let mut common = json!({});
     for k in [
         json!(["global", "", ""]),

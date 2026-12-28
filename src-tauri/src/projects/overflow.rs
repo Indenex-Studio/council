@@ -113,8 +113,13 @@ pub(super) fn codex_account(st: &AppState, project_id: &str, facts: &serde_json:
 
 /// Every Codex account is at a usage limit or close to one.
 pub(super) fn codex_nearly_out(st: &AppState) -> Result<bool> {
-    let codex: Vec<Account> = st.store.accounts()?.into_iter().filter(|a| a.kind == BackendKind::Codex).collect();
-    Ok(!codex.is_empty() && codex.iter().all(|a| crate::chats::nearly_out(st, &a.id)))
+    Ok(nearly_out_among(st, &st.store.accounts()?))
+}
+
+/// [`codex_nearly_out`], for the Codex accounts among these.
+pub(super) fn nearly_out_among(st: &AppState, accounts: &[Account]) -> bool {
+    let mut codex = accounts.iter().filter(|a| a.kind == BackendKind::Codex).peekable();
+    codex.peek().is_some() && codex.all(|a| crate::chats::nearly_out(st, &a.id))
 }
 
 /// Like `codex_account`, but past the cloud task limit and usage limits too: cloud first work
@@ -129,11 +134,14 @@ fn pick_codex(st: &AppState, project_id: &str, facts: &serde_json::Value, prefer
     let limit = settings.cloud_overflow_limit.max(1) as usize;
     let limits = crate::chats::limits(st);
     let options = json!({"cloud": true, "task": facts});
+    // A review only goes to an account the project allows.
+    let project = super::worker_accounts::is_review(facts).then(|| st.store.project(project_id)).transpose()?;
     let mut accounts: Vec<(bool, usize, bool, Account)> = st
         .store
         .accounts()?
         .into_iter()
         .filter(|a| a.kind == BackendKind::Codex && (!only || prefer == Some(a.id.as_str())))
+        .filter(|a| project.as_ref().is_none_or(|p| super::worker_accounts::allows(p, &a.id)))
         .map(|a| {
             let load = cloud_load(st, &a.id);
             let busy = load >= limit
@@ -254,6 +262,12 @@ fn release_worktree(project: &super::Project, t: &Thread) -> Result<()> {
     if wt.exists() {
         git::remove_worktree(repo, wt, false).context("Could not remove the local worktree")?;
     }
+    drop_empty_branch(repo, branch, t);
+    Ok(())
+}
+
+/// Delete the local branch of a worker that never ran, unless it holds commits of its own.
+pub(super) fn drop_empty_branch(repo: &Path, branch: &str, t: &Thread) {
     // Best effort: a leftover local branch with no commits of its own is harmless.
     let local = format!("refs/heads/{branch}");
     let base = t.base.as_deref().unwrap_or("main");
@@ -261,5 +275,4 @@ fn release_worktree(project: &super::Project, t: &Thread) -> Result<()> {
     if ahead.is_ok_and(|n| n.trim() == "0") {
         let _ = git::git(repo, &["branch", "-D", branch]);
     }
-    Ok(())
 }
