@@ -1,0 +1,73 @@
+# Project data for the redesign (PR #131)
+
+`src/lib/ui131/data/index.ts` joins what the app already holds about one project into one read-only model. Command,
+Workers, Map, Monitor, Timeline and Review each have a selector over it. It has no store, request, timer or clock, and
+never changes its input. No component uses it yet.
+
+```ts
+import { buildProjectModel, selectCommand } from "../lib/ui131/data";
+
+const model = $derived(buildProjectModel({
+  projectId, now: chat.now, connected: !remoteState.offline, project,
+  workers: projects.workers, chat: timeline.view, views: projects.view ? [projects.view] : [],
+  decisions: projects.openDecisions, dashboard, holds,
+}));
+const command = $derived(selectCommand(model));
+```
+
+Build the model once per project and pass it to the views. Leave out what isn't loaded: absent means unknown.
+`dashboard` and `holds` exist only on the desktop, so on Remote dependencies, stages and holds are unknown.
+Snapshots of another project are ignored and named in `model.issues`.
+
+| Selector | Gives |
+|---|---|
+| `selectCommand(model)` | Chat links, both seats, counts, what needs the user, active workers |
+| `selectWorkers(model, { archived, role, state })` | Counts and workers, in the order of the thread lists |
+| `selectMap(model, { archived })` | Nodes with a depth, dependency and review edges, loops. No pixel layout |
+| `traceBlocking(model, id)` | The workers at the end of a blocked chain and what holds each, with the path |
+| `selectMonitor(model)` | Running, unconfirmed, waiting and held apart, with ages, slots and data problems |
+| `selectTimeline(model, { workerId, kinds, limit })` | Dated entries, newest first. Messages only when asked for. 200 unless `limit` says otherwise |
+| `selectReview(model, id)`, `selectReviews(model)` | Review evidence per worker |
+| `counts(model)`, `attention(model)` | The shared numbers and the list of what needs the user |
+
+Each `link.view` can be assigned to `app.view`, and `link.itemId` to `app.focusItem`.
+
+## What the words mean
+
+- **Running** needs current evidence: a live process of the same run, or a confirmed Codex stream. This follows
+  `workerStatus`. Everything else that is saved as working is `unconfirmed`, with a reason. Claude web sessions always
+  are. When Remote is offline, nothing is running. Never add the two counts together.
+- **`lastConfirmedEvent`** is something the worker's CLI or provider did. It is null when neither the cloud monitor nor a
+  loaded conversation shows one, which is normal for a local worker that isn't open. **`lastObservation`** is only when
+  Council last looked or wrote. Don't show it as progress.
+- **`dependencies: null`** means not known. `[]` means there are none. A `done` dependency carries the worker's mark
+  only. Admission checks more, so don't say that a worker may start.
+- **`stage.current: false`** means the dashboard is older than 30 seconds or a newer record disagrees.
+- **`blocking`** says who can move the worker on. Null means that nothing recorded holds it up.
+- **`hold: unknown`** differs from `none`. Acknowledging a hold stays in Settings, with the exact `record`.
+- Times more than five seconds after `now` are dropped.
+
+## Review evidence
+
+Nothing here authorizes anything. Council's own gate (`projects/publication.rs`) decides again at each action.
+
+| `binding` | Meaning |
+|---|---|
+| `published` | The latest verdict passed, and Council's later publication entry names the same commit and the worker's pull request. Nothing was asked of the worker since |
+| `unconfirmed` | The verdict names one commit. Whether that is still the head isn't known |
+| `stale` | Council invalidated the verdict, or it is for another branch |
+| `unbound` | It doesn't name one exact commit |
+| `none` | The whole conversation is loaded and has no verdict |
+| `unknown` | Not loaded, or the saved order and times contradict each other |
+
+Load the worker's conversation (`views`) for full evidence. The dashboard gives only the latest verdict that wasn't
+invalidated. A sign-off is `approved` only for one exact commit and the latest known request. A concept approval never is.
+
+## Not available from the app today
+
+Show these as unknown:
+
+- the current head of a branch or pull request, and whether a pull request is merged
+- test and check results per commit, and findings as separate entries (a verdict has one summary text)
+- the device of a worker that only the dashboard knows, and dependencies on Remote
+- whether an entry of the autopilot log worked out: `action` entries have no status
