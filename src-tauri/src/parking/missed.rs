@@ -205,7 +205,7 @@ pub(super) async fn apply(st: &AppState, project: &str, kind: &str, source: &str
         let at = m.source - 1;
         let fits = m.certain && r.candidates.contains(&at) && fresh.candidates.contains(&at) && moved_on(&r.lines, at, m.moved_on.wrapping_sub(1))
             && !came_up(&r.lines, at, &m.title, &m.quote)
-            && if line.human { evidence::requests(&line.text, &m.title, &m.quote) && !r.lines[..at].iter().any(|l| !l.human && evidence::echoes(&l.text, &line.text, &m.quote)) } else { evidence::holds(&line.text, &m.quote) && evidence::promises(&m.quote) };
+            && if line.human { evidence::requests(&line.text, &m.title, &m.quote) && !r.lines[..at].iter().any(|l| !l.human && evidence::echoes(&l.text, &line.text, &m.quote, true)) } else { evidence::holds(&line.text, &m.quote) && evidence::promises(&m.quote) };
         let about = format!("{} {}", m.title, m.quote);
         if !fits || other_work(st, project, line.at)?.iter().any(|(t, b)| evidence::covers(&about, t, b)) {
             continue;

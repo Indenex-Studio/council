@@ -135,18 +135,27 @@ struct Plain {
     quoted: Vec<Range<usize>>,
     /// Where a sentence or line ends.
     ends: Vec<usize>,
+    /// Where an empty line is.
+    breaks: Vec<usize>,
 }
 
 impl Plain {
     fn new(text: &str) -> Self {
         let v: Vec<char> = text.chars().collect();
         let word = |i: Option<usize>| i.and_then(|i| v.get(i)).is_some_and(|c| c.is_alphanumeric());
-        let (mut p, mut open, mut space) = (Plain::default(), None, false);
+        let (mut p, mut open, mut space, mut line) = (Plain::default(), None, false, 0);
         for (i, &c) in v.iter().enumerate() {
             match c {
                 OPEN => open = Some(p.s.len()),
                 CLOSE => p.quoted.extend(open.take().map(|a| a..p.s.len())),
-                '\n' => { p.ends.push(p.s.len()); space = true; }
+                '\n' => {
+                    if line == p.s.len() {
+                        p.breaks.push(line);
+                    }
+                    line = p.s.len();
+                    p.ends.push(line);
+                    space = true;
+                }
                 c if c.is_whitespace() => space = true,
                 '"' | '“' | '”' | '„' | '«' | '»' | '`' => {}
                 '\'' | '‘' | '’' if !(word(i.checked_sub(1)) && word(Some(i + 1))) => {}
@@ -206,17 +215,21 @@ pub fn holds(text: &str, quote: &str) -> bool {
     !Plain::new(&own_words(text)).find(quote).is_empty()
 }
 
-/// The user pasted this: an assistant wrote the quote, or the whole sentence it is in, before.
-pub fn echoes(earlier: &str, text: &str, quote: &str) -> bool {
+/// The user pasted this: an assistant wrote the quote, or the whole sentence it is in, before. A few
+/// words, as in a list, are only an echo of what was said right here (`near`).
+pub fn echoes(earlier: &str, text: &str, quote: &str, near: bool) -> bool {
     let e = Plain::new(earlier).s;
     let own = Plain::new(&own_words(text));
     needle(quote).is_some_and(|q| q.split(' ').count() >= 5 && e.contains(&q))
-        || own.find(quote).iter().any(|r| e.contains(own.around(r)))
+        || own.find(quote).iter().map(|r| own.around(r)).any(|s| (near || s.split(' ').count() >= 5) && e.contains(s))
 }
 
 /// Without its ending, so that "lights" and "lighting" match, and "lightning" doesn't.
 fn stem(w: &str) -> String {
     let w = w.strip_suffix("'s").unwrap_or(w);
+    if let Some(r) = w.strip_suffix("ies").filter(|r| r.chars().count() >= 3) {
+        return format!("{r}y");
+    }
     let cut = ["ings", "ing", "ed", "es"].iter().find_map(|e| w.strip_suffix(e).filter(|r| r.chars().count() >= 3))
         .or_else(|| w.strip_suffix('s').filter(|r| r.chars().count() >= 3 && !r.ends_with('s')));
     let s = cut.unwrap_or(w);
@@ -255,6 +268,12 @@ pub fn relates(title: &str, text: &str, quote: &str) -> bool {
 /// Two titles for one idea, wherever they came from: the same words, or most of them about the same
 /// thing. "River fishing minigame" is the fishing minigame. "Photo mode filters" aren't the photo mode.
 pub fn same_title(a: &str, b: &str) -> bool {
+    // "Mini-game" is a minigame, and "day-night" is day and night.
+    let (x, y) = (a.replace('-', ""), b.replace('-', ""));
+    alike(a, b) || alike(&x, b) || alike(a, &y) || alike(&x, &y)
+}
+
+fn alike(a: &str, b: &str) -> bool {
     let (x, y) = (terms(a), terms(b));
     let n = shared(&x, &y);
     n >= 1 && ((n == x.len() && n == y.len()) || (n >= 2 && n * 5 >= (x.len() + y.len() - n) * 3 && head(a).is_some_and(|h| head(b) == Some(h))))
@@ -265,7 +284,7 @@ fn head(title: &str) -> Option<String> {
     let t = Plain::new(title).s;
     let mut last = None;
     for w in t.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()) {
-        if last.is_some() && matches!(w, "for" | "with" | "by" | "in" | "at" | "on" | "of" | "to" | "from" | "near" | "where" | "that" | "so" | "some" | "when" | "later" | "during") {
+        if last.is_some() && matches!(w, "for" | "with" | "by" | "in" | "at" | "on" | "of" | "to" | "from" | "near" | "where" | "that" | "so" | "some" | "when" | "later" | "during" | "about" | "around" | "without" | "using" | "as") {
             break;
         }
         last = terms(w).pop().or(last);
@@ -295,7 +314,12 @@ pub fn same_idea(text: &str, a: (&str, Option<&str>), b: (&str, Option<&str>)) -
         let at = quote.map(|q| own.find(q)).filter(|v| !v.is_empty()).unwrap_or_else(|| vec![0..own.s.len()]);
         let all: Vec<usize> = (0..clauses.len()).filter(|&i| at.iter().any(|r| r.start < clauses[i].end && clauses[i].start < r.end)).collect();
         let t = terms(title);
-        best(&t, all, |i| terms(&own.s[clauses[i].clone()]))
+        // Every part with a word of the title that no other part has.
+        let of: Vec<(usize, Vec<String>)> = all.iter().map(|&i| (i, terms(&own.s[clauses[i].clone()]))).collect();
+        let own: Vec<String> = t.iter().filter(|t| of.iter().filter(|(_, w)| w.contains(t)).count() == 1).cloned().collect();
+        let by = if own.is_empty() { &t } else { &own };
+        let named: Vec<usize> = of.iter().filter(|(_, w)| shared(by, w) > 0).map(|(i, _)| *i).collect();
+        if named.is_empty() { all } else { named }
     };
     let (x, y) = (parts(a), parts(b));
     same_title(a.0, b.0) || x.iter().any(|i| y.contains(i))
@@ -386,6 +410,11 @@ mod tests {
         for (a, b) in [("Underwater biome", "Underground biome"), ("Interactive map", "Interior map"), ("Multiplayer mode", "Multiplier mode"), ("Photo mode", "Photo mode filters"), ("Lights", "Lightning")] {
             assert!(!same_title(a, b), "{a} / {b}");
         }
+        for (a, b) in [("Fishing minigame", "Minigame about fishing by the river"), ("Fishing minigame", "Add a fishing mini-game"), ("Health bars for enemies", "Health bar for an enemy"), ("Village story", "Village stories"), ("Day/night cycle", "Day-night cycle")] {
+            assert!(same_title(a, b), "{a} / {b}");
+        }
+        let craft = "Later we should add a fishing minigame, with rods and bait you can craft.";
+        assert!(same_idea(craft, ("Fishing minigame", Some("add a fishing minigame")), ("Craft bait for fishing", Some(craft))));
         let modes = "Later we should add a photo mode and a story mode";
         assert!(!same_idea(modes, ("Photo mode", Some(modes)), ("Story mode", Some(modes))));
         assert!(!same_title("Fishing minigame", "Cooking minigame") && !same_title("Inventory grid", "Inventory grid sorting animations"));
@@ -395,9 +424,9 @@ mod tests {
     fn promises_and_echoes() {
         assert!(promises("I'll look into the save bug after this") && promises("We will come back to the shader"));
         assert!(!promises("If you want, I'll look into it") && !promises("Someone could look into it") && !promises("Should I say I'll do it?"));
-        assert!(echoes("We could add a fishing minigame by the river.", "What is: add a fishing minigame by the river?", "add a fishing minigame by the river"));
-        assert!(echoes("Next: add a fishing minigame.", "Hm. Add a fishing minigame. Why?", "add a fishing minigame"), "a whole sentence of theirs");
-        assert!(!echoes("We could add a fishing minigame.", "Keep the fishing minigame for later.", "the fishing minigame"), "naming it isn't quoting it");
+        assert!(echoes("We could add a fishing minigame by the river.", "What is: add a fishing minigame by the river?", "add a fishing minigame by the river", false));
+        assert!(echoes("Next: add a fishing minigame.", "Hm. Add a fishing minigame. Why?", "add a fishing minigame", true), "a whole sentence of theirs");
+        assert!(!echoes("We could add a fishing minigame.", "Keep the fishing minigame for later.", "the fishing minigame", true), "naming it isn't quoting it");
     }
 
     #[test]

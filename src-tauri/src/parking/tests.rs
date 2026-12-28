@@ -926,3 +926,28 @@ fn older_group_messages_belong_where_their_chat_always_was() {
     assert_eq!(s.messages_of(Some(&p), &stayed).unwrap().len(), 1);
     assert!(s.messages_of(Some(&p), &moved).unwrap().is_empty() && s.messages_of(Some(&q), &moved).unwrap().is_empty(), "not certain");
 }
+
+#[test]
+fn a_message_sent_again_during_a_scan_is_not_passed_over() {
+    let f = fx();
+    let s = &f.st.store;
+    let (late, read) = (f.user("Some day I want a map editor for players.", 3), f.user("Hello", 2));
+    let at = |id: &str| s.item(id).unwrap().created_at;
+    let known: HashSet<String> = [read.clone()].into();
+    s.finish_scan(&["k".into()], "thread", &f.c, &known, 0, at(&read)).unwrap();
+    assert_eq!(s.park_scan("k").unwrap().unwrap().0, at(&late) - 1, "it goes back to the one the scan didn't know");
+    s.finish_scan(&["k".into()], "thread", &f.c, &[late, read.clone()].into(), 0, at(&read)).unwrap();
+    assert_eq!(s.park_scan("k").unwrap().unwrap().0, at(&read));
+}
+
+#[tokio::test]
+async fn words_a_worker_once_used_are_still_the_users_to_use() {
+    let f = fx();
+    let w = f.st.store.create_thread(&f.p, "Old build", "t", "claude", "a", None, "read_only", "user").unwrap().id;
+    let old = f.st.store.add_item(&w, "assistant", "Worker", "The map editor for players of the old build is unused. We could add a replay system for races there.", None, None, None).unwrap().id;
+    f.age(&old, 90);
+    f.user("Later we should add:\n- photo mode\n- map editor for players", 1);
+    f.user("We could add a replay system for races there.", 1);
+    assert!(park_said(&f.st, &f.p, &f.c, "Map editor", "", "map editor for players", "Coordinator").unwrap().is_some());
+    assert!(park_said(&f.st, &f.p, &f.c, "Replay system", "", "add a replay system for races there", "Coordinator").is_err(), "pasted from the worker");
+}

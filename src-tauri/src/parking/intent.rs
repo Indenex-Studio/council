@@ -12,24 +12,24 @@ const REPLACED: &[(&str, &str)] = &[
     (" dont want to forget ", " later "), (" dont forget to ", " please "), (" dont forget that ", " note that "), (" dont forget ", " later "), (" shouldnt forget ", " later "), (" dont want to lose this idea ", " later "), (" never forget ", " later "),
     (" not right now ", " later "), (" not now ", " later "), (" not yet ", " later "), (" not today ", " later "), (" not this week ", " later "),
     (" no rush ", " later "), (" no hurry ", " later "), (" not urgent ", " later "), (" why not ", " maybe "), (" why dont we ", " maybe we "), (" for now ", " "),
-    (" isnt urgent ", " later "), (" low priority ", " later "), (" i would ", " id "), (" we would ", " wed "), (" let us ", " lets "), (" itd ", " it would "), (" thatd ", " that would "), (" sooner or later ", " "),
+    (" isnt urgent ", " later "), (" keep in mind that ", " note that "), (" keep in mind the ", " note the "), (" low priority ", " later "), (" i would ", " id "), (" we would ", " wed "), (" let us ", " lets "), (" itd ", " it would "), (" thatd ", " that would "), (" sooner or later ", " "),
 ];
 /// Put off, or set aside to come back to.
 const DEFER: &[&str] = &[
     " later ", " parking lot ", " some day ", " someday ", " one day ", " at some point ", " eventually ", " in the future ", " in future ", " down the road ", " down the line ",
-    " next version ", " next release ", " next update ", " after release ", " after the release ", " after launch ", " after the launch ", " backlog ", " another time ", " another day ", " sometime ", " some time ",
+    " next version ", " next release ", " next update ", " after release ", " after the release ", " after launch ", " after the launch ", " backlog ", " another time ", " another day ", " sometime ",
     " when we have time ", " when i have time ", " when theres time ", " if theres time ", " if we have time ", " long term ", " nice to have ", " wishlist ", " wish list ", " keep in mind ", " keep it in mind ", " keep that in mind ", " sequel ",
     " park that ", " park this ", " park it ", " park them ", " park these ", " park both ", " lets park ", " please park ", " also park ",
     " save that for ", " save this for ", " save it for ", " keep that for ", " keep this for ", " keep it for ",
 ];
 /// The user's own wish or idea.
 const WISH: &[&str] = &[
-    " i wish ", " we should ", " we could ", " we might ", " would be nice ", " would be cool ", " would be great ", " would be fun ", " would be good ", " would be neat ", " would be awesome ", " would be amazing ", " would be lovely ", " would be really ", " would be so ",
-    " what if ", " maybe ", " perhaps ", " my idea ", " an idea ", " another idea ", " new idea ", " side idea ", " idea for ", " ideas for ", " i was thinking ", " ive been thinking ", " im thinking ", " i propose ", " i suggest ", " id suggest ", " id propose ", " my suggestion ", " my proposal ",
+    " i wish ", " we should ", " we could ", " we might add ", " we might want ", " we might build ", " would be nice ", " would be cool ", " would be great ", " would be fun ", " would be good ", " would be neat ", " would be awesome ", " would be amazing ", " would be lovely ", " would be really ", " would be so ",
+    " what if ", " my idea ", " an idea ", " another idea ", " new idea ", " side idea ", " idea for ", " ideas for ", " i was thinking ", " ive been thinking ", " im thinking ", " i propose ", " i suggest ", " id suggest ", " id propose ", " my suggestion ", " my proposal ",
     " wouldnt it be ", " shouldnt we ", " couldnt we ", " players should ", " players could ", " there should be ", " there could be ", " imagine ",
 ];
 /// The same, unless they are about something that is there: "I want a photo mode", not "I want the button blue".
-const WISH_FOR: &[&str] = &[" i want ", " i also want ", " i still want ", " i really want ", " we want ", " id like ", " id also like ", " id really like ", " id love ", " id also love ", " wed like ", " wed love ", " how about ", " what about "];
+const WISH_FOR: &[&str] = &[" i want ", " i also want ", " i still want ", " i really want ", " we want ", " id like ", " id also like ", " id really like ", " id love ", " id also love ", " wed like ", " wed love ", " how about ", " what about ", " maybe ", " perhaps "];
 /// Already there, or somebody to do it.
 const PRESENT: &[&str] = &["the", "it", "this", "that", "these", "those", "you", "your", "my", "our", "everything", "all", "them"];
 /// The user takes up something that was said.
@@ -42,14 +42,14 @@ const UNWANTED: &[&str] = &[
     " there shouldnt ", " it shouldnt ", " should never ", " must never ", " we wont ", " i wont ", " im not going to ", " were not going to ", " we are not going to ", " i hate ", " dont care ", " not interested ", " no interest ", " rather not ",
     " not worth ", " bad idea ", " terrible idea ", " stupid idea ", " not a good idea ", " not a fan ", " forget about ", " forget it ", " forget that ", " forget the ", " forget this ", " never mind ", " nevermind ", " no need ", " im against ",
     " i am against ", " isnt needed ", " not needed ", " unnecessary ", " overkill ", " out of scope ", " scrap that ", " scrap the ", " scrap it ", " cancel that ", " cancel the ", " cancel it ", " drop that idea ", " drop the idea ", " no thanks ", " wouldnt want ",
-    " wouldnt add ", " nobody wants ", " not add ", " not have ", " not want ", " i doubt ", " not sure we ", " not sure i ", " not sure if ", " not sure about ", " not sure that ", " not convinced ", " should avoid ", " isnt worth ", " nah ", " nope ", " wouldnt bother ",
+    " wouldnt add ", " nobody wants ", " not add ", " not have ", " not want ", " i doubt ", " not sure we ", " not sure i ", " not sure if ", " not sure about ", " not sure that ", " not convinced ", " should avoid ", " isnt worth ", " nah ", " nope ", " wouldnt bother ", " dont see why ", " dont see the point ", " dont see a point ", " no point ", " rather we didnt ", " rather you didnt ", " rather leave ", " leave out ", " leave the ", " leaving out ",
 ];
 /// As [UNWANTED], where a clause starts with it.
 const UNWANTED_START: &[&str] = &[" no ", " not ", " never ", " without ", " instead of ", " rather than ", " skip ", " drop ", " forget ", " scrap ", " cancel ", " ditch ", " avoid ", " get rid of "];
 /// The user has seen to it.
 const SEEN_TO: &[&str] = &[" ill do it ", " i will do it ", " ill do that ", " do it myself ", " fix it myself ", " found it ", " fixed it ", " solved it ", " already fixed ", " already solved ", " already done ", " sorted it ", " figured it out "];
 /// Leaves off a request. "I don't want" isn't here: "I don't want the savegame to lose it" asks for it.
-const WITHDRAWN: &[&str] = &[" never mind ", " nevermind ", " forget ", " dont need ", " no longer need ", " no longer needed ", " no need ", " not needed ", " isnt needed ", " dont bother ", " not important ", " isnt important ", " no longer important ", " skip ", " drop ", " cancel ", " scrap ", " leave it ", " dont care ", " not worth ", " isnt worth ", " dont want it ", " dont want that ", " dont want you to ", " no longer want "];
+const WITHDRAWN: &[&str] = &[" never mind ", " nevermind ", " forget about ", " forget it ", " dont need ", " no longer need ", " no longer needed ", " no need ", " not needed ", " isnt needed ", " dont bother ", " not important ", " isnt important ", " no longer important ", " leave it ", " dont care ", " not worth ", " isnt worth ", " dont want it ", " dont want that ", " dont want you to ", " no longer want "];
 /// Waiting for something, by the user's word.
 const HELD: &[&str] = &[
     " hold ", " on hold ", " hold off ", " wait ", " waiting ", " until ", " once ", " postpone ", " postponed ", " pause ", " paused ", " blocked ", " on ice ", " afterwards ", " when youre ", " when you are ", " when thats ", " before you start ", " after that ", " after this ",
@@ -125,7 +125,8 @@ fn words(s: &str) -> String {
     // "Two seconds later the game crashes" puts nothing off.
     const SPANS: &[&str] = &["second", "seconds", "minute", "minutes", "hour", "hours", "day", "days", "week", "weeks", "month", "months", "year", "years", "frame", "frames", "turn", "turns", "moment", "moments", "level", "levels", "line", "lines", "tick", "ticks"];
     let all: Vec<&str> = s.split_whitespace().collect();
-    let kept: Vec<&str> = all.iter().enumerate().filter(|&(i, w)| !(*w == "later" && i > 0 && SPANS.contains(&all[i - 1]))).map(|(_, w)| *w).collect();
+    let span = |i: usize| all.get(i + 1) == Some(&"later") && SPANS.contains(&all[i]);
+    let kept: Vec<&str> = all.iter().enumerate().filter(|&(i, _)| !span(i) && !(i > 0 && span(i - 1))).map(|(_, w)| *w).collect();
     let mut s = format!(" {} ", kept.join(" "));
     for (a, b) in REPLACED {
         s = s.replace(a, b);
@@ -160,11 +161,17 @@ fn wishes(words: &str) -> bool {
         || WISH_FOR.iter().any(|w| words.match_indices(w).any(|(at, _)| !words[at + w.len()..].split(' ').next().is_some_and(|n| n.is_empty() || PRESENT.contains(&n))))
 }
 
+/// Speaks of trouble.
+fn fails(words: &str) -> bool {
+    const FAIL: &[&str] = &["crash", "flicker", "break", "broke", "fail", "lose", "losing", "lost", "loses", "disappear", "vanish", "corrupt", "freez", "froze", "stutter", "leak", "glitch", "bug", "wrong", "empty", "stuck", "miss", "drop", "error", "problem", "issue", "forget", "gone"];
+    words.split(' ').any(|w| FAIL.iter().any(|f| w.starts_with(f)))
+}
+
 /// What the clause says by itself. Once it has said what the user wants, the reason they give doesn't
-/// count: "a setting so you don't have to hold the button".
+/// count: "a setting so you don't have to hold the button". After "I was thinking that", all of it does.
 fn sense(words: &str) -> Sense {
-    let main = [" so ", " where ", " which ", " because ", " that ", " who ", " when "].iter().filter_map(|w| words.find(w)).filter(|&at| at > 0).min().map(|at| format!("{} ", &words[..at]));
-    if let Some(m) = main {
+    let main = [" so ", " where ", " which ", " because ", " who ", " when "].iter().filter_map(|w| words.find(w)).filter(|&at| at > 0).min().map(|at| format!("{} ", &words[..at]));
+    if let Some(m) = main.filter(|m| !has(m, &[" think ", " thinking ", " thought ", " realised ", " realized ", " decided ", " know ", " feel ", " believe ", " that "]) && !terms(m).is_empty()) {
         let s = whole(&m);
         if matches!(s, Sense::Wish | Sense::Defer) {
             return if s == Sense::Wish && defers(words) { Sense::Defer } else { s };
@@ -179,9 +186,13 @@ fn whole(words: &str) -> Sense {
         let soon = has(words, NOW) || words.contains(" yet ");
         return if soon && !has(words, &[" anymore ", " any more ", " never "]) { Sense::Defer } else { Sense::Unwanted };
     }
-    if defers(words) {
+    let wish = wishes(words);
+    // "The game eventually crashes in the harbor" tells what happens.
+    let first = body(words).split(' ').next().unwrap_or("");
+    let tells = !wish && !parks(words) && PRESENT.contains(&first) && (fails(words) || has(words, &[" is ", " are ", " was ", " were "]));
+    if defers(words) && !tells {
         Sense::Defer
-    } else if wishes(words) {
+    } else if wish {
         Sense::Wish
     } else {
         Sense::Nothing
@@ -264,8 +275,16 @@ impl Text {
     /// are only names.
     fn heading(&self, n: usize) -> Option<usize> {
         let mut k = n;
+        let mut marked = false;
         while !self.said(k).ends_with(':') {
             let w = words(self.said(k));
+            let item = self.is_item(k);
+            marked |= item;
+            // What follows a list with marks and has none is no longer in it. Nor is a new paragraph.
+            let apart = self.own.breaks.iter().any(|&b| b <= self.sentences[k].start && k > 0 && b >= self.sentences[k - 1].end);
+            if (marked && !self.is_item(n)) || (apart && !item && !self.said(k.saturating_sub(1)).ends_with(':')) {
+                return None;
+            }
             if !self.is_item(k) && (w.split_whitespace().count() > 6 || self.said(k).ends_with(['.', '!', '?'])) {
                 return None;
             }
@@ -287,7 +306,7 @@ impl Text {
         // The last word counts: "a map editor would be nice. No, I don't want that."
         let t = terms(title);
         for (j, p) in self.pieces.iter().enumerate().skip(i + 1) {
-            if sense(&p.words) == Sense::Unwanted && ((p.sentence <= n + 1 && points_back(&p.words)) || shared(&t, &terms(&self.own.s[self.pieces[j].at.clone()])) >= t.len().clamp(1, 2)) {
+            if sense(&p.words) == Sense::Unwanted && ((p.sentence <= n + 1 && (points_back(&p.words) || p.words.contains(" point "))) || shared(&t, &terms(&self.own.s[self.pieces[j].at.clone()])) >= t.len().clamp(1, 2)) {
                 return Sense::Unwanted;
             }
         }
@@ -466,8 +485,24 @@ const OPEN: &[&str] = &[
     " waiting ", " blocked ", " need to ", " needs to ", " next ", " might ", " could be ", " may be ", " probably ", " perhaps ", " maybe ", " dont know ", " not sure ", " unclear ", " doesnt work ", " didnt work ", " dont work ", " isnt working ", " not working ", " doesnt save ", " doesnt load ", " doesnt keep ", " isnt saved ", " not saved ", " isnt there ",
     " didnt get to ", " didnt fix ", " didnt help ", " wasnt fixed ", " nobody ", " no one ", " should ", " would ", " please ", " tomorrow ", " forgot ", " forgotten ", " remains ", " remain ", " broken ", " gone ", " never ", " let me ", " checking ", " investigating ", " started ", " unfortunately ", " if ", " once ", " until ",
 ];
-const ENDED: &[&str] = &[" fixed ", " solved ", " resolved ", " works ", " working ", " done ", " finished ", " completed ", " implemented ", " corrected ", " patched ", " restored ", " sorted ", " answered ", " fine ", " keeps ", " no longer ", " anymore ", " any more "];
-const ANSWERED: &[&str] = &[" found ", " because ", " caused ", " cause ", " due to ", " turned out ", " turns out ", " reason ", " removed ", " added ", " changed "];
+const ENDED: &[&str] = &["fixed", "solved", "resolved", "works", "working", "done", "finished", "completed", "implemented", "corrected", "patched", "restored", "sorted", "answered", "fine"];
+/// It does what it should, or why it didn't.
+const ANSWERED: &[&str] = &[" because ", " caused by ", " the cause ", " due to ", " turned out ", " turns out ", " the reason "];
+const NEGATION: &[&str] = &["not", "isnt", "wasnt", "arent", "werent", "never", "no", "nothing", "hasnt", "havent", "dont", "doesnt", "didnt", "cant", "hardly", "barely", "almost", "nearly", "half", "partly", "nobody", "without"];
+
+/// It is over: "is fixed", "keeps it", "doesn't lose it anymore". Not "isn't fixed", "keeps losing it".
+fn ended(words: &str) -> bool {
+    let v: Vec<&str> = words.split_whitespace().collect();
+    let negated = |i: usize| v[i.saturating_sub(3)..i].iter().any(|w| NEGATION.contains(w));
+    let trouble = |s: &[&str]| fails(&s.join(" "));
+    v.iter().enumerate().any(|(i, w)| {
+        let next = &v[i + 1..];
+        (ENDED.contains(w) && !negated(i))
+            || (matches!(*w, "keeps" | "saves" | "stores" | "remembers" | "survives" | "includes") && !negated(i) && !next.first().is_some_and(|n| n.ends_with("ing")) && !trouble(next))
+            || (*w == "no" && next.first() == Some(&"longer") && trouble(&next[1..next.len().min(3)]))
+            || (matches!(*w, "doesnt" | "dont" | "isnt" | "arent") && trouble(&next[..next.len().min(2)]) && (words.contains(" anymore ") || words.contains(" any more ") || words.contains(" now ")))
+    })
+}
 
 /// The quoted words settle this very card: their sentence names what the card is about and says that it
 /// is done, answered or no longer wanted. A plan, a doubt, thanks or a question settles nothing.
@@ -482,12 +517,16 @@ pub fn settles(text: &str, quote: &str, card: &str, evidence: &str, by_user: boo
             }
             let raw = format!(" {} ", said.replace(',', " , "));
             let open = has(&w, OPEN) || has(&raw, &[" i'll ", " we'll ", " i will ", " we will ", " it'll ", " will be ", " going to ", " yet ", " i can "]);
-            // "Now" is news only when it isn't the trouble itself.
-            let now = w.contains(" now ") && !has(&w, &[" loses ", " lose ", " lost ", " losing ", " fails ", " crashes ", " drops ", " breaks ", " missing "]);
+            let over = t.sentence(n).any(|i| ended(&t.pieces[i].words));
+            let dropped = t.sentence(n).any(|i| {
+                let w = &t.pieces[i].words;
+                has(w, WITHDRAWN) || [" forget ", " skip ", " drop ", " cancel ", " scrap "].iter().any(|s| w.starts_with(s))
+            });
             if by_user {
-                (has(&w, WITHDRAWN) && !defers(&w)) || ((has(&w, ENDED) || has(&w, SEEN_TO)) && !open)
+                (dropped && !defers(&w) && !has(&w, &[" still ", " again ", " every time ", " please "])) || ((over || has(&w, SEEN_TO)) && !open)
             } else {
-                (has(&w, ENDED) || has(&w, ANSWERED) || now) && !open
+                let why = has(&w, ANSWERED) && !has(&w, &[" no reason ", " not because ", " no cause "]);
+                (over || why) && !open
             }
         })
     })
@@ -576,6 +615,16 @@ mod tests {
             ("Make the park bigger", "Bigger park", "Make the park bigger"),
             ("I want the button blue", "Blue button", "I want the button blue"),
             ("Don't forget to add shadows to the lamps", "Lamp shadows", "add shadows to the lamps"),
+            ("The lamps flicker for some time after loading", "Lamps flicker", "The lamps flicker for some time"),
+            ("Keep in mind that the server runs on port 8080", "Server on port 8080", "the server runs on port 8080"),
+            ("Maybe the lamps are broken", "Broken lamps", "Maybe the lamps are broken"),
+            ("The game eventually crashes in the harbor", "Crashes in the harbor", "eventually crashes in the harbor"),
+            ("One day later the shop is empty", "Empty shop", "the shop is empty"),
+            ("We might have lost the lamp settings", "Lamp settings", "lost the lamp settings"),
+            ("Later we should add:\n- photo mode\n- map editor\n\nNow fix the flickering lamps", "Flickering lamps", "fix the flickering lamps"),
+            ("Later we should add:\n- photo mode\n- map editor\n\nMake the lamps brighter", "Brighter lamps", "Make the lamps brighter"),
+            ("Later we should add:\n- photo mode\n- map editor\nThe lamps are too dark", "Lamps too dark", "The lamps are too dark"),
+            ("Later we should add:\nphoto mode\nmap editor\n\nThe lamps are too dark", "Lamps too dark", "The lamps are too dark"),
             ("Can you check the lamps?", "Check the lamps", "check the lamps"),
         ] {
             assert!(!proposes(t, title, q), "{t}");
@@ -589,6 +638,9 @@ mod tests {
             ("No photo mode please, not even later", "photo mode please"), ("A photo mode would be nice, but we don't need it", "A photo mode would be nice"), ("Maybe a photo mode. No, forget it.", "Maybe a photo mode"),
             ("Later we could add a photo mode. Actually, I don't want a photo mode.", "we could add a photo mode"), ("I never wanted a photo mode later", "a photo mode later"), ("Maybe a map editor instead of a photo mode", "a photo mode"),
             ("I'm not sure we should add a photo mode", "we should add a photo mode"), ("I doubt we should add a photo mode", "we should add a photo mode"), ("We should avoid a photo mode", "We should avoid a photo mode"),
+            ("I was thinking that we don't need a photo mode", "we don't need a photo mode"), ("Maybe that photo mode isn't needed", "Maybe that photo mode"), ("I'm thinking that a photo mode is a bad idea", "a photo mode is a bad idea"),
+            ("Later I realised that we don't need a photo mode", "we don't need a photo mode"), ("I don't see why we should add a photo mode", "we should add a photo mode"), ("I'd rather we didn't add a photo mode later", "add a photo mode later"),
+            ("Let's leave out the photo mode, maybe in the sequel", "the photo mode"), ("We could add a photo mode, but I don't see the point", "We could add a photo mode"),
             ("We could add a photo mode, but it isn't worth it", "We could add a photo mode"), ("We could add a photo mode. Nah.", "We could add a photo mode"),
             ("I want a map editor but no photo mode", "I want a map editor but no photo mode"), ("Not wanted:\n- photo mode for players\n- maps", "photo mode for players"), ("A photo mode is a bad idea", "A photo mode is a bad idea"),
         ] {
@@ -597,6 +649,9 @@ mod tests {
         assert!(proposes("I want a map editor but no photo mode", "Map editor", "I want a map editor but no photo mode"));
         assert!(takes_back("Forget the photo mode after all", "Photo mode", "maybe a photo mode", false, false) && takes_back("Never mind.", "Photo mode", "maybe a photo mode", true, false));
         assert!(takes_back("Forget fishing.", "Fishing minigame", "add a fishing minigame", false, false));
+        for t in ["I was thinking that we don't need a photo mode", "Later I realised that we don't need a photo mode"] {
+            assert!(takes_back(t, "Photo mode", "maybe a photo mode", false, false), "{t}");
+        }
         for t in ["Don't add a debug mode to the build", "Not the map, the minimap is too dark", "No need.", "No, the lamps."] {
             assert!(!takes_back(t, "Photo mode for the map", "a photo mode for the map", true, false), "{t}");
         }
@@ -624,18 +679,19 @@ mod tests {
         let s = |t: &str, q: &str, user| settles(t, q, "Quest log lost in savegame", "check why the savegame loses the quest log", user);
         assert!(s("The savegame keeps the quest log now, it was a missing field.", "keeps the quest log now", false));
         assert!(s("Never mind the quest log, that was my mistake.", "Never mind the quest log", true) && s("Thanks, the quest log works.", "the quest log works", true));
-        for t in ["The savegame doesn't lose the quest log anymore.", "The savegame lost the quest log because the loader didn't read that field.", "The savegame keeps the quest log again.", "I found why the savegame loses the quest log: a field."] {
+        for t in ["The savegame doesn't lose the quest log anymore.", "The savegame lost the quest log because the loader didn't read that field.", "The savegame keeps the quest log again.", "The savegame no longer loses the quest log."] {
             assert!(s(t, t, false), "{t}");
         }
         for t in ["The quest log is fine in the savegame now, I checked.", "I fixed the quest log in the savegame.", "We don't need the quest log in the savegame."] {
             assert!(s(t, t, true), "{t}");
         }
-        for t in ["I forgot to check the quest log in the savegame.", "The savegame quest log bug remains.", "Let me check the quest log in the savegame.", "I'm investigating the quest log in the savegame.", "The savegame loses the quest log.", "The quest log is missing from the savegame now.", "The quest log in the savegame doesn't work anymore.", "The savegame now loses the quest log.",
+        for t in ["I added logging to the savegame code to catch the lost quest log.", "I found where the savegame writes the quest log.", "The savegame now has the quest log problem on Linux too.", "I found no reason for the lost quest log in the savegame.", "I added a quest log icon to the savegame menu.",
+            "The savegame keeps losing the quest log.", "The savegame quest log isn't fine.", "The savegame is almost done writing, the quest log is empty.", "I forgot to check the quest log in the savegame.", "The savegame quest log bug remains.", "Let me check the quest log in the savegame.", "I'm investigating the quest log in the savegame.", "The savegame loses the quest log.", "The quest log is missing from the savegame now.", "The quest log in the savegame doesn't work anymore.", "The savegame now loses the quest log.",
             "The lamps are fixed now.", "The savegame loads faster now.", "I'll look at the quest log in the savegame.", "The quest log in the savegame isn't fixed yet.", "Is the quest log in the savegame fixed?", "Still working on the quest log in the savegame.",
             "The lamps are fixed. I haven't looked at the quest log."] {
             assert!(!s(t, t, false), "{t}");
         }
-        for t in ["Thanks, but the quest log is gone from the savegame.", "The quest log never works after loading a savegame.", "The quest log in the savegame was never fixed.", "I don't want the savegame to lose the quest log.", "What about the quest log in the savegame?", "The savegame still loses the quest log.", "Never mind the lamps.", "Please fix the quest log in the savegame."] {
+        for t in ["The savegame keeps losing the quest log.", "The savegames drop the quest log every time I load.", "Don't drop the quest log from the savegame!", "The savegame keeps dropping the quest log.", "The savegame quest log isn't fine.", "Thanks, but the quest log is gone from the savegame.", "The quest log never works after loading a savegame.", "The quest log in the savegame was never fixed.", "I don't want the savegame to lose the quest log.", "What about the quest log in the savegame?", "The savegame still loses the quest log.", "Never mind the lamps.", "Please fix the quest log in the savegame."] {
             assert!(!s(t, t, true), "{t}");
         }
         assert!(!s("The lamps are fixed. The savegame keeps the quest log now.", "The lamps are fixed", false), "the quoted part itself");

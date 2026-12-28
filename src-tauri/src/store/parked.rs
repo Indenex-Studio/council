@@ -330,14 +330,15 @@ impl Store {
         Ok(v)
     }
 
-    /// What assistants wrote anywhere in the project up to `at`, where it holds `word`.
-    pub fn assistants_said(&self, project: &str, word: &str, at: i64) -> Result<Vec<String>> {
+    /// What assistants wrote anywhere in the project up to `at`, where it holds `word`, and whether that was
+    /// in the project chat, at either seat, or in this `chat`.
+    pub fn assistants_said(&self, project: &str, chat: &str, word: &str, at: i64) -> Result<Vec<(String, bool)>> {
         let c = self.conn();
-        let mut q = c.prepare("SELECT i.text FROM thread_items i JOIN threads t ON t.id = i.thread_id
+        let mut q = c.prepare("SELECT i.text, t.kind != 'worker' OR t.id = ?4 FROM thread_items i JOIN threads t ON t.id = i.thread_id
                 WHERE t.project_id = ?1 AND i.kind = 'assistant' AND i.created_at <= ?3 AND instr(lower(i.text), ?2) > 0
-            UNION ALL SELECT m.text FROM messages m JOIN message_projects w ON w.id = m.id
+            UNION ALL SELECT m.text, m.chat_id = ?4 FROM messages m JOIN message_projects w ON w.id = m.id
                 WHERE w.project_id = ?1 AND m.speaker IN ('seat', 'summary') AND m.created_at <= ?3 AND instr(lower(m.text), ?2) > 0")?;
-        let v = q.query_map(params![project, word, at], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let v = q.query_map(params![project, word, at, chat], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(v)
     }
 
@@ -380,6 +381,29 @@ impl Store {
             self.set_park_scan(&scan_key("index", p, source), to)?;
         }
         self.set_park_scan(source, to)
+    }
+
+    /// Keep a scan's place under `keys`: `to`, or before a message that came in below it meanwhile, as when
+    /// a failed one is sent again during the scan. `read` are the messages the scan knew about.
+    pub fn finish_scan(&self, keys: &[String], kind: &str, source: &str, read: &HashSet<String>, since: i64, to: i64) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = if kind == "thread" {
+            "SELECT id, created_at FROM thread_items WHERE thread_id = ?1 AND created_at > ?2 AND created_at <= ?3 AND kind = 'user' AND coalesce(status, '') NOT IN ('sending', 'failed') ORDER BY created_at"
+        } else {
+            "SELECT id, created_at FROM messages WHERE chat_id = ?1 AND created_at > ?2 AND created_at <= ?3 AND speaker = 'user' AND status = 'done' ORDER BY created_at"
+        };
+        let new: Option<i64> = {
+            let mut q = tx.prepare(sql)?;
+            let rows = q.query_map(params![source, since, to], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, i64)>>>()?;
+            rows.into_iter().find(|(id, _)| !read.contains(id)).map(|r| r.1)
+        };
+        let to = new.map_or(to, |at| at - 1);
+        for k in keys {
+            tx.execute("INSERT INTO park_scans(source_id, scanned_to, scanned_at) VALUES (?1, ?2, ?3) ON CONFLICT(source_id) DO UPDATE SET scanned_to = ?2, scanned_at = ?3", params![k, to, now_ms()])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn seen(&self, kind: &str, sources: Vec<String>) -> Result<Seen> {

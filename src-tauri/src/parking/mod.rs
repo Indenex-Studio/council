@@ -188,6 +188,7 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
 /// Read what is new since `since`, for the index, for ideas, or for both with one model call.
 async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_id: &str, since: i64, do_index: bool, do_park: bool) -> Result<(usize, usize)> {
     let mut lines = new_lines(st, project_id, kind, source_id, since)?;
+    let mut read: HashSet<String> = lines.iter().map(|l| l.id.clone()).collect();
     // What was said for another project is neither shown to the model nor filed under this one.
     lines.retain(|l| l.ours);
     // Nor is anything read past a reply that is still being written: the place kept below would pass it.
@@ -209,7 +210,7 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
     // Nothing the user typed: no ideas to look for.
     let park = do_park && lines.iter().any(|l| l.human);
     if do_park && !park {
-        st.store.set_park_scan(&ideas_key, last_at)?;
+        st.store.finish_scan(&[ideas_key.clone()], kind, source_id, &read, since, last_at)?;
     }
     if !do_index && !park {
         return Ok((0, 0));
@@ -229,9 +230,13 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
         let size = |lines: &[Line], most: usize| lines.iter().map(|l| l.text.chars().take(if l.human { USER_CHARS } else { most }).map(char::len_utf8).sum::<usize>() + l.who.len() + 50).sum::<usize>();
         most = [4000, 1000, 300, 60].into_iter().find(|&n| size(&lines, n) <= MAX_CHARS).unwrap_or(60);
         while size(&lines, most) > MAX_CHARS && lines.len() > 1 {
-            lines.pop();
+            if let Some(l) = lines.pop() {
+                // One of the same millisecond as the last that is read would never come up again.
+                if !lines.last().is_some_and(|p| p.at == l.at) {
+                    read.remove(&l.id);
+                }
+            }
         }
-        // Messages of the same millisecond stay together.
         last_at = lines.iter().map(|l| l.at).max().unwrap_or(last_at);
     }
     // Newest text first when cutting to size.
@@ -323,10 +328,12 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
         if ideas > 0 {
             changed(st, pid);
         }
-        st.store.set_park_scan(&ideas_key, last_at)?;
+        st.store.finish_scan(&[ideas_key], kind, source_id, &read, since, last_at)?;
     }
     if do_index {
-        st.store.set_index_scan(project_id, source_id, last_at)?;
+        // The plain key says that the index has read it at all.
+        let keys: Vec<String> = project_id.map(|p| scan_key("index", p, source_id)).into_iter().chain([source_id.to_string()]).collect();
+        st.store.finish_scan(&keys, kind, source_id, &read, since, last_at)?;
     }
     if topics > 0 {
         crate::chats::emit_raw(st, "index-changed", serde_json::json!({}));
@@ -365,7 +372,7 @@ fn add_ideas(st: &AppState, project: &str, kind: &str, source_id: &str, lines: &
 fn stands(st: &AppState, project: &str, kind: &str, source_id: &str, line: &Line, title: &str, quote: &str) -> bool {
     let word = quote.split(|c: char| !c.is_ascii_alphanumeric()).max_by_key(|w| w.len()).unwrap_or("").to_lowercase();
     let check = || -> Result<bool> {
-        if st.store.assistants_said(project, &word, line.at)?.iter().any(|t| evidence::echoes(t, &line.text, quote)) {
+        if st.store.assistants_said(project, source_id, &word, line.at)?.iter().any(|(t, near)| evidence::echoes(t, &line.text, quote, *near)) {
             return Ok(false);
         }
         let all = new_lines(st, Some(project), kind, source_id, line.at - 1)?;

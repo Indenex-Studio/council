@@ -68,7 +68,8 @@ A scan for one project reads only what was said for it, and its prompt names onl
 categories and cards. The plain conversation id is still kept too: it says that the index has read it at all.
 
 A scan stops before a reply that is still being written and before a message that is still being sent, so that
-its place doesn't pass them. When a failed message is sent again, the place goes back to it. In a long stretch
+its place doesn't pass them. When a failed message is sent again, the place goes back to it, also when that
+happens during a scan. In a long stretch
 every message of the user's is read for ideas: answers are cut shorter, and what still doesn't fit waits for
 the next scan.
 
