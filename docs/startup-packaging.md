@@ -19,18 +19,22 @@ Exec=/usr/bin/python3 <app folder>/council-launcher.py --box claude --app <app f
 ```
 
 Each file is replaced in one step, so a crash or a full disk leaves the old one. Council writes only in folders
-that the user owns and that not everybody can change.
+that the user owns and that not everybody can change. For the launcher that holds for every folder from the home
+folder down, and for both scripts, also when the right ones are already there. A folder that the user's group can
+change is accepted, because that is Fedora's default.
 
 | Situation | What happens to the menu entry |
 |---|---|
 | v0.1.69 updates itself | v0.1.69 only swaps the executable. The new version moves the entry when it first opens, and keeps its box |
 | First install, or reinstall with `scripts/install.sh` | The new executable writes it (`council shortcut --box NAME`) |
-| Install of a chosen version up to v0.1.69 | Such a version would open its window on that command, so `install.sh` looks for `council-shortcut-v1` in the file first and writes the direct entry itself. An existing launcher entry stays: it starts older versions too |
+| Install of a chosen version up to v0.1.69 | Such a version would open its window on that command, so `install.sh` looks for `council-shortcut-v1` in the file first and writes the direct entry itself. An existing launcher entry stays, for the box it is installed from: it starts older versions too |
+| Any step of `install.sh` fails | The Council that was there comes back, and the entry is as it was |
+| Entry of the AppImage (v0.1.0 to v0.1.2) | `install.sh` replaces it and removes the AppImage. While a changed entry, or one on the desktop or in autostart, names the AppImage, that file stays |
 | An old `install.sh` writes the direct entry again | Moved at the next start |
-| Changed by hand in any way, a link, or write-protected | Never touched. `install.sh` says that it kept it |
+| Changed by hand in any way, a link, a file with a second (hard) link, or write-protected | Never touched. `install.sh` says that it kept it |
 | Deleted | Not made again by an update; `install.sh` makes it |
-| `scripts/setup-device.sh` (no distrobox) | Starts the app directly, as before. An entry that is already there stays |
-| No `/usr/bin/python3` on the host | Stays direct |
+| `scripts/setup-device.sh` (no distrobox) | Starts the app directly, as before. An entry that is already there stays, except the one with an unquoted path from v0.1.69 and one cut off by an interrupted setup |
+| `/usr/bin/python3` on the host isn't a program the user can start | Stays direct, or goes back to it |
 
 "Changed by hand" means that the whole text isn't exactly what Council writes for this app folder.
 `council node` and `~/.local/bin/council` don't use the menu entry.
@@ -44,7 +48,8 @@ A new launcher reaches the disk when the new Council first opens, so one start l
 
 `install.sh` and `setup-device.sh` now check the release's signature against the key in `tauri.conf.json` before
 anything is replaced, and need `openssl` for it. The signature covers the file, not its version number.
-Edge builds are unsigned, as before, and the script says so.
+Edge builds are unsigned, so `install.sh edge` refuses them and changes nothing. Signing them would need a change to
+the build workflow.
 
 ## Switching it on
 
@@ -60,8 +65,10 @@ For the worker that brings the parts together, once `scripts/council-launcher.py
    });
    ```
 
-2. Run `python3 scripts/startup-packaging-check.py`, then the proof. The check builds the app, opens it on a
-   v0.1.69 home folder and looks at the entry. It uses stand-ins for scripts that are missing.
+2. Run `python3 scripts/startup-packaging-check.py`, then the proof. The check exports the commit to a temporary
+   folder, builds it there from scratch (several minutes, about 10 GB), opens it on a v0.1.69 home folder and looks
+   at the entry. Every start has to take the database lock and write the scripts itself. It uses stand-ins for
+   scripts that are missing.
 3. Update **State** above.
 
 What the packaging expects of the launcher:

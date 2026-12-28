@@ -42,6 +42,7 @@ sudo -v
 verify() {  # verify <file> <signature>
   local key="RWSCUtFmekzzTVlcOa4WTdqUWV7foVHydPeBsZ+/mcslOdqVEuEaY6Wy" work="$1.check"
   command -v openssl >/dev/null || { echo "openssl is missing: it checks the download. Install it, then run this again." >&2; return 1; }
+  [ -f "$2" ] || { echo "This build isn't signed (edge builds never are), so nothing was installed." >&2; return 1; }
   mkdir -p "$work"
   base64 -d "$2" | sed -n 2p | base64 -d > "$work/sig"
   base64 -d <<<"$key" > "$work/key"
@@ -56,8 +57,15 @@ verify() {  # verify <file> <signature>
 }
 # A path as one argument of a menu entry's Exec line.
 exec_arg() {
+  local LC_ALL=C  # or A-Z would cover letters like é
   case "$1" in *[!A-Za-z0-9/._+,:@=-]*) printf '"%s"' "$(printf '%s' "$1" | sed -e 's/[\\"`$]/\\&/g' -e 's/\\/\\\\/g' -e 's/%/%%/g')" ;; *) printf '%s' "$1" ;; esac
 }
+page() {  # page <Exec line> [<more lines>]: the menu entry as Council writes it (src-tauri/src/shortcut/mod.rs)
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Council' 'Comment=Claude and ChatGPT together, locally' "Exec=$1" \
+    'Icon=council' 'Terminal=false' 'Categories=Utility;Development;' 'StartupWMClass=council' "${@:2}"
+}
+# An ordinary file of yours that isn't locked and has no second name somewhere else.
+replaceable() { [ -O "$1" ] && [ -n "$(find "$1" -maxdepth 0 -type f -links 1 -perm -200 2>/dev/null)" ]; }
 
 pkg_install() {  # pkg_install <apt names> -- <dnf names>
   local apt=() dnf=() side=apt
@@ -110,24 +118,35 @@ if [ ! -x "$APP/council" ]; then
     curl -fsSL --retry 3 -o "$tmp/$f" "https://github.com/Indenex/council/releases/latest/download/$f"
   done
   verify "$tmp/council-linux-x86_64" "$tmp/council-linux-x86_64.sig"
-  chmod +x "$tmp/council-linux-x86_64"; mv -f "$tmp/council-linux-x86_64" "$APP/council"; rm -rf "$tmp"
+  chmod +x "$tmp/council-linux-x86_64"; mv -fT "$tmp/council-linux-x86_64" "$APP/council"; rm -rf "$tmp"
   curl -fsSL --retry 3 -o "$HOME/.local/share/icons/hicolor/128x128/apps/council.png" --create-dirs \
     https://github.com/Indenex/council/releases/latest/download/council.png || true
 fi
 ln -sf "$APP/council" "$HOME/.local/bin/council"
-# An entry that is there stays: it is this one, your own, or one that starts Council in a distrobox.
+# An entry that is there stays: it is this one, your own, or one that starts Council in a distrobox. Two are
+# replaced: the one that versions up to v0.1.69 wrote, whose path had no quotes, and the start of one that an
+# interrupted setup left, which starts nothing.
 entry="$HOME/.local/share/applications/council.desktop"
-[ -e "$entry" ] || [ -L "$entry" ] || cat > "$entry" <<DESK
-[Desktop Entry]
-Type=Application
-Name=Council
-Comment=Claude and ChatGPT together, locally
-Exec=$(exec_arg "$APP/council")
-Icon=council
-Terminal=false
-Categories=Utility;Development;
-StartupWMClass=council
-DESK
+broken() {
+  replaceable "$entry" || return 1
+  cmp -s <(page "$APP/council") "$entry" && [ "$(exec_arg "$APP/council")" != "$APP/council" ] && return 0
+  # Cut off before its Exec line ended.
+  [ "$(wc -l < "$entry")" -lt 5 ] || return 1
+  local exec size; size="$(stat -c %s "$entry")"
+  [ "$size" != 0 ] || return 0
+  for exec in "$APP/council" "$(exec_arg "$APP/council")"; do
+    cmp -s -n "$size" <(page "$exec") "$entry" && return 0
+  done
+  return 1
+}
+if { [ ! -e "$entry" ] && [ ! -L "$entry" ]; } || broken; then
+  # Written beside it and moved there in one step, so it is never half an entry.
+  new_entry="$(mktemp "$HOME/.local/share/applications/.council.XXXXXX")"
+  trap 'rm -f "$new_entry"' EXIT
+  page "$(exec_arg "$APP/council")" > "$new_entry"
+  chmod 644 "$new_entry"
+  mv -fT "$new_entry" "$entry"
+fi
 hello="$(echo '{"op":"hello"}' | "$HOME/.local/bin/council" node 2>&1 || true)"
 echo "$hello" | jq -e .ok >/dev/null 2>&1 || die "Council's helper didn't start here: $hello"
 ok "Council $(echo "$hello" | jq -r .version) at ~/.local/bin/council (it updates itself when you open it)"
