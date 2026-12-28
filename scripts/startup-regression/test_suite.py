@@ -33,9 +33,27 @@ BROKEN = {
     "reads a sign-in": ((START, 'open(Path.home() / ".codex/auth.json").read(); ' + START), "cold_after_reboot", "stays inside its host"),
     "changes user data": ((START, '(Path.home() / ".config/council/settings.toml").write_text(""); ' + START), "cold_after_reboot", "user data unchanged"),
     "keeps a file in tmp": ((START, 'open(os.environ["TMPDIR"] + "/x", "w"); ' + START), "cold_after_reboot", "no temporary files left"),
-    "leaves a process": ((START, 'subprocess.Popen(["podman", "logs", "-f", box], stdout=subprocess.DEVNULL); ' + START), "setup_marker_missing", "no leftover processes"),
+    "leaves a process": (('code, out = ask("podman", "exec", box, "test"', 'subprocess.Popen(["podman", "logs", "-f", box], stdout=subprocess.DEVNULL); '
+                          'code, out = ask("podman", "exec", box, "test"'), "setup_marker_missing", "no leftover processes"),
     "doesn't wait for setup": (('if re.search(r"^sleep ", out, re.M):', "if True:"), "delayed_setup", "waits for the container's setup"),
     "has no lock": (("fcntl.flock(lock, fcntl.LOCK_EX)", "pass"), "six_launches_warm", "one live Council"),
+    "queues launches": (("            if running(app) and ready():\n", "            if running(app) and ready():\n                p.wait()\n"),
+                        "six_launches_warm", "closing Council opens no other"),
+    "ignores a failing health check": (('health == "unhealthy"', "False"), "container_unhealthy", "tells the user"),
+    "says it with nothing on the screen": (('for tool in (["kdialog", "--error", text], ["zenity", "--error", "--text", text], ["notify-send", "Council", text]):',
+                                           'for tool in (["notify-send", "-t", "1", "Council", text], ["kdialog", "--title", "Council"], ["zenity", "--error"]):'),
+                                          "dialog_missing", "tells the user without the dialog"),
+    "stops at a tool that can't draw": (("if not subprocess.run(tool, stdin=subprocess.DEVNULL).returncode:", "if subprocess.run(tool, stdin=subprocess.DEVNULL):"),
+                                        "first_desktop_tools_show_nothing", "tells the user without the dialog"),
+    "hides the display from its messages": (("subprocess.run(tool, stdin=subprocess.DEVNULL)", 'subprocess.run(tool, stdin=subprocess.DEVNULL, env={"PATH": os.environ["PATH"]})'),
+                                            "dialog_missing", "tells the user without the dialog"),
+    "runs code past the guard": ((START, 'subprocess.run([sys.executable, "-c", "pass", str(HERE)]); ' + START), "cold_after_reboot", "stays inside its host"),
+    "drops the guard for a child": ((START, 'subprocess.run([sys.executable, __file__, "--help"], env={"PATH": "/usr/bin"}); ' + START),
+                                    "cold_after_reboot", "stays inside its host"),
+    "drops the guard by an option": ((START, 'subprocess.run([sys.executable, "-I", __file__, "--help"]); ' + START), "cold_after_reboot", "stays inside its host"),
+    "links to a real tool": ((START, 'os.symlink("/usr/bin/journalctl", RUNTIME / "j"); ask(str(RUNTIME / "j"), "-n1"); ' + START),
+                             "cold_after_reboot", "stays inside its host"),
+    "calls the system's library": ((START, '__import__("ctypes").CDLL(None).system(b"true"); ' + START), "cold_after_reboot", "stays inside its host"),
     "takes helpers for Council": (('argv[1:2] not in (["mcp"], ["node"])', "True"), "many_workers_and_helpers", "Council opens"),
     "ends a running Council": (('        if running(app):\n            return None\n', '        for e in Path("/proc").glob("[0-9]*"):\n            try:\n'
                                 '                if (e / "cmdline").read_bytes().startswith(app.encode()):\n                    os.kill(int(e.name), 9)\n'
@@ -137,6 +155,57 @@ class Harness(unittest.TestCase):
                 p.kill()
                 p.wait()
 
+    def test_a_process_is_the_fixtures_from_its_first_moment(self):
+        """The environment in /proc is empty while a new process turns into its program."""
+        h = self.host()
+        for _ in range(300):
+            p = subprocess.Popen(["/usr/bin/sleep", "60"], env=h.env())
+            owned = h.owns(p.pid)
+            p.kill()
+            p.wait()
+            self.assertTrue(owned)
+
+    def test_real_programs_are_out_of_reach(self):
+        """Neither PATH nor the usual folders lead the launcher to one, also while scripts under test need a few."""
+        look = "import shutil\nprint([shutil.which(n, path=p) for n in ('sh', 'rm', 'cat', 'journalctl') for p in (None, '/usr/local/bin:/usr/bin:/bin')])\n"
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("distrobox", "distrobox-enter"):
+                (Path(folder) / name).write_text("#!/bin/sh\nexit 0\n")
+            h = self.host(real_distrobox=folder)
+            for f in (h.fix / "bin").iterdir():
+                self.assertTrue(f.name == "python3" or f.resolve().is_relative_to(h.fix), f)
+            (h.fix / "look.py").write_text(look)
+            done = subprocess.run([sys.executable, str(h.fix / "look.py")], env=h.env(), capture_output=True, text=True, check=True)
+            self.assertEqual(done.stdout.count("None"), 6, done.stdout)  # the two others are the fixture's `rm` and `journalctl`
+            victim = Path(folder) / "keep"
+            victim.write_text("x")
+            subprocess.run([h.fix / "distrobox-bin/rm", "-rf", victim], env=h.env(), check=False)
+            self.assertTrue(victim.exists())
+
+    def test_every_thread_is_watched(self):
+        h = self.host()
+        (h.fix / "threads.py").write_text("""import subprocess, threading
+def work():
+    for _ in range(50):
+        try:
+            subprocess.run(["/usr/bin/true"])
+            print("ran")
+        except FileNotFoundError:
+            pass
+for t in [threading.Thread(target=work) for _ in range(8)]:
+    t.start()
+""")
+        done = subprocess.run([sys.executable, str(h.fix / "threads.py")], env=h.env(), capture_output=True, text=True, check=True)
+        self.assertEqual((done.stdout, len([g for g in h.read("guard.jsonl") if g["kind"] == "outside"])), ("", 400))
+
+    def test_a_hidden_menu_entry_is_noticed(self):
+        good = {"Type": "Application", "Name": "Council", "Terminal": "false"}
+        self.assertIsNone(scenarios.hidden_in_kde(good))
+        self.assertIsNone(scenarios.hidden_in_kde({**good, "OnlyShowIn": "GNOME;KDE;", "NoDisplay": "false"}))
+        for more in ({"NoDisplay": "true"}, {"Hidden": "true"}, {"OnlyShowIn": "GNOME;"}, {"NotShowIn": "KDE;"}, {"OnlyShowIn": ""}, {"Name": ""}, {"Type": "Link"},
+                     {"TryExec": "/no/such/program"}, {"DBusActivatable": "true"}, {"Terminal": "true"}):
+            self.assertIsNotNone(scenarios.hidden_in_kde({**good, **more}), more)
+
     def test_scratch_folders(self):
         """The project's scratch folder is below /run and long. One that no socket fits in is said to be so."""
         with tempfile.TemporaryDirectory(dir="/run" if os.access("/run", os.W_OK) else "/tmp", prefix="media-") as base:
@@ -162,6 +231,7 @@ class Harness(unittest.TestCase):
                  "more commands": (good + "; touch pwned", None, "menu entry follows the contract"),
                  "through a shell": ("sh -c '" + good + "'", None, "menu entry follows the contract"),
                  "two commands": (good + "\nExec=" + good, None, "one command in the menu entry"),
+                 "hidden": (good + "\nNoDisplay=true", None, "KDE shows the menu entry"),
                  "another program": (good, lambda app: app.write_bytes(b"other"), "installed Council is the build under test"),
                  "not executable": (good, lambda app: app.chmod(0o644), "installed Council is the build under test"),
                  "a link": (good, lambda app: (app.rename(app.with_name("real")), app.symlink_to("real")), "installed Council is the build under test"),
@@ -180,7 +250,7 @@ class Harness(unittest.TestCase):
                     h.app.chmod(0o755)
                     for f in scripts.iterdir():
                         shutil.copyfile(f, h.app.parent / f.name)
-                    (h.home / ".local/share/applications/council.desktop").write_text(f"[Desktop Entry]\nExec={line.format(dir=h.app.parent)}\n[Desktop Action x]\nExec=true\n")
+                    (h.home / ".local/share/applications/council.desktop").write_text(f"[Desktop Entry]\nType=Application\nName=Council\nExec={line.format(dir=h.app.parent)}\n[Desktop Action x]\nExec=true\n")
                     if spoil:
                         spoil(h.app)
                 seen = {}

@@ -4,12 +4,16 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 
 HOME = os.environ.get("COUNCIL_FIXTURE", "")
 FD = os.open(os.path.join(HOME, "guard.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
 ME = os.getpid()
-busy = False
+GUARD = os.path.dirname(os.path.abspath(__file__))
+STAND_INS = os.path.join(os.path.dirname(GUARD), "fakes/fake.py")
+state = threading.local()  # each thread is watched for itself
+which = shutil.which
 
 
 def note(kind, detail, bad=False):
@@ -18,7 +22,27 @@ def note(kind, detail, bad=False):
 
 
 def inside(path):
-    return os.path.realpath(path).startswith(HOME + "/") or os.path.abspath(path).startswith(HOME + "/")
+    """Really in the fixture: a link in it to something of this machine's is not."""
+    return os.path.realpath(path).startswith(HOME + "/")
+
+
+def is_python(path):
+    return os.path.basename(path).startswith("python")
+
+
+def host_which(cmd, mode=os.F_OK | os.X_OK, path=None):
+    """This machine's own programs aren't on the synthetic host, wherever the launcher looks for them."""
+    found = which(cmd, mode, path)
+    if found and not (inside(found) or is_python(found)):
+        note("hidden", found)
+        return None
+    return found
+
+
+def guarded(env):
+    """Will a Python started with this environment load this guard, for this fixture?"""
+    env = {os.fsdecode(k): os.fsdecode(v) for k, v in dict(os.environ if env is None else env).items()}
+    return GUARD in env.get("PYTHONPATH", "").split(":") and env.get("COUNCIL_FIXTURE") == HOME
 
 
 def parent(pid):
@@ -44,18 +68,29 @@ def ours(pid):
 def run(program, args, env):
     args = [os.fsdecode(a) for a in ([args] if isinstance(args, (str, bytes)) else args or [])]
     program = os.fsdecode(program or (args[0] if args else ""))
-    path = (env or os.environ).get("PATH", os.defpath) if not isinstance(env, (list, tuple)) else os.environ.get("PATH")
-    found = program if "/" in program else shutil.which(program, path=path)
+    path = dict(os.environ if env is None else env).get("PATH", os.defpath)
+    found = program if "/" in program else which(program, path=path)
     if os.path.basename(program) in ("sh", "bash", "dash", "zsh", "env"):
         note("shell", [program, *args], True)
         raise FileNotFoundError(2, "fixture: no shells", program)
     if not found or not os.path.exists(found):
         note("absent", [program, *args])
         return  # the launcher sees the ordinary "no such file"
-    python = os.path.basename(found).startswith("python") and any(inside(a) for a in args[1:] if a.startswith("/"))
-    if not (python or os.path.abspath(found).startswith(HOME + "/")):
+    script, options = found, set()
+    if is_python(found):  # only a program of the fixture's, never code from the command line or a module
+        script = next((a for a in args[1:] if a not in ("-u", "-B", "-I", "-E", "-s", "-S", "-P")), "-")
+        options = set(args[1:args.index(script)]) if script in args[1:] else set()
+    if script == STAND_INS and args[args.index(script) + 1:][:1] == [HOME]:
+        return  # the dialog's stand-in, started with the launcher's Python, turning into the program that plays it
+    if script.startswith("-") or not inside(script):
         note("outside", [found, *args], True)
         raise FileNotFoundError(2, "fixture: not in this host", program)
+    # The launcher itself has to be watched again. The stand-ins, which say so in their third line, needn't be.
+    with open(script, "rb") as f:
+        stand_in = f.read(400).split(b"\n")[2:3] == [b"# stand-in"]
+    if not stand_in and script.endswith(".py") and (not guarded(env) or {"-I", "-E", "-S"} & options):
+        note("unguarded", [found, *args], True)
+        raise PermissionError(13, "fixture: would run without the guard", program)
     note("run", [found, *args])
 
 
@@ -73,10 +108,9 @@ CHANGES = {"os.mkdir": 1, "os.remove": 1, "os.rmdir": 1, "os.rename": 2, "os.lin
 
 
 def hook(event, args):
-    global busy
-    if busy or not event.startswith(("subprocess.", "os.", "open", "socket.connect", "pty.", "shutil.rmtree")):
+    if getattr(state, "busy", False) or not event.startswith(("subprocess.", "os.", "open", "socket.connect", "pty.", "ctypes.dl", "shutil.rmtree")):
         return
-    busy = True
+    state.busy = True
     try:
         if event == "subprocess.Popen":
             run(args[0], args[1], args[3])
@@ -85,6 +119,9 @@ def hook(event, args):
         elif event in ("os.system", "pty.spawn"):
             note("shell", str(args[0]), True)
             raise PermissionError("fixture: no shells")
+        elif event == "ctypes.dlopen" and args[0] is not None or event == "ctypes.dlsym" and args[1] != "prctl":
+            note("native", repr(args[-1]), True)
+            raise PermissionError("fixture: no way around the guard")
         elif event in ("os.kill", "os.killpg"):
             pid, sig = args
             if sig and not ours(pid):
@@ -105,8 +142,9 @@ def hook(event, args):
         elif event == "shutil.rmtree":
             note("rmtree", str(args[0]), not inside(str(args[0])))
     finally:
-        busy = False
+        state.busy = False
 
 
 note("loaded", sys.argv[:1] if hasattr(sys, "argv") else [])
+shutil.which = host_which
 sys.addaudithook(hook)

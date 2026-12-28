@@ -28,9 +28,14 @@ the launcher. `--report` writes a table, which says whether a real launcher or a
 | The failure window | A stand-in that keeps what it was given and answers as the scenario says |
 
 `guard/sitecustomize.py` is loaded into the launcher. It refuses, and reports, every program outside the
-fixture, even by absolute path, and shells, network connections, signals to processes that aren't the
+fixture, even by absolute path or through a link, and shells, network connections, signals to processes that aren't the
 launcher's, writes outside the fixture and reading the CLIs' sign-ins. It sees Python only, so what a program
-started by the launcher does isn't checked, but only stand-ins can be started.
+started by the launcher does isn't checked, but only stand-ins can be started. Every thread is watched, and a Python that
+the launcher starts has to run a program of the fixture's with the guard on. `shutil.which` finds none of this machine's
+programs, so a real Podman or KDE tool here changes nothing.
+
+`install.sh` and a distribution's Distrobox scripts need a few real programs such as `sed` and `mkdir`. Those are in a
+folder of their own that is only on the script's `PATH`, and `rm` there is a stand-in that stays inside the fixture.
 
 The stand-ins start programs from argument lists only. Distrobox passes its command on as `sh -c TEXT`. The fake Podman
 splits plain words out of that text and refuses, and reports, anything that a shell would interpret. The one shell
@@ -48,16 +53,19 @@ says how many of them ran.
 
 At most one live Council, and nobody ends it. Workers and `council mcp` helpers keep running. Council opens
 only after the box's setup, in the box, with its display. The launcher ends when Council does and leaves no process
-or temporary file. The home folder is byte for byte the same outside the log folder. The dialog gets exactly the two
+or temporary file, and no launch that only waited its turn opens Council again once it closes. The home folder is byte for byte the same outside the log folder. The dialog gets exactly the two
 agreed arguments, and the log has no secrets or terminal codes. Nothing destructive is called.
 
 Limits: Council open within 30 seconds plus the box's own setup time, and the user told within 150, 30 more than
 the launcher's documented 120.
 
+A desktop message counts only when a person would have seen it: a call that shows a text about Council, with a display,
+from a tool that could draw. A menu entry counts only when KDE lists it.
+
 ## The controls
 
 `controls/old_flow.py` is the 0.1.69 menu entry and has to fail. `controls/reference.py` is the smallest launcher that
-passes, so no scenario asks the impossible. `test_suite.py` breaks it in some twenty ways, and the check that is
+passes, so no scenario asks the impossible. `test_suite.py` breaks it in some thirty ways, and the check that is
 meant for each has to notice. It also tests the harness: refused commands, whose processes are ended, scratch folders,
 and what may be run after installing.
 

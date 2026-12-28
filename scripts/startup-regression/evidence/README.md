@@ -7,9 +7,9 @@ Base: main `afa015e47d5ddbfa2a7ae506106873cc41c8487a`. All in a Claude cloud con
 
 | Tested | Result | File |
 |---|---|---|
-| T582 `db68bb917a531fd66124fa48e63e6752473b5235` | 45 of 45 | [launcher-t582-db68bb9.md](launcher-t582-db68bb9.md) |
-| The same, with distrobox 1.7.0's own script | 10 of 10 chosen | [launcher-t582-db68bb9-real-distrobox.md](launcher-t582-db68bb9-real-distrobox.md) |
-| T586 `16a8fce5c533a284077b5d714d9bac81c35b8625`, switched on, with that launcher, in a throwaway integration | 4 of 4 | [packaging-t586-16a8fce-with-t582-db68bb9.md](packaging-t586-16a8fce-with-t582-db68bb9.md) |
+| T582 `6717e30216b505ee8e1712cb51a920226ba2d8c0` | 47 of 47 | [launcher-t582-6717e30.md](launcher-t582-6717e30.md) |
+| The same, with distrobox 1.7.0's own script | 10 of 10 chosen | [launcher-t582-6717e30-real-distrobox.md](launcher-t582-6717e30-real-distrobox.md) |
+| T586 `16a8fce5c533a284077b5d714d9bac81c35b8625`, switched on, with that launcher, in a throwaway integration | 4 of 4 | [packaging-t586-16a8fce-with-t582-6717e30.md](packaging-t586-16a8fce-with-t582-6717e30.md) |
 
 An earlier T582 commit, `5fa19af`, ignored `HOME` when `XDG_STATE_HOME` was unset and wrote its log under the account's home
 folder. The suite found that, and it was fixed in `6f07951`.
@@ -18,9 +18,9 @@ folder. The suite found that, and it was fixed in `6f07951`.
 
 | Control | Result | File |
 |---|---|---|
-| The 0.1.69 menu entry | fails 37 of 45 | [control-old-flow.md](control-old-flow.md) |
+| The 0.1.69 menu entry | fails 39 of 47 | [control-old-flow.md](control-old-flow.md) |
 | The same, with distrobox 1.7.0's own script | fails 5 of 8 chosen, the same five | [control-old-flow-real-distrobox.md](control-old-flow-real-distrobox.md) |
-| The reference launcher | passes 45 of 45 | [control-reference.md](control-reference.md) |
+| The reference launcher | passes 47 of 47 | [control-reference.md](control-reference.md) |
 | T586 `16a8fce` as pushed, switched off | fails 3 of 4, as it should until it is on | [packaging-t586-16a8fce-switched-off.md](packaging-t586-16a8fce-switched-off.md) |
 
 The incident is reproduced on the fixture: with a box that is up but whose log never says `container_setup_done`, the old

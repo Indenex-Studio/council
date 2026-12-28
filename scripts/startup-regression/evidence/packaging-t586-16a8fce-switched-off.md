@@ -6,7 +6,7 @@ Limits: open 30 s, fail 150 s. Real distrobox script: no. Packaging: 4 of 4 scen
 
 | Scenario | Result | Seconds | Notes and failed checks |
 |---|---|---|---|
-| first_install_then_menu_entry | FAIL | 1.6 | **menu entry follows the contract**; **both programs are installed** |
-| old_entry_is_replaced_once | FAIL | 3.4 | **menu entry follows the contract**; **both programs are installed** |
-| launcher_is_put_back_by_installing_again | FAIL | 3.7 | **menu entry follows the contract**; **installed copy is this version**; **both programs are installed** |
-| own_menu_entry_is_kept | PASS | 11.0 |  |
+| first_install_then_menu_entry | FAIL | 7.0 | **menu entry follows the contract**; **both programs are installed** |
+| old_entry_is_replaced_once | FAIL | 8.3 | **menu entry follows the contract**; **both programs are installed** |
+| launcher_is_put_back_by_installing_again | FAIL | 8.3 | **menu entry follows the contract**; **installed copy is this version**; **both programs are installed** |
+| own_menu_entry_is_kept | PASS | 15.9 |  |

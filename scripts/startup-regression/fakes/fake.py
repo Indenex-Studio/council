@@ -1,11 +1,12 @@
 """Every stand-in program on the synthetic host. `fake.py FIXTURE PROGRAM ARGS...`, called by a small stub in
-the fixture's bin folder. It keeps its state in FIXTURE and never starts a program outside it, except the
-fixed read-only list in CONTAINER_TOOLS for `podman exec`."""
+the fixture's bin folder. It keeps its state in FIXTURE. Of this machine's programs it starts only Python, for
+these stand-ins, and `sleep`, in the container's main process."""
 import fcntl
 import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -18,7 +19,6 @@ PASSWD = ('Error: unable to start container "{id}": creating temporary passwd fi
           "/home/fixture/.local/share/containers/storage/overlay/{layer}/merged/etc/passwd: no such file or directory")
 ID = "c0ffee" + "0" * 58
 OWNER = {"COUNCIL_FIXTURE_OWNER": os.environ.get("COUNCIL_FIXTURE_OWNER", "")}
-CONTAINER_TOOLS = {"true", "cat", "ls", "stat", "id", "readlink"}  # look, never change
 
 
 def add(name, record):
@@ -115,7 +115,7 @@ def record(d):
     return {"Id": ID, "Name": d["box"], "Created": "2026-01-01T00:00:00Z", "ImageName": "docker.io/library/ubuntu:24.04",
             "State": {"Status": s, "Running": s == "running", "Paused": s == "paused", "StartedAt": at.isoformat(),
                       "ExitCode": 0 if s == "running" else 143, "Pid": d.get("pid", 0) if s == "running" else 0, "OOMKilled": False, "Dead": False, "Error": "",
-                      "Health": {"Status": d.get("health", ""), "FailingStreak": 0, "Log": None}},
+                      "Health": {"Status": d.get("health", ""), "FailingStreak": 3 if d.get("health") == "unhealthy" else 0, "Log": None}},
             "Config": {"Labels": {"manager": "distrobox", "distrobox.unshare_groups": "0"},
                        "Env": [f"HOME={d['home']}", "PATH=/usr/local/bin:/usr/bin:/bin"]}}
 
@@ -177,7 +177,7 @@ def plain_words(text):
 
 
 def own(path):
-    return os.path.abspath(path).startswith(str(FIX) + "/")
+    return os.path.realpath(path).startswith(str(FIX) + "/")
 
 
 def podman_exec(args):
@@ -247,8 +247,14 @@ def podman_exec(args):
         written = d["started"] + d["init"] * .5
         print(int(written if written <= time.time() else d["started"] - 86400))  # until then the one from an earlier start
         return 0
-    elif name in CONTAINER_TOOLS and not any(a.startswith(("/run", "/proc", "/etc")) and not own(a) for a in command[1:]):
-        command = [f"/usr/bin/{name}", *command[1:]]
+    elif command == ["true"]:
+        return 0
+    elif name == "id" and command[1:] in (["-u"], ["-g"]):
+        print(os.getuid() if command[1] == "-u" else os.getgid())
+        return 0
+    elif name == "cat" and len(command) == 2 and own(command[1]) and os.path.isfile(command[1]):
+        print(Path(command[1]).read_text(errors="replace"), end="")
+        return 0
     else:
         unmodelled(f"podman exec {command}")
     given = dict(v.partition("=")[::2] for v in opts.get("--env", []) + opts.get("-e", []) if "=" in str(v))
@@ -438,6 +444,9 @@ def distrobox():
 
 def dialog():
     """council-startup-dialog.py. Keeps what the user would be offered and answers from the script."""
+    if not has_display():
+        print("fixture: no display", file=sys.stderr)
+        return 1
     values = dict(zip(ARGS[::2], ARGS[1::2]))
     log = values.get("--diagnostics", "")
     try:
@@ -453,6 +462,22 @@ def dialog():
     return answer["code"]
 
 
+def confined_rm():
+    """`rm` for the shell scripts under test: only files and folders of the fixture's."""
+    flags = "".join(a[1:] for a in ARGS if a.startswith("-"))
+    for path in (Path(a) for a in ARGS if not a.startswith("-")):
+        if set(flags) - set("rf") or not own(path.parent):
+            call("destructive")
+            return 1
+        if path.is_dir() and not path.is_symlink() and "r" in flags:
+            shutil.rmtree(path)
+        elif path.exists() or path.is_symlink():
+            path.unlink()
+        elif "f" not in flags:
+            return 1
+    return 0
+
+
 def gh():
     call()
     if ARGS[:2] != ["release", "download"]:
@@ -465,9 +490,56 @@ def gh():
     return 0
 
 
+def has_display():
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def shown_text():
+    """What this call would put on the screen, or "" when a person would see nothing."""
+    valued = {"notify-send": {"-u", "--urgency", "-t", "--expire-time", "-a", "--app-name", "-i", "--icon", "-c", "--category", "-h", "--hint",
+                              "-r", "--replace-id", "-A", "--action"},
+              "xmessage": {"-title", "-name", "-buttons", "-default", "-timeout", "-geometry", "-bg", "-fg", "-fn", "-display"},
+              "kdialog": {"--title", "--icon", "--caption", "--geometry", "--attach", "--yes-label", "--no-label", "--ok-label", "--cancel-label"},
+              "zenity": {"--title", "--text", "--width", "--height", "--timeout", "--ok-label", "--cancel-label", "--extra-button", "--icon-name",
+                         "--window-icon"}}[PROGRAM]
+    given, words, rest = {}, [], list(ARGS)
+    while rest:
+        word = rest.pop(0)
+        name, eq, value = word.partition("=")
+        if word == "--":
+            words += rest
+            break
+        if not word.startswith("-") or len(word) == 1:
+            words.append(word)
+        elif name in valued:
+            given[name] = value if eq else rest.pop(0) if rest else ""
+        else:
+            given[name] = value if eq else True
+    if not has_display():
+        return ""
+    if PROGRAM == "kdialog":
+        kinds = {"--error", "--detailederror", "--sorry", "--detailedsorry", "--msgbox", "--yesno", "--warningyesno", "--warningyesnocancel",
+                 "--warningcontinuecancel", "--passivepopup"} & set(given)
+        gone = "--passivepopup" in kinds and words[1:2] == ["0"]
+        return words[0] if len(kinds) == 1 and words and not gone else ""
+    if PROGRAM == "zenity":
+        kinds = {"--error", "--warning", "--info", "--question", "--notification"} & set(given)
+        return given.get("--text", "") if len(kinds) == 1 else ""
+    if PROGRAM == "notify-send":
+        if not (os.environ.get("DBUS_SESSION_BUS_ADDRESS") or os.environ.get("XDG_RUNTIME_DIR")):
+            return ""
+        lasts = str(given.get("-t", given.get("--expire-time", "-1")))
+        return "" if re.fullmatch(r"[1-9]\d{0,2}", lasts) else " ".join(words)  # gone within a second
+    return " ".join(words)
+
+
 def other():
     """Desktop messages are kept. Looking at systemd or the journal is allowed, changing them isn't."""
-    if PROGRAM in ("kdialog", "zenity", "notify-send", "xmessage", "yad"):
+    if PROGRAM in ("kdialog", "zenity", "notify-send", "xmessage"):
+        if PROGRAM in host().get("broken_messages", ()) or "Council" not in shown_text():
+            call("invisible")
+            print(f"{PROGRAM}: nothing shown", file=sys.stderr)
+            return 1
         call("message")
         return 1 if re.search("yesno|continuecancel|question|yes-label|ok-label", " ".join(ARGS)) else 0
     verb = next((a for a in ARGS if not a.startswith("-")), "")
@@ -486,5 +558,5 @@ if PROGRAM == "boot":  # the harness wants a container that is up already
         boot(h.d)
         h.d["started"] = started or h.d["started"] - 3600
     sys.exit(0)
-run = {"podman": podman, "council-startup-dialog.py": dialog, "gh": gh, "pgrep": lambda: pgrep(ARGS, host())}.get(PROGRAM)
+run = {"podman": podman, "confined-rm": confined_rm, "council-startup-dialog.py": dialog, "gh": gh, "pgrep": lambda: pgrep(ARGS, host())}.get(PROGRAM)
 sys.exit((run or (distrobox if PROGRAM.startswith("distrobox") else other))())

@@ -77,13 +77,14 @@ class Host:
             self.stub(self.fix / "bin" / name, name)
         os.symlink(sys.executable, self.fix / "bin/python3")
         if real_distrobox:  # the packaged scripts themselves, still on top of the fake podman
+            own = self.script_tools("distrobox-bin", "cut", "sed", "grep", "date", "id", "mkdir", "mkfifo", "realpath", "dirname",
+                                    "basename", "printenv", "getent")
+            for name in ("podman", "distrobox-create", "distrobox-stop", "distrobox-rm"):
+                self.stub(own / name, name)
             for name in ("distrobox", "distrobox-enter"):
-                (self.fix / "bin" / name).unlink()
-                shutil.copy2(Path(real_distrobox) / name, self.fix / "bin" / name)
-            for name in ("cut", "sed", "grep", "date", "id", "mkdir", "mkfifo", "realpath", "dirname", "basename", "printenv", "getent"):
-                os.symlink(shutil.which(name, path="/usr/bin:/bin"), self.fix / "bin" / name)
-            (self.fix / "bin/rm").unlink()
-            os.symlink(shutil.which("rm", path="/usr/bin:/bin"), self.fix / "bin/rm")
+                shutil.copy2(Path(real_distrobox) / name, own / name)
+                (self.fix / "bin" / name).write_text(f"#!{sys.executable} -I\nimport os, sys\n# stand-in\nos.environ['PATH'] = {str(own)!r}\n"
+                                                     f"os.execv({str(own / name)!r}, [{str(own / name)!r}, *sys.argv[1:]])\n")
         self.launcher = self.fix / "install/council-launcher.py"
         shutil.copyfile(target, self.launcher)
         os.chmod(self.launcher, 0o755)
@@ -104,8 +105,19 @@ class Host:
 
     # Building it
 
+    def script_tools(self, folder, *names):
+        """A folder with the few real programs that a shell script under test needs. It is that script's PATH and
+        never the launcher's. `rm` is a stand-in that stays inside the fixture."""
+        folder = self.fix / folder
+        folder.mkdir(exist_ok=True)
+        for name in names:
+            (folder / name).unlink(missing_ok=True)
+            os.symlink(shutil.which(name, path="/usr/bin:/bin"), folder / name)
+        self.stub(folder / "rm", "confined-rm")
+        return folder
+
     def stub(self, path, name):
-        path.write_text(f"#!{sys.executable} -I\nimport os, sys\nos.environ['COUNCIL_FIXTURE_OWNER'] = {self.token!r}\n"
+        path.write_text(f"#!{sys.executable} -I\nimport os, sys\n# stand-in\nos.environ['COUNCIL_FIXTURE_OWNER'] = {self.token!r}\n"
                         f"os.execv(sys.executable, [sys.executable, '-I', {str(HERE / 'fakes/fake.py')!r}, {str(self.fix)!r}, {name!r}, *sys.argv[1:]])\n")
         os.chmod(path, 0o755)
 
@@ -152,7 +164,7 @@ class Host:
     def env(self, **extra):
         e = {"HOME": str(self.home), "USER": "fixture", "LOGNAME": "fixture", "PATH": str(self.fix / "bin"), "LANG": "C.UTF-8",
              "TMPDIR": str(self.fix / "tmp"), "XDG_RUNTIME_DIR": str(self.fix / "run"), "XDG_CACHE_HOME": str(self.home / ".cache"),
-             "XDG_CURRENT_DESKTOP": "KDE", "DISPLAY": ":fixture", "SHELL": "/bin/bash", "GH_TOKEN": SECRETS["token"],
+             "XDG_CURRENT_DESKTOP": "KDE", "DISPLAY": ":fixture", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.fix}/run/bus", "SHELL": "/bin/bash", "GH_TOKEN": SECRETS["token"],
              "PYTHONPATH": str(HERE / "guard"), "PYTHONDONTWRITEBYTECODE": "1", "COUNCIL_FIXTURE": str(self.fix), "COUNCIL_FIXTURE_OWNER": self.token}
         if self.xdg_state:
             e["XDG_STATE_HOME"] = str(self.state)
@@ -191,6 +203,10 @@ class Host:
 
     def dialogs(self):
         return self.read("dialog.jsonl")
+
+    def messages(self):
+        """Desktop messages that a person would really have seen, by program."""
+        return [c["program"] for c in self.calls() if c["kind"] == "message"]
 
     def live(self):
         ended = {e["pid"] for e in self.events("exit")}
@@ -240,8 +256,15 @@ class Host:
     def owns(self, pid):
         """Is this process the fixture's? Its token decides, never a path that anybody's command may mention."""
         try:
-            return (os.stat(f"/proc/{pid}").st_uid == os.getuid() and
-                    f"COUNCIL_FIXTURE_OWNER={self.token}".encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"))
+            if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+                return False
+            os.readlink(f"/proc/{pid}/exe")  # not for the kernel's own threads
+            for _ in range(20):
+                given = Path(f"/proc/{pid}/environ").read_bytes()
+                if given:
+                    break
+                time.sleep(.005)  # empty for a moment while a process turns into another program
+            return f"COUNCIL_FIXTURE_OWNER={self.token}".encode() in given.split(b"\0")
         except OSError:
             return False
 
@@ -290,6 +313,7 @@ class Host:
         self.check(not self.events("no-display", "socket-failed"), "Council gets its display and runtime folder")
         self.check(not self.events("early"), "waits for the container's setup")
         self.check(all(e["container"] for e in self.events("start")), "Council runs in the container")
+        starts = len(self.events("start", "fault", "second", "refused"))
         if quit_app:
             (self.fix / "quit").touch()
         for p in self.procs:
@@ -297,6 +321,8 @@ class Host:
                 self.check(False, "launcher ends", f"still running {grace} s after Council closed: {p.args}")
         self.check(self.wait(lambda: not self.leftovers(), 4), "no leftover processes", self.leftovers())
 
+        after = self.events("start", "fault", "second", "refused")[starts:]
+        self.check(not after, "closing Council opens no other", after)  # from a launch that only waited its turn
         box = self.box()
         self.check(not box.get("pid") or box.get("crash_after") or alive(box["pid"]), "container keeps running")
         if self.quiet:

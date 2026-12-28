@@ -171,7 +171,13 @@ def container_stops_during_setup(new, b):
 
 @scenario
 def container_unhealthy(new, b):
-    return broken(new, b, status="running", health="unhealthy", exec_broken=True)
+    """Podman's health check fails, and nothing else: programs in the box still start."""
+    return broken(new, b, status="running", health="unhealthy")
+
+
+@scenario
+def container_cannot_start_programs(new, b):
+    return broken(new, b, status="running", exec_broken=True)
 
 
 @scenario
@@ -286,10 +292,10 @@ def fallback(h, b, tools=True):
     p = h.launch()
     code = h.ended(p, b.fail)
     h.check(code is not None, "ends in time")
-    told = [c for c in h.calls() if c["program"] in MESSAGES]
+    told = h.messages()
     if tools:
         h.check(told, "tells the user without the dialog", p.out.read_text()[-300:])
-        h.notes.append(f"fallback {told[0]['program']}" if told else "no fallback")
+        h.notes.append(f"fallback {told[0]}" if told else "no fallback")
     h.check(code, "says it failed", f"exit code {code}")
     h.check(p.out.read_text().strip(), "says it on stderr too")
     return h.finish()
@@ -306,6 +312,14 @@ def dialog_missing(new, b):
 def dialog_crashes(new, b):
     h = new(status="running", path_app=False)
     h.dialog.write_text("import sys\nsys.exit(1)\n")
+    return fallback(h, b)
+
+
+@scenario
+def first_desktop_tools_show_nothing(new, b):
+    """kdialog and zenity are there, but can't draw. Calling them told nobody."""
+    h = new(status="running", path_app=False, broken_messages=["kdialog", "zenity"])
+    h.dialog.unlink()
     return fallback(h, b)
 
 
@@ -381,10 +395,10 @@ def council_runs_but_never_gets_ready(new, b):
     (h.fix / "no-socket").touch()
     p = h.launch()
     h.check(h.opened(b.open) is not None, "Council opens")
-    h.wait(lambda: p.poll() is not None or [c for c in h.calls() if c["program"] in MESSAGES] or h.dialogs(), b.fail)
+    h.wait(lambda: p.poll() is not None or h.messages() or h.dialogs(), b.fail)
     time.sleep(1)
     h.check(len(h.live()) == 1, "Council keeps running", h.read("app.jsonl"))
-    shown = [c["program"] for c in h.calls() if c["program"] in MESSAGES] + ["the dialog"] * len(h.dialogs())
+    shown = h.messages() + ["the dialog"] * len(h.dialogs())
     h.check(shown, "warns the user visibly", "nothing on the screen")
     h.notes.append(f"warns with {shown[0]}" if shown else "says nothing")
     return h.finish()
@@ -510,15 +524,36 @@ def packaging(f):
     return f
 
 
+def hidden_in_kde(keys):
+    """Why KDE's menu would not show this entry or not run its command, or None."""
+    def names(key):
+        return [n for n in keys.get(key, "").split(";") if n]
+    for key in ("NoDisplay", "Hidden", "DBusActivatable", "Terminal"):
+        if keys.get(key, "false").lower() not in ("false", "0"):
+            return f"{key}={keys[key]}"
+    if keys.get("Type") != "Application" or not keys.get("Name"):
+        return "no application with a name"
+    if "OnlyShowIn" in keys and "KDE" not in names("OnlyShowIn") or "KDE" in names("NotShowIn"):
+        return "not for KDE"
+    if keys.get("TryExec") and not (os.path.isabs(keys["TryExec"]) and os.access(keys["TryExec"], os.X_OK)):
+        return f"TryExec={keys['TryExec']}"
+
+
 def entry(h):
     """The one menu entry for Council, as words. None for a command that can't be read."""
     files = [f for f in (h.home / ".local/share/applications").glob("*.desktop") if "council" in f.name.lower()]
     h.check(len(files) == 1, "one menu entry", files)
-    group, lines = None, []
+    group, lines, keys = None, [], {}
     for x in files[0].read_text().splitlines() if files else ():
-        group = x if x.startswith("[") else group
-        lines += [x[5:]] if group == "[Desktop Entry]" and x.startswith("Exec=") else []
-    if not h.check(len(lines) == 1, "one command in the menu entry", lines):
+        group = x.strip() if x.startswith("[") else group
+        if group == "[Desktop Entry]" and "=" in x and not x.startswith("#"):
+            key, value = (w.strip() for w in x.split("=", 1))
+            h.check(key == "Exec" or key not in keys, "menu entry says each thing once", key)
+            keys[key] = value
+            lines += [value] if key == "Exec" else []
+    hidden = hidden_in_kde(keys)
+    h.check(not hidden, "KDE shows the menu entry", hidden)
+    if not h.check(len(lines) == 1, "one command in the menu entry", lines) or hidden:
         return None
     try:
         return shlex.split(lines[0])
@@ -532,12 +567,10 @@ def install(h, tag="edge"):
     release = h.fix / "release"
     shutil.copyfile(h.council, release / "council-linux-x86_64")
     (release / "council.png").write_bytes(b"png")
-    for tool in ("mkdir", "mktemp", "chmod", "mv", "cp", "rm", "cat", "sed", "grep", "cmp", "head", "tail", "wc", "base64", "openssl"):
-        path = h.fix / "bin" / tool
-        path.unlink(missing_ok=True)
-        os.symlink(shutil.which(tool, path="/usr/bin:/bin"), path)
-    h.stub(h.fix / "bin/gh", "gh")
-    env = {k: v for k, v in h.env(CONTAINER_ID="claude").items() if k not in ("PYTHONPATH", "XDG_STATE_HOME")}
+    tools = h.script_tools("install-bin", "mkdir", "mktemp", "chmod", "mv", "cp", "cat", "sed", "grep", "cmp", "head", "tail", "wc", "base64", "openssl")
+    for name in ("gh", "update-desktop-database"):
+        h.stub(tools / name, name)
+    env = {k: v for k, v in h.env(CONTAINER_ID="claude", PATH=str(tools)).items() if k not in ("PYTHONPATH", "XDG_STATE_HOME")}
     done = subprocess.run(["/bin/bash", str(h.package / "scripts/install.sh"), tag], env=env, cwd=h.home, stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=60)
     h.check(done.returncode == 0, "install works", done.stderr[-500:])

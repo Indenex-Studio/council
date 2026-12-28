@@ -77,10 +77,12 @@ def ready():
 
 
 def prepare(box, app):
-    code, out = ask("podman", "inspect", "--type", "container", "--format", "{{.State.Status}}", box)
+    code, out = ask("podman", "inspect", "--type", "container", "--format", "{{.State.Status}}/{{.State.Health.Status}}", box)
     if code:
         raise Failed("container_missing", out)
-    status = out.strip()
+    status, _, health = out.strip().partition("/")
+    if status == "running" and health == "unhealthy":
+        raise Failed("container_unhealthy", "its health check fails")
     if status == "paused":
         raise Failed("container_paused", out)
     if status != "running":
