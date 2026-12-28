@@ -1329,7 +1329,7 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                 };
                 for finding in &findings {
                     // The worker's record keeps the finding whole.
-                    let finding = if t.cloud { review_rounds::cloud_safe(finding) } else { finding.clone() };
+                    let finding = if t.cloud { review_rounds::finding_for(&st.store, t, finding) } else { finding.clone() };
                     text.push_str(&format!("\n- {finding}"));
                 }
                 send_step(st, sink, &t.id, &text, || release(st, &t.id, &head, "correct")).await?;

@@ -192,7 +192,7 @@ fn the_projects_own_proof_cant_be_replaced() {
     let ask = |id: &str, q: &str, said: &str| Note { question: q.into(), ..note(id, decisions::USER, said) };
     for (later, excused) in [(note("MSG-2", decisions::USER, "Do run `python3 scripts/proof.py && make test` after all."), false), (note("MSG-2", decisions::USER, "Do run it after all."), false),
         (note("MSG-2", decisions::USER, &format!("{free} Not true: always run it.")), false), (ask("DEC-1", "Should scripts/proof.py still run?", "Yes"), false),
-        (ask("DEC-1", "May I run the migration?", "Yes, run it"), false), (ask("DEC-1", "Round or square?", "Round"), true), (note("MSG-2", decisions::USER, "Also make it round."), true)] {
+        (ask("DEC-1", "May I run the migration?", "Yes, run it"), false), (ask("DEC-1", "Round or square?", "Round"), true), (note("MSG-2", decisions::USER, "Also make the button round."), true)] {
         let of = settled(Spec { notes: vec![note("MSG-1", decisions::USER, free), later.clone()], ..s.clone() });
         assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), excused, "{later:?}");
         // The same after a waiver in the user's instructions, and until the user waives it again.
@@ -680,6 +680,26 @@ fn a_piece_of_a_private_detail_is_found_again() {
     }
     for keep in ["The parser drops the last line when saving.", "Use /opt/tools as I said.", "Keep the token count, run `cargo test`, and look at src/home/page.ts."] {
         assert_eq!(h.remove(keep), keep);
+    }
+}
+
+/// The worker gets the path of the file to fix, and no piece of the folder in front of it or of a secret.
+#[test]
+fn repository_paths_stay_and_pieces_of_secrets_go() {
+    let inside = || decisions::Inside { files: ["src/lib.rs", "ui/app/page.ts"].map(String::from).into(), roots: vec![], names: vec!["council".into()] };
+    let said = "Fails in /home/ana/council/src/lib.rs:12 with PASSWORD=Sommer2026blau";
+    assert_eq!(inside().safe(said), "Fails in [withheld]/src/lib.rs:12 with [withheld]");
+    assert_eq!(inside().safe("(/home/ana/council/ui/app/page.ts:3), ~/council/src/lib.rs and /home/ana/taxes/2025.csv"), "([withheld]/ui/app/page.ts:3), [withheld]/src/lib.rs and [withheld]");
+    let mut h = decisions::Hidden::new(inside());
+    h.add(said);
+    h.add_folders(said);
+    for keep in ["fix the parser in src/lib.rs only.", "See src/lib.rs:12, `src/lib.rs` and ui/app.", "Council wants src in the lib with a password field"] {
+        assert_eq!(h.remove(keep), keep);
+    }
+    assert_eq!(h.remove("Fix /home/ana/council/src/lib.rs:12 now"), "Fix [withheld]/src/lib.rs:12 now");
+    for part in ["it ends with 2026blau", "it starts with Sommer2026", "2026", "the middle is mer2026b.", "\"blau\"", "Sommer-2026-blau", "SOMMER2026BLAU!", "x=2026blau", "ana's", "home/ana/council", "ana/council/src/lib.rs"] {
+        let safe = h.remove(&format!("Fix this: {part} now")).to_lowercase();
+        assert!(safe.contains("[withheld]") && !["ana", "2026", "blau", "somm", "mer2"].iter().any(|x| safe.contains(x)), "{part}: {safe}");
     }
 }
 

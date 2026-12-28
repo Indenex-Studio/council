@@ -145,7 +145,7 @@ pub fn text(round: &str, t: &Thread, spec: &Spec, route: Route, back: &Backgroun
             s.push_str("\nBuilds and tests the project asks for. Each is an item: run it whole on this commit, as written here and in the folder it names (the top folder when it names none), and list it in the proof:\n");
             let rows: Vec<String> = all.iter().map(|r| format!("[run:{}] from {}{}", r.command, r.source, match &r.waived {
                 Some(by) => format!(", which isn't needed any more by {by}"),
-                None => format!("{}{}", if r.dropped { ", before this commit changed it: still needed" } else { "" }, if r.whole { ", the project's own proof: never not_applicable" } else if r.must { ", asked for by the user: never not_applicable" } else { "" }),
+                None => format!("{}{}", if r.dropped { ", before this commit changed it: still needed" } else { "" }, if r.whole { ", the project's own proof: never not_applicable" } else if r.must { ", asked for by the user: never not_applicable" } else if super::proof::only_lists(&r.command) { ", which only lists or plans: run it, but it proves nothing by itself" } else { "" }),
             })).collect();
             s.push_str(&quote(round, "runs", &rows.join("\n")));
         }

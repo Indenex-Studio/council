@@ -285,10 +285,58 @@ fn unescaped(word: &str) -> String {
     out
 }
 
+/// What is in the repository, to tell its paths from the private folder in front of them.
+#[derive(Default)]
+pub struct Inside {
+    /// Files known by name: what the job changed, and where findings are.
+    pub files: std::collections::BTreeSet<String>,
+    /// Checkouts of it on this computer.
+    pub roots: Vec<std::path::PathBuf>,
+    /// What the repository is called. Its folder's name is no secret.
+    pub names: Vec<String>,
+}
+
+impl Inside {
+    /// Whether this is a path in the repository, with or without a line number.
+    fn has(&self, path: &str) -> bool {
+        let path = path.split(['#', ':']).next().unwrap_or_default().trim_end_matches(|c: char| !c.is_alphanumeric());
+        let parts = std::path::Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        !path.is_empty() && parts && (self.files.iter().any(|f| f.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))) || self.roots.iter().any(|r| r.join(path).exists()))
+    }
+
+    /// Where the part inside the repository begins in this word.
+    fn begins(&self, word: &str) -> Option<usize> {
+        std::iter::once(0).chain(word.match_indices('/').map(|(i, _)| i + 1)).find(|i| self.has(&word[*i..]))
+    }
+
+    /// Withhold the private folder in front of a path of the repository, and keep that path.
+    fn shorten(&self, text: &str) -> String {
+        text.split_inclusive(char::is_whitespace).map(|piece| {
+            let from = piece.find(['/', '~']).filter(|_| private(piece.trim_end()));
+            let Some(from) = from else { return piece.to_string() };
+            match self.begins(&piece[from..]) {
+                Some(at) if at > 1 => format!("{}[withheld]/{}", &piece[..from], &piece[from + at..]),
+                _ => piece.to_string(),
+            }
+        }).collect()
+    }
+
+    /// `cloud_safe` for somebody who works in this repository.
+    pub fn safe(&self, text: &str) -> String {
+        cloud_safe(&self.shorten(text))
+    }
+}
+
 /// The private details of some texts, to find them again in another one that quotes only a part of them.
 #[derive(Default)]
 pub struct Hidden {
+    inside: Inside,
+    /// Whole details, as they were written.
+    whole: std::collections::BTreeSet<String>,
+    /// The words of folders, addresses and names: each is known by itself.
     words: std::collections::BTreeSet<String>,
+    /// The words of secrets: any piece of one gives a part of it away.
+    secrets: std::collections::BTreeSet<String>,
     /// What stays readable in those texts.
     open: std::collections::BTreeSet<String>,
 }
@@ -297,52 +345,91 @@ fn core(word: &str) -> &str {
     word.trim_matches(|c: char| !c.is_alphanumeric())
 }
 
+fn alnum(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
+}
+
 impl Hidden {
+    pub fn new(inside: Inside) -> Self {
+        let open = inside.names.iter().flat_map(|n| alnum(n)).collect();
+        Self { inside, open, ..Default::default() }
+    }
+
     pub fn add(&mut self, text: &str) {
-        let safe = cloud_safe(text);
-        if safe == text {
-            return;
-        }
+        // The path inside the repository is no private detail, only what is in front of it.
+        let text = self.inside.shorten(text);
+        let safe = cloud_safe(&text);
+        let mut hidden: Vec<String> = vec![];
         let mut kept: std::collections::BTreeMap<&str, usize> = Default::default();
         for w in safe.split_whitespace() {
             *kept.entry(w).or_default() += 1;
         }
-        self.open.extend(safe.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase));
         for w in text.split_whitespace() {
             match kept.get_mut(w) {
                 Some(n) if *n > 0 => *n -= 1,
-                _ => { self.words.insert(core(w).to_lowercase()); }
+                _ => hidden.push(w.into()),
             }
         }
-        self.words.remove("");
+        self.open.extend(alnum(&safe));
+        for w in hidden {
+            self.hide(&w);
+        }
+    }
+
+    /// The folders that `shorten` takes off.
+    pub fn add_folders(&mut self, text: &str) {
+        for w in text.split_whitespace().filter(|w| private(w)) {
+            if let Some((from, at)) = w.find(['/', '~']).and_then(|from| Some((from, self.inside.begins(&w[from..])?))).filter(|(_, at)| *at > 1) {
+                self.hide(&w[from..from + at]);
+            }
+        }
+    }
+
+    fn hide(&mut self, word: &str) {
+        let word = core(word).to_lowercase();
+        if word.is_empty() {
+            return;
+        }
+        for part in word.split(['=', ':', ',', ';', '{', '}', '"', '\'', '&', '?']).map(core).filter(|p| !p.is_empty() && !secret_name(p)) {
+            let folder = part.contains(['/', '\\', '@']);
+            for w in alnum(part) {
+                if folder { &mut self.words } else { &mut self.secrets }.insert(w);
+            }
+        }
+        self.whole.insert(word);
     }
 
     /// Whether this word is one of them or a piece of one.
     fn holds(&self, word: &str) -> bool {
+        // Every folder and address has these.
+        const COMMON: [&str; 25] = ["home", "users", "user", "work", "root", "media", "system", "host", "token", "password", "secret", "session", "cookie", "https", "http", "file", "run", "var", "mnt", "com", "org", "net", "mail", "example", "bearer"];
         let w = core(word).to_lowercase();
+        let one = |w: &String| w.chars().count() >= 3 && !COMMON.contains(&w.as_str()) && !secret_name(w) && !self.open.contains(w)
+            && (self.words.contains(w) || self.secrets.iter().any(|s| s == w || w.chars().count() >= 4 && s.contains(w.as_str()) || s.chars().count() >= 4 && w.contains(s.as_str())));
         let plain = w.chars().all(char::is_alphanumeric);
-        // Every folder has these.
-        let common = ["home", "users", "user", "work", "root", "media", "system", "host", "token", "password", "secret", "session", "cookie", "https", "http", "file"].contains(&w.as_str()) || secret_name(&w) || self.open.contains(&w);
-        w.chars().count() >= 3 && !(plain && common) && self.words.iter().any(|h| {
-            h.chars().count() >= 4 && w.contains(h.as_str()) || if plain {
-                h.split(|c: char| !c.is_alphanumeric()).any(|p| p == w || !h.contains('/') && w.len() >= 5 && p.starts_with(&w))
-            } else {
-                h.contains(&w)
-            }
-        })
+        self.whole.iter().any(|h| h.chars().count() >= 4 && w.contains(h.as_str()) || !plain && w.chars().count() >= 3 && h.contains(&w)) && !(plain && (self.open.contains(&w) || COMMON.contains(&w.as_str())))
+            || alnum(&w).any(|p| one(&p))
     }
 
     pub fn remove(&self, text: &str) -> String {
-        if self.words.is_empty() {
-            return text.into();
+        let text = self.inside.safe(text);
+        if self.whole.is_empty() {
+            return text;
         }
         let mut out = String::new();
-        for piece in cloud_safe(text).split_inclusive(char::is_whitespace) {
+        for piece in text.split_inclusive(char::is_whitespace) {
             let word = piece.trim_end();
-            if word.contains("[withheld]") || !self.holds(word) {
+            let start = word.find(char::is_alphanumeric).unwrap_or(word.len());
+            // A path of the repository stays, and what is in front of it is judged by itself.
+            let (head, tail) = match self.inside.begins(&word[start..]) {
+                Some(at) => word.split_at(start + at),
+                None => (word, ""),
+            };
+            if head.contains("[withheld]") || core(head).is_empty() || !self.holds(head) {
                 out.push_str(piece);
             } else {
-                out.push_str(&word.replacen(core(word), "[withheld]", 1));
+                out.push_str(&head.replacen(core(head), "[withheld]", 1));
+                out.push_str(tail);
                 out.push_str(&piece[word.len()..]);
             }
         }

@@ -137,7 +137,8 @@ Commands that install, start, release or remove something are never added. The r
 **Waivers.** Only the user can excuse a command: a plain sentence without a condition ("`make old-test` is no longer needed", "Reviewers don't need to run `make old-test`") in the house rules, the project instructions,
 a message to the worker or an answer. The whole sentence has to be of that form, with nothing around it that limits it (`proof::waives`): "no longer optional" or "not needed on Windows" excuses nothing.
 The newest word counts. After a waiver, anything of the user's that could be about running that command, or about tests, builds, checks or proofs at all, takes it back (`proof::touches`) unless it is itself a plain
-waiver: by any path or name, with any Markdown or punctuation around it, in a block of code of one line or several, or as "it must be run", "run the tests", "no, keep it" or "I changed my mind". That goes for a question and its answer, and the same words
+waiver: by any path or name, with any Markdown or punctuation around it, in a block of code of one line or several, or as "it must be run", "run the tests", "no, keep it" or "I changed my mind".
+In what comes after a waiver, every word that points back ("it", "that", "this one") or is about restoring, requiring or merging something can mean the waived command, so it ends the waiver too, whatever the rest of the sentence says. Only a sentence with a subject of its own and no such word leaves it alone. That goes for a question and its answer, and the same words
 next to the waiver in one text keep it from counting. All of this is judged on the user's full words on this computer. A cloud reviewer's checklist gets the result, and the texts without their private details.
 
 **What proves something.** Arguments and variables belong to the command: with `PYTEST_ADDOPTS=...`, `CI=1` or a filter it is another one. Only options and
@@ -145,6 +146,7 @@ variables that can't choose tests are ignored (`HARMLESS` and `plain` in `proof.
 `cd ui && npm test` is no proof for `cd api && npm test`, and a command without a folder is one for the top of the checkout. In a block of code a `cd` line holds for the lines
 below it. If the project names none, a PASS needs some build or test that really ran. A command that lists, collects, plans or compiles tests shows
 nothing about them (`vitest list`, `cargo nextest list`, `go test -list`, `make -n`, `ctest -N`), also when a variable says so (`PYTEST_ADDOPTS=--collect-only`, `MAKEFLAGS=n`).
+Only options and variables known to do that count, by program (`lists` and `variable_lists`): `--collectCoverage` or `SKIP_PREFLIGHT_CHECK` don't. If the rules require a command that only lists, it is a `run:` item like any other, and proves nothing by itself.
 
 **Decisions.** One belongs to the job when the worker asked it, when it is the worker's visual sign-off, or when the question names the worker (its id,
 `T12`, "thread 12", "worker 12"). The number has to be the whole word, so an id that starts with digits names no other worker. Allow/Deny cards are permissions for one action, so they are left out. When the same question is answered
@@ -155,7 +157,7 @@ What the user decides or tells the worker while a review runs joins its checklis
 **Cloud.** Every name and value inside one word is looked at, so that one line of JSON, the end of an address or `--env=TOKEN=x` hides none, and folders below another root count as private too (`/var/home/x`, `/run/host/home/x`). Every text for a cloud reviewer passes through `cloud_safe`: secrets, email addresses, private folders and addresses in a private network become
 `[withheld]`, and the brief says that something was withheld. That covers the coordinator's own task, title and later messages, the worker's title,
 assignment and acceptance criteria, decisions, findings, reports that couldn't be read, the rules for graphical work, the house rules and the project instructions. A cloud
-*worker* gets the findings the same way: in Council's correction, in what a fresh web session is told, and where the coordinator quotes the review in a message (`review_rounds::outgoing`). A part of such a detail is withheld as well: a piece of a path or of a secret that any report on this worker holds is recognised in the coordinator's message (`decisions::Hidden`). The `review` entry and the saved report keep every word. A secret is recognised by
+*worker* gets the findings the same way: in Council's correction, in what a fresh web session is told, and where the coordinator quotes the review in a message (`review_rounds::outgoing`). A part of such a detail is withheld as well: a piece of a path or of a secret that any report on this worker holds is recognised in the coordinator's message (`decisions::Hidden`): of a secret any four letters in a row, of a folder each of its names. A path inside the repository stays, in quotations and in corrections, and only the folder in front of it is withheld (`decisions::Inside`): `[withheld]/src/lib.rs:12`. Council knows it from the changed files, the locations of findings and the checkout. The `review` entry and the saved report keep every word. A secret is recognised by
 its name before a sign or a flag (`password = x`, `token: Bearer x`, `--token x`) or by its form. One with neither can't be recognised.
 
 **Independence.** A brief never mentions that another reviewer finished a review of the same commit, or what it found. Only an unfinished review leaves
@@ -266,8 +268,8 @@ A report doesn't count when:
 - a named build or test is called not applicable, the user didn't excuse it, and the project's whole proof didn't run
 - a blocking finding this reviewer confirmed on this commit is left out, or an earlier blocking one is reported as a follow-up, under its number or under the id it first had (`F1`). That first id can't stand for another problem on the same commit either
 - a failed run was stopped from outside (exit code 124, 130, 137 or 143, or no exit code). A time limit or a kill says nothing about the commit: its item is `blocked`
-- a failed run is the project's own proof saying that it can't run there (exit code 2, or NOT RUN). Its item is `blocked`. For `make` and other programs 2 stays an ordinary failure
-- a failed run joins several builds or tests with `&&`, because nobody can tell which one failed. One that the project itself names that way is fine
+- a failed run is the project's own proof saying that it can't run there (exit code 2, or NOT RUN), or a program that wasn't found (126, 127, "command not found"), also behind `timeout`, a pipe, a redirect or `bash -c` (`not_run`). Its item is `blocked`. For `make` and other programs 2 stays an ordinary failure
+- a failed run joins several builds or tests, because nobody can tell which one failed and the later ones may never have started (`unattributed`). One that the project itself names that way is fine. With set-up in front (`npm ci && npm test`) the summary has to count failed tests
 - the proof names another tree than the commit's, or a PASS lists no run or a failed one
 - a run has no exit code that fits its result, or a test run doesn't say that at least one test passed ("0 passed, 12 skipped", "12 tests, 12 skipped", "12 tests" and "12 tests collected" don't)
 - a `run:` item is called checked and the proof has no such run of the whole command in its folder, or a PASS has only set-up and preflight runs
@@ -321,7 +323,7 @@ the worker is told something new. Reviewers that start later need a report. Verd
   review ends with BLOCKED.
 - A folder that the rules mention only in words isn't known. If a command belongs in a folder, the rules should say `cd <folder> && <command>`. Until then the reviewer runs it as written, or explains why it doesn't apply.
 - Commands are found where the rules write them as code. In the user's own texts one right after "run" is found without it. A proof described in other words is left to the `proof` item.
-- A waiver is easy to end by accident: any later sentence of the user's with a word like "test" or "run" does. The user then says it again.
+- A waiver is easy to end by accident: any later sentence of the user's with a word like "test", "run" or "it" does. The user then says it again. In instructions it holds best as the last sentence.
 - If the user drops a proof, it has to be said plainly (see "Builds and tests"). Until then its review ends with BLOCKED when it can't run any more.
 - If a reviewer that confirmed a blocker is gone, the commit stays held. A new commit settles it.
 - Whether evidence is true can't be checked by rule. The rules catch missing, empty and copied evidence.

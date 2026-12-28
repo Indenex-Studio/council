@@ -4,7 +4,7 @@
 //! in a fenced `council-review` block above its `COUNCIL_VERDICT` line.
 
 use super::checklist::{Kind, Spec};
-use super::proof::{chained, cut_off, not_run, runs, runs as runs_all, shows, tells_of_failure, tests_passed, Shows};
+use super::proof::{cut_off, not_run, unattributed, runs, runs as runs_all, shows, tells_of_failure, tests_passed, Shows};
 use crate::projects::cloud::{Outcome, VERDICT_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -368,13 +368,13 @@ fn proof(spec: &Spec, r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<St
     }
     let unknown: Vec<String> = runs.iter().filter(|x| x.result == "failed" && x.exit_code.is_some_and(|c| not_run(&x.command, c, &x.summary))).map(|x| format!("`{}`", x.command.trim())).collect();
     if !unknown.is_empty() {
-        out.push(format!("The proof couldn't run there, which says nothing about the commit: {}. Leave the run out, mark its item and `proof` blocked with what is missing, and give BLOCKED, or FAIL only for another finding that must change.", list(&unknown)));
+        out.push(format!("It couldn't run there, which says nothing about the commit: {}. Leave the run out, mark its item and `proof` blocked with what is missing, and give BLOCKED, or FAIL only for another finding that must change.", list(&unknown)));
     }
     let asked = |c: &str| spec.commands.iter().flatten().any(|n| runs_all(c, &n.command));
     let whole = |c: &str| spec.commands.iter().flatten().any(|n| runs_all(c, &n.command) && runs_all(&n.command, c));
-    let chains: Vec<String> = runs.iter().filter(|x| x.result == "failed" && chained(&x.command) && !whole(&x.command)).map(|x| format!("`{}`", x.command.trim())).collect();
+    let chains: Vec<String> = runs.iter().filter(|x| x.result == "failed" && unattributed(&x.command, &x.summary, whole(&x.command))).map(|x| format!("`{}`", x.command.trim())).collect();
     if !chains.is_empty() {
-        out.push(format!("Several commands in one failed run: {}. Nobody can tell which of them failed, and those after it never started. Run each on its own and list each.", list(&chains)));
+        out.push(format!("Several commands in one failed run: {}. Nobody can tell which of them failed, and those after it never started. Run each on its own and list each. If set-up failed, that is no failure of the commit.", list(&chains)));
     }
     let red: Vec<String> = runs.iter().filter(|x| x.passed() && (shows(&x.command) > Shows::Nothing || asked(&x.command)) && tells_of_failure(&x.summary)).map(|x| format!("`{}`", x.command.trim())).collect();
     if !red.is_empty() {

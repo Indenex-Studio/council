@@ -129,18 +129,48 @@ pub(crate) fn outgoing(store: &Store, t: &Thread, text: &str) -> Result<String> 
     if t.profile == "read_only" {
         return Ok(cloud_safe(text));
     }
-    let mut hidden = decisions::Hidden::default();
-    for i in store.items(&t.id, None)?.iter().filter(|i| i.kind == "review") {
-        hidden.add(&i.text);
-    }
+    let mut said: Vec<String> = store.items(&t.id, None)?.into_iter().filter(|i| i.kind == "review").map(|i| i.text).collect();
     // The coordinator reads unfinished and refused reports too.
     for r in store::reports(store, &t.id)? {
-        hidden.add(&r.body);
         for f in r.report.iter().flat_map(|x| &x.findings) {
-            hidden.add(&[&f.title, &f.locations.join("\n"), &f.reproduction, &f.acceptance].map(|s| s.to_string()).join("\n"));
+            said.push([&f.title, &f.locations.join("\n"), &f.reproduction, &f.acceptance].map(|s| s.to_string()).join("\n"));
+        }
+        said.push(r.body);
+    }
+    let mut hidden = decisions::Hidden::new(inside(store, t)?);
+    for text in &said {
+        hidden.add(text);
+        hidden.add_folders(text);
+    }
+    // Without anything private in a review, the coordinator's words are its own.
+    Ok(if said.iter().any(|s| cloud_safe(s) != *s) { hidden.remove(text) } else { text.into() })
+}
+
+/// A finding for the cloud worker that has to fix it: without private details, and with the paths of
+/// the repository.
+pub(crate) fn finding_for(store: &Store, t: &Thread, text: &str) -> String {
+    match inside(store, t) {
+        Ok(i) => i.safe(text),
+        Err(e) => {
+            eprintln!("council: the files of thread {} can't be told from private ones: {e:#}", t.number);
+            cloud_safe(text)
         }
     }
-    Ok(hidden.remove(text))
+}
+
+/// What this worker's repository holds, as far as Council knows without asking anyone.
+fn inside(store: &Store, t: &Thread) -> Result<decisions::Inside> {
+    let project = store.project(&t.project_id)?;
+    let mut files = store::files_of(store, &t.id)?;
+    // Where a finding is, as the reviewer names it from the top of the checkout.
+    for r in store::reports(store, &t.id)? {
+        files.extend(r.report.iter().flat_map(|x| &x.findings).flat_map(|f| &f.locations).filter(|l| !l.starts_with(['/', '~']) && cloud_safe(l) == **l && !l.contains(char::is_whitespace)).map(|l| l.split([':', '#']).next().unwrap_or_default().to_string()));
+    }
+    files.remove("");
+    let roots: Vec<std::path::PathBuf> = t.worktree_path.iter().chain(&project.repo_path).map(std::path::PathBuf::from).filter(|p| p.is_absolute()).collect();
+    let mut names: Vec<String> = project.github_repo.iter().filter_map(|r| r.rsplit('/').next()).map(String::from).collect();
+    names.extend(project.repo_path.iter().filter_map(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned()));
+    Ok(decisions::Inside { files, roots, names })
 }
 
 /// The item for a blocking finding of an earlier report.

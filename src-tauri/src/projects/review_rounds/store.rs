@@ -210,6 +210,14 @@ pub fn save_spec(store: &Store, round: &Round) -> Result<()> {
 
 /// The reviewer's round for this commit. A round is written before its reviewer exists, so the
 /// first time it is found by the id at the end of the reviewer's task.
+/// Every file the reviewed commits of this job changed.
+pub fn files_of(store: &Store, target: &str) -> Result<std::collections::BTreeSet<String>> {
+    let c = store.conn();
+    let mut q = c.prepare("SELECT spec FROM review_rounds WHERE target=?1 AND spec IS NOT NULL")?;
+    let all = q.query_map([target], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(all.iter().filter_map(|s| serde_json::from_str::<Spec>(s).ok()).filter_map(|s| s.files).flatten().collect())
+}
+
 pub fn round_of(store: &Store, reviewer: &str, token: Option<&str>, target: &str, head: &str) -> Result<Option<Round>> {
     let c = store.conn();
     if let Some(token) = token {
