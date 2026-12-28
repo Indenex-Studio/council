@@ -1,4 +1,18 @@
-export type ReadingPosition = { id: string; offset: number };
+/** `live` is a place inside a reply that was still being written: the first one from that seat after `id`. */
+export type ReadingPosition = { id: string; offset: number; live?: { seat: string; offset: number } };
+
+/** The row a position refers to now, and where its top belongs. The reply may have finished since. */
+export function locate(s: HTMLElement, at: ReadingPosition): { row: HTMLElement; offset: number } | undefined {
+  const row = s.querySelector<HTMLElement>(`[data-item="${CSS.escape(at.id)}"]`);
+  if (row && at.live) {
+    for (let el = row.nextElementSibling; el; el = el.nextElementSibling) {
+      if (el instanceof HTMLElement && el.dataset.seat === at.live.seat && (el.dataset.item || el.matches(".live"))) {
+        return { row: el, offset: at.live.offset };
+      }
+    }
+  }
+  return row ? { row, offset: at.offset } : undefined;
+}
 type History = {
   saved?: ReadingPosition;
   save: (position?: ReadingPosition) => void;
@@ -66,19 +80,25 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
   }
 
   // Tool runs, notes and unfinished replies have no lasting ID. Save such a place by the
-  // next message when that is in view, else by the one before.
+  // next message when that is in view, else by the one before. Replies being written above
+  // it can still grow, so then save the place inside the nearest one as well.
   function reading(): ReadingPosition | undefined {
     if (!anchor) return;
     if (anchor.dataset.item) return { id: anchor.dataset.item, offset };
-    const find = (step: "nextElementSibling" | "previousElementSibling") => {
-      for (let el = anchor![step]; el; el = el[step]) {
-        const row = el.matches("[data-item]") ? el : el.querySelector("[data-item]");
-        if (row instanceof HTMLElement) return row;
-      }
+    const message = (el: Element) => {
+      const row = el.matches("[data-item]") ? el : el.querySelector("[data-item]");
+      return row instanceof HTMLElement ? row : undefined;
     };
-    const next = find("nextElementSibling");
-    const row = next && top(next) < s.clientHeight ? next : find("previousElementSibling") ?? next;
-    return row && { id: row.dataset.item!, offset: top(row) };
+    let next: HTMLElement | undefined;
+    for (let el = anchor.nextElementSibling; el && !next; el = el.nextElementSibling) next = message(el);
+    if (next && top(next) < s.clientHeight) return { id: next.dataset.item!, offset: top(next) };
+    let live: HTMLElement | undefined;
+    for (let el: Element | null = anchor; el; el = el.previousElementSibling) {
+      const row = message(el);
+      if (row) return { id: row.dataset.item!, offset: top(row), live: live && { seat: live.dataset.seat!, offset: top(live) } };
+      if (!live && el instanceof HTMLElement && el.matches(".live[data-seat]")) live = el;
+    }
+    return next && { id: next.dataset.item!, offset: top(next) };
   }
 
   function pause() {
@@ -178,10 +198,11 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
     }
     let target = s.scrollTop;
     if (focus) {
-      const el = s.querySelector<HTMLElement>(`[data-item="${CSS.escape(focus)}"]`);
-      if (el) {
+      const at = locate(s, saved ?? { id: focus, offset: 0 });
+      if (at) {
+        const el = at.row;
         focus = null;
-        if (saved) target += top(el) - saved.offset;
+        if (saved) target += top(el) - at.offset;
         else {
           target += top(el) + (el.offsetHeight - s.clientHeight) / 2;
           el.classList.add("flash");

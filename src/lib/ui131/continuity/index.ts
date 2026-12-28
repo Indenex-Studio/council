@@ -3,8 +3,8 @@
 // stays with Timeline and historyCache, unsent text with projectDraft, draftFor and groupDraft.
 // How the shell and the chat use this: README.md in this folder.
 import { tick } from "svelte";
-import { follow, type ReadingPosition } from "../../follow";
-import { onForget, type Kind } from "../../historyCache";
+import { follow, locate, type ReadingPosition } from "../../follow";
+import { onForget, onMove, type Kind } from "../../historyCache";
 import type { View } from "../../state.svelte";
 
 /** One conversation. An ID that turns up under another project is another conversation. */
@@ -39,7 +39,7 @@ type Memory = {
   seen: number;
   reading?: Reading;
   jump?: string;
-  focus?: { name: string; caret?: [number, number] };
+  focus?: { name: string; caret?: Parameters<HTMLTextAreaElement["setSelectionRange"]> };
 };
 const memories = new Map<string, Memory>();
 // The newest visit to a conversation owns it. Anything a former visit still has in flight is ignored.
@@ -65,9 +65,16 @@ onForget(removal => {
   for (const [key, memory] of memories) if (gone(memory.place)) memories.delete(key);
   for (const [key, visit] of owners) if (gone(visit.place)) owners.delete(key);
 });
+onMove((id, projectId) => {
+  const key = keyOf({ kind: "chat", id, projectId });
+  if ((memories.get(key)?.place.projectId ?? projectId) !== projectId) memories.delete(key);
+  if ((owners.get(key)?.place.projectId ?? projectId) !== projectId) owners.delete(key);
+});
 
 /** Call when a conversation mounts, and `leave()` when it unmounts. Reads and writes nothing else. */
 export function enter(place: Place): Visit {
+  // The new copy can mount before the old one unmounts.
+  owners.get(keyOf(place))?.handOver();
   const visit = new Visit(place);
   memoryOf(place).seen = ++visits;
   owners.set(keyOf(place), visit);
@@ -79,12 +86,14 @@ export function jumpTo(place: Place, item: string) {
   memoryOf(place).jump = item;
 }
 
-/** The conversation last open in a project (null: outside projects), to return to from another view. */
-export function lastIn(projectId: string | null, kinds: readonly Kind[] = ["project", "thread", "chat"]): Place | undefined {
+/** The conversation last open in a project (null: outside projects), to return to from another view.
+ * `exists` skips those the caller knows are gone, such as a chat that moved while Remote was offline. */
+export function lastIn(projectId: string | null, kinds: readonly Kind[] = ["project", "thread", "chat"],
+  exists: (place: Place) => boolean = () => true): Place | undefined {
   let last: Memory | undefined;
   for (const memory of memories.values()) {
     const { place, seen } = memory;
-    if (seen > (last?.seen ?? 0) && place.projectId === projectId && kinds.includes(place.kind)) last = memory;
+    if (seen > (last?.seen ?? 0) && place.projectId === projectId && kinds.includes(place.kind) && exists(place)) last = memory;
   }
   return last?.place;
 }
@@ -96,7 +105,7 @@ export type Conversation = {
   refresh(atBottom: boolean, hasMine: boolean): void;
   /** "loading" also covers a cached preview that isn't verified yet. */
   history(): "loading" | "older" | "complete";
-  /** Load everything older. Asked for at most once, when the remembered row isn't loaded. */
+  /** Load everything older. Asked for at most once, only when `history()` is "older" and the row isn't loaded. */
   loadOlder(): void;
 };
 export type Following = {
@@ -128,10 +137,17 @@ function around(s: HTMLElement, id: string): Pick<Reading, "after" | "before"> {
 // The remembered row, else the nearest one that is left, else nothing: the latest message.
 function survivor(s: HTMLElement, reading?: Reading): ReadingPosition | undefined {
   if (!reading) return;
-  if (rowOf(s, reading.id)) return { id: reading.id, offset: reading.offset };
+  const { id, offset, live } = reading;
+  if (live) {
+    // The reply is still there when only the message before it is gone.
+    const base = [id, ...reading.before].find(x => rowOf(s, x));
+    const at = base && { id: base, offset: 0, live };
+    if (at && locate(s, at)!.row !== rowOf(s, base)) return at;
+  }
+  if (rowOf(s, id)) return { id, offset };
   const next = reading.after.find(id => rowOf(s, id));
   // The next row moves up into the gap. It was never scrolled past, so never hide its start.
-  if (next) return { id: next, offset: Math.max(0, reading.offset) };
+  if (next) return { id: next, offset: Math.max(0, offset) };
   const previous = reading.before.find(id => rowOf(s, id));
   return previous ? { id: previous, offset: 0 } : undefined;
 }
@@ -146,6 +162,7 @@ function focusLost() {
 
 export class Visit {
   private restored = false;
+  private held = new Set<() => void>();
   constructor(readonly place: Place) {}
 
   /** False once left, re-entered elsewhere, or deleted. Check it before a late reply navigates or scrolls. */
@@ -157,7 +174,12 @@ export class Visit {
     return (...args: A) => { if (this.current) run(...args); };
   }
   leave() {
+    this.handOver();
     if (this.current) owners.delete(keyOf(this.place));
+  }
+  /** Save what is only known now, for the next visit. `enter` and `leave` do this. */
+  handOver() {
+    if (this.current) for (const save of this.held) save();
   }
 
   /** Restore the reading position, or open at the latest and follow it. Wraps `follow`: use one or the other. */
@@ -166,62 +188,109 @@ export class Visit {
     const memory = this.current ? memoryOf(this.place) : undefined;
     const jump = memory?.jump;
     if (memory) delete memory.jump;
-    // The row still to be found. Cleared as soon as it is there or the reader does something else.
-    let wanted = jump ?? memory?.reading?.id;
+    // Where to go. Kept until the reader does something else, or it was reached in verified history:
+    // a cached preview can lack rows, so that it is missing or can't be scrolled to its offset yet.
+    let target: Reading | { jump: string } | undefined = jump ? { jump } : memory?.reading;
+    let landed = false;
+    let waiting = false;
     let asking = false;
     let asked = false;
     let stopped = false;
 
-    const save = (position?: ReadingPosition) => {
-      wanted = undefined;
-      if (stopped || !this.current) return;
-      memoryOf(this.place).reading = position && { ...position, ...around(scroller, position.id) };
+    const top = (el: HTMLElement) => el.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    const find = () => {
+      if (!target) return;
+      if (!("jump" in target)) return locate(scroller, target);
+      const row = rowOf(scroller, target.jump);
+      return row ? { row, offset: (scroller.clientHeight - row.offsetHeight) / 2 } : undefined;
     };
-    // follow reports after each layout, so by then it has moved to the row if that is there.
-    const report = (bottom: boolean, any: boolean) => {
-      if (stopped) return;
-      const row = wanted && rowOf(scroller, wanted);
-      if (row && wanted === jump) {
-        const offset = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-        if (offset < scroller.clientHeight && offset + row.offsetHeight > 0) save({ id: jump!, offset });
-      } else if (row) wanted = undefined;
-      c.refresh(bottom, any);
+    const record = (position?: ReadingPosition) => {
+      if (!stopped && this.current) memoryOf(this.place).reading = position && { ...position, ...around(scroller, position.id) };
     };
-    const start = (saved: ReadingPosition | undefined, focus: string | null) =>
-      follow(scroller, c.mine, focus, report, {
+    const start = (saved: ReadingPosition | undefined, focus: string | null) => {
+      landed = waiting = false;
+      return follow(scroller, c.mine, focus, report, {
         saved,
-        save,
+        save: position => {
+          target = undefined;
+          record(position);
+        },
         reveal: () => {
-          if (stopped || c.history() === "complete") return;
+          if (stopped || !this.current) return;
+          const history = c.history();
+          waiting = history === "loading";
+          if (history !== "older" || asked) return;
           asked = asking = true;
           try { c.loadOlder(); } finally { asking = false; }
         },
       });
+    };
+    const restart = (saved?: ReadingPosition, focus: string | null = null) => {
+      stop();
+      stop = start(saved, focus);
+    };
+    // Reached before the history was verified: go to the exact place once it is.
+    const confirm = (at: { row: HTMLElement; offset: number }) => {
+      if (c.history() === "loading") return;
+      const position = target && ("jump" in target ? { id: target.jump, offset: at.offset } : target);
+      if (target && "jump" in target) record(position);
+      target = undefined;
+      if (Math.abs(top(at.row) - at.offset) > 1) restart(position);
+    };
+    // follow reports last in each layout, so by then it has moved to the row if that is there.
+    const report = (bottom: boolean, any: boolean) => {
+      if (stopped || !this.current) return;
+      const at = find();
+      if (at && landed) confirm(at);
+      else if (at && target) {
+        const offset = top(at.row);
+        if (!("jump" in target)) landed = true;
+        else if (offset < scroller.clientHeight && offset + at.row.offsetHeight > 0) {
+          landed = true;
+          record({ id: target.jump, offset });
+        }
+        if (landed && c.history() !== "loading") target = undefined;
+      }
+      c.refresh(bottom, any);
+    };
     let stop = start(jump ? undefined : memory?.reading, jump ?? null);
 
     // follow gives up its target on these too. Loading older rows for the target also unpins.
     const events = new AbortController();
     const options = { signal: events.signal, passive: true };
-    const cancel = () => { if (!asking) wanted = undefined; };
+    const cancel = () => { if (!asking) target = undefined; };
     scroller.addEventListener("unpin", cancel, options);
     scroller.addEventListener("touchmove", cancel, options);
     scroller.addEventListener("wheel", e => { if (e.deltaY < 0) cancel(); }, options);
 
+    // A remount before the message was found, such as on a reconnect, still has to open it.
+    const keepJump = () => { if (target && "jump" in target) memoryOf(this.place).jump ??= target.jump; };
+    this.held.add(keepJump);
+
     return {
       settle: () => {
-        if (stopped || !this.current || !wanted) return;
-        // follow goes there at its next layout.
-        if (rowOf(scroller, wanted)) return;
+        if (stopped || !this.current || !target) return;
+        const at = find();
+        if (at) {
+          // Otherwise follow goes there at its next layout.
+          if (landed) confirm(at);
+          return;
+        }
         const history = c.history();
-        // Older rows that are still there after asking for them failed to load.
-        if (history === "loading" || (history === "older" && !asked)) return;
-        wanted = undefined;
-        stop();
-        stop = start(survivor(scroller, memories.get(keyOf(this.place))?.reading), null);
+        if (history === "loading") return;
+        if (history === "older" && !asked) {
+          // follow asks once, at a layout. If that was too early, start over so that it asks now.
+          if (waiting || landed) restart("jump" in target ? undefined : target, "jump" in target ? target.jump : null);
+          return;
+        }
+        // Gone, or the older rows failed to load.
+        target = undefined;
+        restart(survivor(scroller, memories.get(keyOf(this.place))?.reading));
       },
       stop: () => {
-        // A remount before the message was found, such as on a reconnect, still has to open it.
-        if (!stopped && this.current && jump && wanted === jump) memoryOf(this.place).jump ??= jump;
+        if (this.current) keepJump();
+        this.held.delete(keepJump);
+        target = undefined;
         stopped = true;
         events.abort();
         stop();
@@ -233,19 +302,33 @@ export class Visit {
   trackFocus(root: HTMLElement): () => void {
     const events = new AbortController();
     const options = { signal: events.signal, passive: true };
-    const note = (e: Event) => {
-      const el = e.target instanceof Element ? e.target.closest<HTMLElement>(NAMED) : null;
+    // The caret moves without any focus event, and a remount removes the control without a blur.
+    // So also read it when the visit ends. A removed text box still knows its selection.
+    let focused: HTMLElement | null = null;
+    const save = () => {
+      const el = focused;
       if (!el || !this.current) return;
-      const caret: [number, number] | undefined = el instanceof HTMLTextAreaElement ? [el.selectionStart, el.selectionEnd] : undefined;
+      const caret: NonNullable<Memory["focus"]>["caret"] = el instanceof HTMLTextAreaElement ? [el.selectionStart, el.selectionEnd, el.selectionDirection] : undefined;
       memoryOf(this.place).focus = { name: el.dataset.keepFocus!, caret };
     };
-    root.addEventListener("focusin", note, options);
-    root.addEventListener("focusout", note, options);
+    root.addEventListener("focusin", e => {
+      focused = e.target instanceof Element ? e.target.closest<HTMLElement>(NAMED) : null;
+      save();
+    }, options);
+    root.addEventListener("focusout", () => {
+      save();
+      focused = null;
+    }, options);
+    this.held.add(save);
     // Whatever the user does first wins over a late restore.
     const settled = () => { this.restored = true; };
     document.addEventListener("focusin", settled, options);
     document.addEventListener("pointerdown", settled, options);
-    return () => events.abort();
+    return () => {
+      save();
+      this.held.delete(save);
+      events.abort();
+    };
   }
 
   /** Give the remembered control its focus back, once per visit, and only if nothing else has focus. */

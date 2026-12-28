@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { forgetHistory, historyCache, type Removal } from "../../historyCache";
+import { chatIn, forgetHistory, historyCache, type Removal } from "../../historyCache";
 import { api, type ProjectChat, type ThreadEvent } from "../../api.svelte";
 import { projectDraft } from "../../projectDrafts.svelte";
 import { draftFor, Timeline } from "../../timeline.svelte";
+import { chat as chats } from "../../chat.svelte";
 import { chatPlace, enter, jumpTo, lastIn, MAX_PLACES, placeOf, projectPlace, RailFocus, threadPlace, viewOf,
   type Conversation, type Following, type Place, type Visit } from "./index";
 
@@ -296,7 +297,175 @@ describe("reading position", () => {
   });
 });
 
+describe("a cached preview that isn't verified yet", () => {
+  async function left(place: Place, y: number) {
+    const first = open(place, range(0, 20));
+    await layout();
+    first.pane.scrollTo(y);
+    first.close();
+  }
+
+  it("keeps the target while loading, then asks for older rows once", async () => {
+    await left(A, 170);
+    let history: "loading" | "older" | "complete" = "loading";
+    const loadOlder = vi.fn(() => { history = "loading"; });
+    const back = open(A, range(10, 20), { history: () => history, loadOlder });
+    for (let i = 0; i < 3; i++) {
+      back.following.settle();
+      await layout();
+    }
+    expect(loadOlder).not.toHaveBeenCalled();
+    history = "older";
+    back.following.settle();
+    await layout();
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+    history = "complete";
+    back.pane.render(range(0, 20));
+    back.following.settle();
+    await layout();
+    expect(back.pane.top("m2")).toBe(-10);
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["settle", "layout"])("goes to the exact place once the rows after it arrive (%s first)", async order => {
+    await left(A, 1050);
+    let history: "loading" | "complete" = "loading";
+    // Too short to scroll m13 to where it was.
+    const back = open(A, range(0, 14), { history: () => history });
+    await layout();
+    expect(back.pane.top("m13")).toBe(20);
+    history = "complete";
+    back.pane.render(range(0, 20));
+    if (order === "settle") back.following.settle();
+    await layout();
+    back.following.settle();
+    await layout();
+    expect(back.pane.top("m13")).toBe(-10);
+  });
+
+  it("asks again when the preview had the row but the verified page doesn't", async () => {
+    await left(A, 170);
+    let history: "loading" | "older" | "complete" = "loading";
+    const loadOlder = vi.fn(() => { history = "loading"; });
+    const back = open(A, range(0, 20), { history: () => history, loadOlder });
+    await layout();
+    history = "older";
+    back.pane.render(range(10, 20));
+    back.following.settle();
+    await layout();
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+    history = "complete";
+    back.pane.render(range(0, 20));
+    back.following.settle();
+    await layout();
+    expect(back.pane.top("m2")).toBe(-10);
+  });
+
+  it("does the same for a message to jump to, and centres it", async () => {
+    let history: "loading" | "older" | "complete" = "loading";
+    const loadOlder = vi.fn(() => { history = "loading"; });
+    jumpTo(A, "m2");
+    const back = open(A, range(10, 20), { history: () => history, loadOlder });
+    back.following.settle();
+    await layout();
+    history = "older";
+    back.following.settle();
+    await layout();
+    history = "complete";
+    back.pane.render(range(0, 20));
+    back.following.settle();
+    await layout();
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+    expect(back.pane.top("m2")).toBe(10);
+  });
+
+  it("leaves the reader alone who scrolled before it was verified", async () => {
+    await left(A, 170);
+    let history: "loading" | "complete" = "loading";
+    const back = open(A, range(0, 20), { history: () => history });
+    await layout();
+    back.pane.scrollTo(570);
+    history = "complete";
+    back.following.settle();
+    await layout();
+    expect(back.pane.top("m7")).toBe(-10);
+  });
+});
+
+describe("two replies written at once", () => {
+  const live = (seat: string, h: number): Row => ({ live: seat, h });
+  const done = (id: string, seat: string, h: number): Row => ({ id, seat, h });
+  // 110px into the reviewer's reply, below the coordinator's.
+  async function left() {
+    const first = open(A, [...range(0, 3), live("c", 200), live("r", 400)]);
+    await layout();
+    first.pane.scrollTo(550);
+    first.close();
+  }
+  const seatTop = (pane: Pane, seat: string) => pane.el.querySelector(`[data-seat=${seat}]`)!.getBoundingClientRect().top;
+
+  it.each<[string, Row[]]>([
+    ["both grew", [live("c", 500), live("r", 700)]],
+    ["the one above finished longer", [done("c1", "c", 600), live("r", 500)]],
+    ["the one being read finished", [done("r1", "r", 450), live("c", 900)]],
+    ["both finished and the next turn started", [done("c1", "c", 300), done("r1", "r", 450), { id: "u", h: 80 }, live("c", 90), live("r", 300)]],
+  ])("keeps the place inside the one being read after %s", async (_, after) => {
+    await left();
+    const back = open(A, [...range(0, 3), ...after]);
+    await layout();
+    expect(seatTop(back.pane, "r")).toBe(-110);
+    // And it holds while they keep growing on screen.
+    back.pane.render([...range(0, 3), ...after.map(r => r.live === "c" ? { ...r, h: r.h + 300 } : r)]);
+    await layout();
+    expect(seatTop(back.pane, "r")).toBe(-110);
+  });
+
+  it("finds the reply when the message before it was deleted", async () => {
+    await left();
+    const back = open(A, [...range(0, 2), live("c", 500), live("r", 700)]);
+    back.following.settle();
+    await layout();
+    expect(seatTop(back.pane, "r")).toBe(-110);
+  });
+});
+
 describe("ownership", () => {
+  it("never loads or refreshes for a superseded or deleted visit", async () => {
+    for (const end of ["superseded", "deleted", "moved"] as const) {
+      const place = chatPlace("g", "A");
+      const first = open(place, range(0, 20));
+      await layout();
+      first.pane.scrollTo(170);
+      first.close();
+      const loadOlder = vi.fn();
+      const refresh = vi.fn();
+      const old = open(place, range(10, 20), { history: () => "older", loadOlder, refresh });
+      if (end === "superseded") enter(place);
+      if (end === "deleted") forgetHistory({ kind: "chat", id: "g" });
+      if (end === "moved") chatIn("g", "B");
+      old.following.settle();
+      await layout();
+      old.pane.scrollTo(90);
+      old.pane.render(range(0, 20));
+      old.following.settle();
+      await layout();
+      expect(loadOlder).not.toHaveBeenCalled();
+      expect(refresh).not.toHaveBeenCalled();
+      old.close();
+      forgetHistory(null);
+    }
+  });
+
+  it("hands a message still to be found to the copy that replaces it", async () => {
+    jumpTo(A, "m2");
+    const old = open(A, range(10, 20), { history: () => "loading" });
+    await layout();
+    const next = open(A, range(0, 20));
+    old.close();
+    await layout();
+    expect(next.pane.top("m2")).toBe(10);
+  });
+
   it("ignores a former visit after A, B, A", async () => {
     const first = open(A, range(0, 10));
     await layout();
@@ -595,6 +764,23 @@ describe("focus", () => {
     stop();
   });
 
+  it.each(["stop, then leave", "leave only", "the next copy mounts first"])("keeps a caret that moved without a blur (%s)", order => {
+    const first = enter(A);
+    let el = root("composer");
+    const stop = first.trackFocus(el);
+    box(el).focus();
+    box(el).setSelectionRange(3, 7, "backward");
+    if (order === "stop, then leave") { stop(); first.leave(); }
+    if (order === "leave only") { el.remove(); first.leave(); }
+    const back = enter(A);
+    el.remove();
+    stop();
+    first.leave();
+    el = root("composer");
+    expect(back.restoreFocus(el)).toBe(true);
+    expect([box(el).selectionStart, box(el).selectionEnd, box(el).selectionDirection]).toEqual([3, 7, "backward"]);
+  });
+
   it("does nothing for a former visit, a disabled control, or once the user clicked elsewhere", () => {
     const first = enter(A);
     const el = root("composer");
@@ -674,6 +860,39 @@ describe("the way back", () => {
     expect(lastIn(null)).toBeUndefined();
     forgetHistory({ kind: "project", id: "A", threads: ["t"] });
     expect(lastIn("A")).toBeUndefined();
+  });
+
+  it("doesn't return to a group that moved to another project", async () => {
+    await chats.init();
+    const group = chatPlace("g", "A");
+    const relink = (project_id: string, association_generation: number) =>
+      emit("chat-relinked", { chat_id: "g", previous_project_id: "A", project_id, association_generation });
+    enter(A).leave();
+    const visit = enter(group);
+    jumpTo(group, "m");
+    relink("A", 1);
+    expect(visit.current).toBe(true);
+    expect(lastIn("A")).toEqual(group);
+    relink("B", 3);
+    expect(visit.current).toBe(false);
+    expect(lastIn("A")).toEqual(A);
+    expect(lastIn("B")).toBeUndefined();
+    const moved = enter(chatPlace("g", "B"));
+    // A late event for the old project changes nothing.
+    relink("A", 2);
+    expect(moved.current).toBe(true);
+    expect(lastIn("B")).toEqual(chatPlace("g", "B"));
+  });
+
+  it("learns of a missed move when the chat is read, and skips places the caller rules out", async () => {
+    await chats.init();
+    enter(A).leave();
+    enter(chatPlace("g", "A")).leave();
+    expect(lastIn("A", undefined, place => place.id !== "g")).toEqual(A);
+    vi.spyOn(api, "chatGet").mockResolvedValue({ chat: { id: "g", project_id: "B", association_generation: 4 }, messages: [], seats: [] } as never);
+    await chats.open("g", "A");
+    expect(lastIn("A")).toEqual(A);
+    await chats.open(null);
   });
 
   it("maps conversations to views and back", () => {

@@ -2,7 +2,7 @@
 
 Nonvisual helpers for the redesign's shell (T616) and chat (T618). They keep the reader's place, the
 keyboard focus and the way back when rails, views and projects change. Nothing in the app calls
-`index.ts` yet, and it adds no markup, styles, requests, timers or stored data.
+`index.ts` yet. It adds no markup, styles, requests, timers or stored data.
 
 It remembers IDs, pixel offsets and carets for the last 64 conversations, in this window only. It never
 holds message or draft text.
@@ -13,7 +13,7 @@ holds message or draft text.
 | --- | --- | --- |
 | Remounts | `{#key}` on project + section and on thread ID in `App.svelte`, on project + seat accounts in `ProjectChat.svelte`, on thread ID in `ThreadView.svelte` | Each mounted chat has its own `Timeline` |
 | Late reads, live replies, reconnects | `Timeline` and the shared stream map in `timeline.svelte.ts`, `ChatStore` in `chat.svelte.ts` | A disposed `Timeline` never publishes. Unfinished text survives a switch |
-| Warm history | `historyCache.ts` | `onForget` announces deletions. Continuity listens to it |
+| Warm history | `historyCache.ts` | `onForget` announces deletions, `onMove` a group that is now in another project. Continuity listens to both |
 | Following, opening, pinning a finished reply | `follow.ts` | Continuity wraps it. Never attach both to one scroller |
 | Unsent text and images | `projectDraft(id)`, `draftFor("ThreadView:" + id, projectId)`, `groupDraft(id, project)`, `draftFor("ask:" + id)` | Use these as they are, with a composer in any view |
 | Shortcuts | Ctrl+K in `App.svelte`, Ctrl+F in `ProjectTimeline.svelte`, Ctrl+Shift+Space in `voice.svelte.ts`, Enter in `enter.ts` | Unchanged |
@@ -26,7 +26,8 @@ holds message or draft text.
 - Deleting a project left the positions of its threads and groups behind.
 - Closing a rail or switching views dropped keyboard focus.
 - Fixed in `follow.ts`, so it works in today's app too: scrolling to a tool run, a note or an unfinished
-  reply didn't save the place.
+  reply didn't save the place. A place inside an unfinished reply is saved by its seat, so it holds when
+  another reply above it grows or finishes.
 
 ## Contract
 
@@ -37,13 +38,17 @@ visit.follow(conversation): { settle(), stop() }   // instead of follow()
 visit.trackFocus(root): stop
 visit.restoreFocus(root): boolean
 jumpTo(place, itemId)                     // open a conversation at a message
-lastIn(projectId, kinds?): Place | undefined
+lastIn(projectId, kinds?, exists?): Place | undefined
 projectPlace, threadPlace, chatPlace, placeOf(view, askChat), viewOf(place)
 new RailFocus(): opening(opener?), close(region, hide, fallback?)
 ```
 
 The newest visit to a conversation owns its memory. Its predecessor's late callbacks do nothing. The same
-conversation shown twice at once shares one memory, and the newer copy writes it.
+conversation shown twice at once shares one memory, and only the newer copy writes it, loads history and
+gets `refresh` calls. On a handover the caret and a message still to be found pass to the newer copy.
+
+`history()` must say "loading" until the cached preview is verified. Until then a remembered place is kept,
+even when its row is missing or already on screen, and nothing older is loaded.
 
 ## Hookup for the shell (T616)
 
@@ -53,7 +58,8 @@ conversation shown twice at once shares one memory, and the newer copy writes it
 2. **Command and Focus** are the same conversation. Prefer changing the layout around one mounted chat. If it
    does remount, the chat hookup below restores it.
 3. **Workers and Review.** To go back, use `viewOf(lastIn(projectId, ["project", "chat"]) ?? projectPlace(projectId))`.
-   Check that the project is still in `projects.list`. A chat in Ask also needs `chat.open(place.id)`.
+   Check that the project is still in `projects.list`. A move that Remote missed while offline is only known
+   once lists reload, so pass `exists` as well and skip groups that aren't in `projects.groupChats`. A chat in Ask also needs `chat.open(place.id)`.
 4. **Index results** (`IndexView.svelte`, `open`): call `jumpTo(place, t.item_id)` instead of setting
    `app.focusItem`, together with step 1 below.
 

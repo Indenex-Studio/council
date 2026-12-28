@@ -2,7 +2,7 @@
 import { api, onEvent, type ChatEvent, type ChatView, type GroupState, type Chat, type AccountLimit } from "./api.svelte";
 import { tick } from "svelte";
 import { anchor, draftFor, PAGE } from "./timeline.svelte";
-import { historyCache, onForget, forgetHistory, MAX_WINDOW, type Removal } from "./historyCache";
+import { chatIn, historyCache, onForget, forgetHistory, MAX_WINDOW, type Removal } from "./historyCache";
 import { projects } from "./projects.svelte";
 import { refreshLinkedGroups, type Relink } from "./groupLists";
 import { Flash } from "./flash.svelte";
@@ -43,6 +43,7 @@ class ChatStore {
     for (const post of this.pendingPosts) {
       if (post.id === id && (generation === undefined ? post.project !== project : generation > post.generation)) post.moved = true;
     }
+    chatIn(id, project);
   }
 
   contextReady = $state(false);
