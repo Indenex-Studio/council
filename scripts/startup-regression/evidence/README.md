@@ -7,10 +7,11 @@ Base: main `afa015e47d5ddbfa2a7ae506106873cc41c8487a`. All in a Claude cloud con
 
 | Tested | Result | File |
 |---|---|---|
-| T582 `38bd5bb8b4929aeb2afbc8899ddc3464286ba0a7` with the window program of T585 `b8a926332fa3ee27882915e2b860728371fb528d` | 51 of 51 | [launcher-t582-38bd5bb-with-window-t585-b8a9263.md](launcher-t582-38bd5bb-with-window-t585-b8a9263.md) |
-| That launcher with distrobox 1.7.0's own script | 10 of 10 chosen | [launcher-t582-38bd5bb-real-distrobox.md](launcher-t582-38bd5bb-real-distrobox.md) |
-| T586 `b617f5608f664006ffbd9d8464b540db8aa1a23f`, switched on, with those two, in a throwaway integration | 6 of 6 | [packaging-t586-b617f56-with-t582-38bd5bb-and-t585-b8a9263.md](packaging-t586-b617f56-with-t582-38bd5bb-and-t585-b8a9263.md) |
+| T582 `2deb03ce702d2f63bd0d257926226a3023321a1e` with the window program of T585 `b8a926332fa3ee27882915e2b860728371fb528d` | 51 of 51 | [launcher-t582-2deb03c-with-window-t585-b8a9263.md](launcher-t582-2deb03c-with-window-t585-b8a9263.md) |
+| That launcher with distrobox 1.7.0's own script | 10 of 10 chosen | [launcher-t582-2deb03c-real-distrobox.md](launcher-t582-2deb03c-real-distrobox.md) |
+| T586 `b617f5608f664006ffbd9d8464b540db8aa1a23f`, switched on, with that window and T582 `38bd5bb`, in a throwaway integration | 6 of 6 | [packaging-t586-b617f56-with-t582-38bd5bb-and-t585-b8a9263.md](packaging-t586-b617f56-with-t582-38bd5bb-and-t585-b8a9263.md) |
 
+T582 `38bd5bb`, the commit before, passed the same 51 and 10. The installer and the entry were not run again with `2deb03c`.
 An earlier T582 commit, `5fa19af`, ignored `HOME` when `XDG_STATE_HOME` was unset and wrote its log under the account's home
 folder. The suite found that, and it was fixed in `6f07951`.
 
