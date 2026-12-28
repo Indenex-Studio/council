@@ -12,10 +12,14 @@ npx vite build --outDir "$S/head"
 node scripts/bench-refresh.mjs "$S/base" "$S/head" --trials 5 --link slow          # HTTP/1.1
 node scripts/bench-refresh.mjs "$S/base" "$S/head" --trials 5 --link slow --http2
 node scripts/bench-refresh.mjs "$S/base" "$S/head" --trials 5 --link fast
+# Processor time, for the same three links
+node scripts/bench-refresh.mjs "$S/base" "$S/head" --trials 5 --cpu --link slow
+node scripts/bench-refresh.mjs "$S/base" "$S/head" --trials 5 --cpu --link slow --http2
+node scripts/bench-refresh.mjs "$S/base" "$S/head" --trials 5 --cpu --link fast
 git worktree remove --force "$S/src"
 ```
 
-Run it with nothing else going on, one command at a time (about 8 minutes each). `--json` keeps every sample.
+Run it with nothing else going on, one command at a time (5 to 8 minutes each). `--json` keeps every sample.
 
 - **Data:** 12 projects, 400 workers of which 30 are active, 400 messages per project chat. The worker list
   is about 1 MB, mostly task texts of 1,800 characters.
@@ -27,35 +31,41 @@ Run it with nothing else going on, one command at a time (about 8 minutes each).
 - **Same work for both:** all events, messages and clicks follow one schedule fixed in advance, whatever the
   build does with them. The trial fails if the events differ from the other trials', or a step can't keep to it.
 - **Times in the data:** history is older than the load, and each change is newer than the one before.
+- **Processor time:** measured with `--cpu` in trials of their own, because looking at every frame for the message
+  costs time too, and more for a build that shows it later. The same events and clicks, nothing added to the page.
+  The window opens right before the first event. It closes when the load ends, and again 6.5 seconds later, when
+  the reads a slow link still owed have arrived. Both are the same length for both builds, by Chromium's clock.
 - **Checks:** after each update every worker row must match the server in status and activity, and at the end in
   order too, or the trial fails.
 - **Links:** `fast` is localhost as it is. `slow` is Chromium's throttling at 20 Mbit/s with 40 ms latency.
 - **Order:** builds take turns going first. The first pair is warmup and isn't counted.
 
-The tests in `src/lib/workerRefresh.test.ts` hold the behaviour in place without measuring time.
+The tests in `src/lib/workerRefresh.test.ts` and `workerRefresh.remote.test.ts` hold the behaviour in place without measuring time.
 
 ## Result: worker list refresh
 
-Base `afa015e`, head `6595105`, Chromium in a 4-core cloud container, 5 trials per build, each with the same 420
-events. Every cell is base → head. With 5 or 10 samples the p95 is simply the worst one.
+Base `afa015e`, head `19df1ac`, Chromium in a 4-core cloud container, 5 trials per build, each with the same 420
+events (417 with `--cpu`, which leaves out the three updates at the end). Every cell is base → head. With 5 or 10
+samples the p95 is simply the worst one.
 
 | Measure | n per build | Slow, HTTP/1.1 | Slow, HTTP/2 | Fast, HTTP/1.1 |
 |---|---|---|---|---|
 | Worker list reads, median | 5 | 36 → 15 | 40 → 15 | 41 → 15 |
 | Worker list MB, median | 5 | 34.9 → 14.6 | 38.8 → 14.6 | 39.8 → 14.6 |
-| Most worker list reads at once | 5 | 11 → 1 | 14 → 1 | 1 → 1 |
-| Last update of the burst shown, median ms | 5 | 2331 → 564 | 3420 → 561 | 165 → 129 |
-| Last update of the burst shown, p95 ms | 5 | 2347 → 565 | 3430 → 568 | 233 → 132 |
-| First visit, median ms | 30 | 232 → 130 | 201 → 132 | 65 → 65 |
-| First visit, p95 ms | 30 | over 950 → 154 | 251 → 152 | 102 → 100 |
-| Return visit, median ms | 30 | 51 → 51 | 53 → 49 | 53 → 53 |
-| Return visit, p95 ms | 30 | 58 → 67 | 57 → 55 | 68 → 70 |
-| One update while quiet, median ms | 10 | 765 → 767 | 770 → 764 | 334 → 333 |
-| Main thread busy, median % | 5 | 15.3 → 13.3 | 13.7 → 12.2 | 10.3 → 10.2 |
-| Script time, median ms | 5 | 450 → 524 | 476 → 504 | 489 → 513 |
+| Most worker list reads at once | 5 | 11 → 1 | 15 → 1 | 1 → 1 |
+| Last update of the burst shown, median ms | 5 | 2182 → 563 | 3412 → 565 | 196 → 130 |
+| Last update of the burst shown, p95 ms | 5 | 2330 → 565 | 3806 → 570 | 264 → 131 |
+| First visit, median ms | 30 | 329 → 130 | 198 → 124 | 54 → 53 |
+| First visit, p95 ms | 30 | 918 → 151 | 253 → 157 | 99 → 99 |
+| Return visit, median ms | 30 | 49 → 50 | 48 → 51 | 50 → 50 |
+| Return visit, p95 ms | 30 | 62 → 63 | 60 → 58 | 66 → 67 |
+| One update while quiet, median ms | 10 | 765 → 765 | 763 → 766 | 332 → 331 |
+| Main thread during the load, median ms | 5 | 2077 → 1787 | 1975 → 1806 | 1367 → 1326 |
+| Main thread until settled, median ms | 5 | 2437 → 1838 | 2399 → 1855 | 1387 → 1364 |
+| Script during the load, median ms | 5 | 435 → 522 | 483 → 539 | 484 → 505 |
+| Script until settled, median ms | 5 | 461 → 528 | 511 → 547 | 490 → 511 |
 
-On HTTP/1.1 2 of the base's 30 first visits were overtaken by the next click, so its real p95 is above
-950 ms. The head had none.
+On HTTP/1.1 one of the base's 30 first visits was overtaken by the next click. The head had none.
 
 The worker list was read again on a fixed timer after any worker event, even while earlier reads were still on
 their way. On the slow link they piled up, and a chat being opened waited behind them.
@@ -64,21 +74,22 @@ What it doesn't show, and what got worse:
 
 - **On the fast link nothing a user would notice changed**, only the number of reads. The last update always falls
   at the same point of the 300 ms timer there, so its small difference says little.
-- Script time rose 5 to 16 %, although the main thread was busy no longer overall. Activity is still shown when no
-  read is due, which costs a little each time.
-- Return visits come from the cache and didn't get faster. On slow HTTP/1.1 their p95 rose by 9 ms, with the
-  slowest at 86 instead of 60 ms, and the same median. These samples can't tell a small cost from noise.
+- Script time rose 4 to 20 %: activity is still shown when no read is due, which costs a little each time. The
+  main thread as a whole had less to do, by about a quarter until settled on the slow links and 2 % on the fast one.
+- Return visits come from the cache and didn't get faster.
 - A change that sends no event at all used to appear with the next activity, within about 0.3 s. It can now
   take up to 3.3 s, the longest that activity goes without a full read.
 - An update that needs a read and arrives while one is under way now waits for that one first.
 - While reads fail, the next is up to 8 s away, also when an event comes in. A Remote reconnect ends that wait.
-- At most four reads are under way. If three never get any answer at all, events cause no more until one ends or
-  the connection reports an error. Reads that somebody asks for still have the fourth.
+- At most four reads are under way. If three never get any answer at all, events cause no more until one ends, the
+  connection reports an error or Remote reconnects. A reconnect starts the count over, because replies from before
+  may be lost. Reads that somebody asks for still have the fourth.
 - **It says nothing about the desktop app's speed.** That is WebKitGTK over Tauri, and reads there also cost
   SQLite and Rust time that the synthetic server doesn't have.
 - How much a real project gains depends on its share of activity events and the length of its task texts.
   Both are assumptions here.
 
-An earlier version of this page had other numbers. That benchmark clicked again only once a visit was done, so a
+Earlier versions of this page had other numbers. The first benchmark clicked again only once a visit was done, so a
 slower build got more events, it gave new messages older times than the history, and it counted text that wasn't
-necessarily on screen.
+necessarily on screen. The second counted processor time from before the load began, and its own looking at every
+frame with it.
