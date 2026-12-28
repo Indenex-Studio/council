@@ -5,6 +5,8 @@ Use this offline prototype to guide a production UI redesign. Read current repos
 ## Priorities
 
 1. Make chat the default workspace. Preserve the project, conversation, scroll position and draft while switching views. Keep keyboard navigation accessible with visible focus indicators and Ctrl+K or Cmd+K search.
+   - Keep workspace tabs across the top. Render the selected tab on the darker theme panel, with a light title and short top indicator. Use pale panel fills and dark labels for inactive tabs. Preserve this hierarchy in both light and dark variants, even when a palette reverses its background and foreground.
+   - Keep focus distinct from selection. Support keyboard navigation, visible focus, narrow widths and larger text without hiding the current view. In production, derive these colors from the active panel theme and check contrast after customization.
 2. Start with Linen / Cream, warm side panels and Lexend Open spacing. Offer Driftwood, project overrides and adjustable weight, type size and spacing with a typography-only reset. Respect existing preferences and keep code monospaced.
 3. Share one data model across Command, Operations, Map, Timeline and Monitor. Separate unconfirmed activity from running workers. Surface the last confirmed event, device, role and hold reason. Let users trace blocked work to the owner and source conversation.
 4. Bind review findings, tests, visual changes and decisions to a specific revision. Preserve the existing permission model. Worker launches and approvals must use the existing validated flows. Reading an update must never launch a job or authorize a change.
