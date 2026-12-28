@@ -93,10 +93,10 @@ page) and 8 warm ones per build, so the second figure is the slowest.
 
 | | First visit (cold) | Later visit (warm) |
 |---|---|---|
-| Desktop, project | 273.9 / 296.9 → 267.7 / 303.7 | 35.8 / 56.1 → 36.2 / 39.3 |
-| Desktop, worker | 260.0 / 267.2 → 254.9 / 259.3 | 34.7 / 37.6 → 34.1 / 47.6 |
-| Phone, project | 285.6 / 303.5 → 287.7 / 295.0 | 37.7 / 53.7 → 37.8 / 51.7 |
-| Phone, worker | 247.5 / 267.4 → 249.8 / 260.8 | 33.2 / 46.8 → 38.1 / 43.6 |
+| Desktop, project | 273.9 / 296.9 → 267.7 / 303.7 | 33.5 / 50.2 → 49.4 / 53.9 |
+| Desktop, worker | 260.0 / 267.2 → 254.9 / 259.3 | 34.2 / 47.7 → 46.1 / 51.2 |
+| Phone, project | 285.6 / 303.5 → 287.7 / 295.0 | 35.1 / 52.3 → 34.0 / 54.4 |
+| Phone, worker | 247.5 / 267.4 → 249.8 / 260.8 | 30.2 / 33.2 → 29.6 / 33.1 |
 
 The warm desktop medians looked 13–15 ms slower. With 24 visits each and a second copy of the base they were
 35.7 (base), 38.0 (its copy) and 36.0 ms (head) for the project, and 35.1, 35.9 and 33.5 ms for the worker: noise.
@@ -119,7 +119,7 @@ The warm desktop medians looked 13–15 ms slower. With 24 visits each and a sec
 - Retained memory (8.3–9.4 MB of JavaScript heap) and DOM nodes did not change.
 
 Not improved: a reply that is one single block. It still redraws whole, because the block is the unit. 4 runs gave
-1,525 → 1,562 ms for a code block and 3,300 → 3,507 ms for a list, with overlapping ranges.
+about 1,530 → 1,560 ms for a code block and 3,300 → 3,510 ms for a list, too few to tell apart from noise.
 The whole text is also still parsed each time, since later text can change earlier blocks.
 
 When the reply is finished, the same elements stay on the page in Ask and group chats, so a selection, the focused Copy
