@@ -59,14 +59,17 @@ The user is never sent to claude.ai to look for a session.
 ## Slots of lost Codex turns
 
 A Codex turn whose monitor lost it keeps its place, in its project and on its account, for 45 minutes after
-its last sign (`cloud_capacity::lost`). That holds for every way to lose it: a stream loss, a restart, with
+its last sign (`cloud_capacity::lost`). A busy refusal and Council's last try to send are signs too, so an
+older loss frees nothing right after them. That holds for every way to lose it: a stream loss, a restart, with
 "Resume after a restart" off as well, a message that Codex refused as busy, and a monitor that was only
 resumed here. A restart alone frees nothing: Codex goes on. What Council's own process still follows keeps its
 place however silent it is.
 
-A lost review that Council put another one in the place of (`lost:<id>`) gives up its place in the project at
-once, because it writes nothing and the new review may need that place. Its account goes on counting it. None
-of this ends, resends or replaces a task.
+A lost review that Council put another one in the place of (`lost:<id>`) gives up its place in the project
+sooner, because it writes nothing and the new review may need that place. That needs a recorded exit of its
+launcher with nothing after it: no new attempt, no busy refusal and no message from anyone but Council that
+came after the lost turn or may still be running there, however long ago it was written. Otherwise it waits out
+the 45 minutes. Its account goes on counting it. None of this ends, resends or replaces a task.
 
 ## Files of silent work
 

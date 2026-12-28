@@ -19,7 +19,7 @@
 //!
 //! The state is per app (`AppState::cloud_capacity`), never a process-wide static.
 use super::{status, AppState, Sink, Thread};
-use crate::store::{now_ms, CloudMonitor, Store};
+use crate::store::{now_ms, CloudDisconnect, CloudDisconnectCause, CloudMonitor, Store};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -102,8 +102,14 @@ fn unwatched_quiet(t: &Thread, now: i64) -> bool {
 /// Council can't see this Codex turn any more, for long enough that it no longer keeps other work
 /// from starting (`Thread::codex_lost_quiet`, `unwatched_quiet`). A follow-up on its way counts as work again. One that
 /// was cut off may have arrived, and an earlier loss says nothing about it, so it gets its own time.
+/// That is when Council last tried to send (`last_check`), because a message can wait for hours
+/// first. A busy refusal is a sign too: only a turn that still runs refuses.
 pub(crate) fn lost(store: &Store, t: &Thread, now: i64) -> anyhow::Result<bool> {
     if !t.codex_lost_quiet(now) && !unwatched_quiet(t, now) {
+        return Ok(false);
+    }
+    let tried = t.cloud_monitor.as_ref().and_then(|m| m.last_check.max(m.last_busy));
+    if tried.is_some_and(|at| now - at < CloudMonitor::QUIET_MS) {
         return Ok(false);
     }
     Ok(match store.cloud_head(&t.id)? {
@@ -116,22 +122,47 @@ pub(crate) fn lost(store: &Store, t: &Thread, now: i64) -> anyhow::Result<bool> 
     })
 }
 
-/// Council put another review in the place of this lost one (`autopilot::replace_lost`), and nobody
-/// but Council has written to it since. It writes nothing and nobody waits for it any more, so it
-/// needs no slot in its project. It may still run in Codex, so its account goes on counting it.
+/// Council put another review in the place of this lost one (`autopilot::replace_lost`), its launcher
+/// is gone, and nobody but Council gave it work since. It writes nothing and nobody waits for it any
+/// more, so it needs no slot in its project. It may still run in Codex, so its account goes on counting it.
+///
+/// Council replaces a review while its launcher may still run, so the replacement alone proves nothing.
+/// Anything that doesn't fit keeps the slot until the review is `lost`.
 pub(crate) fn replaced_review(store: &Store, t: &Thread) -> anyhow::Result<bool> {
     if t.profile != "read_only" || !t.cloud || t.backend != "codex" {
         return Ok(false);
     }
-    if store.cloud_head(&t.id)?.is_some_and(|i| matches!(i.status.as_deref(), Some("cloud_queued" | "cloud_sending" | "cloud_retry"))) {
+    let Some(exit) = t.cloud_monitor.as_ref().and_then(|m| launcher_gone(m, now_ms())) else { return Ok(false) };
+    // An open message is on its way or may have arrived, unless its own turn is the one that ended.
+    if store.cloud_head(&t.id)?.is_some_and(|i| i.status.as_deref() != Some("cloud_uncertain") || Some(&i.id) != exit.item.as_ref()) {
         return Ok(false);
     }
     let c = store.conn();
     super::autopilot::init(&c)?;
+    // Somebody else's message is newer work if it was written after the replacement, if its turn is the
+    // one that was lost, if it was sent after that turn's own message (the first turn has none), or if
+    // it may have arrived and no end was seen. A message can wait from before the replacement and be
+    // sent after it. The brief is a message too, without a delivery status.
+    // The monitor's state is read as it was saved: reading a thread turns "connecting" into "stale".
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM autopilot_actions a WHERE a.action='lost:'||?1 AND a.completed=1
-           AND NOT EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=?1 AND i.kind='user' AND i.label<>'Council' AND i.created_at>=a.created_at))",
-        [&t.id], |r| r.get(0))?)
+           AND (SELECT json_extract(t.cloud_monitor,'$.state') IN ('unknown','stale') FROM threads t WHERE t.id=?1)
+           AND NOT EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=?1 AND i.kind='user' AND i.label<>'Council'
+             AND (i.created_at>=a.created_at OR i.id=?2 OR (i.status GLOB 'cloud_*' AND (i.status NOT IN ('cloud_sent','cloud_failed')
+               OR i.rowid>coalesce((SELECT l.rowid FROM thread_items l WHERE l.id=?2),0))))))",
+        rusqlite::params![t.id, exit.item], |r| r.get(0))?)
+}
+
+/// The exit of this turn's launcher, if that is the last thing that happened here. No other cause says
+/// that it exited: a lost stream is recorded while Council still reads from it. An exit stays on record through the
+/// next attempt, until Codex confirms a new turn, so that attempt must not have begun.
+fn launcher_gone(m: &CloudMonitor, now: i64) -> Option<&CloudDisconnect> {
+    let exit = m.disconnect.as_ref().filter(|d| d.cause == CloudDisconnectCause::LauncherExit)?;
+    let newer = !m.disconnected || m.last_check.is_some_and(|at| at > exit.at)
+        || m.receipt_turn.is_some() && m.receipt_turn != exit.turn
+        || m.receipt_item.is_some() && m.receipt_item != exit.item
+        || m.last_busy.is_some_and(|at| now - at < CloudMonitor::QUIET_MS);
+    (!newer).then_some(exit)
 }
 
 /// The running-task limit for an account now: the setting, or one below the count Codex last

@@ -22,8 +22,17 @@ struct World {
 }
 
 fn world(limit: u64) -> World {
+    world_in(tempfile::tempdir().unwrap(), Store::in_memory().unwrap(), limit)
+}
+
+/// Like [`world`], with a database file that [`World::reopened`] can open again.
+fn saved_world(limit: u64) -> World {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::in_memory().unwrap();
+    let store = Store::open(&dir.path().join("saved.db")).unwrap();
+    world_in(dir, store, limit)
+}
+
+fn world_in(dir: tempfile::TempDir, store: Store, limit: u64) -> World {
     let claude = store.add_account(BackendKind::Claude, "a", None).unwrap().id;
     let codex = store.add_account(BackendKind::Codex, "b", None).unwrap().id;
     let project = store.create_project(&ProjectInput { name: "One".into(), short: "one".into(), ..Default::default() }).unwrap().id;
@@ -818,15 +827,15 @@ fn a_replaced_review_keeps_no_project_slot() {
     let review = w.worker(&w.project, "codex", true, "working", "-");
     w.st.store.conn().execute("UPDATE threads SET profile='read_only',created_by='autopilot' WHERE id=?1", [&review.id]).unwrap();
     w.declares(&review, json!({"review_of":target.id,"task_kind":"review"}));
-    let exit = |ago: i64| {
+    let exit = |ago: i64, item: &crate::store::Item| {
         let at = w.now - ago;
         w.monitored(&review, json!({"state":"unknown","since":at-MIN,"last_activity":at-MIN,"last_event":at-MIN,"transport_error":at,
-            "disconnected":true,"disconnect":{"cause":"launcher_exit","at":at,"exit_code":1}}));
+            "disconnected":true,"disconnect":{"cause":"launcher_exit","at":at,"exit_code":1,"turn":format!("turn-{}", item.id),"item":item.id}}));
     };
     let next = w.next("docs");
     let question = |status: &str, ago: i64| w.message(&review, status, ago);
-    exit(MIN);
     let asked = question("cloud_uncertain", 2 * MIN);
+    exit(MIN, &asked);
     assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"), "nobody has taken its place");
     w.replaced(&target, &review, MIN / 2);
     assert_eq!(w.hold(&next), None);
@@ -841,7 +850,8 @@ fn a_replaced_review_keeps_no_project_slot() {
     let again = question("cloud_sending", 0);
     assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"));
     w.st.store.conn().execute("UPDATE thread_items SET status='cloud_uncertain' WHERE id=?1", [&again.id]).unwrap();
-    exit(0);
+    assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"), "the exit on record is another message's");
+    exit(0, &again);
     assert_eq!(w.hold(&next), None);
     // Someone gave it new work since: that isn't what was replaced.
     let item = w.st.store.add_item(&review.id, "user", "Coordinator", "Look at the tests too", None, Some("cloud_sent"), None).unwrap();
@@ -864,4 +874,163 @@ fn a_lost_writer_is_never_taken_for_a_replaced_review() {
     w.monitored(&t, json!({"state":"unknown","since":at,"transport_error":at,"disconnected":true,"disconnect":{"cause":"launcher_exit","at":at,"exit_code":1}}));
     w.replaced(&t, &t, 0);
     w.reserved(&t, &w.next("src/a"), "a writer");
+}
+
+impl World {
+    /// Council closed and opened its database again. What it was running counts as interrupted.
+    fn reopened(self) -> World {
+        let World { _dir, st, project, claude, codex, now } = self;
+        let settings = st.settings();
+        drop(st);
+        let store = Store::open(&_dir.path().join("saved.db")).unwrap();
+        store.mark_threads_interrupted().unwrap();
+        let st = AppState::new(Paths::under(_dir.path()), store, settings);
+        World { _dir, st, project, claude, codex, now }
+    }
+
+    /// A cloud review by Codex of `target`, at work.
+    fn review_of(&self, target: &Thread) -> Thread {
+        let r = self.worker(&self.project, "codex", true, "working", "-");
+        self.st.store.conn().execute("UPDATE threads SET profile='read_only',created_by='autopilot' WHERE id=?1", [&r.id]).unwrap();
+        self.declares(&r, json!({"review_of":target.id,"task_kind":"review"}));
+        self.st.store.thread(&r.id).unwrap()
+    }
+
+    fn says(&self, t: &Thread, label: &str, status: &str, ago: i64) -> crate::store::Item {
+        let i = self.message(t, status, ago);
+        self.st.store.conn().execute("UPDATE thread_items SET label=?2 WHERE id=?1", params![i.id, label]).unwrap();
+        i
+    }
+
+    fn exited(&self, ago: i64, turn: &str, item: Option<&str>) -> Value {
+        let at = self.now - ago;
+        json!({"state":"unknown","since":at-MIN,"last_check":at-1000,"last_event":at-MIN,"transport_error":at,"disconnected":true,
+            "disconnect":{"cause":"launcher_exit","at":at,"exit_code":1,"turn":turn,"item":item}})
+    }
+}
+
+/// Review finding: a busy refusal is news of the turn that was lost before it, because only a
+/// running turn refuses. The old loss alone took the account, the slot and the files away.
+#[test]
+fn a_fresh_refusal_keeps_what_an_older_loss_would_release() {
+    let busy = |w: &World, ago: i64| {
+        let mut m = w.exited(3 * HOUR, "old", None);
+        m["last_check"] = json!(w.now - ago - 1000);
+        m["last_busy"] = json!(w.now - ago);
+        m
+    };
+    for rejected in [true, false] {
+        let mut w = saved_world(1);
+        let t = w.worker(&w.project, "codex", true, "working", "src/a");
+        w.monitored(&t, w.exited(3 * HOUR, "old", None));
+        assert_eq!(w.on_account(), 0, "only the old loss");
+        w.files_only(&t, "only the old loss");
+        if rejected { w.message(&t, "cloud_rejected", 2 * HOUR); }
+        w.monitored(&t, busy(&w, MIN));
+        for when in ["now", "after a restart"] {
+            assert_eq!(w.on_account(), 1, "{when}");
+            w.reserved(&t, &w.next("src/a/b"), when);
+            w = w.reopened();
+        }
+        // It is no reservation for good either.
+        w.monitored(&t, busy(&w, 46 * MIN));
+        assert_eq!(w.on_account(), 0);
+        w.files_only(&t, "the refusal is old too");
+    }
+}
+
+/// The same for a message that was cut off without an outcome of its own. It may have waited for
+/// hours before Council sent it, so its age says nothing, and the loss on record is another turn's.
+#[test]
+fn a_follow_up_cut_off_just_now_counts_from_when_it_was_sent() {
+    let w = saved_world(1);
+    let t = w.worker(&w.project, "codex", true, "working", "src/a");
+    w.says(&t, "Coordinator", "cloud_sending", 5 * HOUR);
+    let mut m = w.exited(6 * HOUR, "old", None);
+    m["state"] = json!("connecting");
+    m["last_check"] = json!(w.now - MIN);
+    w.monitored(&t, m);
+    let w = w.reopened();
+    assert_eq!(w.st.store.cloud_head(&t.id).unwrap().unwrap().status.as_deref(), Some("cloud_uncertain"));
+    assert_eq!(w.on_account(), 1);
+    w.reserved(&t, &w.next("src/a/b"), "sent a minute ago");
+}
+
+/// Review finding: Council can replace a review that it lost while the review's launcher still runs,
+/// and that turn can still go on here. Only a recorded exit shows that the launcher is gone.
+#[test]
+fn a_replaced_review_keeps_its_slot_while_its_launcher_is_attached() {
+    let w = saved_world(1);
+    let target = w.worker(&w.project, "codex", true, "idle", "src/a");
+    let review = w.review_of(&target);
+    w.replaced(&target, &review, MIN);
+    let held = |w: &World, what: &str| assert_eq!(w.hold(&w.next("docs")).as_deref(), Some("parallel_limit"), "{what}");
+    let with = |mut m: Value, more: Value| {
+        for (k, v) in more.as_object().unwrap() { m[k] = v.clone(); }
+        m
+    };
+    let exited = w.exited(2 * MIN, "one", None);
+    // The stream broke inside the turn, and the launcher is still being read.
+    let mut broken = exited.clone();
+    broken["disconnect"] = json!({"cause":"stream_error","at":w.now-2*MIN,"turn":"one"});
+    // Its first turn, before any sign.
+    let first = json!({"state":"connecting","since":w.now-HOUR,"last_check":w.now-HOUR,"disconnected":true});
+    for (what, m) in [
+        ("a broken stream", broken.clone()),
+        ("no sign yet", first.clone()),
+        ("no sign yet, silent for long", with(first, json!({"state":"stale","warned":true}))),
+        // The exit on record belongs to an earlier turn than the one under way.
+        ("connecting again", with(exited.clone(), json!({"state":"connecting"}))),
+        ("a newer attempt", with(exited.clone(), json!({"last_check":w.now-MIN}))),
+        ("a newer receipt", with(exited.clone(), json!({"receipt_turn":"two"}))),
+        // Codex refused a message as busy since, so the review is still at work.
+        ("a fresh refusal", with(exited.clone(), json!({"last_busy":w.now-MIN}))),
+    ] {
+        w.monitored(&review, m);
+        held(&w, what);
+        assert_eq!(w.on_account(), 1, "{what}");
+    }
+    w.monitored(&review, exited.clone());
+    assert_eq!((w.hold(&w.next("docs")), w.on_account()), (None, 1), "its launcher exited");
+
+    // Opened again and with its monitor restored, each says what it said before.
+    for (m, free) in [(broken, false), (exited, true)] {
+        let w = saved_world(1);
+        let target = w.worker(&w.project, "codex", true, "idle", "src/a");
+        let review = w.review_of(&target);
+        w.replaced(&target, &review, MIN);
+        w.monitored(&review, m);
+        let w = w.reopened();
+        w.st.store.begin_codex_recovery(&w.st.store.thread(&review.id).unwrap(), w.now).unwrap();
+        assert_eq!((w.hold(&w.next("docs")).is_none(), w.on_account()), (free, 1));
+    }
+}
+
+/// Review finding: a coordinator's message can wait from before the replacement and reach the review
+/// after it. What counts is whose turn was lost and which message came last, not when it was written.
+#[test]
+fn a_replaced_review_that_got_new_work_keeps_its_slot() {
+    // The messages in their order, all older than the replacement, and which one's turn was lost.
+    type Messages = &'static [(&'static str, &'static str)];
+    let cases: [(&str, Messages, Option<usize>, bool); 7] = [
+        ("the first turn", &[], None, true),
+        ("Council's question", &[("Council", "cloud_uncertain")], Some(0), true),
+        ("work that ended before the question", &[("Coordinator", "cloud_sent"), ("Council", "cloud_uncertain")], Some(1), true),
+        ("the coordinator's turn", &[("Council", "cloud_acknowledged"), ("Coordinator", "cloud_uncertain")], Some(1), false),
+        ("the coordinator's turn, settled by hand", &[("Coordinator", "cloud_acknowledged")], Some(0), false),
+        ("a question after the coordinator's turn", &[("Coordinator", "cloud_acknowledged"), ("Council", "cloud_uncertain")], Some(1), false),
+        ("the exit is an older turn's", &[("Council", "cloud_acknowledged"), ("Coordinator", "cloud_sent")], Some(0), false),
+    ];
+    for (what, messages, lost, free) in cases {
+        let mut w = saved_world(1);
+        let target = w.worker(&w.project, "codex", true, "idle", "src/a");
+        let review = w.review_of(&target);
+        let sent: Vec<_> = messages.iter().map(|(label, status)| w.says(&review, label, status, HOUR)).collect();
+        w.replaced(&target, &review, 10 * MIN);
+        w.monitored(&review, w.exited(MIN, "last", lost.map(|n| sent[n].id.as_str())));
+        assert_eq!((w.hold(&w.next("docs")).is_none(), w.on_account()), (free, 1), "{what}");
+        w = w.reopened();
+        w.st.store.begin_codex_recovery(&w.st.store.thread(&review.id).unwrap(), w.now).unwrap();
+        assert_eq!((w.hold(&w.next("docs")).is_none(), w.on_account()), (free, 1), "{what}, after a restart");
+    }
 }
