@@ -29,7 +29,7 @@ export function revision(v: Visual, commit: string | null = null): Revision {
 // the upload. Never infer a commit from other work in the same thread.
 export function signoffs(decisions: Decision[], v: Visual) {
   return decisions.filter(d => d.project_id === v.project_id && !d.answer && !d.concept_only &&
-    d.signoff_for && d.images.includes(v.id) && d.signoff_sha && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(d.signoff_sha));
+    d.signoff_for && d.images?.includes(v.id) && d.signoff_sha && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(d.signoff_sha));
 }
 
 export function status(ref: Revision, list: Visual[] | null, decisions: Decision[]) {

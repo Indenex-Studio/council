@@ -3,26 +3,67 @@
   // A project's shared images: concept art, progress shots and finals, newest first.
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
-  import { api, type Project, type Visual } from "../lib/api.svelte";
+  import { api, onEvent, type Project, type Visual } from "../lib/api.svelte";
+  import { onMount } from "svelte";
+  import { annotations } from "../lib/ui131/studio/annotations";
+  import { revision, short, type Revision } from "../lib/ui131/studio/media";
+  import Studio from "../lib/ui131/studio/Studio.svelte";
   import VisualThumb from "../lib/VisualThumb.svelte";
 
   let { project }: { project: Project } = $props();
-  let list = $state<Visual[]>([]);
+  let list = $state.raw<Visual[]>([]);
+  let studio = $state.raw<Revision | null>(null);
+  let loading = $state(false);
+  let failed = $state(false);
+  let version = $state(0);
+  let request = 0;
+  const drafts = $derived.by(() => {
+    void version;
+    return !studio && annotations?.listDrafts(project.id);
+  });
+  function discard(key: string) {
+    if (!confirm("Permanently delete this unreadable draft?")) return;
+    try { annotations?.discardUnreadable(project.id, key); version++; }
+    catch (e) { err = String(e); }
+  }
   let kind = $state<"" | Visual["kind"]>("");
   let thread = $state("");
   let err = $state<string | null>(null);
   autoClear(() => err, () => (err = null));
 
+  async function refresh() {
+    const id = project.id;
+    const ticket = ++request;
+    loading = true;
+    try {
+      const rows = await api.visualsList(id);
+      if (ticket !== request || id !== project.id) return;
+      list = rows.filter(v => v.project_id === id && /^[\w-]+$/.test(v.id));
+      failed = false;
+    } catch (e) {
+      if (ticket !== request || id !== project.id) return;
+      failed = true;
+      err = String(e);
+    } finally {
+      if (ticket === request) loading = false;
+    }
+  }
   $effect(() => {
     void projects.visualsTick;
-    api.visualsList(project.id).then((v) => (list = v)).catch((e) => (err = String(e)));
+    void refresh();
+    return () => { request++; };
   });
-  const threads = $derived(projects.threads[project.id] ?? []);
+  onMount(() => {
+    const off = onEvent("remote-reconnected", () => void refresh());
+    return () => { void off.then(f => f()); };
+  });
+
+  const threads = $derived((projects.threads[project.id] ?? []).filter(t => t.project_id === project.id));
   const threadName = (id: string | null) => {
     const t = threads.find((x) => x.id === id);
     return t ? `${t.number}: ${t.title}` : id ? "Coordinator" : "";
   };
-  const shown = $derived(list.filter((v) => (!kind || v.kind === kind) && (!thread || v.thread_id === thread)));
+  const shown = $derived(list.filter((v) => v.project_id === project.id && (!kind || v.kind === kind) && (!thread || v.thread_id === thread)));
   const label = { concept: "Concept", progress: "Progress", final: "Final" } as const;
   const statusText = { new: "", approved: "Approved", changes: "Changes asked" } as const;
 
@@ -33,27 +74,32 @@
     if (!files?.length) return;
     uploading = true;
     err = null;
+    const id = project.id;
     try {
-      for (const f of Array.from(files)) await api.visualUpload(project.id, f, addKind, f.name.replace(/\.[^.]+$/, ""));
-      list = await api.visualsList(project.id);
+      const kind = addKind;
+      for (const f of Array.from(files)) await api.visualUpload(id, f, kind, f.name.replace(/\.[^.]+$/, ""));
     } catch (e) {
       err = String(e);
     } finally {
+      if (id === project.id) await refresh();
       uploading = false;
       if (picker) picker.value = "";
     }
   }
 
   async function remove(v: Visual) {
-    if (!confirm("Remove this image from Council? (The original file isn't touched.)")) return;
-    await api.visualDelete(v.id);
-    list = list.filter((x) => x.id !== v.id);
+    if (!confirm("Remove this media from Council? (The original file isn't touched.)")) return;
+    if (failed || !list.includes(v) || project.id !== v.project_id) return;
+    try {
+      await api.visualDelete(v.id);
+      await refresh();
+    } catch (e) { err = String(e); }
   }
 </script>
 
 <div class="page wide">
   <div class="row top">
-    <h1 class="grow">Visuals</h1>
+    <h1 class="grow">Visual Studio</h1>
     <select bind:value={kind} aria-label="Kind">
       <option value="">All kinds</option><option value="concept">Concept art</option><option value="progress">Progress</option><option value="final">Final</option>
     </select>
@@ -67,15 +113,34 @@
       {#each threads as t (t.id)}<option value={t.id}>{t.number}: {t.title}</option>{/each}
     </select>
   </div>
-  <p class="small muted">Images, videos and 3D models the workers and the coordinator share as graphical work goes: concept art first, progress along the way, and the final result. Click one to open it; models open in a viewer with their animations. Add your own references with Add media.</p>
+  <p class="small muted">Open a preview to compare two images or videos. Models open in the 3D viewer. Review and sign-off stay in the original conversation.</p>
+  {#if drafts}
+    <details class="drafts">
+      <summary>Private drafts ({drafts.drafts.length + drafts.unreadable.length})</summary>
+      {#if !drafts.available}<p>Storage is unavailable. Some notes may be missing.</p>{/if}
+      {#each drafts.drafts as d}
+        {@const media = list.find(v => v.project_id === project.id && v.id === d.target.visual_id)}
+        <button onclick={() => studio = d.target}>
+          {media?.caption || (!media && !failed && !loading ? "Missing media" : "Media")} · {short(d.target.visual_id)}
+          {d.target.commit ? " · " + short(d.target.commit) : ""} · {d.notes} notes
+          {d.saved ? "" : " · Not saved"}{d.canUndo && !d.notes ? " · Undo available" : ""}
+        </button>
+      {/each}
+      {#each drafts.unreadable as key}
+        <div>Unreadable draft · {key.split("/").slice(-2).join(" ")} <button onclick={() => discard(key)}>Discard</button></div>
+      {/each}
+    </details>
+  {/if}
   {#if err}<div class="error-box small">{err}</div>{/if}
-  {#if !shown.length}
-    <p class="muted">No images yet. Start graphical work with “Graphical work” ticked (or let the coordinator do it) and they'll appear here.</p>
+  {#if failed}
+    <p>Could not refresh media. <button onclick={refresh}>Retry</button></p>
+  {:else if !shown.length}
+    <p class="muted">{loading ? "Loading visuals…" : list.length ? "No media matches these filters." : "No media yet. Use Add media to include a reference."}</p>
   {/if}
   <div class="grid">
     {#each shown as v (v.id)}
       <div class="card tile" class:approved={v.status === "approved"} class:changes={v.status === "changes"}>
-        <VisualThumb id={v.id} mime={v.mime} caption={v.caption} size={260} />
+        <VisualThumb id={v.id} mime={v.mime} caption={v.caption} size={260} onopen={() => studio = revision(v)} />
         <div class="row small"><span class="chip">{label[v.kind]}</span>{#if statusText[v.status]}<span class="chip st">{statusText[v.status]}</span>{/if}<span class="grow"></span><span class="muted">{new Date(v.created_at).toLocaleString()}</span></div>
         {#if v.caption}<div class="small cap">{v.caption}</div>{/if}
         {#if v.feedback}<div class="small muted">You said: {v.feedback}</div>{/if}
@@ -84,18 +149,30 @@
             <button class="ghost link" onclick={() => (app.view = { kind: "thread", id: v.thread_id!, projectId: project.id })}>{threadName(v.thread_id)}</button>
           {:else}<span class="muted">{v.by_label}</span>{/if}
           <span class="grow"></span>
-          <button class="ghost small" onclick={() => remove(v)} title="Remove from Council">Remove</button>
+          <button class="ghost small" disabled={failed} onclick={() => remove(v)} title="Remove from Council">Remove</button>
         </div>
       </div>
     {/each}
   </div>
 </div>
 
+{#if studio && studio.project_id === project.id}
+  <Studio {project} initial={studio} list={failed || (loading && !list.length) ? null : list} close={() => studio = null} {refresh}
+    add={() => { studio = null; picker?.click(); }} />
+{/if}
+
 <style>
+  .drafts { margin-block: 14px; overflow-wrap: anywhere; }
+  .drafts summary { cursor: pointer; color: var(--accent); width: fit-content; }
+  .drafts button { margin-top: 5px; display: block; max-width: 100%; }
+  .tile { min-width: 0; overflow-wrap: anywhere; }
+  .tile .row { flex-wrap: wrap; }
+  .top select { max-width: 100%; }
+  @media (max-width: 600px) { .page { padding: 16px; } }
   .top { gap: 8px; flex-wrap: wrap; padding-right: 36px; }
   .top h1 { min-width: 120px; margin: 0; }
   .top select { width: auto; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(276px, 1fr)); gap: 12px; margin-top: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(276px, 100%), 1fr)); gap: 12px; margin-top: 12px; }
   .tile { display: flex; flex-direction: column; gap: 6px; padding: 8px; }
   .tile.approved { border-color: var(--ok, #2a9d55); }
   .tile.changes { border-color: var(--warn); }

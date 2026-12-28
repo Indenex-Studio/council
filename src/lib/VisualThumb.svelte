@@ -3,7 +3,7 @@
   import { api, visualUrl } from "./api.svelte";
   import ModelViewer from "./ModelViewer.svelte";
 
-  let { id, caption = "", size = 160, mime = null }: { id: string; caption?: string; size?: number; mime?: string | null } = $props();
+  let { id, caption = "", size = 160, mime = null, onopen }: { id: string; caption?: string; size?: number; mime?: string | null; onopen?: () => void } = $props();
   let open = $state(false);
   let type = $state<string | null>(null);
   $effect(() => {
@@ -12,6 +12,7 @@
   });
   const kind = $derived(type?.startsWith("video/") ? "video" : type?.startsWith("model/") ? "model" : "image");
   // WebKitGTK won't play media straight from a custom scheme, so videos play from a blob in memory.
+  let player = $state<HTMLVideoElement>();
   let videoUrl = $state<string | null>(null);
   let videoErr = $state<string | null>(null);
   $effect(() => {
@@ -19,23 +20,29 @@
     let url: string | null = null;
     let cancelled = false;
     videoErr = null;
-    fetch(visualUrl(id))
-      .then((r) => r.blob())
+    const controller = new AbortController();
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) player?.pause();
+    }, { signal: controller.signal });
+    fetch(visualUrl(id), { signal: controller.signal })
+      .then((r) => { if (!r.ok) throw Error("Video unavailable"); return r.blob(); })
       .then((b) => {
         if (cancelled) return;
         url = URL.createObjectURL(b);
         videoUrl = url;
       })
-      .catch((e) => (videoErr = String(e)));
+      .catch((e) => { if (!cancelled) videoErr = String(e); });
     return () => {
       cancelled = true;
+      controller.abort();
+      player?.pause();
       if (url) URL.revokeObjectURL(url);
       videoUrl = null;
     };
   });
 </script>
 
-<button class="thumb" style="--s: {size}px" onclick={() => (open = true)} title={caption || "Open full size"}>
+<button class="thumb" style="--s: {size}px" onclick={() => onopen ? onopen() : (open = true)} aria-label={caption || "Open full size"} title={caption || "Open full size"}>
   {#if !type}
     <span class="ph"></span>
   {:else if kind === "video"}
@@ -55,7 +62,7 @@
     {#if kind === "video"}
       {#if videoUrl}
         <!-- svelte-ignore a11y_media_has_caption -->
-        <video src={videoUrl} controls autoplay playsinline onerror={() => (videoErr = type === "video/webm" ? "This video couldn't be played." : "This MP4/MOV can't be played here yet: the H.264 decoder isn't installed (in the distrobox: sudo apt install gstreamer1.0-libav). WebM plays as is.")}></video>
+        <video bind:this={player} src={videoUrl} controls playsinline onerror={() => (videoErr = "This video could not be decoded. Check the file and the available codecs.")}></video>
       {:else if !videoErr}<div class="cap">Loading video…</div>{/if}
       {#if videoErr}<div class="cap">{videoErr}</div>{/if}
     {:else if kind === "model"}
@@ -69,7 +76,7 @@
 <svelte:window onkeydown={(e) => open && e.key === "Escape" && (open = false)} />
 
 <style>
-  .thumb { position: relative; padding: 0; border-radius: 6px; overflow: hidden; width: var(--s); height: calc(var(--s) * 0.66); background: var(--hover); flex: none; }
+  .thumb { position: relative; padding: 0; border-radius: 6px; overflow: hidden; width: var(--s); max-width: 100%; height: calc(var(--s) * 0.66); background: var(--hover); flex: none; }
   .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
   .ph { display: flex; width: 100%; height: 100%; align-items: center; justify-content: center; }
   .ph.video { font-size: calc(var(--s) * 0.22); color: #fff; background: #1d1e21; }

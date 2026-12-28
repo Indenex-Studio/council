@@ -62,7 +62,7 @@
         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z"/></svg>
       </button>
     </div>
-    <div class="clock">{formatTime(time)}<span> / {formatTime(duration)}</span></div>
+    <div class="clock">{formatTime(time)}<span>&nbsp;/ {formatTime(duration)}</span></div>
     <button class="ghost volume" {disabled} aria-label={muted ? "Unmute" : "Mute"} title={muted ? "Unmute" : "Mute"} onclick={onmute}>
       <svg aria-hidden="true" viewBox="0 0 24 24">
         <path d="M2 9v6h4l6 5V4L6 9Z"/>
