@@ -28,16 +28,22 @@ function policies(root) {
 /** Serves one built front end. Attach a backend to answer Council Remote's API. */
 export async function serve(dist, root = ROOT) {
   const csp = policies(root);
-  const site = { remote: false, backend: null, paired: true, streams: new Set(), joining: [], refuse: false, media: [] };
+  const site = { remote: false, backend: null, paired: true, streams: new Set(), joining: [], refuse: false, media: [], sent: [] };
   const server = createServer(async (req, res) => {
     const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
     const send = (status, type, body, headers = {}) => {
+      // Bodies only: headers and compression differ between this server and the app's.
+      site.sent.push({ path, kind: path.startsWith("/api/") ? "api" : extname(path).slice(1) || "page", status, bytes: Buffer.byteLength(body) });
       res.writeHead(status, { "content-type": type, "content-security-policy": site.remote ? csp.remote : csp.desktop, ...headers });
       res.end(body);
     };
     try {
       if (path.startsWith("/api/")) {
-        if (!site.remote) return send(404, "text/plain", "");
+        if (!site.remote) {
+          // The desktop window has no such address, so nothing in it should ask.
+          await site.backend?.call(`${req.method} ${path}`);
+          return send(404, "text/plain", "");
+        }
         if (!site.paired) return send(401, "application/json", '{"error":"not_paired"}');
         if (path === "/api/events") {
           if (site.refuse) return req.socket.destroy();
@@ -179,8 +185,8 @@ function prepare({ desktop, markers, watch }) {
  * scenario proves depends on how fast this computer is. Measurements
  * pass clock: false, which also leaves out the watching that would slow the page.
  */
-export async function open(browser, site, backend, { remote = false, width = 1400, height = 900, touch = false, scale = 1, clock = true, dark = false, before, context } = {}) {
-  Object.assign(site, { remote, backend, paired: true, refuse: false, media: [] });
+export async function open(browser, site, backend, { remote = false, width = 1400, height = 900, touch = false, scale = 1, clock = true, intercept = clock, dark = false, before, context } = {}) {
+  Object.assign(site, { remote, backend, paired: true, refuse: false, media: [], sent: [] });
   const outside = [], errors = [];
   if (!context) {
     context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: scale, hasTouch: touch, isMobile: touch, colorScheme: dark ? "dark" : "light",
@@ -190,13 +196,15 @@ export async function open(browser, site, backend, { remote = false, width = 140
     if (before) await context.addInitScript(before);
   }
   const page = await context.newPage();
-  // Intercepting requests turns the browser's cache off, which a measurement of a warm start needs.
-  if (clock) await context.route(url => !url.href.startsWith(site.origin + "/"), route => {
+  page.on("request", r => { if (!r.url().startsWith(site.origin + "/") && !/^(data|blob|council-visual):/.test(r.url())) outside.push("request " + r.url()); });
+  page.on("websocket", s => outside.push("websocket " + s.url()));
+  page.on("popup", p => outside.push("window " + p.url()));
+  // Intercepting requests turns the browser's cache off, which a warm start needs.
+  if (intercept) await context.route(url => !url.href.startsWith(site.origin + "/"), route => {
     const url = route.request().url();
     // The window's own scheme for shared images, which Rust answers (visuals::respond).
     const id = !remote && url.match(/^council-visual:\/\/localhost\/([0-9a-f-]{36})$/)?.[1];
     if (!id) {
-      outside.push("request " + url);
       return route.abort();
     }
     site.media.push(id);

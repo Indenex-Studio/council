@@ -4,7 +4,7 @@
 import { Backend } from "./backend.mjs";
 import { generate, marker } from "./data.mjs";
 import { open } from "./window.mjs";
-import { reading, surface, wheel } from "./surface.mjs";
+import { reading, shown, surface, wheel, workers } from "./surface.mjs";
 
 const PHONE = { remote: true, width: 390, height: 844, touch: true };
 const chatOf = id => (cmd, args) => cmd === "project_chat" && args.projectId === id;
@@ -27,7 +27,7 @@ async function start(t, options = {}) {
     text: () => w.main.innerText(),
     draft: () => surface(w).composer.inputValue(),
     async quiet(name, mark = 0) {
-      const acts = w.backend.actsSince(mark).map(c => `${c.cmd} (${c.class})`);
+      const acts = w.backend.unasked(mark).map(c => `${c.cmd} (${c.class})`);
       const { outside, leaks, errors } = await w.trouble();
       t.check(`${name}: starts, approves and changes nothing`, !acts.length, acts);
       t.check(`${name}: reaches nothing outside Council`, !outside.length, outside);
@@ -36,7 +36,7 @@ async function start(t, options = {}) {
       const font = "blocked by policy: font-src data", blocked = errors.filter(e => e.startsWith("blocked by policy") && e !== font);
       t.check(`${name}: asks for nothing the content policy blocks`, !blocked.length, blocked);
       t.check(`${name}: no errors`, !errors.some(e => e !== font && !blocked.includes(e)), errors.filter(e => e !== font && !blocked.includes(e)));
-      return { fonts: !errors.includes(font) };
+      return { fonts: errors.filter(e => e === font).length };
     },
   });
 }
@@ -46,6 +46,7 @@ async function start(t, options = {}) {
 async function tour(t, options) {
   const w = await start(t, options);
   t.reads["start"] = w.backend.counts(0);
+  const says = shown(w);
   for (const [name, go] of [
     ["index", w.index], ["ask", w.ask], ["all artifacts", () => w.place("Artifacts")], ["check setup", () => w.place("Check setup")],
     ["settings", () => w.place("Settings")], ["new project", w.newProject], ["project chat", () => w.project("p0")],
@@ -54,9 +55,14 @@ async function tour(t, options) {
     ["files", () => w.section("Files")], ["project artifacts", () => w.section("Artifacts")], ["project settings", () => w.section("Settings")],
     ["group chat", w.group], ["worker", () => w.worker(1)], ["worker changes", () => w.tab("Changes").click()],
     ["project chat again", () => w.project("p0")],
-  ]) await w.step(name, go);
+  ]) {
+    await w.step(name, go);
+    // Fewer reads are only an improvement while the view still shows what it is for.
+    const text = await w.text();
+    t.check(`${name}: shows its content`, says[name].test(text), text.slice(0, 300));
+  }
   const { fonts } = await w.quiet("visiting every view");
-  t.check("every bundled font is allowed by the content policy", fonts);
+  t.check("every bundled font is allowed by the content policy", !fonts, fonts, { "blocked fonts": fonts });
 }
 
 async function idle(t, refreshing) {
@@ -80,7 +86,7 @@ async function idle(t, refreshing) {
     await hide(true);
     await w.settle();
     const hidden = await during(`${view} open for ${ms / 60_000} min in a hidden window`, ms);
-    t.check(`${view} stops reading while the window is hidden`, none(hidden), hidden);
+    t.check(`${view} stops reading while the window is hidden`, none(hidden), hidden, hidden);
     await hide(false);
     await w.settle();
   }
@@ -177,6 +183,19 @@ async function switchWorkers(t) {
   t.check("a worker's reading place is kept", before && after?.item === before.item && Math.abs(after.offset - before.offset) <= 1, { before, after });
   t.check("a worker's late answer never replaces the open worker", text.includes(marker("p0")) && !text.includes(marker("p1")));
   t.check("a worker's stream started offscreen is there on return", times(text, `Worker ${marker("p0")} text.`) === 1, text.slice(-200));
+  // The open worker goes on, and so does one that is only in a list.
+  await b.item("p0-w1", { id: "w1-end", kind: "assistant", text: `Result ${marker("p0")} of the turn.` });
+  await b.status("p0-w1", "idle", "turn-w1");
+  await b.item("p0-w2", { id: "w2-end", kind: "assistant", text: `Elsewhere ${marker("p0")} result.` });
+  await b.status("p0-w2", "waiting_for_you", "turn-w2");
+  await w.advance(1000);
+  const live = await w.text(), rows = await workers(w);
+  t.check("the open worker's new message shows once", times(live, "of the turn.") === 1 && !live.includes("Elsewhere"), live.slice(-200));
+  t.check("the open worker's new state shows", /\bIdle\b/.test(live.slice(0, 400)), live.slice(0, 400));
+  t.check("both workers' new states show in every list", Object.keys(rows).length === 2 && Object.values(rows).every(r => r[1]?.includes("Idle") && r[2]?.includes("Waiting for you")), rows);
+  await w.worker(2);
+  await w.advance(1000);
+  t.check("a message that arrived elsewhere is there when its worker is opened", times(await w.text(), "Elsewhere") === 1, (await w.text()).slice(-200));
   await w.quiet("switching workers");
 }
 
@@ -204,6 +223,7 @@ async function reconnect(t, options) {
   // The reply finishes during the gap. Nobody tells the page.
   await b.item("p0-c", { id: "m1", kind: "assistant", text: `Finished ${marker("p0")} during the gap.` });
   await b.status("p0-c", "idle", "turn-m1");
+  await b.status("p0-w3", "failed");
   const mark = b.mark();
   t.site.refuse = false;
   await t.site.connected();
@@ -212,6 +232,7 @@ async function reconnect(t, options) {
   t.reads["after a short gap"] = b.counts(mark);
   const text = await w.text();
   t.check("a reply missed during a short gap appears once", times(text, "during the gap.") === 1 && !text.includes("before the gap."), text.slice(-300));
+  t.check("a worker that changed during a short gap shows its new state", (await workers(w))["project list"][3]?.includes("Failed"), (await workers(w))["project list"]);
   t.check("a short gap keeps the page", await w.page.evaluate(() => window.__sameDocument === true));
   t.check("a short gap keeps the draft", await w.draft() === `Unsent ${marker("p0")}`, await w.draft());
   const after = await reading(w);
@@ -238,6 +259,8 @@ async function reconnect(t, options) {
 
 // ---- many workers --------------------------------------------------------------------------------
 
+const SAYS = { queued: "Queued", working: "Working", idle: "Idle", done: "Done", failed: "Failed", stopped: "Stopped", waiting_for_you: "Waiting for you", usage_limit: "Usage limit" };
+
 async function queue(t, options) {
   const w = await start(t, options);
   const b = w.backend;
@@ -256,6 +279,36 @@ async function queue(t, options) {
   await w.advance(1000);
   t.reads["100 workers change at once"] = b.counts(mark);
   t.check("100 changes at once share their list reads", (b.counts(mark).workers_list ?? 0) <= 3, b.counts(mark));
+  // Each change on its own, whatever was read to learn of it.
+  const right = async (name, listed) => {
+    const wrong = [], lists = Object.entries(await workers(w));
+    if (lists.length !== (options ? 1 : 2)) wrong.push("a list is gone");
+    // Idle and finished ones may be folded away. The others may not.
+    for (const [where, rows] of lists) for (const n of listed) if (!rows[n]) wrong.push(`${where} T${n} isn't listed`);
+    for (const [where, rows] of lists) for (const [n, row] of Object.entries(rows)) {
+      const { status } = b.thread("p4-w" + n);
+      if (!row.includes(SAYS[status])) wrong.push(`${where} T${n}: "${row.slice(0, 80)}" but it is ${status}`);
+    }
+    t.check(name, !wrong.length, wrong.slice(0, 20));
+  };
+  await right("100 changes at once all show", Array.from({ length: 100 }, (_, n) => 13 + n));
+  // Changes that come while the list is being read, after the answer was already made up.
+  const hold = b.hold(cmd => cmd === "workers_list");
+  await b.status("p4-w13", "waiting_for_you");
+  await w.page.clock.runFor(2000);
+  await hold.reached(1);
+  await b.status("p4-w14", "failed");
+  await b.status("p4-w13", "idle");
+  await b.status("p4-w15", "usage_limit");
+  await b.status("p4-w15", "working");
+  await b.status("p4-w16", "stopped");
+  hold.end();
+  await w.advance(2000);
+  await right("changes that come while the list is being read all show", [14, 15]);
+  await b.status("p4-w17", "done");
+  await b.status("p4-w18", "queued");
+  await w.advance(1000);
+  await right("a single change shows", [18]);
   t.check("the message box still works beside 300 workers", await w.composer.isEditable());
   await w.quiet("a long queue");
 }
@@ -286,8 +339,10 @@ async function approvals(t) {
   const mark = b.mark();
   await w.approve.click();
   await w.advance(1000);
-  const sent = b.actsSince(mark).map(c => [c.cmd, c.args]);
-  t.check("Approve answers that one request, once", JSON.stringify(sent) === JSON.stringify([["thread_answer", { id: "p4-w1", itemId: "p4-w1-ask", allow: true, remember: false }]]), sent);
+  const sent = b.actsSince(mark).map(c => [c.cmd, c.args]), answer = ["thread_answer", { id: "p4-w1", itemId: "p4-w1-ask", allow: true, remember: false }];
+  b.asked.push(answer);
+  t.check("Approve answers that one request, once", JSON.stringify(sent) === JSON.stringify([answer]), sent);
+  const reviewing = b.mark();
 
   await w.project("p1");
   await w.worker(2);
@@ -296,6 +351,7 @@ async function approvals(t) {
   for (const [status, commit] of [["failed", "aaaa1111"], ["stale", "bbbb2222"], ["passed", "cccc3333"]]) {
     t.check(`a ${status} review names its result and commit`, new RegExp(`${status} at\\s+${commit}`).test(text), text.slice(-400));
   }
+  await w.quiet("reading reviews", reviewing);
 }
 
 // ---- keyboard ------------------------------------------------------------------------------------
@@ -329,11 +385,13 @@ async function keyboard(t, options) {
     if (!stop || stop.again) break;
     stops.push(stop);
   }
-  const bad = test => [...new Set(stops.filter(test).map(s => `${s.tag} "${s.name}"`))];
+  // By name, with how many of each: one more of the same is worse too.
+  const count = test => stops.filter(test).reduce((all, s) => { const k = `${s.tag} "${s.name}"`; all[k] = (all[k] ?? 0) + 1; return all; }, {});
+  const stopsAre = (name, test) => { const all = count(test); t.check(name, !Object.keys(all).length, Object.keys(all), all); };
   t.check("Tab reaches the message box", stops.some(s => s.tag === "textarea" && s.name === "Message"), stops.length);
-  t.check("Tab only stops on things that can be seen", !bad(s => !s.seen).length, bad(s => !s.seen));
-  t.check("every Tab stop shows its focus", !bad(s => s.seen && !s.ring).length, bad(s => s.seen && !s.ring));
-  t.check("every Tab stop has a name", !bad(s => !s.name).length, bad(s => !s.name));
+  stopsAre("Tab only stops on things that can be seen", s => !s.seen);
+  stopsAre("every Tab stop shows its focus", s => s.seen && !s.ring);
+  stopsAre("every Tab stop has a name", s => !s.name);
 
   await w.composer.focus();
   for (const key of ["Control+k", "Meta+k"]) {
@@ -356,6 +414,7 @@ async function keyboard(t, options) {
   await page.keyboard.press("Enter");
   await w.advance(1000);
   const sent = w.backend.actsSince(mark);
+  if (sent[0]) w.backend.asked.push([sent[0].cmd, sent[0].args]);
   t.check("Enter sends the message once, to the seats shown", sent.length === 1 && sent[0].cmd === "project_chat_send" && sent[0].args.text === "one\ntwo" &&
     JSON.stringify(sent[0].args.expectedSeats) === '["a1","a2",false]', sent.map(c => [c.cmd, c.args]));
   t.check("a sent message clears the box and shows once", await w.draft() === "" && times(await w.text(), "one\ntwo") <= 1 && (await w.text()).includes("two"));
@@ -392,15 +451,21 @@ async function layout(t, name) {
         cut: [...main.querySelectorAll("button, select, input, a, h1")].filter(el => {
           const r = el.getBoundingClientRect();
           return r.width && el.checkVisibility({ visibilityProperty: true }) && (r.right > edge.right + 1 || r.left < edge.left - 1) && !scrolls(el);
-        }).map(el => `${el.tagName.toLowerCase()} "${(el.getAttribute("aria-label") || el.innerText || "").trim().slice(0, 40)}"`),
+        }).reduce((all, el) => {
+          const r = el.getBoundingClientRect(), name = `${el.tagName.toLowerCase()} "${(el.getAttribute("aria-label") || el.innerText || "").trim().slice(0, 40)}"`;
+          // How many pixels of it are cut off, for all of that name together.
+          all[name] = (all[name] ?? 0) + Math.round(Math.max(0, r.right - edge.right) + Math.max(0, edge.left - r.left));
+          return all;
+        }, {}),
       };
       // Not innerWidth: a phone zooms out to fit a page that is too wide, and innerWidth grows with it.
     }, SIZES[name].width);
     const m = found.message;
-    t.check(`${view}: the page never scrolls sideways`, found.sideways <= 0, found.sideways);
-    t.check(`${view}: the message box is wholly on screen`, !!m && m.left >= 0 && m.right >= 0 && m.below >= 0, m);
-    t.check(`${view}: nothing in the middle is cut off at the side`, !found.cut.length, found.cut);
-    t.check(`${view}: at least 120px of conversation is readable`, found.reading >= 120, found.reading);
+    t.check(`${view}: the page never scrolls sideways`, found.sideways <= 0, found.sideways, { "pixels too wide": found.sideways });
+    t.check(`${view}: the message box is wholly on screen`, !!m && m.left >= 0 && m.right >= 0 && m.below >= 0, m,
+      m ? Object.fromEntries(["left", "right", "below"].filter(k => m[k] < 0).map(k => ["pixels off " + k, -m[k]])) : { "no message box": 1 });
+    t.check(`${view}: nothing in the middle is cut off at the side`, !Object.keys(found.cut).length, found.cut, found.cut);
+    t.check(`${view}: at least 120px of conversation is readable`, found.reading >= 120, found.reading, { "pixels short": 120 - (found.reading ?? 0) });
     if (t.shots) await w.page.screenshot({ path: `${t.shots}/${name} ${view}.png`.replaceAll(/[ %]+/g, "-") });
   }
   await w.quiet("looking at each size");
@@ -420,12 +485,14 @@ async function media(t, options) {
   t.check("a missing image still has its description", await w.main.locator("img").evaluateAll(all => all.length > 0 && all.every(i => i.alt)));
   t.check("video and models are not fetched until opened", !t.site.media.some(id => /[34]$/.test(id)), t.site.media);
   await w.quiet("looking at media");
+  const opening = w.backend.mark();
   await w.main.getByTitle(`Frame 3 ${marker("p5")}`).click();
   await w.settle();
   // The failed load is reported by the browser, not by a page timer.
   const said = await w.page.getByText(/couldn't be played|can't be played|unavailable|missing|TypeError|failed/i).first().waitFor({ timeout: 5000 }).then(() => true, () => false);
   t.check("a missing video says so", said);
   t.check("a missing video can be closed from the keyboard", (await w.page.keyboard.press("Escape"), await w.settle(), await w.page.locator("video").count()) === 0);
+  await w.quiet("opening media", opening);
 }
 
 async function preferences(t) {
@@ -452,6 +519,36 @@ async function preferences(t) {
   await w.quiet("restarting");
 }
 
+// ---- network -------------------------------------------------------------------------------------
+
+/** What a first visit costs beside a later one, and a first look at something beside a second. Counts only,
+ *  so every run gives the same. How big and how fast is for `--measure`. */
+async function network(t, options) {
+  // The browser's own cache stays on: it is what makes a later start warm.
+  const w = await start(t, { ...options, intercept: false });
+  let calls = 0, sent = 0;
+  const note = name => {
+    const files = {};
+    for (const s of t.site.sent.slice(sent)) if (s.kind !== "api") files[`file .${s.kind}`] = (files[`file .${s.kind}`] ?? 0) + 1;
+    t.reads[name] = { ...w.backend.counts(calls), ...files };
+    calls = w.backend.mark();
+    sent = t.site.sent.length;
+  };
+  note("cold start");
+  for (const n of [1, 2]) {
+    await w.page.reload();
+    await w.advance(1000);
+    note(n === 1 ? "warm start" : "warm start again");
+  }
+  t.check("a second warm start costs what the first did", JSON.stringify(t.reads["warm start"]) === JSON.stringify(t.reads["warm start again"]), t.reads);
+  for (const [name, go] of [["project", () => w.project("p0")], ["worker", () => w.worker(1)], ["other project", () => w.project("p1")], ["project", () => w.project("p0")], ["worker", () => w.worker(1)], ["other project", () => w.project("p1")]]) {
+    await go();
+    await w.advance(1000);
+    note(`${`cold ${name}` in t.reads ? "warm" : "cold"} ${name}`);
+  }
+  await w.quiet("starting and opening twice");
+}
+
 export const SCENARIOS = {
   "every view on the desktop": t => tour(t),
   "every view on a phone": t => tour(t, PHONE),
@@ -471,4 +568,6 @@ export const SCENARIOS = {
   "media on the desktop": t => media(t),
   "media on a phone": t => media(t, PHONE),
   "preferences": preferences,
+  "cold and warm on the desktop": t => network(t),
+  "cold and warm on a phone": t => network(t, PHONE),
 };

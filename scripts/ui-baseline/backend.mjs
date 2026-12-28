@@ -7,6 +7,8 @@ const HELD = ["starting", "working", "waiting_for_you"];
 
 export class Backend {
   calls = [];
+  /** What a scenario did on purpose: [command, arguments]. Each covers one call. */
+  asked = [];
   failures = [];
   inFlight = 0;
   #holds = [];
@@ -79,6 +81,15 @@ export class Backend {
   mark() { return this.calls.length; }
   since(mark) { return this.calls.slice(mark).filter(c => c.class !== "plumbing"); }
   actsSince(mark = 0) { return this.calls.slice(mark).filter(c => acts(c.cmd)); }
+  /** Everything that acted without a scenario having asked for exactly that. */
+  unasked(mark = 0) {
+    const asked = this.asked.map(a => JSON.stringify(a));
+    return this.actsSince(mark).filter(c => {
+      const n = asked.indexOf(JSON.stringify([c.cmd, c.args]));
+      if (n >= 0) asked.splice(n, 1);
+      return n < 0;
+    });
+  }
   /** { command: times } for the calls after a mark. */
   counts(mark) {
     const out = {};

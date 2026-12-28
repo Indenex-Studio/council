@@ -64,3 +64,25 @@ export async function wheel(w, dy) {
   await w.page.evaluate(() => window.__rested);
   await w.advance(200);
 }
+
+/** The state each worker of the open project is shown in, wherever workers are listed on screen: { list: { number: row text } }. */
+export const workers = w => w.page.evaluate(() => {
+  const open = document.querySelector('nav [title*="‹"].on, nav [title*="‹"][aria-current]')?.title.match(/‹p\d+›/)?.[0];
+  const lists = {};
+  for (const [name, root] of [["project list", document.querySelector("nav")], ["worker list", document.querySelector("aside")]]) {
+    for (const b of root?.querySelectorAll("button") ?? []) {
+      const text = b.innerText.replace(/\s+/g, " ").trim(), n = text.match(/^(?:[A-Z] )?T(\d+) /)?.[1];
+      if (n && b.checkVisibility() && text.includes(open)) (lists[name] ??= {})[n] = text;
+    }
+  }
+  return lists;
+});
+
+/** What a person opens each view for. One view, one thing that is gone when the view is broken or empty. */
+export const shown = w => ({
+  "index": /All conversations/, "ask": /Send one prompt/, "all artifacts": /No artifacts yet/, "check setup": /claude\s+test/, "settings": /Accounts/,
+  "new project": /standing instructions/, "project chat": /Short answer 395 ‹p0›/, "new thread": /one worker on one task/, "board": /Todo\s+0/,
+  "orchestration": w.remote ? /only works in Council on your computer/ : /Local slots in use/, "parking lot": /Side ideas/, "knowledge": /Nothing yet/, "visuals": /Section 4 ‹p0›/, "files": /No files yet/,
+  "project artifacts": /This project's artifacts/, "project settings": /Project settings[^]*Short code/, "group chat": /Compare/, "worker": /Short answer 89 ‹p0›/,
+  "worker changes": /No changes|changed/i, "project chat again": /Short answer 395 ‹p0›/,
+});

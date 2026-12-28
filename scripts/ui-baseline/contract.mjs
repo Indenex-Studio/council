@@ -5,25 +5,35 @@
 // in the same pull request. The reviewer reads the reason; the runner refuses everything else.
 //
 //   reads: { "scenario": { "step": { command: extra } } }   more calls than production makes
+//   unread: { "scenario": { "step": { command: "why" } } }  a read that production makes and the slice doesn't
 //   gone:  { "scenario": { "check": "why" } }               a check that no longer means anything
+//
+// A check that already fails on production records how badly, thing by thing (`at`: name → amount, more is
+// worse). It may stay as bad. It may not get worse, and it may not start failing for something else.
 //
 // Nothing can excuse a check about starting, approving, leaking or reaching outside.
 
 /** Run these by hand while working on a slice. The whole set still has to pass before review. */
 export const SLICES = {
-  command: { covers: "Three-column project chat", scenarios: ["every view", "switch projects", "keyboard", "layout", "300 workers"], reads: {}, gone: {} },
-  focus: { covers: "The same conversation without the rails", scenarios: ["switch projects", "reconnect", "keyboard", "layout"], reads: {}, gone: {} },
-  workers: { covers: "Workers, queue, confirmed and unconfirmed activity", scenarios: ["300 workers", "switch workers", "left alone", "hidden window", "requests"], reads: {}, gone: {} },
-  review: { covers: "Findings, checks and decisions tied to a revision", scenarios: ["requests and reviews", "switch workers", "media"], reads: {}, gone: {} },
-  look: { covers: "Linen, Driftwood, type and spacing", scenarios: ["preferences", "layout", "keyboard"], reads: {}, gone: {} },
-  overview: { covers: "Operations, Map, Timeline and Monitor", scenarios: ["every view", "left alone", "hidden window", "300 workers"], reads: {}, gone: {} },
-  media: { covers: "Bookmarks, visual comparison and annotation", scenarios: ["media", "every view", "switch projects"], reads: {}, gone: {} },
+  command: { covers: "Three-column project chat", scenarios: ["every view", "switch projects", "keyboard", "layout", "300 workers"], reads: {}, unread: {}, gone: {} },
+  focus: { covers: "The same conversation without the rails", scenarios: ["switch projects", "reconnect", "keyboard", "layout"], reads: {}, unread: {}, gone: {} },
+  workers: { covers: "Workers, queue, confirmed and unconfirmed activity", scenarios: ["300 workers", "switch workers", "left alone", "hidden window", "requests"], reads: {}, unread: {}, gone: {} },
+  review: { covers: "Findings, checks and decisions tied to a revision", scenarios: ["requests and reviews", "switch workers", "media"], reads: {}, unread: {}, gone: {} },
+  look: { covers: "Linen, Driftwood, type and spacing", scenarios: ["preferences", "layout", "keyboard"], reads: {}, unread: {}, gone: {} },
+  overview: { covers: "Operations, Map, Timeline and Monitor", scenarios: ["every view", "left alone", "hidden window", "300 workers"], reads: {}, unread: {}, gone: {} },
+  media: { covers: "Bookmarks, visual comparison and annotation", scenarios: ["media", "every view", "switch projects"], reads: {}, unread: {}, gone: {} },
 };
 
-const FIRM = /starts, approves and changes nothing|reaches nothing outside|never mixes two projects|ran to the end|answers that one request/;
+const FIRM = /starts, approves and changes nothing|does only what was asked|reaches nothing outside|never mixes two projects|ran to the end|answers that one request/;
+
+/** What a failing check now fails for that it didn't before, or fails for by more. */
+function grown(before, after) {
+  if (!before !== !after) return ["how badly it fails is no longer recorded the same way"];
+  return Object.entries(after ?? {}).filter(([k, n]) => n > (before[k] ?? 0)).map(([k, n]) => `${k}: ${before[k] ?? 0} → ${n}`);
+}
 
 export function compare(baseline, result, slice) {
-  const allowed = slice ? SLICES[slice] : { reads: {}, gone: {} };
+  const allowed = slice ? SLICES[slice] : { reads: {}, unread: {}, gone: {} };
   if (!allowed) throw new Error(`No slice called ${slice}. There are: ${Object.keys(SLICES).join(", ")}`);
   const worse = [], better = [], open = [], fresh = [], allowedNotes = [];
   let passed = 0;
@@ -38,7 +48,11 @@ export function compare(baseline, result, slice) {
         else if (!before) fresh.push(at);
       } else if (why && !after && !FIRM.test(id)) allowedNotes.push(`${at}: gone. ${why}`);
       else if (!after) worse.push(`${at}: no longer checked`);
-      else if (before && !before.ok && !FIRM.test(id)) open.push(at);
+      else if (before && !before.ok && !FIRM.test(id)) {
+        const more = grown(before.at, after.at);
+        if (more.length) worse.push(`${at}: worse than it already was\n      ${more.join("\n      ")}`);
+        else open.push(at);
+      }
       else worse.push(`${at}\n      ${JSON.stringify(after.detail)?.slice(0, 600)}`);
     }
     for (const step of new Set([...Object.keys(was.reads), ...Object.keys(now.reads)])) {
@@ -58,7 +72,11 @@ export function compare(baseline, result, slice) {
       }
       for (const [cmd, before] of Object.entries(was.reads[step])) {
         const count = now.reads[step][cmd] ?? 0;
-        if (count < before) better.push(`${name} › ${step}: ${cmd} ${before} → ${count}`);
+        const line = `${name} › ${step}: ${cmd} ${before} → ${count}`, why = allowed.unread[name]?.[step]?.[cmd];
+        if (count < before && count) better.push(line);
+        // A view that stops reading may be quicker, or may be showing old data. Someone has to say which.
+        else if (count < before && why) allowedNotes.push(`${line}. ${why}`);
+        else if (count < before) worse.push(`${line}: no longer read at all`);
       }
     }
   }

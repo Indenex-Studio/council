@@ -32,37 +32,73 @@ const median = list => {
 };
 const high = list => [...list].sort((a, b) => a - b)[Math.ceil(list.length * 0.95) - 1];
 
+async function behaved(w) {
+  const { outside, errors } = await w.trouble(), acts = w.backend.unasked();
+  if (outside.length || errors.some(e => !e.includes("font-src data")) || acts.length) throw new Error("The measured page misbehaved: " + JSON.stringify({ outside, errors, acts }));
+}
+
+/** Start, start again, open, open again: what each costs in time, requests and size. The same for both ways in. */
+async function startAndOpen(site, w, out, label) {
+  const { page, backend } = w, s = surface(w);
+  let calls = 0, sent = 0;
+  const cost = (what, files) => {
+    const read = backend.since(calls), got = site.sent.slice(sent).filter(r => r.kind !== "api");
+    if (files) {
+      out[`${label}: ${what}, files fetched`] = got.length;
+      out[`${label}: ${what}, KB of files`] = got.reduce((n, r) => n + r.bytes, 0) / 1024;
+    }
+    out[`${label}: ${what}, reads`] = read.length;
+    out[`${label}: ${what}, KB read`] = read.reduce((n, c) => n + c.bytes, 0) / 1024;
+    calls = backend.mark();
+    sent = site.sent.length;
+  };
+  out[`${label}: cold start (ms)`] = await page.evaluate(() => window.__timing.ready);
+  await w.settle();
+  cost("cold start", true);
+  // The first reload fills the browser's compiled-code cache; the second is what every later start is like.
+  for (let n = 0; n < 2; n++) {
+    calls = backend.mark();
+    sent = site.sent.length;
+    await page.reload();
+    out[`${label}: warm start (ms)`] = await page.evaluate(() => window.__timing.ready);
+    await w.settle();
+  }
+  cost("warm start", true);
+
+  const show = async id => {
+    // Armed before the click, and started by it.
+    await page.evaluate(m => {
+      const from = new Promise(done => addEventListener("click", e => e.target.closest('nav [title*="' + m + '"]') && done(e.timeStamp), true));
+      window.__shown = from.then(async at => await window.__timing.when(() => [...document.querySelectorAll("main [data-item]")].some(e => e.textContent.includes(m))) - at);
+    }, marker(id));
+    await s.project(id);
+    const ms = await page.evaluate(() => window.__shown);
+    await w.settle();
+    return ms;
+  };
+  out[`${label}: open a project, cold (ms)`] = median([await show("p0"), await show("p1")]);
+  cost("open two projects, cold");
+  out[`${label}: open a project, warm (ms)`] = median([await show("p0"), await show("p1")]);
+  cost("open two projects, warm");
+  return show;
+}
+
 async function once(browser, site) {
   const out = {};
+  {
+    const w = await open(browser, site, new Backend(generate({ now: Date.now() })), { clock: false, before: timing, remote: true, width: 390, height: 844, touch: true });
+    try {
+      await startAndOpen(site, w, out, "Phone");
+      await behaved(w);
+    } finally {
+      await w.close();
+    }
+  }
   const backend = new Backend(generate({ now: Date.now() }));
   const w = await open(browser, site, backend, { clock: false, before: timing });
   try {
     const { page } = w, s = surface(w);
-    const weigh = () => page.evaluate(() => performance.getEntriesByType("resource").concat(performance.getEntriesByType("navigation")).reduce((n, e) => n + e.transferSize, 0));
-    out["start, cold (ms)"] = await page.evaluate(() => window.__timing.ready);
-    await w.settle();
-    out["start, cold (KB downloaded)"] = await weigh() / 1024;
-    // The first reload fills the browser's compiled-code cache; the second is what every later start is like.
-    for (let n = 0; n < 2; n++) {
-      await page.reload();
-      out["start, warm (ms)"] = await page.evaluate(() => window.__timing.ready);
-      await w.settle();
-    }
-    const calls = backend.mark();
-
-    const show = async id => {
-      // Armed before the click, and started by it.
-      await page.evaluate(m => {
-        const from = new Promise(done => addEventListener("click", e => done(e.timeStamp), { capture: true, once: true }));
-        window.__shown = from.then(async at => await window.__timing.when(() => [...document.querySelectorAll("main [data-item]")].some(e => e.textContent.includes(m))) - at);
-      }, marker(id));
-      await s.project(id);
-      const ms = await page.evaluate(() => window.__shown);
-      await w.settle();
-      return ms;
-    };
-    out["open a project, cold (ms)"] = median([await show("p0"), await show("p1")]);
-    out["open a project, warm (ms)"] = median([await show("p0"), await show("p1"), await show("p0")]);
+    const show = await startAndOpen(site, w, out, "Desktop");
     out["open a project with 300 workers (ms)"] = await show("p4");
     await show("p0");
 
@@ -119,11 +155,7 @@ async function once(browser, site) {
     out["long tasks in the session (ms)"] = await page.evaluate(() => window.__timing.long.reduce((a, b) => a + b, 0));
     await w.settle();
     out["elements in the page"] = await page.evaluate(() => document.querySelectorAll("*").length);
-    out["reads after starting"] = backend.since(calls).length;
-    out["KB read after starting"] = backend.since(calls).reduce((n, c) => n + c.bytes, 0) / 1024;
-    const { outside, errors } = await w.trouble();
-    const acts = backend.actsSince(0);
-    if (outside.length || errors.some(e => !e.includes("font-src data")) || acts.length) throw new Error("The measured page misbehaved: " + JSON.stringify({ outside, errors, acts }));
+    await behaved(w);
   } finally {
     await w.close();
   }
@@ -142,11 +174,13 @@ export async function measure(browser, sites, runs) {
   return samples;
 }
 
-/** Slower only if it lost nearly every paired run, and by more than anyone would call noise. */
-export function judge(before, after) {
+/** Times: slower only if it lost nearly every paired run, and by more than anyone would call noise. */
+export function judge(before, after, metric = "") {
   const n = Math.min(before.length, after.length);
   const lost = after.filter((v, i) => i < n && v > before[i]).length, won = after.filter((v, i) => i < n && v < before[i]).length;
   const a = median(before), change = median(after) - a, matters = Math.max(a * 0.1, 4);
+  // Counts and sizes don't jitter. A few more are for the baseline check to judge, which knows what a slice may add.
+  if (metric && !/\(ms\)$/.test(metric)) return change > a * 0.1 ? "MORE" : change > 0 ? "a little more" : change < 0 ? "less" : "same";
   if (n < 8) return "too few runs";
   if (lost >= n * 0.9 && change > matters) return "SLOWER";
   if (won >= n * 0.9 && -change > matters) return "faster";
@@ -156,7 +190,7 @@ export function judge(before, after) {
 export function table({ samples, runs }) {
   const names = Object.keys(samples), [first, second] = names;
   const cell = list => `${median(list).toFixed(1)} (${Math.min(...list).toFixed(1)}–${Math.max(...list).toFixed(1)})`;
-  const rows = Object.keys(samples[first]).map(m => [m, ...names.map(n => cell(samples[n][m])), ...(second ? [judge(samples[first][m], samples[second][m])] : [])]);
-  return { slower: rows.filter(r => r.at(-1) === "SLOWER").map(r => r[0]),
+  const rows = Object.keys(samples[first]).map(m => [m, ...names.map(n => cell(samples[n][m])), ...(second ? [judge(samples[first][m], samples[second][m], m)] : [])]);
+  return { slower: rows.filter(r => /SLOWER|MORE/.test(r.at(-1))).map(r => r[0]),
     text: [`Median (lowest–highest) of ${runs} runs\n`, `| | ${names.join(" | ")} |${second ? " |" : ""}`, `|---|${names.map(() => "---|").join("")}${second ? "---|" : ""}`, ...rows.map(r => `| ${r.join(" | ")} |`)].join("\n") };
 }

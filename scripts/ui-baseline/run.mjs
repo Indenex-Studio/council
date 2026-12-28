@@ -49,16 +49,28 @@ async function buildCommit(ref) {
 
 async function scenario(browser, dist, name, before) {
   const site = await serve(dist);
-  const t = { browser, site, before, windows: [], reads: {}, checks: {}, shots: opt.shots && OUT, check(id, ok, detail) {
-    if (id in t.checks) throw new Error("Two checks are called " + id);
-    t.checks[id] = ok ? { ok: true } : { ok: false, detail };
-  } };
+  const t = { browser, site, before, windows: [], reads: {}, checks: {}, shots: opt.shots && OUT, 
+    /** `at` says how badly a failing check fails: { what: amount }, more is worse. See contract.mjs. */
+    check(id, ok, detail, at) {
+      if (id in t.checks) throw new Error("Two checks are called " + id);
+      t.checks[id] = ok ? { ok: true } : { ok: false, detail, ...(at ? { at } : {}) };
+    } };
   try {
     await SCENARIOS[name](t);
     t.check("ran to the end", true);
   } catch (e) {
     t.check("ran to the end", false, String(e.message ?? e).slice(0, 1500));
   } finally {
+    // Whatever a scenario did last, and whatever that led to, counts as well.
+    for (const [n, w] of t.windows.entries()) {
+      const name = "the whole visit" + (n ? ` in window ${n + 1}` : "");
+      try {
+        await w.advance(5000, 500);
+        await w.quiet(name);
+      } catch (e) {
+        t.check(`${name}: ran to the end`, false, String(e.message ?? e).slice(0, 1500));
+      }
+    }
     for (const w of t.windows) await w.close().catch(() => {});
     await site.close();
   }
@@ -79,6 +91,7 @@ async function all(browser, dist, names) {
   return Object.fromEntries(names.map(n => [n, results[n]]));
 }
 
+const baseline = () => existsSync(BASELINE) ? JSON.parse(readFileSync(BASELINE, "utf8")) : { scenarios: {} };
 const names = Object.keys(SCENARIOS).filter(n => !opt.only || n.includes(opt.only));
 if (!names.length) throw new Error(`No scenario has "${opt.only}" in its name`);
 mkdirSync(OUT, { recursive: true });
@@ -92,9 +105,9 @@ try {
   if (opt.faults) {
     const lines = [];
     await inParallel(FAULTS, async f => {
-      const { checks } = await scenario(browser, dist, f.scenario, f.inject);
-      const caught = Object.entries(checks).filter(([, c]) => !c.ok).map(([id]) => id);
-      const ok = caught.some(id => id.endsWith(f.caughtBy));
+      const { worse } = compare(baseline(), { [f.scenario]: await scenario(browser, dist, f.scenario, f.inject) });
+      const caught = worse.map(line => line.split("\n")[0]);
+      const ok = caught.some(line => line.includes(f.caughtBy));
       failed ||= !ok;
       lines.push(`${ok ? "caught" : "MISSED"}  ${f.name}: ${f.caughtBy}${ok ? "" : "\n        failed instead: " + (caught.join("; ") || "nothing")}`);
     });
@@ -117,13 +130,13 @@ try {
     writeFileSync(join(OUT, "result.json"), JSON.stringify({ ...about, scenarios: result }, null, 1) + "\n");
     if (opt.record) {
       const main = git("merge-base", "HEAD", "origin/main");
-      if (git("diff", "--name-only", main, "HEAD", "--", "src", "src-tauri", "public", "index.html", "vite.config.ts", "package.json", "package-lock.json")) throw new Error("The baseline is production: this tree's app differs from main");
+      if (git("diff", "--name-only", main, "HEAD", "--", "src", "src-tauri/tauri.conf.json", "src-tauri/src/lib.rs", "src-tauri/src/remote/mod.rs", "public", "index.html", "vite.config.ts", "svelte.config.js", "package.json", "package-lock.json")) throw new Error("The baseline is production: this tree's front end differs from main");
       if (dirty || opt.only) throw new Error("Record the whole baseline from a clean commit");
       const bad = Object.entries(result).filter(([, r]) => !r.checks["ran to the end"].ok).map(([n]) => n);
       if (bad.length) throw new Error("These didn't finish: " + bad.join(", "));
       writeFileSync(BASELINE, JSON.stringify({ ...about, production: main, scenarios: result }, null, 1) + "\n");
     }
-    const report = compare(existsSync(BASELINE) ? JSON.parse(readFileSync(BASELINE, "utf8")) : { scenarios: {} }, result, opt.slice);
+    const report = compare(baseline(), result, opt.slice);
     console.log(`Council UI baseline: ${commit.slice(0, 12)}, tree ${tree.slice(0, 12)}${dirty ? ", with uncommitted changes" : ""}\n${report.text}`);
     failed = !report.ok;
   }

@@ -1,6 +1,7 @@
 // Runs with the front-end tests. Nothing here needs a browser.
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
+import { Backend } from "./backend.mjs";
 import { acts, classify, CLASSES } from "./commands.mjs";
 import { compare, SLICES } from "./contract.mjs";
 import { generate, MARKERS } from "./data.mjs";
@@ -37,11 +38,10 @@ test("slices and deliberate faults name things that exist", () => {
   const names = Object.keys(SCENARIOS);
   for (const s of Object.values(SLICES)) {
     for (const part of s.scenarios) expect(names.some(n => n.includes(part)), part).toBe(true);
-    for (const name of [...Object.keys(s.reads), ...Object.keys(s.gone)]) expect(names).toContain(name);
+    for (const name of [...Object.keys(s.reads), ...Object.keys(s.unread), ...Object.keys(s.gone)]) expect(names).toContain(name);
     for (const [name, gone] of Object.entries(s.gone)) for (const id of Object.keys(gone)) expect(Object.keys(baseline.scenarios[name].checks)).toContain(id);
   }
-  // A fault that aims at a check production already fails would prove nothing.
-  for (const f of FAULTS) expect(Object.entries(baseline.scenarios[f.scenario].checks).some(([id, c]) => id.endsWith(f.caughtBy) && c.ok), f.name).toBe(true);
+  for (const f of FAULTS) expect(names, f.name).toContain(f.scenario);
 });
 
 test("only getting worse fails", () => {
@@ -53,6 +53,41 @@ test("only getting worse fails", () => {
   expect(compare({ scenarios: {} }, one(false)).ok).toBe(false);
 });
 
+test("a check that production fails may not fail for more, or for something else", () => {
+  const failing = at => ({ s: { checks: { c: { ok: false, at } }, reads: {} } });
+  const ok = (was, now) => compare({ scenarios: failing(was) }, failing(now)).ok;
+  expect(ok({ a: 2, b: 1 }, { a: 2, b: 1 })).toBe(true);
+  expect(ok({ a: 2, b: 1 }, { a: 1 })).toBe(true);
+  expect(ok({ a: 2 }, { a: 3 })).toBe(false);
+  expect(ok({ a: 2 }, { b: 1 })).toBe(false);
+  expect(ok({ a: 2 }, undefined)).toBe(false);
+  expect(ok(undefined, undefined)).toBe(true);
+});
+
+test("a read that is gone needs a reason", () => {
+  const run = slice => compare({ scenarios: one(true, { project_chat: 1 }) }, one(true, {}), slice).ok;
+  expect(run()).toBe(false);
+  SLICES.test = { scenarios: [], reads: {}, unread: { s: { step: { project_chat: "it is kept" } } }, gone: {} };
+  try {
+    expect(run("test")).toBe(true);
+  } finally {
+    delete SLICES.test;
+  }
+});
+
+test("one action asked for covers one call with the same arguments", async () => {
+  const b = new Backend(generate({ queue: 1 }));
+  const answer = { id: "p4-w1", itemId: "p4-w1-ask", allow: true };
+  b.asked.push(["thread_answer", answer]);
+  await b.call("project_chat", { projectId: "p0" });
+  await b.call("thread_answer", answer);
+  expect(b.unasked()).toEqual([]);
+  await b.call("thread_answer", answer);
+  await b.call("thread_answer", { ...answer, id: "p4-w1", remember: true });
+  await b.call("made_up", {});
+  expect(b.unasked().map(c => c.cmd)).toEqual(["thread_answer", "thread_answer", "made_up"]);
+});
+
 test("more reads than production fail, fewer don't", () => {
   const ok = (was, now) => compare({ scenarios: one(true, was) }, one(true, now)).ok;
   expect(ok({ project_chat: 1 }, { project_chat: 2 })).toBe(false);
@@ -61,7 +96,7 @@ test("more reads than production fail, fewer don't", () => {
 });
 
 test("a slice can explain an extra read or a check that is gone, but not a safety check", () => {
-  SLICES.test = { scenarios: [], reads: { s: { step: { thread_get: 1 } } }, gone: { s: { c: "replaced", "x: reaches nothing outside Council": "no" } } };
+  SLICES.test = { scenarios: [], reads: { s: { step: { thread_get: 1 } } }, unread: {}, gone: { s: { c: "replaced", "x: reaches nothing outside Council": "no" } } };
   try {
     expect(compare({ scenarios: one(true) }, one(null, { thread_get: 1 }), "test").ok).toBe(true);
     expect(compare({ scenarios: one(true) }, one(null, { thread_get: 2 }), "test").ok).toBe(false);
@@ -82,6 +117,8 @@ test("slower means nearly every paired run lost, by more than noise", () => {
   expect(judge(base, ten(i => 103 + i))).toBe("same");
   expect(judge(base, ten(i => i % 2 ? 160 : 90))).toBe("same");
   expect(judge([1, 2], [50, 60])).toBe("too few runs");
+  expect(judge([18, 18], [24, 24], "reads")).toBe("MORE");
+  expect(judge([18, 18], [19, 19], "reads")).toBe("a little more");
 });
 
 test("each generated project carries only its own marker", () => {

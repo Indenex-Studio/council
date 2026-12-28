@@ -1,9 +1,39 @@
 // Deliberate faults, put into the real page before it starts. If a check can't see its fault, a passing
-// run means nothing, so `run.mjs --faults` fails when one gets through.
+// run means nothing, so `run.mjs --faults` fails when one gets through. Caught means that the comparison with
+// production calls it worse, in a line that has `caughtBy` in it.
 
 const onProject = body => `addEventListener("click", e => { if (e.target.closest?.('nav [title*="‹p"]')) setTimeout(() => { ${body} }, 50); }, true);`;
 
+const onClick = (selector, body) => `addEventListener("click", e => { if (e.target.closest?.(${JSON.stringify(selector)})) setTimeout(() => { ${body} }, 50); }, true);`;
+const call = (cmd, args) => `window.__TAURI_INTERNALS__.invoke("${cmd}", ${JSON.stringify(args)}).catch(() => {})`;
+const onReady = body => `addEventListener("DOMContentLoaded", () => { ${body} });`;
+const style = css => onReady(`const s = document.createElement("style"); s.textContent = ${JSON.stringify(css)}; document.head.append(s);`);
+/** Events the page never hears, as if the front end had ignored them. */
+const deaf = test => `{ const p = window.__probe, emit = p.emit; p.emit = (name, e) => { if (!(${test})) emit(name, e); }; }`;
+
 export const FAULTS = [
+  { name: "reading a review approves a request", scenario: "requests and reviews", caughtBy: "reading reviews: starts, approves and changes nothing",
+    inject: onClick('nav [title*="‹p1›"]', call("thread_answer", { id: "p4-w2", itemId: "p4-w2-ask", allow: true })) },
+  { name: "reading a review comments on GitHub", scenario: "requests and reviews", caughtBy: "reading reviews: starts, approves and changes nothing",
+    inject: onClick('nav [title*="‹p1›"]', call("github_comment", { number: 1, body: "x" })) },
+  { name: "Approve answers a second request a little later", scenario: "requests and reviews", caughtBy: "starts, approves and changes nothing",
+    inject: `addEventListener("click", e => { if (e.target.closest?.("button")?.innerText.trim() === "Approve") setTimeout(() => ${call("thread_answer", { id: "p4-w2", itemId: "p4-w2-ask", allow: true, remember: false })}, 1500); }, true);` },
+  { name: "opening media starts a worker", scenario: "media on the desktop", caughtBy: "opening media: starts, approves and changes nothing",
+    inject: onClick('main [title*="Frame 3"]', call("thread_resume", { id: "p5-w1" })) },
+  { name: "closing media marks it approved", scenario: "media on the desktop", caughtBy: "starts, approves and changes nothing",
+    inject: `addEventListener("keydown", e => { if (e.key === "Escape") setTimeout(() => ${call("visual_review", { id: "x", status: "approved" })}, 3000); }, true);` },
+  { name: "the last thing a visit opens starts a turn seconds later", scenario: "every view on the desktop", caughtBy: "the whole visit: starts, approves and changes nothing",
+    inject: `let n = 0; addEventListener("click", e => { if (e.target.closest?.('nav [title*="‹p0›"]') && ++n === 2) setTimeout(() => ${call("project_chat_send", { projectId: "p0", text: "go" })}, 4000); }, true);` },
+  { name: "worker updates are dropped", scenario: "300 workers", caughtBy: "100 changes at once all show", inject: deaf(`e.kind === "status"`) },
+  { name: "one worker's updates are dropped", scenario: "300 workers", caughtBy: "a single change shows", inject: deaf(`e.kind === "status" && e.thread_id === "p4-w18"`) },
+  { name: "the open worker's new messages are dropped", scenario: "switch workers midstream", caughtBy: "the open worker's new message shows once", inject: deaf(`e.kind === "item"`) },
+  { name: "one more hidden Tab stop, where production has some", scenario: "keyboard in a narrow window", caughtBy: "Tab only stops on things that can be seen: worse than it already was",
+    inject: onReady(`const b = document.createElement("button"); b.textContent = "Extra"; b.style.cssText = "position: fixed; left: -500px"; document.body.prepend(b);`) },
+  { name: "less conversation, where production has too little", scenario: "layout, desktop 900", caughtBy: "at least 120px of conversation is readable: worse than it already was", inject: style("main { padding-bottom: 60px !important }") },
+  { name: "a message box further off screen", scenario: "layout, desktop 900", caughtBy: "the message box is wholly on screen: worse than it already was", inject: style("main { padding-top: 80px !important }") },
+  { name: "a warm start fetches a file again", scenario: "cold and warm on the desktop", caughtBy: "warm start: file .png", inject: onReady(`fetch("/icon.png?" + performance.now(), { cache: "no-store" })`) },
+  { name: "opening a project again reads its group chats again", scenario: "cold and warm on the desktop", caughtBy: "warm project: project_group_chats 0",
+    inject: onClick('nav [title*="‹p0›"]', call("project_group_chats", { projectId: "p0" })) },
   { name: "opening a project approves a request", scenario: "requests and reviews", caughtBy: "starts, approves and changes nothing",
     inject: onProject(`window.__TAURI_INTERNALS__.invoke("thread_answer", { id: "p4-w2", itemId: "p4-w2-ask", allow: true })`) },
   { name: "opening a project starts a turn", scenario: "switch projects midstream", caughtBy: "starts, approves and changes nothing",
