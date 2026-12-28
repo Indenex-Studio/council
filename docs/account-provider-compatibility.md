@@ -124,7 +124,7 @@ A clean environment isn't the last word. Files in the profile can set the same v
 | File | What it can do |
 |---|---|
 | Claude: `settings.json` in the profile, and managed settings | A value under `env` **overwrites** the one the CLI was given [doc: [`env`](https://code.claude.com/docs/en/settings-reference#env)]: keys, provider switches, `CLAUDE_CONFIG_DIR`, `ANTHROPIC_CONFIG_DIR`. `apiKeyHelper`, `forceLoginMethod` and `forceLoginGatewayUrl` choose the sign-in |
-| Codex: `.env` in the profile | Sets variables when Codex starts [review; the package contains the `dotenvy` library, but none of the docs mention the file]. Which names it ignores, and whether it wins, is [unverified] |
+| Codex: `.env` in the profile | Would set variables when Codex starts. The review names a profile-local environment for Codex; that it is this file is our reading [unverified]. The package contains the `dotenvy` library, which loads such files [package], but the docs we read don't mention one. Which names it ignores, and whether it wins, is [unverified] too |
 
 **When such a file makes isolation uncertain, refuse the sign-in from the button:** "This profile has its own settings that may change which account is used.
 Use a new profile." A yes doesn't lift it, and Council never edits, moves or deletes the file. Check before the sign-in and again before the final status.
