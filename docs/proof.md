@@ -141,12 +141,12 @@ What that saves, measured in one Claude cloud container in December 2026 with ev
 
 | Run | Time | Taken from earlier passes |
 |---|---|---|
-| Whole proof | 564 s | nothing |
-| `--retry` after a change in `src/` | 365 s | Orchestration without the desktop |
-| `--retry` after a change in `src-tauri/src/` | 567 s | Front-end tests, front-end types |
-| `--retry` on a commit that passed | 13 s | all 8 |
+| Whole proof | about 10 min | nothing |
+| `--retry` after a change in `src/` | about 7 min | Orchestration without the desktop |
+| `--retry` after a change in `src-tauri/src/` | about 9 min | Front-end tests, front-end types |
+| `--retry` on a commit that passed | 17 s | all 8 |
 
-So a retry is worth it after a front-end fix, and saves nothing after a Rust fix. In a new container there is nothing to
+So a retry is worth it after a front-end fix, and saves next to nothing after a Rust fix. In a new container there is nothing to
 take, and it takes as long as the whole proof.
 
 Three things always run every check:
