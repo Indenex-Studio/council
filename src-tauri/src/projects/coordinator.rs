@@ -904,6 +904,12 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     if was_running && ch.new == "idle" && (t.kind == "worker" || t.kind == "coordinator") && !t.cloud {
         crate::parking::trigger(st, Some(&t.project_id), "thread", &t.id, std::time::Duration::from_secs(5));
     }
+    // What the user tells only the second seat can settle something from the project chat.
+    if was_running && !is_running && t.kind == "reviewer" {
+        if let Ok(Some(c)) = st.store.seat_thread(&t.project_id, "coordinator") {
+            crate::parking::trigger_review(st, &t.project_id, "thread", &c.id);
+        }
+    }
     match t.kind.as_str() {
         "worker" => {
             super::throughput::observe(st, &t, &ch.old, &ch.new);

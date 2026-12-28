@@ -1546,7 +1546,6 @@ pub fn parked_list(st: State<'_, Shared>, project_id: String) -> R<Vec<crate::st
 pub async fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>, auto_title: Option<bool>, expected_generation: Option<i64>) -> R<Option<crate::store::Parked>> {
     let _link = GROUP_LINK.read().await;
     st.store.check_chat_source(source_kind.as_deref(), source_id.as_deref(), &project_id, expected_generation).map_err(err)?;
-    st.store.check_park_source(&project_id, source_kind.as_deref(), source_id.as_deref(), source_item.as_deref()).map_err(err)?;
     let by = st.settings().user_name;
     let p = st
         .store

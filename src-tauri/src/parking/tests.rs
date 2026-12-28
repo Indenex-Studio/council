@@ -163,17 +163,20 @@ async fn cards_never_cross_projects() {
     let theirs = f.typed(&other, &oc, "Later we should add a fishing minigame by the river.", 0);
     let propose = |project: &str, source: &str| f.st.store.add_proposed(&Proposal {
         project_id: project, title: "Fishing", detail: "", category: MINE, kind: "thread", source_id: source, item: &theirs,
-        said: Said::ByUser, quote: "add a fishing minigame", by_label: "x", siblings: None,
+        said: Said::ByUser, quote: "add a fishing minigame", by_label: "x", seen: None,
     });
     assert!(propose(&f.p, &oc).is_err() && propose(&f.p, &f.c).is_err());
     assert!(propose(&other, &oc).unwrap().is_some());
     f.answer("ideas", idea(1, "Fishing", "add a fishing minigame"));
     assert_eq!(f.look_in("thread", &oc).await, 0);
     let s = &f.st.store;
-    assert!(s.check_park_source(&f.p, Some("thread"), Some(&oc), None).is_err());
-    assert!(s.check_park_source(&f.p, Some("thread"), Some(&f.c), Some(&theirs)).is_err());
-    s.check_park_source(&other, Some("thread"), Some(&oc), Some(&theirs)).unwrap();
-    s.check_park_source(&f.p, None, None, None).unwrap();
+    let save = |project: &str, kind, source, item| s.add_parked(NewParked { project_id: project, title: "Saved", source_kind: kind, source_id: source, source_item: item, ..Default::default() });
+    assert!(save(&f.p, Some("thread"), Some(&oc), None).is_err());
+    assert!(save(&f.p, Some("thread"), Some(&f.c), Some(&theirs)).is_err());
+    assert!(save(&other, Some("thread"), Some(&oc), Some("gone")).is_err(), "no such message");
+    assert!(save(&other, Some("chat"), Some(&oc), Some(&theirs)).is_err(), "wrong kind");
+    assert!(save(&other, None, None, Some(&theirs)).is_err() && save(&other, None, Some(&oc), None).is_err());
+    assert!(save(&other, Some("thread"), Some(&oc), Some(&theirs)).unwrap().is_some());
 
     // A group chat that moved to this project brings along what was said for the other one.
     let g = s.create_chat("group", "Talk").unwrap().id;
@@ -240,13 +243,12 @@ async fn an_overlooked_request_is_kept_apart_and_a_later_reply_settles_it() {
     assert_eq!(f.look().await, 0, "found once");
     assert_eq!(f.calls(), calls, "and nothing left to ask about");
 
-    // The answer comes long after both cursors passed the request.
-    let created = now_ms() - 2 * HOUR;
-    f.st.store.conn().execute("UPDATE parked SET created_at = ?1, updated_at = ?1", [created]).unwrap();
-    f.says("The savegame keeps the quest log now, it was a missing field.", 1);
-    f.answer("review", json!({"resolved": [{"card": 1, "line": 4, "quote": "The lamps now cast shadows"}]}));
+    // The answer comes after both cursors passed the request, in the same day and minute.
+    f.says("The savegame keeps the quest log now, it was a missing field.", 0);
+    f.answer("review", json!({"resolved": [{"card": 1, "line": 1, "quote": ASK}]}));
     f.look().await;
-    assert_eq!(f.cards()[0].status, "parked", "a message from before the card settles nothing");
+    assert_eq!(f.cards()[0].status, "parked", "the request doesn't settle itself");
+    f.says("Anything else?", 0);
     f.answer("review", json!({"resolved": [{"card": 1, "line": 5, "quote": "The savegame keeps the quest log now"}]}));
     f.look().await;
     assert_eq!((f.cards()[0].status.as_str(), f.cards().len()), ("done", 1));
@@ -261,7 +263,8 @@ async fn what_the_user_decided_about_a_card_stays() {
     let c = f.cards().remove(0);
     f.st.store.conn().execute("UPDATE parked SET created_at = created_at - 10000", []).unwrap();
     f.st.store.update_parked(&c.id, &c.title, &c.detail, "parked").unwrap();
-    assert!(!f.st.store.settle_missed(&f.p, &c.id).unwrap(), "touched");
+    let seen = f.st.store.seen("thread", vec![f.c.clone()]).unwrap();
+    assert!(!f.st.store.settle_missed(&f.p, &c.id, &seen).unwrap(), "touched");
     f.st.store.update_parked(&c.id, &c.title, &c.detail, "dropped").unwrap();
     f.answer("review", overlooked(1, 3, "Other words entirely", ASK));
     assert_eq!(f.look().await, 0);
@@ -328,7 +331,7 @@ async fn a_finding_that_does_not_hold_up_is_dropped() {
     let r = missed::prepare(&f.st, &f.p, "thread", &f.c, now).await.unwrap().unwrap();
     f.says("About the savegame: fixed.", 0);
     let a = serde_json::from_value(overlooked(1, 3, "Quest log", ASK)).unwrap();
-    assert_eq!(missed::apply(&f.st, &f.p, "thread", &f.c, &r, a, now).await.unwrap(), (0, 0));
+    assert_eq!(missed::apply(&f.st, &f.p, "thread", &f.c, &r, a, now).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -377,7 +380,8 @@ fn older_boards_keep_every_card_and_get_a_careful_category() {
     let path = tmp.path().join("old.sqlite");
     drop(Store::open(&path).unwrap());
     let c = rusqlite::Connection::open(&path).unwrap();
-    c.execute_batch("ALTER TABLE parked DROP COLUMN category; DROP TABLE human_sends; DROP TABLE park_dismissed;
+    c.execute_batch("ALTER TABLE parked DROP COLUMN category; ALTER TABLE parked DROP COLUMN evidence;
+        DROP TRIGGER message_project; DROP TABLE message_projects; DROP TABLE human_sends; DROP TABLE park_deleted;
         INSERT INTO projects(id, name, created_at) VALUES('p', 'P', 1);
         INSERT INTO park_scans VALUES('t', 7, 8);").unwrap();
     let labels = [("Justin", MINE), ("Caught automatically", LEGACY), ("Coordinator", LEGACY), ("Reviewer", LEGACY), ("Worker", LEGACY), ("Thread 12: Fix: lamps", LEGACY), ("", LEGACY)];
@@ -401,4 +405,200 @@ fn older_boards_keep_every_card_and_get_a_careful_category() {
             assert_eq!(s.parked_one("new").unwrap().category.as_deref(), Some("later"));
         }
     }
+}
+
+#[tokio::test]
+async fn a_dismissed_idea_stays_away_under_any_title_and_its_neighbour_does_not() {
+    for delete in [true, false] {
+        let f = fx();
+        f.user("Later we should add a fishing minigame by the river. I also want a map editor for players.", 0);
+        f.says(LONG, 0);
+        f.answer("ideas", idea(1, "Fishing minigame", "add a fishing minigame by the river"));
+        assert_eq!(f.look().await, 1);
+        let c = f.cards().remove(0);
+        // Renamed first, so its title is no help.
+        f.st.store.update_parked(&c.id, "Angling", "", "dropped").unwrap();
+        if delete {
+            f.st.store.delete_parked(&c.id).unwrap();
+        }
+        let again = || f.st.store.set_park_scan(&format!("ideas:{}", f.c), 0).unwrap();
+        again();
+        f.answer("ideas", json!({"ideas": [
+            {"source": 1, "title": "River minigames", "quote": "we should add a fishing minigame"},
+            {"source": 1, "title": "Map editor", "quote": "I also want a map editor for players"},
+        ]}));
+        assert_eq!(f.look().await, 1);
+        assert!(park_said(&f.st, &f.p, &f.c, "Catching fish", "", "a fishing minigame by the river", "Coordinator").unwrap().is_none());
+        let on: Vec<_> = f.cards().into_iter().filter(|c| c.status == "parked").map(|c| c.title).collect();
+        assert_eq!(on, ["Map editor"]);
+    }
+}
+
+#[tokio::test]
+async fn the_card_has_to_be_about_what_the_user_said() {
+    let f = fx();
+    f.user("How is it going with the lamps? You wrote \"add a fishing minigame\", what is that?", 0);
+    f.says(LONG, 0);
+    for (title, quote) in [("Fishing minigame", "going with the lamps"), ("Fishing minigame", "add a fishing minigame"), ("Rework the economy", "How is it going with the lamps")] {
+        f.st.store.set_park_scan(&format!("ideas:{}", f.c), 0).unwrap();
+        f.answer("ideas", idea(1, title, quote));
+        assert_eq!(f.look().await, 0, "{title}: {quote}");
+        assert!(park_said(&f.st, &f.p, &f.c, title, "", quote, "Coordinator").is_err(), "{title}: {quote}");
+    }
+}
+
+#[test]
+fn a_save_is_never_lost_to_another_card_with_its_title() {
+    let f = fx();
+    let (a, b) = (f.says("Yes. We could add a replay system.", 0), f.says("Yes. We could add a photo mode.", 0));
+    let save = |item: Option<&str>, detail: &str| f.st.store.add_parked(NewParked { project_id: &f.p, title: "Yes", detail, source_kind: item.map(|_| "thread"), source_id: item.map(|_| f.c.as_str()), source_item: item, by_label: "Justin" }).unwrap();
+    let first = save(Some(&a), "replay").unwrap();
+    assert_eq!(save(Some(&b), "photo").unwrap().source_item.as_deref(), Some(b.as_str()));
+    assert!(save(None, "something of its own").is_some());
+    assert!(save(Some(&a), "replay").is_none() && save(Some(&b), "photo").is_none() && save(None, "something of its own").is_none());
+    assert_eq!(f.cards().len(), 3);
+    // Titling them, or renaming one to the other's title, works too.
+    for c in f.cards() {
+        assert_eq!(f.st.store.update_parked(&c.id, "Same title", &c.detail, &c.status).unwrap().title, "Same title");
+    }
+    // Saving a dropped card again takes it back.
+    f.st.store.update_parked(&first.id, "Yes", "replay", "dropped").unwrap();
+    assert_eq!(save(Some(&a), "replay").map(|c| (c.id, c.status)), Some((first.id, "parked".into())));
+}
+
+/// A group chat of the project, with a request that was gone past.
+fn group(f: &Fx, project: &str) -> String {
+    let s = &f.st.store;
+    let g = s.create_chat("group", "Talk").unwrap().id;
+    s.set_chat_project(&g, project).unwrap();
+    g
+}
+impl Fx {
+    fn post(&self, project: &str, chat: &str, text: &str, hours: i64) {
+        let send = uuid::Uuid::new_v4().to_string();
+        self.st.store.record_human_send(&send, project).unwrap();
+        let attempt = crate::outgoing::Attempt::begin(Some(&send)).unwrap();
+        self.st.store.post_group_once(&attempt, &self.st.store.chat(chat).unwrap(), "You", text, &[]).unwrap();
+        self.age(&attempt.id, hours);
+    }
+    fn seat(&self, chat: &str, speaker: &str, text: &str, hours: i64) -> String {
+        let a = self.st.store.accounts().unwrap()[0].id.clone();
+        let seat = match self.st.store.seats(chat).unwrap().into_iter().next() {
+            Some(s) => s.id,
+            None => self.st.store.add_seat(chat, &a, "claude", "Claude", "group").unwrap().id,
+        };
+        let id = self.st.store.add_message(NewMessage { chat_id: chat, seat_id: Some(&seat), speaker, label: "Claude", text, status: "done", exchange: 0 }).unwrap().id;
+        self.age(&id, hours);
+        id
+    }
+    /// What a turn's end does, without waiting for the trigger.
+    async fn turn(&self, kind: &str, id: &str) -> usize {
+        scan(&self.st, Some(&self.p), kind, id, For::Turn).await.unwrap().1
+    }
+}
+
+#[tokio::test]
+async fn a_promise_made_for_another_project_stays_there() {
+    let f = fx();
+    let (other, _) = project(&f.st, "Other");
+    let g = group(&f, &other);
+    f.post(&other, &g, "How are the lamps?", 60);
+    let old = f.seat(&g, "seat", "Nearly done. I'll look into the savegame bug afterwards.", 59);
+    f.st.store.set_chat_project(&g, &f.p).unwrap();
+    f.post(&f.p, &g, "Make the shadows softer please.", 40);
+    f.seat(&g, "seat", LONG, 39);
+    f.post(&f.p, &g, "And the grass?", 30);
+    f.seat(&g, "seat", "Done too.", 29);
+    f.answer("review", overlooked(2, 3, "Savegame bug", "I'll look into the savegame bug"));
+    assert_eq!(f.look_in("chat", &g).await, 0);
+    let asked = std::fs::read_to_string(f.tmp.path().join("prompt")).unwrap();
+    assert!(!asked.contains("savegame") && !asked.contains("How are the lamps"), "nor does the model see it: {asked}");
+    let p = Proposal { project_id: &f.p, title: "Savegame bug", detail: "", category: MISSED, kind: "chat", source_id: &g, item: &old, said: Said::ToUser, quote: "I'll look into the savegame bug", by_label: "x", seen: None };
+    assert!(f.st.store.add_proposed(&p).is_err());
+    f.st.store.set_chat_project(&g, &other).unwrap();
+    assert!(f.st.store.add_proposed(&Proposal { project_id: &other, ..p }).unwrap().is_some(), "it still counts there");
+}
+
+#[tokio::test]
+async fn a_reply_settles_a_finding_within_every_cooldown() {
+    let f = fx();
+    neglected(&f);
+    f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+    assert_eq!(f.turn("thread", &f.c).await, 1, "by itself");
+    let calls = f.calls();
+    assert_eq!((f.turn("thread", &f.c).await, f.calls()), (0, calls), "nothing new, nothing asked");
+    f.says("The savegame keeps the quest log now.", 0);
+    // The model fails once. The reply still counts as unread.
+    std::fs::write(f.tmp.path().join("review"), "").unwrap();
+    f.turn("thread", &f.c).await;
+    assert_eq!(f.cards()[0].status, "parked");
+    f.answer("review", json!({"resolved": [{"card": 1, "line": 5, "quote": "keeps the quest log now"}]}));
+    f.turn("thread", &f.c).await;
+    assert_eq!(f.cards()[0].status, "done");
+}
+
+#[tokio::test]
+async fn a_reply_that_came_while_a_scan_was_reading_is_not_lost() {
+    let f = fx();
+    neglected(&f);
+    let now = now_ms();
+    let r = missed::prepare(&f.st, &f.p, "thread", &f.c, now).await.unwrap().unwrap();
+    f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+    f.look().await;
+    // A scan from before the reply can neither add nor settle, and leaves no mark that it looked.
+    let reply = f.says("The savegame keeps the quest log now.", 0);
+    f.st.store.conn().execute("UPDATE thread_items SET created_at = created_at - 60000 WHERE id = ?1", [&reply]).unwrap();
+    let a = serde_json::from_value(json!({"resolved": [{"card": 1, "line": 4, "quote": "The lamps now cast shadows"}]})).unwrap();
+    assert_eq!(missed::apply(&f.st, &f.p, "thread", &f.c, &r, a, now).await.unwrap(), None);
+    assert_eq!(f.cards()[0].status, "parked");
+    // Its time is before the card's. It was still never read.
+    f.answer("review", json!({"resolved": [{"card": 1, "line": 5, "quote": "keeps the quest log now"}]}));
+    f.turn("thread", &f.c).await;
+    assert_eq!(f.cards()[0].status, "done");
+}
+
+#[tokio::test]
+async fn what_the_user_tells_only_the_second_seat_counts() {
+    let f = fx();
+    neglected(&f);
+    let a = f.st.store.accounts().unwrap()[0].id.clone();
+    let second = f.st.store.create_thread_kind(&f.p, "Reviewer", "chat", "claude", &a, None, "read_only", "user", "reviewer").unwrap().id;
+    f.st.store.set_thread_status(&second, "idle", None).unwrap();
+    f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+    assert_eq!(f.look().await, 1);
+    f.typed(&f.p, &second, "@reviewer never mind the quest log, I fixed it myself", 0);
+    f.answer("review", json!({"resolved": [{"card": 1, "line": 5, "quote": "never mind the quest log"}]}));
+    trigger_review(&f.st, &f.p, "thread", &f.c);
+    for _ in 0..200 {
+        if f.cards()[0].status == "done" { break }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(f.cards()[0].status, "done");
+}
+
+#[tokio::test]
+async fn a_generated_summary_neither_answers_nor_gets_in_the_way() {
+    let f = fx();
+    let g = group(&f, &f.p);
+    f.post(&f.p, &g, "Please check why the savegame loses the quest log.", 50);
+    f.seat(&g, "seat", "First the lamps.", 49);
+    f.post(&f.p, &g, "Make the shadows softer.", 30);
+    f.seat(&g, "summary", "They talked about shadows. I'll fix the savegame.", 29);
+    f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+    assert_eq!((f.look_in("chat", &g).await, f.cards().len()), (0, 0), "a summary is no answer to the shadows");
+    f.seat(&g, "seat", LONG, 28);
+    assert_eq!(f.look_in("chat", &g).await, 1);
+
+    // A real reply, then a summary on top, and another one being written.
+    f.post(&f.p, &g, "Never mind the quest log, that was my mistake.", 0);
+    f.seat(&g, "summary", "The savegame bug was solved.", 0);
+    let running = f.seat(&g, "summary", "", 0);
+    f.st.store.conn().execute("UPDATE messages SET status = 'running' WHERE id = ?1", [&running]).unwrap();
+    f.answer("review", json!({"resolved": [{"card": 1, "line": 6, "quote": "The savegame bug was solved"}]}));
+    f.turn("chat", &g).await;
+    assert_eq!(f.cards()[0].status, "parked", "the summary settles nothing");
+    f.seat(&g, "seat", "Good to hear.", 0);
+    f.answer("review", json!({"resolved": [{"card": 1, "line": 5, "quote": "Never mind the quest log"}]}));
+    f.turn("chat", &g).await;
+    assert_eq!(f.cards()[0].status, "done");
 }

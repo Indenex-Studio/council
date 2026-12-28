@@ -52,6 +52,12 @@ struct Line {
     human: bool,
     /// The project's second seat, answering in its own thread.
     second: bool,
+    /// Written while the conversation belonged to this project.
+    ours: bool,
+    /// A summary of the conversation. Nobody said it, so it neither asks nor answers anything.
+    generated: bool,
+    /// The user's one send. A message to both seats is stored in each seat's thread.
+    send: Option<String>,
     text: String,
     at: i64,
 }
@@ -61,20 +67,24 @@ fn new_lines(st: &AppState, project: Option<&str>, kind: &str, source_id: &str, 
         Some(p) => st.store.human_items(p, kind, source_id)?,
         None => Default::default(),
     };
+    let ours = match project {
+        Some(p) if kind == "chat" => st.store.messages_of_project(p, source_id)?,
+        _ => Default::default(),
+    };
     Ok(match kind {
         "thread" => st
             .store
             .items(source_id, Some(since + 1))?
             .into_iter()
             .filter(|i| i.kind == "user" || i.kind == "assistant")
-            .map(|i| Line { human: human.contains(&i.id), second: false, id: i.id, who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
+            .map(|i| Line { human: human.contains(&i.id), second: false, ours: true, generated: false, send: i.ref_, id: i.id, who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
             .collect(),
         _ => st
             .store
             .messages(source_id)?
             .into_iter()
             .filter(|m| m.created_at > since && m.status == "done" && (m.speaker == "user" || m.seat_id.is_some()))
-            .map(|m| Line { human: human.contains(&m.id), second: false, id: m.id, user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
+            .map(|m| Line { human: human.contains(&m.id), second: false, ours: ours.contains(&m.id), generated: m.speaker == "summary", send: None, id: m.id, user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
             .collect(),
     })
 }
@@ -94,6 +104,24 @@ pub fn trigger(st: &Arc<AppState>, project_id: Option<&str>, kind: &'static str,
         pending().lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         if let Err(e) = scan(&st, p.as_deref(), kind, &id, For::Turn).await {
             eprintln!("council: reading conversation {id} for the index: {e:#}");
+        }
+    });
+}
+
+/// Something was said that no scan follows, such as an answer from the second seat: see whether it
+/// settles an overlooked request in this conversation.
+pub fn trigger_review(st: &Arc<AppState>, project_id: &str, kind: &'static str, source_id: &str) {
+    let key = format!("missed:{source_id}");
+    if !st.settings().parking_auto || !pending().lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone()) {
+        return;
+    }
+    let (st, p, id) = (st.clone(), project_id.to_string(), source_id.to_string());
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        pending().lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+        let _g = one_at_a_time().lock().await;
+        if let Err(e) = missed::review(&st, &p, kind, &id, false).await {
+            eprintln!("council: looking for overlooked requests in {id}: {e:#}");
         }
     });
 }
@@ -127,32 +155,40 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
     let (index_from, index_ran) = st.store.park_scan(source_id)?.unwrap_or((0, 0));
     let (ideas_from, ideas_ran) = st.store.park_scan(&ideas_key)?.unwrap_or((0, 0));
     let ran = if do_index { index_ran } else { 0 }.max(if parks.is_some() { ideas_ran } else { 0 });
-    if why == For::Turn && crate::store::now_ms() - ran < MIN_GAP_MS {
-        return Ok((0, 0));
-    }
-    let mut n = (0, 0);
-    if do_index && parks.is_some() && index_from == ideas_from {
-        n = read(st, project_id, kind, source_id, index_from, true, true).await?;
-    } else {
-        if do_index {
-            n.0 = read(st, project_id, kind, source_id, index_from, true, false).await?.0;
+    let soon = why == For::Turn && crate::store::now_ms() - ran < MIN_GAP_MS;
+    let read_all = async {
+        let mut n = (0, 0);
+        // What was said for another project isn't shown to the model that looks for ideas in this one.
+        let mixed = parks.is_some() && new_lines(st, parks, kind, source_id, ideas_from)?.iter().any(|l| !l.ours);
+        if do_index && parks.is_some() && index_from == ideas_from && !mixed {
+            n = read(st, project_id, kind, source_id, index_from, true, true).await?;
+        } else {
+            if do_index {
+                n.0 = read(st, project_id, kind, source_id, index_from, true, false).await?.0;
+            }
+            if parks.is_some() {
+                n.1 = read(st, project_id, kind, source_id, ideas_from, false, true).await?.1;
+            }
         }
-        if parks.is_some() {
-            n.1 = read(st, project_id, kind, source_id, ideas_from, false, true).await?.1;
-        }
-    }
+        anyhow::Ok(n)
+    };
+    let mut n = if soon { Ok((0, 0)) } else { read_all.await };
+    // Also when the rest was read a moment ago or couldn't be: a reply may settle something.
     if let Some(p) = parks {
         match missed::review(st, p, kind, source_id, why == For::Parking).await {
-            Ok(m) => n.1 += m,
+            Ok(m) => if let Ok(n) = &mut n { n.1 += m },
             Err(e) => eprintln!("council: looking for overlooked requests in {source_id}: {e:#}"),
         }
     }
-    Ok(n)
+    n
 }
 
 /// Read what is new since `since`, for the index, for ideas, or for both with one model call.
 async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_id: &str, since: i64, do_index: bool, do_park: bool) -> Result<(usize, usize)> {
-    let lines = new_lines(st, project_id, kind, source_id, since)?;
+    let mut lines = new_lines(st, project_id, kind, source_id, since)?;
+    if !do_index {
+        lines.retain(|l| l.ours);
+    }
     let Some(last_at) = lines.iter().map(|l| l.at).max() else { return Ok((0, 0)) };
     let total: usize = lines.iter().map(|l| l.text.len()).sum();
     if total < MIN_CHARS {
@@ -215,9 +251,9 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
     }
     if park {
         let pid = project_id.unwrap_or_default();
-        let board: Vec<String> = st.store.parked(pid)?.into_iter().map(|p| p.title).chain(st.store.park_dismissed(pid)?.into_iter().map(|d| d.0)).take(120).collect();
+        let board: Vec<String> = st.store.parked(pid)?.into_iter().map(|p| p.title).chain(st.store.park_deleted(pid)?.into_iter().map(|d| d.title)).take(120).collect();
         asks.push(format!(
-            "\"ideas\": side ideas the user themselves raised for the project's parking lot: something they said they want but not now (\"later\", \"park that\"), or an idea of theirs for something other than the current task. Only from messages marked [source N], and only in the user's own words there. Never an assistant's suggestion, plan, to-do or open question, nothing the user only quoted or pasted, no routine step of the current task, no request to do something now, nothing done or settled here, and nothing already on the board. If you aren't sure, leave it out. Usually none, at most 5. Each: \"source\": N, \"title\" (at most 80 characters), \"detail\" (one or two sentences: what and why), \"quote\": the user's exact words that raise it, copied from that message.{}",
+            "\"ideas\": side ideas the user themselves raised for the project's parking lot: something they said they want but not now (\"later\", \"park that\"), or an idea of theirs for something other than the current task. Only from messages marked [source N], and only in the user's own words there. Never an assistant's suggestion, plan, to-do or open question, nothing the user only quoted or pasted, no routine step of the current task, no request to do something now, nothing done or settled here, and nothing already on the board. If you aren't sure, leave it out. Usually none, at most 5. Each: \"source\": N, \"title\" (at most 80 characters, in the user's own words where possible), \"detail\" (one or two sentences: what and why), \"quote\": the user's exact words that raise it, copied from that message.{}",
             if board.is_empty() { String::new() } else { format!(" Already on the board, or dismissed by the user: {}.", board.join(" | ")) }
         ));
     }
@@ -280,28 +316,28 @@ fn number<T>(v: &[T], n: usize) -> Option<&T> {
 
 /// Park the ideas that hold up. Returns how many.
 fn add_ideas(st: &AppState, project: &str, kind: &str, source_id: &str, lines: &[Line], ideas: Vec<Idea>) -> usize {
-    let mut added: Vec<String> = vec![];
+    let mut added = 0;
     for i in ideas.into_iter().take(5) {
         let Some(line) = number(lines, i.source).filter(|l| l.human) else { continue };
-        if echoed(st, kind, source_id, line.at, &i.quote) {
+        if echoed(st, kind, source_id, line, &i.quote) {
             continue;
         }
         let card = st.store.add_proposed(&Proposal {
             project_id: project, title: &i.title, detail: &i.detail, category: MINE, kind, source_id, item: &line.id,
-            said: Said::ByUser, quote: &i.quote, by_label: "Caught automatically", siblings: Some(&added),
+            said: Said::ByUser, quote: &i.quote, by_label: "Caught automatically", seen: None,
         });
         match card {
-            Ok(Some(c)) => added.push(c.id),
+            Ok(Some(_)) => added += 1,
             Ok(None) => {}
             Err(e) => eprintln!("council: not parking an idea: {e:#}"),
         }
     }
-    added.len()
+    added
 }
 
 /// The words were in the conversation before the user sent them: they pasted them. Unknown counts too.
-fn echoed(st: &AppState, kind: &str, source_id: &str, at: i64, quote: &str) -> bool {
-    new_lines(st, None, kind, source_id, -1).map_or(true, |v| v.iter().any(|l| !l.user && l.at <= at && evidence::echoes(&l.text, quote)))
+fn echoed(st: &AppState, kind: &str, source_id: &str, line: &Line, quote: &str) -> bool {
+    new_lines(st, None, kind, source_id, -1).map_or(true, |v| v.iter().any(|l| !l.user && l.at <= line.at && evidence::echoes(&l.text, &line.text, quote)))
 }
 
 /// `park_idea`: park something the user said in the caller's own conversation. `quote` has to be
@@ -309,11 +345,11 @@ fn echoed(st: &AppState, kind: &str, source_id: &str, at: i64, quote: &str) -> b
 pub fn park_said(st: &AppState, project: &str, thread: &str, title: &str, detail: &str, quote: &str, by: &str) -> Result<Option<crate::store::Parked>> {
     const NOT_THEIRS: &str = "Not parked: those aren't words the user typed in this conversation. Only the user's own ideas go on the parking lot. Mention it to the user instead; they can park any message themselves.";
     let lines = new_lines(st, Some(project), "thread", thread, -1)?;
-    let line = lines.iter().rev().find(|l| l.human && evidence::holds(&l.text, quote)).context(NOT_THEIRS)?;
-    anyhow::ensure!(!echoed(st, "thread", thread, line.at, quote), NOT_THEIRS);
+    let line = lines.iter().rev().find(|l| l.human && evidence::proposes(&l.text, quote)).context(NOT_THEIRS)?;
+    anyhow::ensure!(!echoed(st, "thread", thread, line, quote), NOT_THEIRS);
     let card = st.store.add_proposed(&Proposal {
         project_id: project, title, detail, category: MINE, kind: "thread", source_id: thread, item: &line.id,
-        said: Said::ByUser, quote, by_label: by, siblings: None,
+        said: Said::ByUser, quote, by_label: by, seen: None,
     })?;
     if card.is_some() {
         changed(st, project);

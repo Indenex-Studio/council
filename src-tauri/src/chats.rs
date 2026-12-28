@@ -535,6 +535,10 @@ pub async fn group_post_with(st: Arc<AppState>, app: Sink, chat_id: String, text
     let user_name = st.settings().user_name;
     let attempt = crate::outgoing::Attempt::begin(send_id)?;
     st.store.post_group_once(&attempt, &chat, &user_name, &text, images)?;
+    // No round has to follow, and it may take back or answer something.
+    if let Some(p) = &chat.project_id {
+        crate::parking::trigger_review(&st, p, "chat", &chat_id);
+    }
     emit(&app, ChatEvent::Changed { chat_id });
     Ok(())
 }
