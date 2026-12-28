@@ -13,7 +13,7 @@ index dc4f8766efef25a07f6758189df8f3fa1cbdaf0d..ca1d1a98c9442313b7f3dc63e7b7b23b
    T624 can replace that lookup with lastIn and viewOf once its visit tracking is wired.
    Keep existing chat draft stores and scroll management in charge.
 diff --git a/src/App.svelte b/src/App.svelte
-index a728748b677b3aff33cd6afd732fbf65c25a165f..da100023d6f2ec2a7349b3e94c14e5f4e3d0129f 100644
+index a728748b677b3aff33cd6afd732fbf65c25a165f..294e2963c2716ae6802ea20d409035eacf77dbaa 100644
 --- a/src/App.svelte
 +++ b/src/App.svelte
 @@ -34,6 +34,7 @@
@@ -45,26 +45,21 @@ index a728748b677b3aff33cd6afd732fbf65c25a165f..da100023d6f2ec2a7349b3e94c14e5f4
        void tick().then(() => {
          if (opener?.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
          else header?.focusTab();
-@@ -147,10 +150,6 @@
+@@ -146,12 +149,8 @@
+   });
  
    function onKey(e: KeyboardEvent) {
-     if (popoutId || (isRemote && remoteState.unpaired) || e.defaultPrevented) return;
+-    if (popoutId || (isRemote && remoteState.unpaired) || e.defaultPrevented) return;
 -    if (e.key === "Escape" && app.switcherOpen) {
 -      app.switcherOpen = false;
 -      return;
 -    }
-     if (e.key === "Escape" && !document.querySelector('dialog[open], [role="dialog"], details.sidebar[open]')) {
+-    if (e.key === "Escape" && !document.querySelector('dialog[open], [role="dialog"], details.sidebar[open]')) {
++    if (popoutId || (isRemote && remoteState.unpaired) || e.defaultPrevented || closeTopLayer(e)) return;
++    if (e.key === "Escape" && !e.isComposing && !document.querySelector('dialog[open], [role="dialog"], details.sidebar[open]')) {
        if (focused) changeFocus(false);
        else if (layout.navOpen) {
-@@ -165,7 +164,7 @@
-   }
- </script>
- 
--<svelte:window onkeydown={onKey} />
-+<svelte:window onkeydowncapture={closeTopLayer} onkeydown={onKey} />
- 
- {#if popoutId}
-   <div class="popout"><ArtifactPreview id={popoutId} popout /></div>
+         layout.navOpen = false;
 diff --git a/src/lib/ChatIndex.svelte b/src/lib/ChatIndex.svelte
 index 738e48c214b1a78c373e267f1cfe1f97f859e4d1..0020def80cee0f2d019b93763d143bf0db4709a0 100644
 --- a/src/lib/ChatIndex.svelte
@@ -182,7 +177,7 @@ index a930db3e7d5d0fd731401ed2c2068bbe02b0200b..83ad91ad9393810818e4dc23cd130c30
  <nav class="sidebar" aria-label="Main">
    <div class="bar">
 diff --git a/src/lib/VisualThumb.svelte b/src/lib/VisualThumb.svelte
-index 1a472ebe5d83cf8f3bee74183485ff170fe971f9..baca981a6cef9c6e6c01e3c54bef7b381ae532ca 100644
+index 1a472ebe5d83cf8f3bee74183485ff170fe971f9..8eb635461c47583d8c252cc9ae54ac3379a792ec 100644
 --- a/src/lib/VisualThumb.svelte
 +++ b/src/lib/VisualThumb.svelte
 @@ -2,9 +2,14 @@
@@ -195,7 +190,7 @@ index 1a472ebe5d83cf8f3bee74183485ff170fe971f9..baca981a6cef9c6e6c01e3c54bef7b38
    let open = $state(false);
 +  let thumb: HTMLButtonElement;
 +  $effect(() => {
-+    if (open) return openLayer({ close: () => (open = false), opener: thumb });
++    if (open) return openLayer({ close: () => (open = false), opener: thumb, covers: true });
 +  });
    let type = $state<string | null>(null);
    $effect(() => {
@@ -240,10 +235,10 @@ index 29ed161e51252c2e95a065044bf37f6150bb8ca5..5f27791efe33e273ef23920c068ae68c
    }
 diff --git a/src/lib/focusLayers.mounted.test.ts b/src/lib/focusLayers.mounted.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..924ba4ba6390d3a3e039f200eaae1b6268761a55
+index 0000000000000000000000000000000000000000..d689d455af74fb4d88663b902d82401ce58ac33e
 --- /dev/null
 +++ b/src/lib/focusLayers.mounted.test.ts
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,436 @@
 +// @vitest-environment jsdom
 +// The whole app, mounted: preview requests made in Focus, and one Escape per open layer.
 +import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -528,15 +523,167 @@ index 0000000000000000000000000000000000000000..924ba4ba6390d3a3e039f200eaae1b62
 +  await press("Escape");
 +  expect(focused()).toBe(false);
 +});
++
++/** A microphone that answers only when told to. The step is what the start is waiting for. */
++function slowMic(step: "service" | "permission") {
++  let answer!: () => void;
++  const stop = vi.fn();
++  const opened = vi.fn();
++  const answered = new Promise<void>(resolve => { answer = resolve; });
++  if (step === "service") vi.mocked(api.voiceArm).mockReturnValue(answered);
++  const getUserMedia = async () => {
++    opened();
++    if (step === "permission") await answered;
++    return { getTracks: () => [{ stop }] };
++  };
++  Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
++  return {
++    stop, opened,
++    async answer() {
++      answer();
++      await new Promise(resolve => setTimeout(resolve));
++      await settle();
++    },
++  };
++}
++const dictate = () => press(" ", { ctrlKey: true, shiftKey: true, code: "Space" });
++
++it.each([
++  ["service", "button"], ["service", "shortcut"], ["permission", "button"], ["permission", "shortcut"],
++] as const)("cancels dictation still waiting for the %s, started with the %s", async (step, how) => {
++  const slow = slowMic(step);
++  await enterFocus();
++  const opener = how === "button" ? mic() : composer();
++  if (how === "button") await click(opener);
++  else {
++    opener.focus();
++    await dictate();
++  }
++  if (step === "permission") await vi.waitFor(() => expect(slow.opened).toHaveBeenCalled());
++  expect(dictation.state).toBe("idle");
++  byText('nav[aria-label="Workspace"] button', "Focus").focus();
++  await press("Escape");
++  expect(focused()).toBe(true);
++  expect(document.activeElement).toBe(opener);
++  expect(dictation.owner).toBeNull();
++  await slow.answer();
++  expect(dictation.state).toBe("idle");
++  // Never asked for, or let go at once: the microphone must not stay on.
++  expect(slow.opened).toHaveBeenCalledTimes(step === "service" ? 0 : 1);
++  expect(slow.stop).toHaveBeenCalledTimes(step === "service" ? 0 : 1);
++  await press("Escape");
++  expect(focused()).toBe(false);
++});
++
++it("keeps a newer quick switcher on top when the microphone answers late", async () => {
++  const slow = slowMic("permission");
++  await enterFocus();
++  await click(mic());
++  await press("k", { ctrlKey: true });
++  expect(app.switcherOpen).toBe(true);
++  await slow.answer();
++  expect(dictation.state).toBe("recording");
++  await press("Escape");
++  expect(app.switcherOpen).toBe(false);
++  expect(dictation.state).toBe("recording");
++  await press("Escape");
++  expect(dictation.state).toBe("idle");
++  expect(focused()).toBe(true);
++  await press("Escape");
++  expect(focused()).toBe(false);
++});
++
++it.each(["refused", "asked for twice"])("leaves nothing for Escape to close after a microphone was %s", async how => {
++  await enterFocus();
++  composer().focus();
++  if (how === "refused") {
++    vi.mocked(api.voiceArm).mockRejectedValue(new Error("NotAllowed"));
++    await dictate();
++    await vi.waitFor(() => expect(dictation.error).toBe("Microphone access was refused."));
++  } else {
++    slowMic("permission");
++    await dictate();
++    await dictate();
++    await press("Escape");
++    expect(focused()).toBe(true);
++  }
++  await press("Escape");
++  expect(focused()).toBe(false);
++});
++
++it("lets the focused control use Escape before any layer", async () => {
++  await enterFocus();
++  await openIndex();
++  composer().focus();
++  composer().addEventListener("keydown", e => e.preventDefault(), { once: true });
++  await press("Escape");
++  expect($(".cindex")).toBeTruthy();
++  expect(focused()).toBe(true);
++  const later = vi.fn();
++  window.addEventListener("keydown", later);
++  try {
++    await press("Escape");
++    expect($(".cindex")).toBeNull();
++    expect(later).not.toHaveBeenCalled();
++  } finally {
++    window.removeEventListener("keydown", later);
++  }
++});
++
++it("does not open the chat index behind a full-size image", async () => {
++  const projectChat = api.projectChat;
++  vi.spyOn(api, "projectChat").mockImplementation(async (...args) => {
++    const view = await projectChat(...args);
++    return { ...view, unchanged: false, revision: "image", decisions: [{ ...view.decisions[0], images: ["v1"] }] };
++  });
++  app.view = { kind: "ask" };
++  await settle();
++  app.view = { kind: "project", id: "p1", section: "chat" };
++  await vi.waitFor(() => expect($("main .thumb")).toBeTruthy());
++  await enterFocus();
++  const thumb = $("main .thumb")!;
++  await click(thumb);
++  expect($(".lightbox")).toBeTruthy();
++  await press("f", { ctrlKey: true });
++  expect($(".cindex")).toBeNull();
++  await press("Escape");
++  expect($(".lightbox")).toBeNull();
++  expect(document.activeElement).toBe(thumb);
++  expect(focused()).toBe(true);
++  await press("f", { ctrlKey: true });
++  expect($(".cindex")).toBeTruthy();
++});
++
++it.each(["inside the dialog", "on the page"])("does not open the chat index behind a dialog, with the keyboard focus %s", async where => {
++  const dialog = document.body.appendChild(document.createElement("dialog"));
++  try {
++    dialog.setAttribute("open", "");
++    if (where === "on the page") (document.activeElement as HTMLElement).blur();
++    else dialog.appendChild(document.createElement("textarea")).focus();
++    await press("f", { ctrlKey: true });
++    expect($(".cindex")).toBeNull();
++  } finally {
++    dialog.remove();
++  }
++  await press("f", { ctrlKey: true });
++  expect($(".cindex")).toBeTruthy();
++});
++
++it("does not open the chat index behind the quick switcher", async () => {
++  await press("k", { ctrlKey: true });
++  await press("f", { ctrlKey: true });
++  expect($(".cindex")).toBeNull();
++  expect(app.switcherOpen).toBe(true);
++});
 diff --git a/src/lib/layers.ts b/src/lib/layers.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..2cfc4973e686e0bf4cae6f2db10ddc0badb8f5f4
+index 0000000000000000000000000000000000000000..63d40ba80f675d8d8007b79f566256a135a4b222
 --- /dev/null
 +++ b/src/lib/layers.ts
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,48 @@
 +// Things Escape closes one at a time, newest first, before App leaves Focus or closes a rail.
-+// App runs closeTopLayer while the key is still on its way down, so no other handler sees an Escape
-+// that a layer used. A component that handles Escape itself calls preventDefault instead.
++// App calls closeTopLayer from its window handler, so a component that handles Escape itself comes
++// first by calling preventDefault. Handlers after App's never see an Escape that a layer used.
 +
 +import { tick } from "svelte";
 +
@@ -546,6 +693,8 @@ index 0000000000000000000000000000000000000000..2cfc4973e686e0bf4cae6f2db10ddc0b
 +  opener?: HTMLElement | null;
 +  /** The layer waits its turn while this is inert, such as behind a rail that covers it. */
 +  within?: HTMLElement;
++  /** It hides the whole window, so nothing may open behind it. */
++  covers?: boolean;
 +}
 +
 +const stack: (Layer & { dialog?: Element })[] = [];
@@ -561,22 +710,27 @@ index 0000000000000000000000000000000000000000..2cfc4973e686e0bf4cae6f2db10ddc0b
 +  };
 +}
 +
-+export function closeTopLayer(e: KeyboardEvent) {
++/** True while something hides this part of the app, so a shortcut must not open anything in it. */
++export const covered = (el?: HTMLElement) => !!topDialog() || !!el?.closest("[inert]") || stack.some(l => l.covers);
++
++/** Returns true when a layer took this Escape, and App must not act on it. */
++export function closeTopLayer(e: KeyboardEvent): boolean {
 +  // The open project picker is always on top and closes itself.
-+  if (e.key !== "Escape" || e.defaultPrevented || document.querySelector("details.sidebar[open]")) return;
++  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || document.querySelector("details.sidebar[open]")) return false;
 +  // The browser closes a dialog, unless the layer was opened inside it.
 +  const dialog = topDialog();
 +  const top = stack.filter(l => (!dialog || l.dialog === dialog) && !l.within?.closest("[inert]")).at(-1);
-+  if (!top) return;
++  if (!top) return false;
 +  e.preventDefault();
 +  e.stopImmediatePropagation();
 +  top.close();
 +  void tick().then(() => {
 +    if (top.opener?.isConnected) top.opener.focus({ preventScroll: true });
 +  });
++  return true;
 +}
 diff --git a/src/lib/voice.svelte.ts b/src/lib/voice.svelte.ts
-index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b93e93ae82 100644
+index b31c7fa7e35e565b905da31a35c67d482831b061..e293be1d91dc4df76d439dcf510272fd8b33a1c6 100644
 --- a/src/lib/voice.svelte.ts
 +++ b/src/lib/voice.svelte.ts
 @@ -3,6 +3,7 @@
@@ -587,7 +741,7 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
  import { projects } from "./projects.svelte";
  
  type Sink = (text: string) => void;
-@@ -32,12 +33,13 @@ class Dictation {
+@@ -32,18 +33,23 @@ class Dictation {
    #committed = "";
    #offset = 0;
    #inFlight = false;
@@ -602,15 +756,36 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
      if (this.state !== "idle") return;
      const generation = ++this.#generation;
      this.#inFlight = false;
-@@ -81,6 +83,7 @@ class Dictation {
-     src.connect(proc);
-     proc.connect(ctx.destination);
-     this.state = "recording";
+     this.error = null;
+     this.#sink = sink;
+     this.owner = owner;
++    // From the request on, not from when the microphone answers: Escape cancels a slow start too, and
++    // whatever opens meanwhile stays on top.
++    this.#closeLayer?.();
 +    this.#closeLayer = openLayer({ close: () => this.cancel(), opener });
-     this.#started = Date.now();
-     this.seconds = 0;
-     let tick = 0;
-@@ -132,6 +135,7 @@ class Dictation {
+     try {
+       await api.voiceArm();
+       if (generation !== this.#generation) return;
+@@ -53,15 +59,14 @@ class Dictation {
+         return;
+       }
+       this.#stream = stream;
++      this.#ctx = new AudioContext();
+     } catch (e) {
+       if (generation !== this.#generation) return;
+-      this.#sink = null;
+-      this.owner = null;
++      this.cancel();
+       this.error = /NotAllowed|denied/i.test(String(e)) ? "Microphone access was refused." : `Can't use the microphone: ${e}`;
+       return;
+     }
+-    const ctx = new AudioContext();
+-    this.#ctx = ctx;
++    const ctx = this.#ctx;
+     this.#rate = ctx.sampleRate;
+     const src = ctx.createMediaStreamSource(this.#stream);
+     // ScriptProcessor is old but works everywhere Council runs (WebKitGTK, Safari, Chrome).
+@@ -132,6 +137,7 @@ class Dictation {
    }
  
    #release() {
@@ -618,7 +793,7 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
      clearInterval(this.#timer);
      this.#stream?.getTracks().forEach((t) => t.stop());
      this.#stream = null;
-@@ -187,9 +191,9 @@ class Dictation {
+@@ -187,9 +193,9 @@ class Dictation {
      }
    }
  
@@ -630,7 +805,7 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
    }
  }
  
-@@ -240,10 +244,6 @@ export function dictationTarget(field: HTMLTextAreaElement, sink: Sink) {
+@@ -240,10 +246,6 @@ export function dictationTarget(field: HTMLTextAreaElement, sink: Sink) {
  /** Ctrl+Shift+Space: dictate into the focused text box (press again to stop, Esc to cancel). */
  export function installShortcut() {
    window.addEventListener("keydown", (e) => {
@@ -641,7 +816,7 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
      if (!(e.ctrlKey && e.shiftKey && e.code === "Space")) return;
      e.preventDefault();
      const el = document.activeElement;
-@@ -265,6 +265,6 @@ export function installShortcut() {
+@@ -265,6 +267,6 @@ export function installShortcut() {
        field.setRangeText(add, start, field.selectionEnd ?? start, "end");
        field.dispatchEvent(new Event("input", { bubbles: true }));
        field.focus();
@@ -649,3 +824,24 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
 +    }, field);
    });
  }
+diff --git a/src/views/ProjectTimeline.svelte b/src/views/ProjectTimeline.svelte
+index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..55cd69fb2f4a93d82ce037134a182d118b583c66 100644
+--- a/src/views/ProjectTimeline.svelte
++++ b/src/views/ProjectTimeline.svelte
+@@ -23,6 +23,7 @@
+   import DecisionCard from "../lib/DecisionCard.svelte";
+   import RoutingDialog from "../lib/RoutingDialog.svelte";
+   import ChatIndex from "../lib/ChatIndex.svelte";
++  import { covered } from "../lib/layers";
+   import { questionOptions } from "../lib/questions";
+   import { parkMessage, saveMessage } from "../lib/knowledge";
+   import { replyTime } from "../lib/replyTime";
+@@ -68,7 +69,7 @@
+     setTimeout(() => el.classList.remove("flash"), 2200);
+   }
+   function onWinKey(e: KeyboardEvent) {
+-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f") {
++    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f" && !covered(scroller)) {
+       e.preventDefault();
+       showIndex = true;
+     }
