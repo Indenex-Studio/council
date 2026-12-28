@@ -310,7 +310,8 @@ pub async fn pump(st: &Arc<AppState>, sink: &Sink, thread_id: &str, mut start: b
                 [thread_id], row).optional().ok().flatten()
         };
         let Some(head) = head else { return };
-        if head.next_at > now_ms() { return; }
+        // It keeps its place, and its attempts, until the project is resumed.
+        if head.next_at > now_ms() || super::pause::is(st, &t.project_id) { return; }
         match deliverable(st, &t, &head, start).await {
             Ok(true) => {}
             Ok(false) => return,

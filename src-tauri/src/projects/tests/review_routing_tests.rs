@@ -377,7 +377,7 @@ async fn work_here_for_lack_of_usage_never_builds_here() {
     // Council's own review of work from this computer.
     let author = st.store.insert_thread(&t.project_id, "Local", "task", "codex", t.account_id.as_deref().unwrap(), None, "edit_in_worktree", "user", "worker", false).unwrap();
     let project = st.store.project(&t.project_id).unwrap();
-    let r = autopilot::start_reviewer(&st, &st.sink(), &project, &author, &head, &account(&st, BackendKind::Claude), false, true).await.unwrap();
+    let r = autopilot::start_reviewer(&st, &st.sink(), &project, &author, &head, &account(&st, BackendKind::Claude), false, true, None).await.unwrap();
     assert!(!r.cloud && autopilot::builds_held(&r));
     assert!(verify(r.id.clone()).await.contains("Codex is out of usage"));
     stop_and_wait(&st, &r.id).await;

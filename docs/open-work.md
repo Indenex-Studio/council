@@ -88,5 +88,6 @@ again in the code of v0.1.69. The others are as reported.
 ## Possible cleanup
 
 - `optimization/bridge.rs` and its neighbours (snapshot, routing, metrics and scheduling simulation) feed no page since PR 119.
-- Reviewers could be given an explicit "ready for review" signal from local workers, instead of taking any idle, committed turn as
-  finished.
+- Work with one owner says when it is ready for review ([one-owner.md](one-owner.md)). Workers from before that, or with the
+  setting off, still count as finished after any idle, committed turn. That path can go once nobody uses it.
+- Pausing a project from Remote has no button, only the coordinator.

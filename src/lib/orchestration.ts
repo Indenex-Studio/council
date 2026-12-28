@@ -27,6 +27,7 @@ export interface Policy {
   // Optional extensions, sent only when get advertises these fields.
   role_defaults?: Partial<Record<"coordinator" | "worker" | "reviewer", { model?: string; effort?: string }>>;
   cross_provider_review?: "off" | "prefer" | "require";
+  review_providers?: Provider[];
   max_parallel?: number;
   max_retries?: number;
 }

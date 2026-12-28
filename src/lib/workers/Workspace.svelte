@@ -10,6 +10,7 @@
   import { observationTime, shareWorkspace } from "./active.svelte";
   import WorkerMap from "./WorkerMap.svelte";
   import WorkerQueue from "./WorkerQueue.svelte";
+  import Deliverables from "./Deliverables.svelte";
 
   let { projectId, initial }: { projectId: string; initial?: "Operations" | "Monitor" | "Map" } = $props();
   const tabs = [["Operations", "ops"], ["Monitor", "monitor"], ["Map", "map"]] as const;
@@ -140,6 +141,7 @@
     {:else if !data && (!isRemote || awaiting)}
       <p class="muted" role="status">Loading worker records…</p>
     {/if}
+    {#if tab !== "Map" && !isRemote}<Deliverables {projectId} active={visible} />{/if}
     {#if tab === "Map"}
       <!-- Dependencies come with the desktop's dashboard. Remote has the review links of its worker list. -->
       {#if isRemote}<p class="muted">Dependencies are unknown on Council Remote. Only review links are shown.</p>{/if}

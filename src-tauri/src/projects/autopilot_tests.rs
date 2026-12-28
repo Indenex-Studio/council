@@ -25,6 +25,8 @@ pub(super) fn host(root: &Path, db: &Path, fake: &Path) -> Host {
         parking_auto: false,
         index_auto: false,
         autonomous_handoffs: true,
+        // These follow the older way. `delivery_flow_tests` covers one owner per deliverable.
+        single_owner: false,
         max_workers: 3,
         ..Default::default()
     };

@@ -69,6 +69,33 @@ fn enforce(st:&AppState,t:&Thread,head:&str,review:&Item)->Result<()> {
     Ok(())
 }
 
+/// No other reviewer's failure of this commit, and no open finding.
+fn settled(st: &AppState, t: &Thread, head: &str, review: &Item) -> Result<()> {
+    let items = st.store.items(&t.id, None)?;
+    // A newer verdict replaced the one that was approved: say that, whatever the newer one says.
+    ensure!(items.iter().rev().find(|i| i.kind == "review").is_none_or(|i| i.id == review.id),
+        "Review or visual sign-off changed during publication. Confirm again.");
+    standing(&items, head)?;
+    let open = super::delivery::open_ids(&st.store, &t.id)?;
+    ensure!(open.is_empty(), "Review findings are still open: {}. A review has to confirm each one resolved", open.join(", "));
+    Ok(())
+}
+
+/// A failure stands until the reviewer who gave it passes the same commit, or a new commit is
+/// reviewed. Somebody else's pass doesn't answer it.
+fn standing(items: &[Item], head: &str) -> Result<()> {
+    let mut latest = std::collections::HashMap::new();
+    for i in items.iter().filter(|i| i.kind == "review") {
+        if let Some(d) = i.data.as_ref().filter(|d| d["commit"] == head) {
+            latest.insert(d["by_thread"].as_str().unwrap_or_default().to_string(), (d["passed"] == true, i));
+        }
+    }
+    if let Some((_, i)) = latest.values().find(|(passed, _)| !passed) {
+        bail!("{} failed this commit, and another reviewer's pass doesn't settle that. Correct the work, or have the same reviewer check it again: {}", i.label, i.text);
+    }
+    Ok(())
+}
+
 async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
     // A read-only cloud worker's branch is never published (a cloud reviewer can push to it).
     ensure!(!(t.profile == "read_only" && t.cloud), "Read-only cloud workers are never published");
@@ -164,6 +191,7 @@ fn evidence_at(st: &AppState, stale: Option<&Sink>, t: &Thread, commit: &str) ->
         }
         bail!("The review does not identify the current branch and commit. Review it again.");
     }
+    settled(st, t, commit, review)?;
     // Older workers can have visual decisions without the graphical-work flag.
     // Their latest sign-off is just as binding as a graphical worker's.
     let signoff = if t.visual || latest("signoff").is_some() {
@@ -246,6 +274,7 @@ impl Approval {
             })?;
         }
         enforce(st,t,&self.commit,&self.review)?;
+        settled(st, t, &self.commit, &self.review)?;
         st.store
             .publication_checkpoint(t, &self.repo, &self.review, self.signoff.as_ref(), finish)
     }

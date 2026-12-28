@@ -1758,6 +1758,26 @@ pub fn orchestration_set(st: State<'_, Shared>, input: serde_json::Value) -> R<s
 ///
 /// Async and off the main thread: the dashboard polls it every few seconds, and
 /// waiting for the database while workers write would freeze the window.
+/// Who owns what, how far it is and who acts next, and whether the project is paused.
+#[tauri::command]
+pub async fn project_delivery(st: State<'_, Shared>, project_id: String) -> R<serde_json::Value> {
+    let st = st.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || projects::delivery::overview(&st, &project_id)).await.map_err(err)?.map_err(err)
+}
+
+/// The user's own word. The coordinator can only pause; resuming goes through a card.
+#[tauri::command]
+pub async fn project_pause(st: State<'_, Shared>, project_id: String, reason: Option<String>) -> R<serde_json::Value> {
+    let st = st.inner().clone();
+    projects::pause::pause(&st, &st.sink(), &project_id, reason.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn project_resume(st: State<'_, Shared>, project_id: String) -> R<serde_json::Value> {
+    let st = st.inner().clone();
+    projects::pause::resume(&st, &st.sink(), &project_id).await.map_err(err)
+}
+
 #[tauri::command]
 pub async fn orchestration_dashboard(st: State<'_, Shared>, project_id: String) -> R<crate::orchestration::dashboard::Snapshot> {
     let st = st.inner().clone();

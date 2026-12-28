@@ -568,6 +568,7 @@ fn keep_local(s: &mut Settings, here: &Settings) {
     s.github_confirm_writes = here.github_confirm_writes;
     // Handing work off without anyone is a per-computer choice too.
     s.autonomous_handoffs = here.autonomous_handoffs;
+    s.single_owner = here.single_owner;
 }
 
 /// This computer's name in sync messages ("laptop", "desktop"…): Settings, else the hostname.

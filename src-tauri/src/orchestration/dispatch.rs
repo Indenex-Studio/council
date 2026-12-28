@@ -110,6 +110,30 @@ pub fn review_mode(store: &Store, t: &Thread) -> Result<String> {
     Ok(mode)
 }
 
+/// The only providers that may review this project's work, or None when any may. Each level can only
+/// narrow the one above it.
+pub fn review_providers(store: &Store, project: Option<&str>) -> Result<Option<Vec<String>>> {
+    let c = store.conn();
+    let mut allowed: Option<Vec<String>> = None;
+    for k in [Some(json!(["global", "", ""])), project.map(|p| json!(["project", p, ""]))].into_iter().flatten() {
+        let Some(list) = read(&c, &k.to_string())?["review_providers"].as_array().cloned() else { continue };
+        let list: Vec<String> = list.iter().filter_map(|p| p.as_str().map(String::from)).collect();
+        allowed = Some(match allowed {
+            Some(a) => a.into_iter().filter(|p| list.contains(p)).collect(),
+            None => list,
+        });
+    }
+    Ok(allowed)
+}
+
+/// Refuse a reviewer of a provider that the user excluded from reviews.
+pub fn may_review(store: &Store, project: Option<&str>, provider: &str) -> Result<()> {
+    if let Some(allowed) = review_providers(store, project)? {
+        ensure!(allowed.iter().any(|p| p == provider), "The review policy doesn't let {provider} review this project (Settings → Model routing → Review providers)");
+    }
+    Ok(())
+}
+
 /// What a peer's saved state says about the slot and files it may be using.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Reservation {
@@ -150,7 +174,40 @@ fn known_files(store: &Store, peer: &Thread) -> Result<Vec<String>> {
     if let Some(changed) = crate::projects::autopilot::changed_files(store, &peer.id)? {
         return Ok(changed);
     }
-    Ok(facts(store, &peer.id)?["files"].as_array().into_iter().flatten().filter_map(|f| planner::reservable(f.as_str()?)).collect())
+    Ok(with_extra(store, &peer.id, facts(store, &peer.id)?)?["files"].as_array().into_iter().flatten().filter_map(|f| planner::reservable(f.as_str()?)).collect())
+}
+
+/// Task facts with the files that were added since (`projects::delivery::expand`). Work that declared
+/// none reserves the whole project already.
+fn with_extra(store: &Store, id: &str, mut task: Value) -> Result<Value> {
+    if let Some(files) = task.get_mut("files").and_then(Value::as_array_mut).filter(|f| !f.is_empty()) {
+        files.extend(crate::projects::delivery::extra_files(store, id)?.into_iter().map(Value::String));
+    }
+    Ok(task)
+}
+
+/// Whether others wait for this worker's files right now.
+pub(crate) fn holds_files(store: &Store, t: &Thread) -> Result<bool> {
+    let mut other = t.clone();
+    other.session_id = None;
+    let unconfirmed: HashMap<_, _> = crate::optimization::holds::reserved(&store.conn(), &t.project_id)?.into_iter().collect();
+    Ok(t.profile != "read_only" && reservation(store, t, &other, &unconfirmed)?.files())
+}
+
+/// Another writer that holds one of these files, with the file.
+pub(crate) fn writer_of(st: &AppState, t: &Thread, wanted: &[String]) -> Result<Option<(Thread, String)>> {
+    for peer in st.store.threads(Some(&t.project_id))? {
+        if peer.kind != "worker" || peer.id == t.id || !holds_files(&st.store, &peer)? {
+            continue;
+        }
+        let files = known_files(&st.store, &peer)?;
+        // One that declared nothing uses everything.
+        let declared = facts(&st.store, &peer.id)?["files"].as_array().is_some_and(|f| !f.is_empty());
+        if let Some(w) = wanted.iter().find(|w| !declared || files.iter().any(|f| planner::shares(f, w))) {
+            return Ok(Some((peer, w.clone())));
+        }
+    }
+    Ok(None)
 }
 
 /// What a peer without a slot holds. `expired` says that its last sign is `KEEP_FILES_MS` old.
@@ -344,7 +401,7 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
         return Ok(None);
     }
     let store = &st.store;
-    let task = facts(store, &t.id)?;
+    let task = with_extra(store, &t.id, facts(store, &t.id)?)?;
     let mut config = json!({});
     for p in routing::layers(store, &t.backend, Some(&t.project_id), Some(&t.id), None)? {
         for k in ["profile", "max_parallel", "max_retries", "provider_caps"] {
@@ -439,7 +496,7 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
         if peer.project_id != t.project_id || (!holds && !dependencies.contains(&peer.id)) {
             continue;
         }
-        let mut row = facts(store, &peer.id)?;
+        let mut row = with_extra(store, &peer.id, facts(store, &peer.id)?)?;
         row["id"] = json!(peer.id);
         row["provider"] = json!(peer.backend);
         row["status"] = json!(if active {
@@ -517,6 +574,10 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
 }
 
 pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
+    // Before anything else: a paused project starts nothing, whatever else would let it.
+    if t.kind == "worker" && crate::projects::pause::is(st, &t.project_id) {
+        return Ok(Some(crate::projects::pause::plan(t)));
+    }
     let Some((config, capacity)) = planner_state(st, t)? else { return Ok(None) };
     let mut p = planner::plan(&config);
     ensure!(

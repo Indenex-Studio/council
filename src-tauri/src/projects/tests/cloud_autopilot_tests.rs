@@ -834,7 +834,7 @@ async fn coordinator_cloud_review_counts_only_for_its_start_commit() {
     }
     // A read-only worker is never reviewed (its branch is never published).
     let mut reviewer_as_target = st.store.thread(&r.id).unwrap();
-    assert!(crate::mcp::tools::record_verdict(&st, &t, &mut reviewer_as_target, true, "x", &head, "codex", "x").await.unwrap_err().to_string().contains("never reviewed"));
+    assert!(crate::mcp::tools::record_verdict(&st, &t, &mut reviewer_as_target, true, "x", &head, "codex", "x", &Default::default()).await.unwrap_err().to_string().contains("never reviewed"));
 
     // The reviewer pushes its own commit to the branch and passes it: not recorded.
     let own = push(root, &work, "reviewer-change");

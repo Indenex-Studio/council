@@ -215,7 +215,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
             // A cloud worker's own push already updated its pull request.
             || (t.cloud && t.pr_url.is_some())
             || !st.store.project(&t.project_id).is_ok_and(|p| p.github_repo.is_some())
-            || clear_sweep::at_work(st, &t) || held(st, &t.id).is_some()
+            || clear_sweep::at_work(st, &t) || held(st, &t.id).is_some() || super::pause::is(st, &t.project_id)
             || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
         {
             continue;

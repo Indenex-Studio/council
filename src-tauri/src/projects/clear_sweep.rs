@@ -111,7 +111,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
                 return;
             }
         }
-        if !may_clear || at_work(st, &t) || auto_publish::held(st, &t.id).is_some()
+        if !may_clear || at_work(st, &t) || auto_publish::held(st, &t.id).is_some() || super::pause::is(st, &t.project_id)
             || !due(st, format!("clear:{}:{evidence}{}", t.id, player_reports::ok_key(st, &t)))
         {
             continue;

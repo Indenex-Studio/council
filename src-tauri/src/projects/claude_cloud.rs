@@ -192,7 +192,9 @@ fn marked_turn(st: &AppState, message: &str, t: &Thread) -> Result<Option<i64>> 
 
 /// The turn that the commit at `head` on GitHub marks as finished for this worker, if any.
 pub async fn finished(st: &AppState, repo: &str, head: &str, t: &Thread) -> Result<Option<i64>> {
-    marked_turn(st, &commit_message(st, repo, head).await?, t)
+    let message = commit_message(st, repo, head).await?;
+    super::delivery::record_evidence_lines(&st.store, t, &message);
+    marked_turn(st, &message, t)
 }
 
 /// A reviewer's report from the commit at `head`, without its finish trailer, and the turn it

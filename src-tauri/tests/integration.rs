@@ -244,11 +244,18 @@ async fn coordinator_runs_workers_through_mcp() {
     let mut rv = Helper::start(&rl.env);
     rv.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
     let reviewed = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    // Work with one owner needs findings it can act on. A bare failure is refused, and says why.
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": false, "summary": "Missing tests for the login path."}));
+    assert!(err && out.contains("at least one finding"), "{out}");
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": false, "summary": "Missing tests for the login path.",
+        "findings": [{"problem": "The login path has no tests", "steps": "Run the tests", "acceptance": "A test logs in", "evidence": "No test mentions login"}]}));
     assert!(!err, "{out}");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
+    // A pass has to say what became of each open finding.
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass."}));
+    assert!(err && out.contains("F1"), "{out}");
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass.", "resolved": ["F1"]}));
     assert!(!err, "{out}");
     let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();
     assert_eq!((rev.status.as_deref(), rev.label.as_str()), (Some("passed"), "Reviewer"));

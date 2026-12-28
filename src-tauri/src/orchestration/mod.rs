@@ -296,6 +296,14 @@ fn validate(v: &Value, provider: Option<&str>) -> Result<()> {
                 "Parallel limit must be 0–64"
             ),
             "max_retries" => ensure!(x.is_u64(), "Expected nonnegative retry limit"),
+            // Who may review at all. Unlike the account preferences, nothing falls back past it.
+            "review_providers" => {
+                let list = x.as_array().context("Expected a list of review providers")?;
+                ensure!(!list.is_empty(), "Name at least one review provider");
+                for p in list {
+                    BackendKind::parse(p.as_str().context("Expected a provider")?)?;
+                }
+            }
             "cross_provider_review" => ensure!(
                 matches!(x.as_str(), Some("off" | "prefer" | "require")),
                 "Invalid review policy"
@@ -500,6 +508,15 @@ pub fn launch(
     explicit: Option<&str>,
     options: Option<&Value>,
 ) -> Result<Choice> {
+    // Every start, restart, retry and message asks here, so an excluded provider can't review by
+    // any route, also not a review that was already queued when the user excluded it.
+    let reviews = match options.map(|o| &o["task"]["review_of"]).filter(|r| r.is_string()) {
+        Some(_) => true,
+        None => agent.map(|id| dispatch::facts(store, id)).transpose()?.is_some_and(|f| f["review_of"].is_string()),
+    };
+    if reviews {
+        dispatch::may_review(store, project, account.kind.as_str())?;
+    }
     routing::select(
         store,
         s,
@@ -711,7 +728,7 @@ fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>
         None => json!([]),
     };
     Ok(
-        json!({"track_record":track_record,"cloud":input["cloud"]==true,"inherited_effort":inherited_effort,"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"constraints":constraints,"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
+        json!({"track_record":track_record,"cloud":input["cloud"]==true,"inherited_effort":inherited_effort,"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","review_providers","max_parallel","max_retries"],"benchmark":baseline(),"constraints":constraints,"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
     )
 }
 

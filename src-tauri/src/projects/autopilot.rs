@@ -59,7 +59,7 @@
 //! or a launch never returned a task ID, Council tells the coordinator and the user once
 //! (`escalate_lost_reviews`). A verdict that arrives later counts.
 use super::cloud::Outcome;
-use super::{coordinator, git, Sink};
+use super::{coordinator, delivery, git, parts, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
 use crate::store::{now_ms, CloudMonitor, Item, Store, Thread};
@@ -142,7 +142,7 @@ pub(crate) fn init(c: &rusqlite::Connection) -> Result<()> {
 /// Claim a step once. Only the caller that inserts the row runs it, and marks it `complete` once
 /// its side effect has happened. A claim left pending past `STALE_CLAIM_MS` was cut off by an
 /// exit, so exactly one later caller takes it over.
-fn claim(st: &AppState, thread: &str, sha: &str, action: &str, detail: Option<&str>) -> Result<bool> {
+pub(super) fn claim(st: &AppState, thread: &str, sha: &str, action: &str, detail: Option<&str>) -> Result<bool> {
     let c = st.store.conn();
     init(&c)?;
     let now = now_ms();
@@ -158,7 +158,7 @@ fn claim(st: &AppState, thread: &str, sha: &str, action: &str, detail: Option<&s
     )? == 1)
 }
 
-fn complete(st: &AppState, thread: &str, sha: &str, action: &str) {
+pub(super) fn complete(st: &AppState, thread: &str, sha: &str, action: &str) {
     let _ = st.store.conn().execute(
         "UPDATE autopilot_actions SET completed=1 WHERE thread_id=?1 AND sha=?2 AND action=?3",
         params![thread, sha, action],
@@ -254,7 +254,7 @@ pub(super) fn completed_at(st: &AppState, thread: &str, sha: &str, action: &str)
 }
 
 /// Give a claim back when its step could not start, so the next pass can try again.
-fn release(st: &AppState, thread: &str, sha: &str, action: &str) {
+pub(super) fn release(st: &AppState, thread: &str, sha: &str, action: &str) {
     let _ = st.store.conn().execute(
         "DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action=?3",
         params![thread, sha, action],
@@ -393,6 +393,10 @@ pub(crate) enum Step {
     Commit,
     /// Start `count` more reviewers for this head.
     Review { count: usize },
+    /// Finished its turn with committed work, without saying that it is ready: ask once.
+    AskReady,
+    /// A finished part goes to the owner of the whole instead of a reviewer.
+    HandOver,
     /// Send the failed verdicts at this head back to the worker.
     Correct { findings: Vec<String> },
     /// The worker's process crashed: resume it (the `attempt`th time at this head).
@@ -431,6 +435,13 @@ pub(crate) struct Facts {
     pub correction_limit: u32,
     /// Distinct passing accounts this worker needs (two for critical work).
     pub required: usize,
+    /// It owns a deliverable, so only its own word sends a commit to review (see `delivery`).
+    pub owned: bool,
+    pub ready: bool,
+    /// It does a part of somebody else's deliverable.
+    pub part: bool,
+    /// Reviews of this head that the coordinator started and that may still give a verdict.
+    pub asked: usize,
 }
 
 pub(crate) fn decide(f: &Facts) -> Step {
@@ -456,6 +467,9 @@ pub(crate) fn decide(f: &Facts) -> Step {
     if !f.ahead {
         return Step::Wait;
     }
+    if f.part {
+        return if f.ready { Step::HandOver } else { Step::AskReady };
+    }
     // The latest verdict per reviewer at this exact head. Earlier heads never count.
     let mut latest: Vec<&Verdict> = vec![];
     for v in f.verdicts.iter().filter(|v| v.sha == f.head) {
@@ -463,7 +477,13 @@ pub(crate) fn decide(f: &Facts) -> Step {
         latest.push(v);
     }
     let failed: Vec<String> = latest.iter().filter(|v| !v.passed).map(|v| v.summary.clone()).collect();
+    // Someone else's verdict never stands in for a review that may still be running.
+    let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers + f.blocked_reviewers.len()).max(f.unknown_reviewers) + f.asked;
     if !failed.is_empty() {
+        // The owner gets everybody's findings in one handoff, not one correction per reviewer.
+        if f.owned && outstanding > 0 && !f.corrected {
+            return Step::Wait;
+        }
         // The last correction uses up the limit before its turn starts, while this head still stands.
         // `Correct` can't be claimed twice, and escalates once that turn ends without a new commit.
         if f.corrections >= f.correction_limit && !f.corrected {
@@ -479,10 +499,12 @@ pub(crate) fn decide(f: &Facts) -> Step {
     if accounts.len() >= f.required {
         return Step::Done;
     }
-    // Someone else's verdict never stands in for a review that may still be running.
-    let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers + f.blocked_reviewers.len()).max(f.unknown_reviewers);
     if outstanding > 0 {
         return Step::Wait;
+    }
+    // A checkpoint is nobody's business but its author's.
+    if f.owned && !f.ready {
+        return Step::AskReady;
     }
     if let Some(why) = f.blocked_reviewers.first() {
         return Step::Escalate {
@@ -1021,6 +1043,13 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
             None => true,
         })
         .count();
+    let owned = delivery::enrolled(&st.store, &t.id)?;
+    // A web session's head counts as finished only through its own finish line (`claude_facts`).
+    let ready = owned && idle && !head.is_empty() && (super::claude_cloud::applies(t) || delivery::is_ready(&st.store, t, &items, &head)?);
+    if ready {
+        delivery::mark_ready(&st.store, t, &head, "its finish line")?;
+    }
+    let asked = if owned { asked_live(st, &t.id, &head, &verdicts, &reviews)? } else { 0 };
     let facts = crate::orchestration::dispatch::facts(&st.store, &t.id).unwrap_or(Value::Null);
     let correction_limit = facts["max_retries"].as_u64().map(|n| n as u32).unwrap_or(DEFAULT_CORRECTIONS);
     let critical = crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(false);
@@ -1048,7 +1077,21 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         corrected: done.iter().any(|c| c.action == "correct" && c.sha == head),
         correction_limit,
         required: if critical { 2 } else { 1 },
+        owned,
+        ready,
+        part: owned && delivery::part(&st.store, &t.id)?.is_some(),
+        asked,
     })
+}
+
+/// Reviews of this head that Council didn't start itself, still queued or at work.
+fn asked_live(st: &AppState, thread: &str, head: &str, verdicts: &[Verdict], own: &[&Claimed]) -> Result<usize> {
+    let now = now_ms();
+    Ok(delivery::reviewers_at(&st.store, thread, head)?.into_iter()
+        .filter(|id| !own.iter().any(|c| c.detail.as_deref() == Some(id)) && !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
+        .filter_map(|id| st.store.thread(&id).ok())
+        .filter(|r| r.created_by != ORIGIN && under_way(r, now) && !is_blocked(st, thread, &r.id))
+        .count())
 }
 
 /// Send a handoff message (commit request, correction, reminder). Sending starts the thread's
@@ -1134,9 +1177,8 @@ pub(crate) fn take_held(st: &AppState) -> Vec<String> {
     std::mem::take(&mut held.waiting).into_iter().collect()
 }
 
-#[cfg(test)]
 pub(crate) fn is_held(st: &AppState, id: &str) -> bool {
-    st.autopilot_held.lock().unwrap().waiting.contains(id)
+    st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner()).waiting.contains(id)
 }
 
 /// Send handoff messages that waited, before a heartbeat's queue pass starts new work. A web
@@ -1205,6 +1247,15 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     }
     let Ok(since) = enabled_since(st) else { return };
     let Ok(t) = st.store.thread(thread_id) else { return };
+    if super::pause::is(st, &t.project_id) {
+        // Nothing starts, but a verdict that arrives late is kept.
+        if let Some(target) = review_target(st, &t).filter(|_| t.cloud) {
+            if let Err(e) = cloud_verdict(st, &t, &target).await {
+                eprintln!("council: cloud review by thread {} not recorded: {e:#}", t.number);
+            }
+        }
+        return;
+    }
     // Hidden from the board by the user: Council leaves it exactly as it is.
     if crate::orchestration::archive::is_archived(&st.store.conn(), &t.id) {
         return;
@@ -1289,7 +1340,24 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                 return escalate(st, sink, t, &head, "it still has uncommitted changes after being asked to commit them").await;
             }
         }
+        Step::Review { .. } if f.owned && parts::take_in(st, sink, t, &head).await? > 0 => parts::report_missing(st, sink, t, &head)?,
         Step::Review { count } => start_reviews(st, sink, t, &head, count, f.reviewers, false).await?,
+        Step::HandOver => parts::hand_over(st, sink, t, &head).await?,
+        Step::AskReady => {
+            // One that commits more each time it is asked, and never says so, is the coordinator's to read.
+            let asked = history(st, &t.id)?.iter().filter(|c| c.action == "ask-ready" && c.completed && c.sha != head).count();
+            if asked < READY_ASKS && claim(st, &t.id, &head, "ask-ready", None)? {
+                let Some(_slot) = take_slot(st, sink, t).await else {
+                    release(st, &t.id, &head, "ask-ready");
+                    return Ok(());
+                };
+                send_step(st, sink, &t.id, &ask_ready(t, &head), || release(st, &t.id, &head, "ask-ready")).await?;
+                complete(st, &t.id, &head, "ask-ready");
+            } else if asked >= READY_ASKS || answered_without_change(st, t, &head, "ask-ready") {
+                let text = format!("Thread {} \"{}\" ended its turn at {} without saying that it is ready, so it isn't being reviewed. Read its last message: answer it with message_worker if it waits for something, or call ready_for_review with its id if the work is finished.", t.number, t.title, &head[..8]);
+                report_once(st, sink, t, &head, "not-ready", &text)?;
+            }
+        }
         Step::Correct { findings } => {
             if claim(st, &t.id, &head, "correct", None)? {
                 // A correction resumes the worker on its route. When routing now blocks that route,
@@ -1321,11 +1389,20 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                         &head[..8]
                     )
                 };
-                for finding in &findings {
-                    text.push_str(&format!("\n- {finding}"));
+                let numbered: Vec<_> = if f.owned { delivery::findings(&st.store, &t.id)?.into_iter().filter(|f| f.open()).collect() } else { vec![] };
+                if numbered.is_empty() {
+                    for finding in &findings {
+                        text.push_str(&format!("\n- {finding}"));
+                    }
+                } else {
+                    text.push_str(&format!("This is everything the review found. The next one only checks these {} finding(s) and what your corrections touch, so fix the cause of each, show its acceptance test passing, and change nothing else. Hand the corrected commit in the same way as before.\n", numbered.len()));
+                    for finding in &numbered {
+                        text.push_str(&format!("\n- {}", finding.text()));
+                    }
                 }
                 send_step(st, sink, &t.id, &text, || release(st, &t.id, &head, "correct")).await?;
                 complete(st, &t.id, &head, "correct");
+                delivery::log(&st.store, &t.id, "correction", Some(&head), json!({}));
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" failed review at {}. Council sent the findings back for correction.", t.number, t.title, &head[..8])).await;
             } else if answered_without_change(st, t, &head, "correct") {
                 // A cloud task that can't push sends its fix as a patch instead.
@@ -1358,6 +1435,7 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                     }
                     return escalate(st, sink, t, &head, &format!("it passed review but its completion gate failed: {e:#}")).await;
                 }
+                delivery::log(&st.store, &t.id, "accepted", Some(&head), json!({}));
                 // Before it is done, while the evidence just checked still describes this thread.
                 let merging = match super::publication::clear_reviewed(st, sink, t).await {
                     Ok(text) => text,
@@ -1409,7 +1487,9 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
         },
         other => other,
     };
-    let light = matches!(&cloud_accounts, Err(why) if why == OUT_OF_CODEX);
+    // No builds here when only usage or the user's choice of reviewers keeps the review out of the cloud.
+    let limited = crate::orchestration::dispatch::review_providers(&st.store, Some(&t.project_id))?.is_some_and(|p| !p.iter().any(|p| p == "codex"));
+    let light = matches!(&cloud_accounts, Err(why) if why == OUT_OF_CODEX || (limited && st.settings().cloud_first));
     let (accounts, cloud) = match cloud_accounts {
         Ok(a) => (a, true),
         Err(why) => {
@@ -1435,7 +1515,10 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
         return Ok(());
     }
     let mut slots = (1..).map(|n| format!("review:{n}")).filter(|a| !taken.contains(a));
+    let owned = delivery::enrolled(&st.store, &t.id)?;
+    let mut rounds = if owned { delivery::plan_rounds(&st.store, t, head, required(st, t), count)?.into_iter() } else { vec![].into_iter() };
     for account in accounts {
+        let round = rounds.next();
         let action = slots.next().context("No review slot")?;
         if !claim(st, &t.id, head, &action, None)? {
             continue;
@@ -1460,7 +1543,7 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
             release(st, &t.id, head, &action);
             return Ok(());
         }
-        match start_reviewer(st, sink, &project, t, head, &account, cloud, light).await {
+        match start_reviewer(st, sink, &project, t, head, &account, cloud, light, round.as_ref()).await {
             Ok(reviewer) => {
                 set_detail(st, &t.id, head, &action, &reviewer.id);
                 complete(st, &t.id, head, &action);
@@ -1479,10 +1562,121 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
 /// No reviewer could be started. An `asked` one replaces a lost review, which this commit may have
 /// had after an earlier `escalate` step: that one says nothing about this failure.
 async fn no_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reason: &str, asked: bool) -> Result<()> {
+    // The user chose who may review. Until one of those accounts can, this waits: nobody else takes
+    // the review and nothing passes without it. Every heartbeat tries again.
+    if let Some(allowed) = crate::orchestration::dispatch::review_providers(&st.store, Some(&t.project_id))? {
+        let text = format!("Thread {} \"{}\" waits for its review of {}: only {} may review this project, and no such account can take it now ({reason}). Council starts the review by itself once one can. Nothing else is needed, and the work isn't published before that.", t.number, t.title, &head[..8.min(head.len())], allowed.join(" or "));
+        let step = format!("no-reviewer:{}", allowed.join(","));
+        report_once(st, sink, t, head, &step, &text)?;
+        set_detail(st, &t.id, head, &step, &format!("Waiting for a reviewer: only {} may review this project, and no such account can take it now", allowed.join(" or ")));
+        return Ok(());
+    }
     if asked {
         release(st, &t.id, head, "escalate");
     }
     escalate(st, sink, t, head, reason).await
+}
+
+/// Distinct passing accounts this work needs.
+fn required(st: &AppState, t: &Thread) -> usize {
+    if crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(true) { 2 } else { 1 }
+}
+
+/// How often Council asks one owner whether it is finished.
+const READY_ASKS: usize = 3;
+
+fn ask_ready(t: &Thread, head: &str) -> String {
+    let how = if t.cloud {
+        format!("push it and end your message with the line `{} <full commit SHA>`", delivery::READY_PREFIX)
+    } else {
+        format!("commit it and call ready_for_review (or end your message with the line `{} <full commit SHA>`)", delivery::READY_PREFIX)
+    };
+    format!("Your turn ended at {} without handing the work in, so nobody reviews it yet. If everything you were asked is finished, {how}. If you are not finished, go on. If you asked something, just say so again in one line: the coordinator answers.", &head[..8.min(head.len())])
+}
+
+/// Why a review of this owner's work at `head` that the coordinator asks for would be one too many,
+/// or None when it is owed.
+pub(crate) fn needless_review(st: &AppState, t: &Thread, head: &str) -> Result<Option<String>> {
+    if !delivery::enrolled(&st.store, &t.id)? {
+        return Ok(None);
+    }
+    if delivery::part(&st.store, &t.id)?.is_some() {
+        return Ok(Some("it is a part of another thread's deliverable, which is reviewed as a whole".into()));
+    }
+    let items = st.store.items(&t.id, None)?;
+    // A finished worker (an older pull request, say) can't hand anything in any more.
+    if t.status != "done" && !super::claude_cloud::applies(t) && !delivery::is_ready(&st.store, t, &items, head)? {
+        return Ok(Some("its author hasn't handed this commit in. Call ready_for_review with its id if the work is finished".into()));
+    }
+    let given = verdicts(&items);
+    let need = required(st, t);
+    if settled_by(&given, head, need) {
+        return Ok(Some("the reviews this commit needs are already in".into()));
+    }
+    let now = now_ms();
+    let done = history(st, &t.id)?;
+    let live = delivery::reviewers_at(&st.store, &t.id, head)?.into_iter()
+        .filter(|id| !given.iter().any(|v| v.by_thread == *id && v.sha == head) && !done.iter().any(|c| c.action == lost_step(id)) && !is_blocked(st, &t.id, id))
+        .filter_map(|id| st.store.thread(&id).ok()).filter(|r| under_way(r, now) || review_unknown(st, r) && r.status != "done").count();
+    let passed = passes(&given, head);
+    Ok((live + passed >= need).then(|| "a review of this commit is already under way".to_string()))
+}
+
+/// Distinct accounts whose latest verdict on this commit is a pass.
+fn passes(verdicts: &[Verdict], head: &str) -> usize {
+    let mut latest: std::collections::HashMap<&str, &Verdict> = Default::default();
+    for v in verdicts.iter().filter(|v| v.sha == head) {
+        latest.insert(&v.by_thread, v);
+    }
+    latest.values().filter(|v| v.passed).map(|v| v.by_account.as_deref().unwrap_or(&v.by_thread)).collect::<std::collections::HashSet<_>>().len()
+}
+
+pub(crate) fn has_pass(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
+    Ok(passes(&verdicts(&st.store.items(&t.id, None)?), head) > 0)
+}
+
+/// This commit has its verdict: enough passes, or a failure that sends it back.
+fn settled_by(verdicts: &[Verdict], head: &str, need: usize) -> bool {
+    let failed = verdicts.iter().rfind(|v| v.sha == head).is_some_and(|v| !v.passed);
+    failed || passes(verdicts, head) >= need
+}
+
+/// Why this queued review has nothing left to review, if so. From saved evidence only, so the queue
+/// can ask about every waiting review.
+pub(crate) fn stale_review(st: &AppState, r: &Thread) -> Result<Option<&'static str>> {
+    if r.status != "queued" {
+        return Ok(None);
+    }
+    let Some(round) = delivery::round(&st.store, &r.id)? else { return Ok(None) };
+    let t = st.store.thread(&round.target)?;
+    let given = verdicts(&st.store.items(&t.id, None)?);
+    if settled_by(&given, &round.sha, required(st, &t)) {
+        return Ok(Some("the commit it was to review already has its verdict"));
+    }
+    if t.status == "done" && r.created_by == ORIGIN {
+        return Ok(Some("the work it was to review is finished"));
+    }
+    if !t.cloud && t.worktree_path.as_deref().is_some_and(|w| Path::new(w).exists()) {
+        let wt = t.worktree_path.as_deref().unwrap_or_default();
+        if git::git(Path::new(wt), &["rev-parse", "HEAD"])?.trim() != round.sha {
+            return Ok(Some("its author has moved on to another commit"));
+        }
+    } else if super::claude_cloud::applies(&t) && head_read(&st.store, &t.id)?.is_some_and(|h| h != round.sha) {
+        return Ok(Some("its author has moved on to another commit"));
+    }
+    Ok(None)
+}
+
+/// Take back queued reviews that have nothing left to do. The queue never starts one of them.
+pub(crate) async fn retire_stale_reviews(st: &Arc<AppState>, sink: &Sink, project: Option<&str>) {
+    for r in st.store.threads(project).unwrap_or_default().into_iter().filter(|r| r.kind == "worker" && r.status == "queued") {
+        let (state, seen) = (st.clone(), r.clone());
+        let Ok(Ok(Some(why))) = tokio::task::spawn_blocking(move || stale_review(&state, &seen)).await else { continue };
+        super::note(st, sink, &r.id, &format!("Not started: {why}."));
+        if let Err(e) = super::mark_done(st, sink, &r.id).await {
+            eprintln!("council: couldn't take back the review by thread {}: {e:#}", r.number);
+        }
+    }
 }
 
 /// The step on the reviewed worker that says Council stopped waiting for this lost reviewer.
@@ -2355,7 +2549,8 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
             release(st, &r.id, "", "remind");
             return;
         };
-        let text = if r.cloud {
+        let again = missing(st, r);
+        let text = if !again.is_empty() { &*ask_verdict_again(st, r) } else if r.cloud {
             "You haven't given a verdict yet. Finish the review and end your final message with one line, exactly `COUNCIL_VERDICT: PASS <full commit SHA>`, `COUNCIL_VERDICT: FAIL <full commit SHA>` or, when this environment can't run a required check, `COUNCIL_VERDICT: BLOCKED <full commit SHA>`, naming the commit you inspected, with your summary above it."
         } else {
             "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings."
@@ -2384,10 +2579,16 @@ fn tell_unreviewed(st: &AppState, sink: &Sink, r: &Thread, target: &str) {
     }
 }
 
+/// The accounts that the user lets review this project.
+fn permitted(st: &AppState, project: &str, accounts: Vec<Account>) -> Result<Vec<Account>> {
+    let allowed = crate::orchestration::dispatch::review_providers(&st.store, Some(project))?;
+    Ok(accounts.into_iter().filter(|a| allowed.as_ref().is_none_or(|l| l.iter().any(|p| p == a.kind.as_str()))).collect())
+}
+
 /// Independent accounts for `count` more reviewers. Prefers the project's reviewer account, then
 /// another provider, then another account; never the author's account when it can be avoided.
 pub(crate) fn reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String]) -> Result<Vec<Account>> {
-    let accounts = st.store.accounts()?;
+    let accounts = permitted(st, &project.id, st.store.accounts()?)?;
     let having = |held: &dyn Fn(&str) -> bool| accounts.iter().filter(|a| held(&a.id)).map(|a| a.id.clone()).collect::<Vec<_>>();
     let limited = having(&|id| crate::chats::exhausted(st, id));
     let low = having(&|id| crate::chats::nearly_out(st, id));
@@ -2428,9 +2629,9 @@ pub(crate) fn pick_reviewers(accounts: &[Account], limited: &[String], preferred
     Ok(picked)
 }
 
-pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, account: &Account, cloud: bool, light: bool) -> Result<Thread> {
+pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, account: &Account, cloud: bool, light: bool, round: Option<&Value>) -> Result<Thread> {
     if cloud {
-        return start_cloud_reviewer(st, sink, t, head, account).await;
+        return start_cloud_reviewer(st, sink, t, head, account, round).await;
     }
     let mut base = t.base.clone().unwrap_or_else(|| "main".into());
     let branch = t.branch.clone().unwrap_or_default();
@@ -2451,6 +2652,7 @@ pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &cr
          For a failure, state exactly what must change.",
         number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task),
     );
+    let task = match round { Some(r) => task + &delivery::review_contract(&st.store, t, r, false)?, None => task };
     // Local only for lack of usage: that is no reason to build here.
     let task = if light { format!("{task}\n\n{NO_LOCAL_BUILDS}") } else { task };
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
@@ -2473,13 +2675,14 @@ pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &cr
         start_from: None,
     };
     let critical = crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(false);
-    match super::start_configured(st.clone(), sink.clone(), n.clone(), json!({"task": facts})).await {
+    let record = json!({"review": round});
+    match super::start_configured(st.clone(), sink.clone(), n.clone(), json!({"task": facts, "delivery": record})).await {
         // A review assignment asks the router for verified model evidence. Without any (no
         // confirmed subscription coverage yet), ordinary review still runs on the account's CLI
         // defaults; this module keeps the reviewer-to-worker link itself. Critical work never
         // drops its assignment, because its reviewer checks depend on it.
         Err(e) if !critical && e.to_string().contains("Routing blocked") => {
-            super::start_configured(st.clone(), sink.clone(), n, json!({})).await
+            super::start_configured(st.clone(), sink.clone(), n, json!({"delivery": record})).await
         }
         other => other,
     }
@@ -2512,7 +2715,7 @@ const OUT_OF_CODEX: &str = "Codex has almost none of its usage left, and a Claud
 
 /// Ends the task of anything that is on this computer only for lack of Codex usage. `verify` refuses
 /// a thread whose task has it ([`builds_held`]).
-pub(crate) const NO_LOCAL_BUILDS: &str = "Whatever this task says about building or testing: this runs on the user's computer only because Codex is out of usage, so don't build or test here. Read the code, and name in your summary the checks nobody has run.";
+pub(crate) const NO_LOCAL_BUILDS: &str = "Whatever this task says about building or testing: this runs on the user's computer only because no cloud reviewer can take it now, so don't build or test here. Read the code, and name in your summary the checks nobody has run.";
 
 /// Whether this thread must not build or test on this computer.
 pub(crate) fn builds_held(t: &Thread) -> bool {
@@ -2528,7 +2731,7 @@ fn web_reviewer_accounts(st: &AppState, project: &crate::store::Project, author:
     // A routing policy that a web session can't enforce keeps the review off the web.
     let options = json!({"cloud":true,"task":{"task_kind":"review","review_of":author.id,"routing_fallback":true}});
     let allowed = |a: &Account| crate::orchestration::launch(&st.store, &st.settings(), a, Some(&project.id), None, None, Some(&options)).is_ok();
-    let claude: Vec<Account> = st.store.accounts()?.into_iter()
+    let claude: Vec<Account> = permitted(st, &project.id, st.store.accounts()?)?.into_iter()
         .filter(|a| a.kind == crate::backends::BackendKind::Claude && !crate::chats::nearly_out(st, &a.id) && allowed(a)).collect();
     pick_reviewers(&claude, &[], project.reviewer_account_id.as_deref(), &author.backend, author.account_id.as_deref().unwrap_or_default(), require, false, count, used)
 }
@@ -2559,7 +2762,7 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
         return Err("review policy requires a provider other than Codex, and only Codex reviews in the cloud".into());
     }
     let limited: Vec<String> = crate::chats::limits(st).into_iter().filter(|l| l.limited).map(|l| l.account_id).collect();
-    let codex: Vec<Account> = st.store.accounts().map_err(|e| format!("{e:#}"))?.into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex).collect();
+    let codex: Vec<Account> = st.store.accounts().and_then(|a| permitted(st, &project.id, a)).map_err(|e| format!("{e:#}"))?.into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex).collect();
     if codex.is_empty() || codex.iter().all(|a| crate::chats::nearly_out(st, &a.id)) {
         // The author's own account only once no Codex account has anything left.
         let own = |a: &Account| Some(a.id.as_str()) == author.account_id.as_deref();
@@ -2569,7 +2772,7 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
         }
     }
     if codex.is_empty() {
-        return Err("no Codex account is set up".into());
+        return Err("no Codex account may review this, and Claude's web can't".into());
     }
     // Waiting there would hold the work until Codex resets. What the web can't take reviews here.
     if super::overflow::codex_nearly_out(st).map_err(|e| format!("{e:#}"))?
@@ -2586,7 +2789,7 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
         .map_err(|e| format!("{e:#}"))
 }
 
-async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, account: &Account) -> Result<Thread> {
+async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, account: &Account, round: Option<&Value>) -> Result<Thread> {
     let base = t.base.clone().context("Missing cloud base")?;
     let branch = t.branch.clone().context("Missing cloud branch")?;
     let task = format!(
@@ -2599,6 +2802,7 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
          or with `COUNCIL_VERDICT: BLOCKED {head}` when you found nothing wrong but this environment can't run a check the repository requires.",
         number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task),
     );
+    let task = match round { Some(r) => task + &delivery::review_contract(&st.store, t, r, true)?, None => task };
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
     let mut facts = json!({"task_kind":"review","review_of":t.id});
     if let Some(risk) = risk {
@@ -2623,9 +2827,10 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
         start_from: None,
     };
     let critical = crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(false);
-    match super::start_configured(st.clone(), sink.clone(), n.clone(), json!({"task": facts})).await {
+    let record = json!({"review": round});
+    match super::start_configured(st.clone(), sink.clone(), n.clone(), json!({"task": facts, "delivery": record})).await {
         Err(e) if !critical && e.to_string().contains("Routing blocked") => {
-            super::start_configured(st.clone(), sink.clone(), n, json!({})).await
+            super::start_configured(st.clone(), sink.clone(), n, json!({"delivery": record})).await
         }
         other => other,
     }
@@ -2716,6 +2921,10 @@ async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Op
     complete(st, &t.id, sha, &key);
     match pushed {
         Ok(head) => {
+            // Its author handed the patch in; the commit is Council's.
+            if delivery::said_ready(&st.store.items(&t.id, None)?) {
+                delivery::mark_ready(&st.store, t, &head, "its patch")?;
+            }
             super::note(st, sink, &t.id, &format!("The cloud task couldn't push, so Council applied the patch from its reply on this computer and pushed `{branch}` at {}.", &head[..8.min(head.len())]));
             schedule(st, sink, &t.id, 0);
             Ok(Patch::Pushed)
@@ -2824,6 +3033,11 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
     if verdicts(&items).iter().any(|v| v.by_thread == r.id && v.sha == sha) {
         return Ok(());
     }
+    // This very answer was incomplete: it waits for the reviewer's next one.
+    let incomplete = format!("incomplete:{}", last.id);
+    if completed_at(st, &r.id, &sha, &incomplete).is_some() {
+        return Ok(());
+    }
     // Each answer is handled once, whatever its outcome. A reviewer that was blocked may still give
     // its verdict on the same commit later, so that is a step of its own.
     let step = if outcome == Outcome::Blocked { "cloud-blocked" } else { "cloud-verdict" };
@@ -2849,12 +3063,27 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
         return blocked(st, r, &t, &sha, &last.text).await;
     }
     let by = format!("Thread {}: {}", r.number, r.title);
-    match crate::mcp::tools::record_verdict(st, r, &mut t, outcome == Outcome::Pass, &summary, &sha, &r.backend, &by).await {
+    let report = delivery::Report::from_text(&last.text);
+    match crate::mcp::tools::record_verdict(st, r, &mut t, outcome == Outcome::Pass, &summary, &sha, &r.backend, &by, &report).await {
         Ok(_) => {
             complete(st, &r.id, &sha, "cloud-verdict");
             // Autopilot's reviewers are finished by `reviewer_finished`; the coordinator's here.
             if r.created_by != ORIGIN {
                 let _ = super::mark_done_if(st, &st.sink(), r).await;
+            }
+            Ok(())
+        }
+        // Nothing was recorded, so nothing passes. The reviewer is asked for what is missing.
+        Err(e) if e.is::<delivery::Incomplete>() => {
+            release(st, &r.id, &sha, step);
+            if claim(st, &r.id, &sha, &incomplete, Some(&format!("{e:#}")))? {
+                complete(st, &r.id, &sha, &incomplete);
+            }
+            // Nobody else reminds a Codex reviewer that the coordinator started.
+            if r.created_by != ORIGIN && !super::claude_cloud::applies(r) && claim(st, &r.id, "", "remind", None)? {
+                let sent = send_step(st, &st.sink(), &r.id, &ask_verdict_again(st, r), || release(st, &r.id, "", "remind")).await;
+                if sent.is_ok() { complete(st, &r.id, "", "remind"); }
+                sent?;
             }
             Ok(())
         }
@@ -2876,6 +3105,16 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
             Err(e)
         }
     }
+}
+
+/// What Council still needs from a reviewer whose answer couldn't be recorded, or "".
+fn missing(st: &AppState, r: &Thread) -> String {
+    history(st, &r.id).unwrap_or_default().into_iter().rev().find(|c| c.action.starts_with("incomplete:")).and_then(|c| c.detail)
+        .map(|why| format!("Your verdict wasn't recorded: {why}. ")).unwrap_or_default()
+}
+
+fn ask_verdict_again(st: &AppState, r: &Thread) -> String {
+    format!("{}Give your whole answer again, with every COUNCIL_ line your task asks for and the COUNCIL_VERDICT line last.", missing(st, r))
 }
 
 /// Bring a Claude web reviewer's report into its thread. A web session reports no end of turn, so it
@@ -2930,8 +3169,8 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         return Ok(());
     }
     if claim(st, &r.id, "", "remind", None)? {
-        let text = "You haven't given a verdict yet. Finish the review and push it as described in your task.";
-        send_step(st, sink, &r.id, text, || release(st, &r.id, "", "remind")).await?;
+        let text = format!("{}You haven't given a verdict that counts yet. Finish the review and push it as described in your task.", missing(st, r));
+        send_step(st, sink, &r.id, &text, || release(st, &r.id, "", "remind")).await?;
         complete(st, &r.id, "", "remind");
     } else if completed_at(st, &r.id, "", "remind").is_some() && claim(st, &r.id, "", "silent", None)? {
         if !super::mark_done_if(st, sink, r).await? {
@@ -3004,7 +3243,7 @@ async fn refused(st: &Arc<AppState>, r: &Thread, target: &str, why: &str) {
 /// Council's own refs, so a local read-only reviewer can inspect that exact commit. Returns the
 /// base commit to diff against. The commit is content-addressed, so the source remote doesn't
 /// matter as long as the fetched SHA is the one GitHub reported.
-fn fetch_cloud_commit(repo: &Path, t: &Thread, head: &str) -> Result<String> {
+pub(super) fn fetch_cloud_commit(repo: &Path, t: &Thread, head: &str) -> Result<String> {
     let branch = t.branch.as_deref().context("Missing cloud branch")?;
     let base = t.base.as_deref().context("Missing cloud base")?;
     let refs = format!("refs/council/review/{}", t.id);
@@ -3019,7 +3258,7 @@ fn fetch_cloud_commit(repo: &Path, t: &Thread, head: &str) -> Result<String> {
 pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     for r in st.store.threads(None).unwrap_or_default() {
         // Autopilot's own reviewers only while it is on; the coordinator's always.
-        if is_cloud_reviewer(&r) && codex_cloud(&r) && (r.created_by != ORIGIN || enabled(st)) {
+        if is_cloud_reviewer(&r) && codex_cloud(&r) && !super::pause::is(st, &r.project_id) && (r.created_by != ORIGIN || enabled(st)) {
             super::steps::run(st, sink, format!("ask:{}", r.id), STEP, |st, sink| Box::pin(async move {
                 if let Err(e) = ask_lost_review(&st, &sink, &r).await {
                     eprintln!("council: couldn't ask reviewer thread {} for its verdict: {e:#}", r.number);
@@ -3041,6 +3280,7 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
             })).await;
         }
     }
+    retire_stale_reviews(st, sink, None).await;
     if !enabled(st) {
         disabled(st);
         // Coordinator cloud reviews are recorded with handoffs off too.
@@ -3081,7 +3321,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], corrections: 0, corrected: false, correction_limit: 2, required: 1 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], corrections: 0, corrected: false, correction_limit: 2, required: 1, owned: false, ready: false, part: false, asked: 0 }
     }
 
     #[test]

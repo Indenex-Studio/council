@@ -208,11 +208,14 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
     let book = Book { st, repo, configured: destination.configured(), now };
     let mut waiting = vec![];
     let mut stuck = false;
+    let mut paused = super::pause::is(st, &p.id);
     for (number, url, head) in robot::cleared(st, repo, &base).await? {
         // A pass merges whatever has the label, so what must not merge loses it first.
         let workers = book.workers(number, &url)?;
         let owner = workers.last().and_then(|t| st.store.project(&t.project_id).ok());
         let p = owner.as_ref().unwrap_or(p);
+        // One pass merges every cleared pull request, so none runs while one of them has to wait.
+        paused |= super::pause::is(st, &p.id);
         match unlabel(st, sink, p, &book, &workers, (number, &url, &head)).await {
             Ok(taken) => {
                 book.drop(number, "", "label-fails")?;
@@ -237,7 +240,7 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
             waiting.push(url);
         }
     }
-    if stuck || waiting.is_empty() {
+    if stuck || paused || waiting.is_empty() {
         return Ok(());
     }
     let robot = robot::find(st, repo).await?;
