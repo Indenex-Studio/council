@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { visualUrl, type Visual } from "../../api.svelte";
+  import { videoProblem } from "../../videoProblem";
   import { kind, title } from "./media";
   import type { Size } from "./annotations";
 
@@ -94,7 +95,7 @@
     onseeking={e => { track(e.currentTarget); }}
     onseeked={() => { if (alive) { ontime?.(); onstill?.(); } }} ontimeupdate={() => alive && ontime?.()}
     onpause={() => { if (alive) { onstop?.(); onstill?.(); } }} onended={() => alive && onstop?.()}
-    onerror={() => alive && failed("This video cannot be decoded here. Check the format and installed codecs.")}></video>
+    onerror={() => alive && failed(videoProblem(visual.mime))}></video>
 {/if}
 
 <style>

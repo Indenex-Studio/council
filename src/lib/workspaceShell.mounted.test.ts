@@ -101,3 +101,18 @@ it("carries a project tab through project selection and restores the desktop rai
   flushSync(() => layout.narrow = false);
   expect(app.rightOpen).toBe(true);
 });
+
+it("opens the worker map from the Map tab and scrolls a focused tab into view", async () => {
+  const seen: string[] = [];
+  Element.prototype.scrollIntoView = function () { seen.push(this.textContent!.trim()); };
+  try {
+    click(5);
+    expect(document.querySelector('main [aria-label="Task map"]')).toBeTruthy();
+    expect(document.querySelector('main [aria-label="Worker views"] [aria-pressed="true"]')?.textContent?.trim()).toBe("Map");
+    seen.length = 0;
+    tabs()[9].focus();
+    expect(seen).toEqual(["Appearance"]);
+  } finally {
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  }
+});

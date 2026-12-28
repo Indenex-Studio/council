@@ -618,3 +618,47 @@ it("keeps the selected worker, its evidence and the page limit when the same pro
   await settle();
   expect(select().value).toBe("p1");
 });
+
+it("keeps the worker list when the chosen worker can't be read", async () => {
+  page = async id => { if (id === "p1") throw Error("gone"); return { thread: worker(id), items: [] }; };
+  await start();
+  expect(target.querySelector('[role="alert"]')?.textContent).toContain("Review unavailable");
+  const select = target.querySelector("select")!;
+  select.value = "p2";
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  expect(target.querySelector("h1")?.textContent).toBe("Worker p2");
+  expect(target.querySelector('[role="alert"]')).toBeNull();
+});
+
+it("keeps the page and the focus while earlier evidence loads, fails or runs out", async () => {
+  let answer!: (more: boolean | Error) => void;
+  page = id => {
+    const { limit } = calls("thread_get").at(-1)![1] as { limit: number };
+    const result = (has_older: boolean) => ({ thread: worker(id), items: [review(head, false)], has_older });
+    return limit === 100 ? Promise.resolve(result(true)) : new Promise((done, fail) =>
+      answer = more => more instanceof Error ? fail(more) : done(result(more)));
+  };
+  await start();
+  const heading = target.querySelector("h1");
+  const load = button("Load earlier");
+  load.focus();
+  load.click();
+  await settle();
+  expect(target.querySelector("h1")).toBe(heading);
+  expect(document.activeElement).toBe(load);
+  expect(button("View decision").disabled).toBe(true);
+  load.click();
+  expect(calls("thread_get")).toHaveLength(2);
+  answer(Error("offline"));
+  await settle();
+  expect(body()).toContain("Earlier evidence couldn't be loaded");
+  expect(document.activeElement).toBe(load);
+  expect(button("View decision").disabled).toBe(false);
+  load.click();
+  await settle();
+  answer(false);
+  await settle();
+  expect(button("Load earlier")).toBeUndefined();
+  expect(document.activeElement?.textContent).toBe("Evidence");
+});

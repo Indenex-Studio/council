@@ -1,6 +1,7 @@
 <script lang="ts">
   // A shared image, video or 3D model: a thumbnail that opens full size (models open in the viewer).
   import { api, visualUrl } from "./api.svelte";
+  import { videoProblem } from "./videoProblem";
   import ModelViewer from "./ModelViewer.svelte";
   import { openLayer } from "./layers";
 
@@ -67,7 +68,7 @@
     {#if kind === "video"}
       {#if videoUrl}
         <!-- svelte-ignore a11y_media_has_caption -->
-        <video bind:this={player} src={videoUrl} controls playsinline onerror={() => (videoErr = "This video could not be decoded. Check the file and the available codecs.")}></video>
+        <video bind:this={player} src={videoUrl} controls playsinline onerror={() => (videoErr = videoProblem(type))}></video>
       {:else if !videoErr}<div class="cap">Loading video…</div>{/if}
       {#if videoErr}<div class="cap">{videoErr}</div>{/if}
     {:else if kind === "model"}

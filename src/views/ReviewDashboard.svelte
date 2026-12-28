@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick, untrack } from "svelte";
   import { onEvent, visualUrl, type Item, type Project, type ThreadEvent, type Decision } from "../lib/api.svelte";
   import { app } from "../lib/state.svelte";
   import { readQueue, readEvidence, stillOpen, type Queue, type SharedReview } from "./reviewEvidence";
@@ -12,6 +13,9 @@
   let refresh = $state(0);
   let limit = $state(100);
   let failed = $state(false);
+  let unread = $state(false);
+  let earlier = $state<"" | "loading" | "failed">("");
+  let article: HTMLElement;
   let stale = $state(false);
   let checking = $state(false);
   let broken = $state(false);
@@ -69,15 +73,36 @@
 
   $effect(() => {
     evidence = undefined;
-    checking = broken = false;
+    checking = broken = unread = false;
+    earlier = "";
     if (!queue || !worker) return;
     let active = true;
-    failed = false;
-    readEvidence(queue, worker, limit).then(result => {
+    readEvidence(queue, worker, untrack(() => limit)).then(result => {
       if (active) evidence = result;
-    }, () => { if (active) failed = true; });
+    }, () => { if (active) unread = true; });
     return () => { active = false; };
   });
+
+  // The page stays as it is, and keeps the keyboard focus, until the longer one is read.
+  async function loadEarlier() {
+    if (!queue || !worker || !evidence || earlier === "loading") return;
+    const from = { queue, worker, evidence };
+    const same = () => from.queue === queue && from.worker === worker && from.evidence === evidence;
+    earlier = "loading";
+    try {
+      const result = await readEvidence(queue, worker, limit + 100);
+      if (!same()) return;
+      const focused = !!document.activeElement?.closest(".earlier");
+      limit += 100;
+      evidence = result;
+      earlier = "";
+      checking = broken = false;
+      await tick();
+      if (focused && !result.older) article.querySelector<HTMLElement>(".evidence")?.focus({ preventScroll: true });
+    } catch {
+      if (same()) earlier = "failed";
+    }
+  }
 
   function openThread(id: string, itemId: string | null = null) {
     if (queue?.projectId === project.id && queue.workers.some(t => t.id === id)) {
@@ -93,7 +118,7 @@
   // Only hand off to the existing timeline DecisionCard. The backend checks
   // the actual branch head, latest request and media when the user answers.
   async function openDecision(d: Decision) {
-    if (!worker || checking || outdated || evidence?.decision !== d || project.id !== d.project_id) return;
+    if (!worker || checking || earlier === "loading" || outdated || evidence?.decision !== d || project.id !== d.project_id) return;
     const here = visit, checked = evidence;
     checking = true;
     const valid = await stillOpen(d, worker, limit, evidence.revision).catch(() => false);
@@ -125,7 +150,7 @@
 {/snippet}
 
 <div class="review" role="region" aria-label="Review dashboard">
-  <article>
+  <article bind:this={article}>
     <header>
       <span class="label">Review · {project.name}</span>
       <button onclick={() => refresh++}>Refresh</button>
@@ -146,7 +171,9 @@
       {#if stale}
         <p role="alert">Evidence may have changed. Refresh before opening a decision.</p>
       {/if}
-      {#if !evidence}
+      {#if unread}
+        <p role="alert">Review unavailable. Evidence is unconfirmed. Refresh to try again.</p>
+      {:else if !evidence}
         <p role="status">Loading evidence…</p>
       {:else}
         {@const e = evidence}
@@ -205,7 +232,7 @@
                 <div>
                   <div class="label">{d.asked_by} · {d.images.length} {d.images.length === 1 ? "visual" : "visuals"}</div>
                   <p>{d.question}</p>
-                  <button class="link" disabled={outdated || checking} onclick={() => openDecision(d)}>
+                  <button class="link" disabled={outdated || checking || earlier === "loading"} onclick={() => openDecision(d)}>
                     {checking ? "Checking request…" : "View decision in project chat"} {@render arrow()}
                   </button>
                 </div>
@@ -216,7 +243,7 @@
             {#if e.signoff}<p class="meta">Recorded response · {e.signoff.text} Current validity unconfirmed.</p>{/if}
           </section>
         {/if}
-        <h2>Evidence</h2>
+        <h2 class="evidence" tabindex="-1">Evidence</h2>
         {#if e.proof}
           <section>
             <b>Worker report · {e.proof.result}</b>
@@ -240,7 +267,10 @@
             </details>
           {/each}
         {/if}
-        {#if e.older}<button onclick={() => limit += 100}>Load earlier evidence</button>{/if}
+        {#if e.older}
+          <button class="earlier" aria-disabled={earlier === "loading"} onclick={loadEarlier}>{earlier === "loading" ? "Loading earlier evidence…" : "Load earlier evidence"}</button>
+          {#if earlier === "failed"}<p role="alert">Earlier evidence couldn't be loaded.</p>{/if}
+        {/if}
         <footer>
           <button class="link" onclick={() => openThread(worker!.id)}>Worker thread {@render arrow()}</button>
           <button class="link" onclick={chat}>Project chat {@render arrow()}</button>
