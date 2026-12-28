@@ -236,17 +236,25 @@ pub fn runs(ran: &str, wanted: &str) -> bool {
     !wanted.is_empty() && wanted.iter().all(|w| ran.contains(w))
 }
 
+/// Whether an exit code only says that the command was stopped from outside: by `timeout` (124), or by
+/// an interrupt, a kill or a request to end (as 128 + signal, or the signal below zero).
+pub fn cut_off(exit_code: i64) -> bool {
+    matches!(exit_code, 124 | 130 | 137 | 143 | -2 | -9 | -15)
+}
+
 /// How a run ended that Council made itself.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum End {
     Passed,
-    Failed,
-    /// It says nothing about the commit: it couldn't start, was cut off, or the files changed meanwhile.
+    /// With this exit code, given by the command itself.
+    Failed(i64),
+    /// It says nothing about the commit: it couldn't start, ran out of time, was killed, or the files
+    /// changed meanwhile.
     Neither,
 }
 
 /// Whether Council saw `ran` end like that, by the newest run it made of each part in its folder: all
-/// parts passed, or one failed. `seen` is the command, its folder and its end, oldest first.
+/// parts passed, or one failed with that exit code. `seen` is the command, its folder and its end, oldest first.
 pub fn backed(ran: &str, end: End, seen: &[(String, String, End)]) -> bool {
     let Some(ran) = parts(ran).filter(|p| !p.is_empty()) else { return false };
     let seen: Vec<(Vec<Step>, End)> = seen.iter().filter_map(|(command, dir, end)| {
@@ -254,7 +262,7 @@ pub fn backed(ran: &str, end: End, seen: &[(String, String, End)]) -> bool {
         Some((steps(command, &at)?.0, *end))
     }).collect();
     let mut ends = ran.iter().map(|part| seen.iter().rev().find(|(steps, _)| steps.contains(part)).map(|(_, end)| *end));
-    if end == End::Failed { ends.any(|e| e == Some(End::Failed)) } else { ends.all(|e| e == Some(end)) }
+    if matches!(end, End::Failed(_)) { ends.any(|e| e == Some(end)) } else { ends.all(|e| e == Some(end)) }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -372,19 +380,115 @@ pub fn tests_passed(summary: &str) -> bool {
     all > of(&not).into_iter().sum::<i64>()
 }
 
-/// Whether the user says here, plainly and without a condition, that this command isn't needed.
-pub fn waives(text: &str, command: &str) -> bool {
-    const SAYS: [&str; 11] = ["no longer", "not needed", "isn't needed", "not required", "isn't required", "don't need", "do not need", "doesn't need", "does not need", "needn't", "not necessary"];
-    const ONLY: [&str; 20] = ["if", "when", "unless", "until", "except", "only", "while", "on", "for", "in", "during", "before", "after", "always", "again", "as", "where", "but", "think", "whether"];
-    let mut plain = String::new();
-    for (i, part) in text.split('`').enumerate() {
-        plain.push_str(if i % 2 == 0 { part } else if runs(part, command) && runs(command, part) { " \u{1} " } else { " x " });
+/// One heading, bullet or paragraph, with its lines joined.
+struct Block {
+    indent: usize,
+    kind: char,
+    text: String,
+}
+
+fn blocks(text: &str) -> Vec<Block> {
+    let mut out: Vec<Block> = vec![];
+    let (mut fenced, mut apart) = (false, true);
+    for line in text.lines() {
+        let (body, indent) = (line.trim(), line.len() - line.trim_start().len());
+        if body.starts_with("```") {
+            fenced = !fenced;
+            apart = true;
+        } else if fenced || body.is_empty() {
+            apart = true;
+        } else {
+            let bullet = body.starts_with(['-', '*', '+']) && body[1..].starts_with(' ') || body.split_once(['.', ')']).is_some_and(|(n, rest)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with(' '));
+            let kind = if body.starts_with('#') { '#' } else if bullet { '-' } else { ' ' };
+            match out.last_mut() {
+                Some(b) if kind == ' ' && !apart && b.kind != '#' => {
+                    b.text.push(' ');
+                    b.text.push_str(body);
+                }
+                _ => out.push(Block { indent, kind, text: if bullet { body.split_once(' ').map_or(body, |(_, t)| t).into() } else { body.into() } }),
+            }
+            apart = false;
+        }
     }
-    // A line break inside a sentence is none of its own.
-    plain.replace('’', "'").replace("\n\n", ". ").replace("\n-", ". ").replace("\n*", ". ").replace(['\n', '\t'], " ").replace(['!', ';'], ". ").replace('?', " unless. ").split(". ").any(|s| {
-        let s = s.to_lowercase();
-        s.contains('\u{1}') && SAYS.iter().any(|w| s.contains(w)) && !s.split(|c: char| !c.is_alphanumeric()).any(|w| ONLY.contains(&w))
-    })
+    out
+}
+
+/// Whether a sentence is, as a whole, one of the ways to say that the command isn't needed. `\u{1}` is
+/// the command. Anything more or anything else (a condition, "optional", "skip") is no such sentence.
+fn exempts(sentence: &str) -> bool {
+    let words: Vec<&str> = sentence.split_whitespace().collect();
+    let words = match words.as_slice() { [rest @ .., "any", "more"] | [rest @ .., "anymore"] => rest, all => all };
+    let need = |w: &str| matches!(w, "needed" | "required" | "necessary");
+    let who = |w: &[&str]| matches!(w, ["you" | "we" | "reviewers" | "workers"] | ["the" | "a", "reviewer" | "worker"] | ["the", "reviewers" | "workers"]);
+    // "The proof `x` is no longer needed", "`x` isn't required any more"
+    let named = match words {
+        ["the", "proof" | "command" | "test" | "tests" | "build" | "check" | "run", rest @ ..] | ["the" | "running", rest @ ..] => rest,
+        all => all,
+    };
+    match named {
+        ["\u{1}", "is", "no", "longer", w] | ["\u{1}", "is", "not", w] | ["\u{1}", "isn't", w] if need(w) => return true,
+        _ => {}
+    }
+    // "Reviewers don't need to run `x`", "You no longer need `x`"
+    let Some(at) = words.iter().position(|w| *w == "need") else { return false };
+    let not = match &words[..at] {
+        [rest @ .., "do" | "does", "not"] | [rest @ .., "don't" | "doesn't"] | [rest @ .., "no", "longer"] => rest,
+        _ => return false,
+    };
+    who(not) && matches!(&words[at + 1..], ["\u{1}"] | ["to", "run", "\u{1}"])
+}
+
+/// Whether the user says here, in so many words and without a condition, that this command isn't
+/// needed. Every mention of it has to say so: with another one next to it the text isn't clear.
+pub fn waives(text: &str, command: &str) -> bool {
+    const LIMITS: [&str; 24] = ["if", "when", "whenever", "unless", "until", "except", "only", "while", "for", "during", "before", "after", "but", "however", "this", "that", "these", "those", "then",
+        "otherwise", "still", "yet", "on", "in"];
+    let limits = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| LIMITS.contains(&w));
+    let all = blocks(text);
+    let mut waived = 0;
+    for (i, b) in all.iter().enumerate() {
+        let mut plain = String::new();
+        for (n, part) in b.text.split('`').enumerate() {
+            plain.push_str(if n % 2 == 0 { part } else if same(part, command) { "\u{1}" } else { "\u{2}" });
+        }
+        let plain = plain.replace('’', "'").replace("(\u{1})", "\u{1}").replace(['!', ';'], ".").replace('?', "?.").to_lowercase();
+        let sentences: Vec<&str> = plain.split_inclusive('.').collect();
+        for (at, s) in sentences.iter().enumerate().filter(|(_, s)| s.contains('\u{1}')) {
+            // What comes before a list, above it or right after the sentence can limit it.
+            let next = sentences.get(at + 1).copied().unwrap_or_default();
+            let heading = all[..i].iter().rev().find(|x| x.kind == '#').is_some_and(|h| limits(&h.text));
+            let above = all[..i].iter().rev().find(|x| !(x.kind == '-' && b.kind == '-' && x.indent == b.indent));
+            let under = above.is_some_and(|x| x.kind != '#' && (x.text.ends_with(':') || (x.kind == '-' && x.indent < b.indent)));
+            if !exempts(s.trim_end_matches('.')) || limits(next) || heading || under {
+                return false;
+            }
+            waived += 1;
+        }
+    }
+    waived > 0 && !shown(text, command)
+}
+
+/// Whether a text gives the command on a line of its own or in a code block.
+fn shown(text: &str, command: &str) -> bool {
+    let mut fenced = false;
+    let mut code = String::new();
+    for line in text.lines() {
+        fenced ^= line.trim_start().starts_with("```");
+        if fenced || line.trim_start().starts_with("```") {
+            code.push_str(line);
+            code.push('\n');
+        }
+    }
+    commands(&code, "").iter().any(|c| same(&c.command, command)) || text.lines().any(|l| same(l.trim().trim_start_matches("$ "), command))
+}
+
+fn same(a: &str, b: &str) -> bool {
+    runs(a, b) && runs(b, a)
+}
+
+/// Whether a text names this command as code, whatever it says about it.
+pub fn mentions(text: &str, command: &str) -> bool {
+    text.split('`').enumerate().any(|(i, part)| i % 2 == 1 && same(part, command)) || shown(text, command)
 }
 
 /// The builds and tests a text asks for: what it writes as code and doesn't advise against.
@@ -424,7 +528,10 @@ pub fn commands(text: &str, source: &str) -> Vec<Required> {
         for (i, part) in line.split('`').enumerate() {
             if i % 2 == 1 {
                 let sentence = before.rsplit(['.', ';', '!', '?']).next().unwrap_or_default().to_lowercase();
-                let refused = ["never", "don't", "do not", "must not", "not run", "avoid", "instead of", "rather than", "no longer"].iter().any(|n| sentence.contains(n));
+                let refused = ["never", "don't", "do not", "must not", "not run", "avoid", "instead of", "rather than", "no longer"].iter()
+                    .filter_map(|n| sentence.rfind(n)).max()
+                    // "Never skip `x`" and "don't merge without `x`" ask for it.
+                    .is_some_and(|at| !["skip", "without", "omit", "forget", "bypass", "leave out", "optional", "before", "until", "unless"].iter().any(|w| sentence[at..].contains(w)));
                 if !refused {
                     add(part, "");
                 }
@@ -506,7 +613,7 @@ mod tests {
 
     #[test]
     fn a_claimed_run_needs_a_seen_one() {
-        let seen = |rows: &[(&str, &str, bool)]| rows.iter().map(|(c, d, ok)| (c.to_string(), d.to_string(), if *ok { End::Passed } else { End::Failed })).collect::<Vec<_>>();
+        let seen = |rows: &[(&str, &str, bool)]| rows.iter().map(|(c, d, ok)| (c.to_string(), d.to_string(), if *ok { End::Passed } else { End::Failed(1) })).collect::<Vec<_>>();
         let ok = seen(&[("cargo test --lib", "src-tauri", false), ("cargo test --lib", "src-tauri", true)]);
         assert!(backed("cd src-tauri && cargo test --lib", End::Passed, &ok) && backed("cd ./src-tauri/ && cargo test --lib", End::Passed, &ok));
         assert!(!backed("cargo test --lib", End::Passed, &ok), "it ran in another folder");
@@ -514,9 +621,10 @@ mod tests {
         assert!(!backed("cargo test --lib", End::Passed, &seen(&[("cargo test --lib", "", true), ("cargo test --lib", "", false)])));
         // A claimed failure as well: the newest run of one part has to have failed.
         let red = seen(&[("npm test", "ui", true), ("npm test", "ui", false), ("npm test", "api", true)]);
-        assert!(backed("cd ui && npm test", End::Failed, &red) && backed("cd ui && npm test && cd ../api && npm test", End::Failed, &red));
-        assert!(!backed("cd api && npm test", End::Failed, &red) && !backed("npm test", End::Failed, &red) && !backed("cd ui && npm test", End::Failed, &seen(&[("npm test", "ui", false), ("npm test", "ui", true)])));
-        for end in [End::Passed, End::Failed] {
+        assert!(backed("cd ui && npm test", End::Failed(1), &red) && backed("cd ui && npm test && cd ../api && npm test", End::Failed(1), &red));
+        assert!(!backed("cd api && npm test", End::Failed(1), &red) && !backed("npm test", End::Failed(1), &red) && !backed("cd ui && npm test", End::Failed(1), &seen(&[("npm test", "ui", false), ("npm test", "ui", true)])));
+        assert!(!backed("cd ui && npm test", End::Failed(2), &red), "another exit code is another run");
+        for end in [End::Passed, End::Failed(1)] {
             assert!(!backed("npm test", end, &[("npm test".into(), String::new(), end), ("npm test".into(), String::new(), End::Neither)]));
         }
     }
@@ -554,13 +662,23 @@ mod tests {
     #[test]
     fn only_a_plain_word_of_the_user_waives_a_command() {
         let c = "python3 scripts/proof.py";
-        for yes in ["`python3 scripts/proof.py` is no longer needed.", "Reviewers don't need to run `python3 scripts/proof.py` any more. Use `make test`.", "Be brief.\n- The proof (`python3 scripts/proof.py`)\n  isn't required"] {
-            assert!(waives(yes, c), "{yes}");
+        let x = "`python3 scripts/proof.py`";
+        for yes in ["X is no longer needed.", "X isn't required any more", "The proof X is not necessary.", "The proof (X)\n  isn't required", "Reviewers don't need to run X any more. Use `make test`.", "You no longer need X.", "The reviewer does not need to run X!",
+            "Be brief.\n- Use `make test`.\n- X is no longer needed.\n- Test well.", "# Rules\n\nX is no longer required.", "X is no longer needed. X isn't required."] {
+            assert!(waives(&yes.replace('X', x), c), "{yes}");
         }
-        for no in ["Never run `python3 scripts/proof.py` on the user's computers.", "`python3 scripts/proof.py` is not needed on Windows", "`python3 scripts/proof.py` isn't needed if only docs changed", "`python3 scripts/proof.py --check` is no longer needed",
-            "Run `python3 scripts/proof.py`. The old one is no longer needed.", "Is `python3 scripts/proof.py` no longer needed?", "python3 scripts/proof.py is no longer needed", "Don't run `python3 scripts/proof.py`", ""] {
-            assert!(!waives(no, c), "{no}");
+        for no in ["X is no longer optional.", "X is no longer optional: it is required.", "X is not optional", "X isn't optional any more", "X is no longer skipped", "You no longer need to skip X.", "You don't need to ask before you run X.", "You do not need approval to run X.",
+            "Don't skip X", "It is not true that X is no longer needed.", "I doubt X is no longer needed", "Nobody said X is no longer needed", "X is needed, `make test` is no longer needed.", "`make test` is no longer needed, X is.", "X is not needed on Windows", "X isn't needed if only docs changed",
+            "X isn't needed yet", "X is not required to be fast", "X is no longer needed. Only on Windows, though.", "X is no longer needed. That holds for docs.", "On Windows:\n- X is no longer needed.", "On Windows:\n\n- Use `make test`.\n- X is no longer needed.",
+            "- When only docs change\n  - X is no longer needed.", "## When only docs change\n\nX is no longer needed.", "X is no longer needed. Run X.", "X is no longer needed.\n```\npython3 scripts/proof.py\n```", "```\nX is no longer needed.\n```", "> X is no longer needed.", "\"X is no longer needed.\"",
+            "Never run X on the user's computers.", "`python3 scripts/proof.py --check` is no longer needed", "Run X. The old one is no longer needed.", "Is X no longer needed?", "X is no longer needed?", "python3 scripts/proof.py is no longer needed", "Don't run X", "X", ""] {
+            assert!(!waives(&no.replace('X', x), c), "{no}");
         }
+        // Words against leaving a command out ask for it.
+        for asks in ["Never skip X.", "Don't merge without X.", "Do not push until X passes", "X is no longer optional.", "Never publish before X"] {
+            assert_eq!(commands(&asks.replace('X', x), "x").len(), 1, "{asks}");
+        }
+        assert!(commands(&"Never run X here. Without a display, don't run X.".replace('X', x), "x").is_empty());
     }
 
     #[test]

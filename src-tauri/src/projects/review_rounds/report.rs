@@ -4,7 +4,7 @@
 //! in a fenced `council-review` block above its `COUNCIL_VERDICT` line.
 
 use super::checklist::{Kind, Spec};
-use super::proof::{runs, shows, tells_of_failure, tests_passed, Shows};
+use super::proof::{cut_off, runs, shows, tells_of_failure, tests_passed, Shows};
 use crate::projects::cloud::{Outcome, VERDICT_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -354,6 +354,10 @@ fn proof(spec: &Spec, r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<St
     let uncounted: Vec<String> = runs.iter().filter(|x| x.passed() && shows(&x.command) >= Shows::Tests && !tests_passed(&x.summary)).map(|x| format!("`{}`", x.command.trim())).collect();
     if !uncounted.is_empty() {
         out.push(format!("No test passed in {}, or the summary doesn't say how many did (for example \"212 passed, 0 failed, 3 skipped\"). A run that tested nothing proves nothing.", list(&uncounted)));
+    }
+    let stopped: Vec<String> = runs.iter().filter(|x| x.result == "failed" && x.exit_code.is_some_and(cut_off)).map(|x| format!("`{}`", x.command.trim())).collect();
+    if !stopped.is_empty() {
+        out.push(format!("Stopped from outside (a time limit or a kill), which says nothing about the commit: {}. Leave it out and mark its item blocked with what happened. If the commit itself makes it hang, report that as a finding with steps that show it.", list(&stopped)));
     }
     let red: Vec<String> = runs.iter().filter(|x| x.passed() && shows(&x.command) > Shows::Nothing && tells_of_failure(&x.summary)).map(|x| format!("`{}`", x.command.trim())).collect();
     if !red.is_empty() {

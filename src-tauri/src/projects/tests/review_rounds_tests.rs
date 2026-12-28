@@ -504,7 +504,7 @@ async fn a_local_failure_needs_the_failed_run_it_claims() {
     let v = start("local").await;
     let mut report = v.report("FAIL", "Loses the last line").await;
     report["proof"]["runs"] = json!([{"command": "cargo test --lib", "result": "failed", "exit_code": 101, "summary": "11 passed, 1 failed"}]);
-    for state in ["", "passed", "error", "interrupted"] {
+    for state in ["", "passed", "error", "interrupted", "timed_out", "killed"] {
         if !state.is_empty() { fixture::seen(&v.st, &v.r.id, &v.head, "cargo test --lib", state); }
         let told = v.answer("FAIL", &v.head, "Broken.", Some(&report)).await.unwrap();
         assert!(told.contains("Council has no failed run of `cargo test --lib`"), "{state}: {told}");
@@ -631,6 +631,136 @@ async fn a_verdict_that_cant_be_checked_now_is_read_again() {
                 autopilot::advance(&v.st, &v.st.sink(), &v.r.id).await;
             }
             assert_eq!(v.verdicts(), ["passed"], "{route}, {reminded}");
+            v.end().await;
+        }
+    }
+}
+
+/// A worker with automatic corrections, and a reviewer on each route.
+struct Handoff {
+    _d: tempfile::TempDir,
+    st: Arc<AppState>,
+    t: Thread,
+    r: Thread,
+    head: String,
+    spec: crate::projects::review_rounds::checklist::Spec,
+}
+
+impl Handoff {
+    async fn start(route: &str) -> Self {
+        let (d, st, _sink, t) = claude_fixture().await;
+        let head = "c".repeat(40);
+        fs::write(d.path().join("head"), &head).unwrap();
+        fs::write(d.path().join("message"), claude_cloud::done_line(&t, 0)).unwrap();
+        let r = st.store.create_thread(&t.project_id, "Review", "Inspect", if route == "codex" { "codex" } else { "claude" }, t.account_id.as_deref().unwrap(), None, "read_only", "user").unwrap();
+        st.store.conn().execute("UPDATE threads SET cloud=?2 WHERE id=?1", rusqlite::params![r.id, route != "local"]).unwrap();
+        let r = st.store.thread(&r.id).unwrap();
+        let spec = fixture::round(&st, &r.id, &t.id, &head).await.unwrap().spec;
+        enable_handoffs(&st, &t);
+        Self { _d: d, st, t, r, head, spec }
+    }
+
+    async fn verdict(&self, word: &str, report: &Value) -> std::result::Result<String, String> {
+        let mut given = crate::projects::review_rounds::Given::arguments(word == "PASS", "Read it all.", Some(report));
+        if word == "FAIL" { given.outcome = cloud::Outcome::Fail; }
+        crate::mcp::tools::record_verdict(&self.st, &self.r, &mut self.st.store.thread(&self.t.id).unwrap(), &given, &self.head, &self.r.backend, "Reviewer").await.map_err(|e| e.to_string())
+    }
+
+    /// Let the worker's passes run, and count the corrections it was charged.
+    async fn corrections(&self) -> usize {
+        for _ in 0..3 { autopilot::advance(&self.st, &self.st.sink(), &self.t.id).await; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        autopilot::history(&self.st, &self.t.id).unwrap().iter().filter(|c| c.action == "correct").count()
+    }
+
+    fn held(&self) -> Option<String> {
+        crate::projects::review_rounds::held(&self.st.store, &self.t.id, &self.head).unwrap()
+    }
+}
+
+/// Whatever id a confirmed blocker comes back under, it stays one until its number is answered: the
+/// commit stays held, and the worker is charged once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_blocker_cant_be_made_small_under_its_first_id() {
+    for route in ROUTES {
+        let h = Handoff::start(route).await;
+        let fail = fixture::report(&h.spec, "FAIL", "Loses the last line");
+        h.verdict("FAIL", &fail).await.unwrap();
+        assert_eq!(h.corrections().await, 1, "{route}");
+        for (id, severity, title, why) in [("F1", "follow_up", "Loses the last line", "Finding F1 is R1, which you confirmed as blocking"), ("R1", "follow_up", "A detail", "Finding R1 is R1, which you confirmed as blocking"),
+            ("F1", "blocking", "Another problem", "Finding F1 is already R1")] {
+            let word = if severity == "blocking" { "FAIL" } else { "PASS" };
+            let mut v = fixture::report(&h.spec, word, "");
+            v["findings"] = fail["findings"].clone();
+            for (k, x) in [("id", id), ("severity", severity), ("title", title), ("kind", if severity == "blocking" { "crash" } else { "other" })] { v["findings"][0][k] = json!(x); }
+            let e = h.verdict(word, &v).await.unwrap_err();
+            assert!(e.contains(why) && e.contains("doesn't count"), "{route}, {id}: {e}");
+            assert!(h.held().unwrap().contains("R1"), "{route}, {id}");
+            assert!(review_gate(&h.st, &h.t).await.is_err(), "{route}, {id}");
+            assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (1, 1), "{route}, {id}");
+        }
+        let kept = crate::projects::review_rounds::fixture::confirmed(&h.st.store, &h.t.id);
+        assert_eq!(kept, [("Loses the last line".to_string(), true, true)], "{route}");
+        // Saying it again as it was is fine, and answering its number takes it back.
+        h.verdict("FAIL", &fail).await.unwrap();
+        assert!(h.held().is_some());
+        let spec = fixture::round(&h.st, &h.r.id, &h.t.id, &h.head).await.unwrap().spec;
+        h.verdict("PASS", &fixture::report(&spec, "PASS", "")).await.unwrap();
+        assert!(h.held().is_none(), "{route}");
+    }
+}
+
+/// A run that was stopped is no failure of the commit: nobody is charged, nothing is recorded, and a
+/// run that did fail counts once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_run_charges_nobody() {
+    for route in ROUTES {
+        let h = Handoff::start(route).await;
+        let claim = |code: Value| {
+            let mut v = fixture::report(&h.spec, "FAIL", "The tests fail");
+            v["proof"]["runs"] = json!([{"command": "cargo test --lib", "result": "failed", "exit_code": code, "summary": "Stopped after 600 s"}]);
+            v
+        };
+        for (state, code, why) in [("timed_out", json!(124), "Stopped from outside"), ("killed", json!(137), "Stopped from outside"), ("timed_out", json!(null), "exit_code"), ("killed", json!(101), "no failed run"), ("timed_out", json!(1), "no failed run")] {
+            // Only this computer has records to compare a made-up exit code with.
+            if route != "local" && why == "no failed run" { continue; }
+            if route == "local" { fixture::seen(&h.st, &h.r.id, &h.head, "cargo test --lib", state); }
+            let e = h.verdict("FAIL", &claim(code.clone())).await.unwrap_err();
+            assert!(e.contains(why), "{route}, {state}, {code}: {e}");
+            assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (0, 0), "{route}, {state}, {code}");
+            assert!(crate::projects::review_rounds::fixture::confirmed(&h.st.store, &h.t.id).is_empty());
+            assert!(review_gate(&h.st, &h.t).await.is_err());
+        }
+        if route == "local" { fixture::seen(&h.st, &h.r.id, &h.head, "cargo test --lib", "failed"); }
+        h.verdict("FAIL", &claim(json!(101))).await.unwrap();
+        assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (1, 1), "{route}");
+        assert!(h.held().is_some());
+    }
+}
+
+/// "No longer optional" doesn't excuse the proof, on any route: the commit isn't passed or published,
+/// and the worker isn't charged.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unclear_word_doesnt_excuse_the_proof() {
+    for route in ROUTES {
+        for (said, excused) in [("`python3 scripts/proof.py` is no longer optional.", false), ("`python3 scripts/proof.py` is no longer needed.", true)] {
+            let v = start_on(route, "Review it", |d, st, t| {
+                fs::write(d.path().join("rules"), "Prove changes with `python3 scripts/proof.py`.\n").unwrap();
+                st.store.add_item(&t.id, "user", &st.settings().user_name, said, None, None, None).unwrap();
+            }).await;
+            assert_eq!(v.r.task.contains("isn't needed any more by"), excused, "{route}: {}", v.r.task);
+            let mut report = v.report("PASS", "").await;
+            *report["checks"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == "run:python3 scripts/proof.py").unwrap() =
+                json!({"id": "run:python3 scripts/proof.py", "status": "not_applicable", "reason": "The user said that nobody needs it"});
+            report["proof"]["runs"][0]["command"] = json!("cargo test");
+            if route == "local" { fixture::seen(&v.st, &v.r.id, &v.head, "cargo test", "passed"); }
+            let told = v.answer("PASS", &v.head, "All good.", Some(&report)).await;
+            if excused {
+                assert_eq!((told, v.verdicts()), (None, vec!["passed".to_string()]), "{route}");
+            } else {
+                assert!(told.unwrap().contains("Only the user can say that it isn't needed"), "{route}");
+                v.counts_for_nothing(route).await;
+            }
             v.end().await;
         }
     }

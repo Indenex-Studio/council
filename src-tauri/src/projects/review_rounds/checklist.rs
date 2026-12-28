@@ -98,13 +98,13 @@ impl Spec {
     }
 
     /// Where the user says that this build or test isn't needed. Only the user can: a commit that takes
-    /// it out of the rules can't. The newest word counts, and an unclear one changes nothing.
+    /// it out of the rules can't. The newest word about it counts, and only a clear one excuses it.
     pub fn waived(&self, need: &Required) -> Option<String> {
         let mut by = need.waived.clone();
         for n in self.notes.iter().filter(|n| n.from == super::decisions::USER && n.superseded_by.is_none()) {
             if super::proof::waives(&n.said, &need.command) {
                 by = Some(n.id.clone());
-            } else if super::proof::commands(&n.said, "").iter().any(|c| super::proof::runs(&c.command, &need.command)) {
+            } else if super::proof::mentions(&n.said, &need.command) {
                 by = None;
             }
         }

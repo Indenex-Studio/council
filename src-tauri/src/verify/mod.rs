@@ -599,12 +599,13 @@ impl Service {
         Ok(rows)
     }
 
-    /// A finished run, for tests of what Council makes of it.
+    /// A finished run, for tests of what Council makes of it. "killed" is one that failed without an exit code.
     #[cfg(test)]
     pub fn note_run(&self, thread: &str, sha: &str, command: &str, state: &str) {
         let (dir, command) = command.strip_prefix("cd ").and_then(|c| c.split_once(" && ")).unwrap_or(("", command));
-        self.db().execute("INSERT INTO runs(id,key,project_id,thread_id,command,dir,tree,source,lane,state,queued_ms,log_path,reusable) VALUES(?1,?1,'p',?2,?3,?7,'-','commit '||?4,'light',?5,?6,'',0)",
-            params![uuid::Uuid::new_v4().to_string(), thread, command, sha, state, now_ms(), dir]).unwrap();
+        let (state, code) = match state { "passed" => (state, Some(0)), "failed" => (state, Some(101)), "killed" => ("failed", None), _ => (state, None) };
+        self.db().execute("INSERT INTO runs(id,key,project_id,thread_id,command,dir,tree,source,lane,state,exit_code,queued_ms,log_path,reusable) VALUES(?1,?1,'p',?2,?3,?7,'-','commit '||?4,'light',?5,?8,?6,'',0)",
+            params![uuid::Uuid::new_v4().to_string(), thread, command, sha, state, now_ms(), dir, code]).unwrap();
     }
 
     /// The finished runs one session itself started on a commit, oldest first. One on another commit

@@ -332,12 +332,12 @@ pub fn own_open(store: &Store, reviewer: &str, target: &str, head: &str) -> Resu
     own(&store.conn(), reviewer, target, head)
 }
 
-/// The numbers a report's findings already have.
-pub fn numbered(store: &Store, reviewer: &str, target: &str, head: &str, r: &Report) -> Result<Vec<i64>> {
+/// The findings of a report that have a number already, by their place in it, whatever id they use.
+pub fn numbered(store: &Store, reviewer: &str, target: &str, head: &str, r: &Report) -> Result<Vec<(usize, i64)>> {
     let c = store.conn();
     let mut out = vec![];
-    for f in &r.findings {
-        out.extend(has_number(&c, reviewer, target, head, f)?);
+    for (i, f) in r.findings.iter().enumerate() {
+        out.extend(has_number(&c, reviewer, target, head, f)?.map(|n| (i, n)));
     }
     Ok(out)
 }

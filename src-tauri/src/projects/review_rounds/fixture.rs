@@ -97,3 +97,8 @@ pub fn legacy(store: &Store, reviewer: &str, target: &str) {
 pub fn saved(store: &Store, target: &str) -> Vec<(String, String, String)> {
     store::reports(store, target).unwrap().into_iter().map(|r| (r.state, r.verdict, r.problems.join("\n"))).collect()
 }
+
+/// The title of every finding with a number, whether it is open, and whether it blocks.
+pub fn confirmed(store: &Store, target: &str) -> Vec<(String, bool, bool)> {
+    store::findings(store, target).unwrap().into_iter().map(|k| (k.finding.title.clone(), k.open, k.finding.blocking())).collect()
+}

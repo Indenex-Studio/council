@@ -128,8 +128,8 @@ The checklist holds:
 placeholders, and what a sentence advises against ("never run ..."). The repository's rules are read at the reviewed commit and where the work began. A
 command that the commit itself took out of the rules stays as mandatory as it was. A script such as `scripts/proof.py` is the project's own
 proof: it is run whole or `blocked`. Any other command may be not applicable only when that whole proof ran. Only the user can excuse a command: a plain sentence
-without a condition ("`make old-test` is no longer needed") in the house rules, the project instructions, a message to the worker or an answer. The newest word counts,
-and an unclear one changes nothing (`proof::waives`). Arguments and variables belong to the command: with `PYTEST_ADDOPTS=...`, `CI=1` or a filter it is another one. Only options and
+without a condition ("`make old-test` is no longer needed", "Reviewers don't need to run `make old-test`") in the house rules, the project instructions, a message to the worker or an answer. The whole sentence has to be of
+that form, with nothing around it that limits it (`proof::waives`): "no longer optional" or "not needed on Windows" excuses nothing. The newest word about a command counts, so any later mention that isn't as clear takes the excuse back. Arguments and variables belong to the command: with `PYTEST_ADDOPTS=...`, `CI=1` or a filter it is another one. Only options and
 variables that can't choose tests are ignored (`HARMLESS` and `plain` in `proof.rs`). The folder belongs to it too:
 `cd ui && npm test` is no proof for `cd api && npm test`, and a command without a folder is one for the top of the checkout. In a block of code a `cd` line holds for the lines
 below it. If the project names none, a PASS needs some build or test that really ran.
@@ -252,11 +252,12 @@ A report doesn't count when:
 - the commit, the verdict line, the report's verdict, its findings and its runs contradict each other
 - a run is called passed and its summary tells of a failure ("11 passed, 1 failed")
 - a named build or test is called not applicable, the user didn't excuse it, and the project's whole proof didn't run
-- a blocking finding this reviewer confirmed on this commit is left out, or an earlier blocking one is reported as a follow-up under its number
+- a blocking finding this reviewer confirmed on this commit is left out, or an earlier blocking one is reported as a follow-up, under its number or under the id it first had (`F1`). That first id can't stand for another problem on the same commit either
+- a failed run was stopped from outside (exit code 124, 130, 137 or 143, or no exit code). A time limit or a kill says nothing about the commit: its item is `blocked`
 - the proof names another tree than the commit's, or a PASS lists no run or a failed one
 - a run has no exit code that fits its result, or a test run doesn't say that at least one test passed ("0 passed, 12 skipped" and "12 tests, 12 skipped" don't)
 - a `run:` item is called checked and the proof has no such run of the whole command in its folder, or a PASS has only set-up and preflight runs
-- it comes from a local reviewer, and Council has no `verify` run of a command it lists that this reviewer started on this very commit and that ended as it says. That goes for a claimed failure too, so a FAIL can't charge the worker for a run that never failed
+- it comes from a local reviewer, and Council has no `verify` run of a command it lists that this reviewer started on this very commit and that ended as it says, with the same exit code. A run that timed out or was killed counts as neither passed nor failed. That goes for a claimed failure too, so a FAIL can't charge the worker for a run that never failed
 - a PASS comes from a review that was told to build nothing on this computer (see the limits)
 - two findings have the same id or are the same finding under two ids (`F1` and the `R1` it was given), or an earlier number is written another way (`R01`)
 - a finding belongs to an item, or repeats an earlier finding, that the report marks not applicable or blocked

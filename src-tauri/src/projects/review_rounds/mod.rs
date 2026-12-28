@@ -4,7 +4,7 @@
 //! route, before it records anything.
 
 mod brief;
-mod checklist;
+pub(crate) mod checklist;
 mod decisions;
 mod proof;
 mod report;
@@ -188,8 +188,7 @@ async fn resolve(st: &AppState, t: &Thread, spec: &mut Spec) -> Result<()> {
     }
     let mut seen = BTreeSet::new();
     all.retain(|r| seen.insert(r.command.clone()));
-    let asked = proof::commands(&own, "");
-    for r in all.iter_mut().filter(|r| proof::waives(&own, &r.command) && !asked.iter().any(|a| a.command == r.command)) {
+    for r in all.iter_mut().filter(|r| proof::waives(&own, &r.command)) {
         r.waived = Some("the user's instructions".into());
     }
     spec.commands = Some(all);
@@ -353,7 +352,18 @@ pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &s
     if let Some(r) = &report {
         // A blocking finding this reviewer confirmed on this commit doesn't go away by being left out.
         let named = store::numbered(&st.store, &reviewer.id, &t.id, head, r)?;
-        for k in store::own_open(&st.store, &reviewer.id, &t.id, head)?.iter().filter(|k| k.finding.blocking() && !named.contains(&k.n)) {
+        for k in store::own_open(&st.store, &reviewer.id, &t.id, head)?.iter().filter(|k| k.finding.blocking()) {
+            // Under whatever id it comes back, it is the same finding.
+            if let Some((i, _)) = named.iter().find(|(_, n)| *n == k.n) {
+                let f = &r.findings[*i];
+                let (id, title) = (f.id.trim(), k.finding.title.trim());
+                if !f.blocking() {
+                    problems.push(format!("Finding {id} is R{0}, which you confirmed as blocking on this commit: \"{title}\". If it isn't so, answer R{0} in `checks` and say why. Report what is left of it, or another problem, under a new id.", k.n));
+                } else if f.known().is_none() && f.title.trim() != title {
+                    problems.push(format!("Finding {id} is already R{0} on this commit: \"{title}\". Report that one again as R{0}, and give another problem a new id.", k.n));
+                }
+                continue;
+            }
             if round.spec.check(&format!("R{}", k.n)).is_none() {
                 round.spec.checks.push(earlier(k, round.spec.cloud));
             }
@@ -440,15 +450,19 @@ fn unseen(st: &AppState, reviewer: &str, head: &str, r: &Report) -> Vec<String> 
     let seen: Vec<(String, String, proof::End)> = runs.into_iter().map(|r| {
         let end = match r.state.as_str() {
             // With a note, the files changed while it ran.
-            "passed" if r.note.is_none() => proof::End::Passed,
-            "failed" | "timed_out" => proof::End::Failed,
+            "passed" if r.note.is_none() && r.exit_code == Some(0) => proof::End::Passed,
+            // Without an exit code of its own it was killed, and a run out of time never ended.
+            "failed" => match r.exit_code.map(i64::from) {
+                Some(c) if c != 0 && !proof::cut_off(c) => proof::End::Failed(c),
+                _ => proof::End::Neither,
+            },
             _ => proof::End::Neither,
         };
         (r.command, r.dir, end)
     }).collect();
     r.proof.runs.iter().filter_map(|x| {
-        let (end, what) = if x.passed() { (proof::End::Passed, "passing") } else { (proof::End::Failed, "failed") };
-        (!proof::backed(&x.command, end, &seen)).then(|| format!("Council has no {what} run of `{}` on this commit that you started, or its last one ended otherwise. Call `verify` with this commit and fresh true, and give the result it shows.", x.command.trim()))
+        let (end, what) = if x.passed() { (proof::End::Passed, "passing") } else { (proof::End::Failed(x.exit_code.unwrap_or_default()), "failed") };
+        (!proof::backed(&x.command, end, &seen)).then(|| format!("Council has no {what} run of `{}` on this commit that you started, or its last one ended otherwise. Call `verify` with this commit and fresh true, and give the result and exit code it shows. A run that timed out or was killed is neither: leave it out and mark its item blocked.", x.command.trim()))
     }).collect()
 }
 

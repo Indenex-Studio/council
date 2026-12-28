@@ -173,7 +173,10 @@ fn the_projects_own_proof_cant_be_replaced() {
     skip(&mut v, "run:python3 scripts/proof.py");
     let free = "`python3 scripts/proof.py` is no longer needed.";
     for (notes, ok) in [(vec![note("MSG-1", "the coordinator", free)], false), (vec![note("MSG-1", decisions::USER, free)], true),
-        (vec![note("MSG-1", decisions::USER, free), note("MSG-2", decisions::USER, "Do run `python3 scripts/proof.py` after all.")], false)] {
+        (vec![note("MSG-1", decisions::USER, "`python3 scripts/proof.py` is no longer optional.")], false),
+        (vec![note("MSG-1", decisions::USER, free), note("MSG-2", decisions::USER, "Do run `python3 scripts/proof.py` after all.")], false),
+        // A newer word that isn't clear takes the older one back.
+        (vec![note("MSG-1", decisions::USER, free), note("MSG-2", decisions::USER, "Don't skip `python3 scripts/proof.py`.")], false)] {
         let of = Spec { notes, ..s.clone() };
         assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), ok, "{:?}", check(&of, &v, Outcome::Pass));
         assert_eq!(brief::text("x", &job().1, &of, Route::Local, &Default::default()).contains("isn't needed any more by MSG-1"), ok);
@@ -208,6 +211,17 @@ fn contradictions_are_refused() {
     let mut v = complete(&s, "BLOCKED", "No display here");
     v["proof"] = json!({"tree": TREE, "runs": [{"command": "make test", "result": "failed", "exit_code": 1, "summary": "1 of 3 failed"}]});
     refused(&v, Outcome::Blocked, "BLOCKED contradicts a failed run");
+    // One that was stopped, or has no exit code, says nothing about the commit.
+    for (code, why) in [(json!(124), "Stopped from outside"), (json!(137), "Stopped from outside"), (json!(-9), "Stopped from outside"), (json!(null), "exit_code")] {
+        let mut v = fail.clone();
+        v["proof"]["runs"] = json!([{"command": "make test", "result": "failed", "exit_code": code, "summary": "Stopped after 600 s"}]);
+        refused(&v, Outcome::Fail, why);
+    }
+    for code in [1, 101, 134, 139] {
+        let mut v = fail.clone();
+        v["proof"]["runs"] = json!([{"command": "make test", "result": "failed", "exit_code": code, "summary": "1 of 3 failed"}]);
+        assert!(check(&s, &v, Outcome::Fail).is_empty(), "{code}");
+    }
     // A finding against something that doesn't apply, or that nobody looked at.
     for (status, reason) in [("not_applicable", "Nothing is saved by this change"), ("blocked", "No old database to try it with")] {
         let mut v = fail.clone();
