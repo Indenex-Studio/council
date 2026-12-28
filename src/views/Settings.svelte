@@ -2,7 +2,7 @@
   import { openLayer } from "../lib/layers";
   import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
-  import Appearance from "./Appearance.svelte";
+  import Appearance, { type AppearanceEdits } from "./Appearance.svelte";
   import { api, backendLabel, inTauri, isRemote, type BackendKind, type McpServer, type Settings } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import { updates } from "../lib/updates.svelte";
@@ -14,6 +14,9 @@
   import DispatchHolds from "../lib/DispatchHolds.svelte";
   import { notify, askNotifications } from "../lib/remote.svelte";
   import OptimizationSettings from "../lib/optimization/SettingsPanel.svelte";
+
+  // Unsaved typography and zoom, kept while another section is open. Leaving Settings drops them, like the form below.
+  let appearanceEdits = $state<AppearanceEdits>({ project: "", pending: {}, reset: false });
 
   // Local editable copy; saved with the Save button.
   let draft = $state<Settings | null>(null);
@@ -28,29 +31,33 @@
     if (!draft && app.settings) load();
   });
 
+  /** What the form held at one moment: its settings, and the two lists as they were typed. */
+  type Form = { form: Settings | null; allow: string; sites: string };
   let saving = false;
-  /** Save was clicked while another save was under way. */
-  let again = false;
+  /** The form as it was when Save was clicked during another save. What was typed after that click isn't submitted. */
+  let next: Form | null = null;
   /** Discard was clicked while a save was under way. */
   let discarded = false;
   /** The form as it was last saved or discarded. What differs from it was typed since. */
-  let mark = { form: null as Settings | null, allow: "", sites: "" };
-  const marked = () => ({ form: edited(), allow: allowText, sites: sitesText });
+  let mark: Form = { form: null, allow: "", sites: "" };
+  const marked = (): Form => ({ form: edited(), allow: allowText, sites: sitesText });
 
   async function save() {
-    again = saving;
+    next = marked();
     if (saving) return;
     saving = true;
-    do {
-      again = false;
-      await saveNow();
-    } while (again && current() !== baseline);
+    while (next && JSON.stringify(next.form) !== baseline) {
+      const form: Form = next;
+      next = null;
+      await saveNow(form);
+    }
+    next = null;
     saving = false;
   }
-  async function saveNow() {
-    const sent = edited();
+  async function saveNow(form: Form) {
+    const sent = form.form;
     if (!sent || !base) return;
-    mark = marked();
+    mark = form;
     discarded = false;
     saveErr = saveMsg = null;
     try {
@@ -66,16 +73,23 @@
       if (discarded) showCurrent();
     }
   }
-  /** Shows the settings as they are now, keeping only what was typed since `mark`. */
+  /** Shows the settings as they are now, keeping only what was typed since `mark`. A waiting save keeps what was typed up to its click. */
   function showCurrent() {
-    const [typed, before] = [marked(), mark];
+    const typed = marked();
+    if (next) {
+      showSince(next);
+      next = marked();
+    }
+    showSince(typed);
+  }
+  function showSince(typed: Form) {
     load();
     if (!typed.form || !draft) return;
     for (const [k, v] of Object.entries(typed.form)) {
-      if (k !== "command_allowlist" && k !== "allowed_sites" && JSON.stringify(v) !== JSON.stringify(before.form?.[k as keyof Settings])) Object.assign(draft, { [k]: v });
+      if (k !== "command_allowlist" && k !== "allowed_sites" && JSON.stringify(v) !== JSON.stringify(mark.form?.[k as keyof Settings])) Object.assign(draft, { [k]: v });
     }
-    if (typed.allow !== before.allow) allowText = typed.allow;
-    if (typed.sites !== before.sites) sitesText = typed.sites;
+    if (typed.allow !== mark.allow) allowText = typed.allow;
+    if (typed.sites !== mark.sites) sitesText = typed.sites;
   }
 
 
@@ -150,7 +164,7 @@
   function discard() {
     load();
     // A save that is under way goes on. The form shows its result when it's done.
-    [discarded, again, mark] = [true, false, marked()];
+    [discarded, next, mark] = [true, null, marked()];
   }
 
   // ---- shared tools (MCP servers) ----
@@ -306,7 +320,7 @@
       {:else if tab === "devices"}
         <DeviceSettings />
       {:else if tab === "appearance"}
-        <Appearance />
+        <Appearance bind:edits={appearanceEdits} />
       {:else if draft}
         {#if tab === "general"}
     <div class="grid">

@@ -133,11 +133,7 @@ pub fn save_form(st: &Arc<AppState>, sent: Json, base: Option<&Json>) -> Result<
     // Just switched to "Everything": answer the requests already waiting too, unless it was turned off again.
     if after.auto_approve == "all" && before.auto_approve != "all" {
         let st = st.clone();
-        tauri::async_runtime::spawn(async move {
-            if st.settings().auto_approve == "all" {
-                projects::approve_waiting(&st).await
-            }
-        });
+        tauri::async_runtime::spawn(async move { projects::approve_waiting(&st).await });
     }
     notices.context("Your settings were saved, but worker notices couldn't be set up")?;
     Ok(after)

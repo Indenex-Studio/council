@@ -7,12 +7,12 @@ Mount `src/views/Appearance.svelte` without props inside a scrollable page. Sett
 component in its Appearance section. T616 owns the two-row shell, centered tab list and horizontal
 tab scrolling. The appearance component does not mount navigation or change the active project.
 
-## What works today
+## Saving
 
-Reading, resolving and previewing. **Nothing can be saved yet**, not even the theme: every save answers `unsupported` before
-anything is sent, and the editor says so. The backend keeps the `ui_preferences` record, but it can only replace all settings at
-once (`settings_set`). A font saved that way carries a copy of every other setting from a moment ago, and can turn "Approve by
-itself" back from Nothing to Everything or undo a new worker limit. There is no fallback to `settings_set`, and none may be added.
+The editor saves through `preferences_patch`, which changes only appearance and never carries approvals or limits. Its rules are in
+[ui131-settings-patch.md](ui131-settings-patch.md). `appearancePort.patch` in `state.svelte.ts` connects it. There is no
+fallback to `settings_set`, which sends whole settings, and none may be added. With a backend that lacks the command, every
+save answers `unsupported` before anything is sent, and the editor says so.
 
 | Value | Kept in |
 |---|---|
@@ -20,40 +20,6 @@ itself" back from Nothing to Everything or undo a new worker limit. There is no 
 | Accent, weight, line height, letter and word spacing, project overrides | the `ui_preferences` record |
 
 There is no `localStorage` copy: Remote, sync and backups would not see it.
-
-## Required backend follow-up
-
-This needs an owner for `settings.rs`, `commands.rs` and the other places that save settings. The
-`ui_preferences` field is there, the command isn't. Once it is, set `patch` on `appearancePort` in `state.svelte.ts` and saving works.
-
-### 1. A command that changes only preferences
-
-`preferences_patch(expected, changes)` answers `{ applied, settings }`, where `settings` are the current ones either way.
-
-- `changes` may hold only `theme`, `theme_light`, `theme_dark`, `font`, `text_size`, `ui_zoom` and `ui_preferences`. Any other
-  key is an error, and so is a different set of keys in `expected`. Approvals, limits and the rest can't be sent at all.
-- While holding `st.settings.write()` from start to end: compare each `expected` value with the current one. If any differs,
-  change nothing and answer `applied: false`. Otherwise copy the current settings, change those keys, validate them, save
-  the file and only then replace the settings in memory. `worker.rs` adds an always-allowed website this way.
-- Compare as JSON values, so the order of keys doesn't matter.
-- An error means that nothing was changed.
-- It has none of the side effects of `settings_set` (approving waiting requests, handoffs, notices).
-- Remote may call it, as it may call `settings_set`. Regenerate `remote/dispatch.rs`.
-
-### 2. Every other save under the same lock
-
-The command is only as safe as the others. These read the settings, save the file and replace the settings in memory
-without holding the lock throughout, so one of them can still undo a change made in between: `settings_set`, `remote_set`,
-`backup_configure`, `devices_set`, `devices_default`, `runners_patterns` (`commands.rs`) and the settings save in `mcp/tools.rs`.
-
-`settings_set` also has the reported problem by itself, already in today's app: Save in `Settings.svelte` sends whole
-settings from the window's copy. It can bring back approvals that another window or a phone turned off. Save needs a check against stale settings, or to send only what was edited.
-`settings_set` must also keep the current `ui_preferences`, as it does for `devices`.
-
-### Tests it needs
-
-A patch between another save's read and write, and the reverse, keeps `auto_approve` and `max_workers` as last set, in the
-file and in memory. A patch with any other key, or with an outdated `expected`, changes nothing.
 
 ## CSS contract
 
@@ -142,8 +108,9 @@ weight = 500
 on view or settings changes, after the editor's own effect. While the editor is open in Settings,
 `previewAppearance` holds its scope and unsaved changes, and `applyCurrentAppearance` keeps showing
 them. Leaving the editor restores the current view's saved look.
+Unsaved typography and zoom stay while another Settings section is open, without being shown or saved. Leaving Settings drops them.
 A scoped preview never updates the global startup theme cache.
-The editor uses the preference store in `state.svelte.ts`. When saving is possible, colors save immediately, and
+The editor uses the preference store in `state.svelte.ts`. Colors save immediately, and
 staged typography and zoom are worked out on freshly read settings. Settings keeps those values when saving
 an unrelated draft. When two windows change the same value, the later one wins. Different values are both kept. Older clients or
 backups without the table can clear the record. Deleted projects leave unused overrides behind.

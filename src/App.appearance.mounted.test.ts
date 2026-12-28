@@ -162,24 +162,41 @@ it("keeps the draft when a color save fails", async () => {
   expect(look()).toEqual({ ...DRIFTWOOD, size: "20px" });
 });
 
-it("drops an unsaved draft and the project's look when leaving for another section or view", async () => {
+it("keeps an unsaved draft across Settings sections without showing or saving it there", async () => {
   await change(scope(), PROJECT);
   await slide("Text size", "20");
   button("General", ".settings").click();
   await settle();
   expect(document.querySelector(".appearance")).toBeNull();
   expect(look()).toEqual(LINEN);
-  // Nothing of the preview is left for a later save to bring back.
+  // A save made in another section doesn't bring the preview back or store it.
   await saveWorkers(5);
   await settle();
   expect(look()).toEqual(LINEN);
+  expect(resolvePreferences(await api.settingsGet(), PROJECT).typography.text_size).toBe(17);
 
   button("Appearance", ".settings").click();
   await settle();
+  expect(scope().value).toBe(PROJECT);
+  expect(text()).toContain("Unsaved changes");
+  expect(look()).toEqual({ ...DRIFTWOOD, size: "20px" });
+  await click("Save changes", "Changes saved");
+  expect(resolvePreferences(await api.settingsGet(), PROJECT).typography.text_size).toBe(20);
+});
+
+it("drops an unsaved draft and the project's look when leaving Settings", async () => {
+  await change(scope(), PROJECT);
+  await slide("Text size", "20");
+  await go({ kind: "ask" });
+  expect(look()).toEqual(LINEN);
+  await go({ kind: "settings" });
+  expect(scope().value).toBe("");
+  expect(look()).toEqual(LINEN);
   await slide("Text size", "14");
   expect(look()).toEqual({ ...LINEN, size: "14px" });
   await go({ kind: "project", id: PROJECT, section: "files" });
   expect(look()).toEqual(DRIFTWOOD);
+  expect((await api.settingsGet()).text_size).toBe(22);
 });
 
 it("remembers the saved global theme for the next start, never a project's", async () => {

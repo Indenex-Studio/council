@@ -1,18 +1,23 @@
+<script module lang="ts">
+  import type { Typography as Type } from "../lib/ui131/preferences";
+  /** What is being edited and not saved yet. A parent can hold it while this editor is closed. */
+  export interface AppearanceEdits { project: string; pending: Partial<Type>; reset: boolean; zoom?: number }
+</script>
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { isRemote, type Settings } from "../lib/api.svelte";
   import { app, appearance, appearancePort, previewAppearance } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
   import { FONTS } from "../lib/fonts";
   import { ACCENTS, THEMES, accented, resolveTheme, type Accent, type Theme } from "../lib/themes";
-  import { BOUNDS, resetTypography, resolvePreferences, setPreferences, type GlobalPatch, type ProjectPatch, type Scope, type Typography } from "../lib/ui131/preferences";
+  import { BOUNDS, resetTypography, resolvePreferences, setPreferences, type GlobalPatch, type ProjectPatch, type Scope } from "../lib/ui131/preferences";
 
-  let project = $state("");
+  const own = $state<AppearanceEdits>({ project: "", pending: {}, reset: false });
+  let { edits = $bindable(own) }: { edits?: AppearanceEdits } = $props();
+  const project = $derived(edits.project);
   let scope = $derived<Scope>(project ? { project } : "global");
-  let pending = $state<Partial<Typography>>({});
-  let reset = $state(false);
-  let zoom = $state<number>();
-  let dirty = $derived(reset || !!Object.keys(pending).length || zoom !== undefined);
+  const dirty = $derived(edits.reset || !!Object.keys(edits.pending).length || edits.zoom !== undefined);
+  let root = $state<HTMLElement>();
   let busy = $state(false);
   let error = $state("");
   let status = $state("");
@@ -38,9 +43,9 @@
   });
 
   function edit(settings: Settings) {
-    const base = reset ? resetTypography(settings, scope) : settings;
-    const next = setPreferences(base, scope, pending);
-    return zoom === undefined ? next : setPreferences(next, "global", { ui_zoom: zoom });
+    const base = edits.reset ? resetTypography(settings, scope) : settings;
+    const next = setPreferences(base, scope, edits.pending);
+    return edits.zoom === undefined ? next : setPreferences(next, "global", { ui_zoom: edits.zoom });
   }
   const draft = $derived.by(() => {
     if (!app.settings || !dirty) return app.settings;
@@ -57,14 +62,15 @@
   });
 
   function discard() {
-    pending = {};
-    reset = false;
-    zoom = undefined;
+    edits.pending = {};
+    edits.reset = false;
+    edits.zoom = undefined;
     error = status = "";
   }
 
   async function persist(patch?: GlobalPatch | ProjectPatch) {
     if (busy || !draft) return;
+    const control = document.activeElement;
     busy = true;
     error = status = "";
     // Controls stay disabled while the store rebases these edits on freshly read settings.
@@ -76,6 +82,12 @@
       status = patch ? "Colors saved." : "Changes saved.";
     }
     busy = false;
+    // Disabling a focused control drops the focus to the page. Take it back unless it went somewhere else.
+    await tick();
+    if (!(control instanceof HTMLElement) || !root?.contains(document.activeElement) && document.activeElement !== document.body) return;
+    if (control.isConnected && root?.contains(control)) control.focus({ preventScroll: true });
+    // "Save changes" is gone once everything is saved.
+    else if (root?.isConnected && control !== document.body && !control.isConnected) root.focus({ preventScroll: true });
   }
 
   function selected(theme: Theme) {
@@ -87,14 +99,14 @@
   }
 </script>
 
-<section class="appearance" aria-label="Appearance settings">
+<section class="appearance" aria-label="Appearance settings" tabindex="-1" bind:this={root}>
   {#if !draft}
     <p role="alert">Appearance settings are unavailable. Reopen Appearance after settings load.</p>
   {:else}
     <div class="line heading">
       <h1>Appearance</h1>
       <label class="line">Apply to
-        <select bind:value={project} disabled={busy || dirty || locked} onchange={() => { status = error = ""; all = false; }}>
+        <select bind:value={edits.project} disabled={busy || dirty || locked} onchange={() => { status = error = ""; all = false; }}>
           <option value="">All projects</option>
           {#each projects.list as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
         </select>
@@ -148,11 +160,11 @@
           <hr />
           <div class="line">
             <h2>Typography</h2>
-            <button class="link" disabled={locked} onclick={() => { pending = {}; reset = true; status = ""; }}>
+            <button class="link" disabled={locked} onclick={() => { edits.pending = {}; edits.reset = true; status = ""; }}>
               {project ? "Use global type" : "↺ Reset type"}
             </button>
           </div>
-          <select class="font" aria-label="Reading font" value={t.font} onchange={(e) => { pending.font = e.currentTarget.value; status = ""; }}>
+          <select class="font" aria-label="Reading font" value={t.font} onchange={(e) => { edits.pending.font = e.currentTarget.value; status = ""; }}>
             {#each FONTS as f}<option value={f.id}>{f.label}</option>{/each}
           </select>
           {#each sliders as [key, label, divisor, suffix]}
@@ -160,7 +172,7 @@
               {label}
               <input type="range" min={BOUNDS[key].min} max={BOUNDS[key].max} value={t[key]}
                 disabled={locked && key !== "text_size"} aria-label={label} aria-valuetext={t[key] / divisor + suffix}
-                oninput={(e) => { pending[key] = e.currentTarget.valueAsNumber; status = ""; }} />
+                oninput={(e) => { edits.pending[key] = e.currentTarget.valueAsNumber; status = ""; }} />
               <span>{t[key] / divisor}{suffix}</span>
             </label>
           {/each}
@@ -182,10 +194,10 @@
             <hr />
             <label class="slider">Interface zoom
               <input type="range" aria-label="Interface zoom" min="70" max="175" step="5" value={look.ui_zoom}
-                oninput={(e) => { zoom = e.currentTarget.valueAsNumber; status = ""; }} />
+                oninput={(e) => { edits.zoom = e.currentTarget.valueAsNumber; status = ""; }} />
               <span>{look.ui_zoom}%</span>
             </label>
-            <button class="link" disabled={look.ui_zoom === 100} onclick={() => zoom = 100}>Reset zoom for all projects</button>
+            <button class="link" disabled={look.ui_zoom === 100} onclick={() => edits.zoom = 100}>Reset zoom for all projects</button>
           {/if}
         </div>
       </div>
@@ -240,7 +252,14 @@
   .question { background: var(--selected); padding: 12px 16px; border-radius: 14px 14px 3px 14px; margin: 0 0 20px 12%; }
   strong { color: var(--accent); font-size: 14px; }
   code { display: block; padding: 12px; font-size: 14px; font-weight: 450; }
-  footer { position: sticky; bottom: 0; background: var(--bg); padding: 12px 0; border-top: 1px solid var(--border); }
+  .appearance:focus { outline: none; }
+  /* In a low window the footer would cover the row being changed. */
+  @media (min-height: 700px) {
+    /* As far down as the padding of .page, so that nothing shows below it. */
+    footer { position: sticky; bottom: -60px; }
+    fieldset :is(button, select, input) { scroll-margin-bottom: 80px; }
+  }
+  footer { background: var(--bg); padding: 12px 0; border-top: 1px solid var(--border); }
   footer span { flex: 1 1 180px; }
   footer .line { margin-left: auto; }
   @container (max-width: 680px) {

@@ -1,7 +1,7 @@
 # Saving settings without undoing newer ones
 
 How Council changes its settings while it runs. The code is `src-tauri/src/settings_patch.rs`. It implements the
-backend part of [ui131-preferences.md](ui131-preferences.md), whose statements that nothing can be saved yet are out of date.
+backend part of [ui131-preferences.md](ui131-preferences.md).
 
 ## The rule
 
@@ -36,8 +36,10 @@ Answers `{ applied, settings }`, where `settings` are the current ones either wa
   untouched one stays exactly as it is, so an old spelling isn't mistaken for an edit.
 - Remote, backup, sync and device settings, `ui_preferences` and `settings_version` are never taken from the form.
 - Waiting requests are approved only when this save itself switches "Approve by itself" to Everything.
+  Council checks again before each one, and leaves the rest for the user once Everything is off.
 
-The form (`Settings.svelte`) sends one save at a time. When a save ends, or when its error has made the form read the settings
+The form (`Settings.svelte`) sends one save at a time. Save clicked during another save waits, and then sends the form as it was at
+the last such click. What was typed after it stays an unsaved edit. Discard cancels a waiting save. When a save ends, or when its error has made the form read the settings
 again after Discard, it shows the current settings and keeps only what was typed since that Save or Discard. `mark` holds the form as
 it was then. Without it, the old values that Discard puts back would look like new edits, and the next save would bring them back.
 
