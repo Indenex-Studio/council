@@ -36,6 +36,11 @@ fn fx() -> Fx {
     let f = Fx { tmp, st, p, c };
     f.answer("ideas", json!({}));
     f.answer("review", json!({}));
+    // Another test may have forked while the script was being written, and still hold it open.
+    while std::process::Command::new(&cli).stdin(std::process::Stdio::null()).output().is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_file(f.tmp.path().join("calls")).unwrap();
     f
 }
 
@@ -569,7 +574,8 @@ async fn what_the_user_tells_only_the_second_seat_counts() {
     f.typed(&f.p, &second, "@reviewer never mind the quest log, I fixed it myself", 0);
     f.answer("review", json!({"resolved": [{"card": 1, "line": 5, "quote": "never mind the quest log"}]}));
     trigger_review(&f.st, &f.p, "thread", &f.c);
-    for _ in 0..200 {
+    // Other tests' scans take turns with this one.
+    for _ in 0..1200 {
         if f.cards()[0].status == "done" { break }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
