@@ -49,7 +49,7 @@ export type ActivityReason =
   | "busy_at_last_attempt" | "stream_unknown" | "sources_disagree" | "offline" | "unknown_status"
   /** Council stopped only its own monitor. The Codex task may still run. */
   | "recovery_timed_out"
-  /** Council was closed or stopped waiting. How the Codex task ended isn't known. */
+  /** Council's launcher or monitor for a Codex task ended. Whether the task did, or was made, isn't known. */
   | "monitor_stopped"
   | "queued" | "turn_finished" | "ended" | "saved_history";
 export interface Activity { state: ActivityState; reason: ActivityReason }
@@ -171,6 +171,8 @@ export interface ReviewEvidence {
    */
   binding: "published" | "unconfirmed" | "stale" | "unbound" | "none" | "unknown";
   latest: Verdict | null;
+  /** The latest verdict that wasn't invalidated: the dashboard's stage follows it. Null: none, or the records contradict each other. */
+  standing: Verdict | null;
   /** Newest first. */
   history: Verdict[];
   /** Whether `history` is everything. */

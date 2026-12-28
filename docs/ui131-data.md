@@ -36,8 +36,10 @@ Each `link.view` can be assigned to `app.view`, and `link.itemId` to `app.focusI
 
 - **Running** needs current evidence: a live process of the same run, or a confirmed Codex stream. This follows
   `workerStatus`, and drops a stream after 45 quiet minutes, as Council does. Everything else that is saved as working is
-  `unconfirmed`, with a reason. Claude web sessions always are, and so is a Codex task, cloud reviewers included, that
-  Council stopped watching: it was closed, gave up or timed out, and the task may still run. A later record with another
+  `unconfirmed`, with a reason. Claude web sessions always are. A cloud worker of either provider that
+  failed or stopped is unconfirmed too, unless Council's records show that no task was made, that Codex reported the end,
+  or that the user marked it done. An error, a timeout, Stop and a task ID show none of these.
+  A later record with another
   provider, model (the default counts as one) or start ends what the earlier run showed.
   When Remote is offline, nothing is running. Never add the two counts together.
 - **`lastConfirmedEvent`** is something the worker's CLI or provider did. It is null when neither the cloud monitor nor a
@@ -72,10 +74,16 @@ Nothing here authorizes anything. Council's own gate (`projects/publication.rs`)
 
 Load the worker's conversation (`views`) for full evidence. The dashboard gives only the latest verdict that wasn't
 invalidated, and not whether it names one exact commit, so its `revision` is null. Show `recordedCommit` as text.
+`standing` is the latest verdict that wasn't invalidated. The dashboard's stage follows it, so a failed or missing review
+shows again once a later pass is invalidated.
 A review in a cached conversation becomes `stale` once a later dashboard no longer lists it, or another copy shows it so.
+
+Several copies of one conversation are ordered by their own `revision` counter, not by the worker's times. Without a counter
+their entries are joined. When a copy shows that later entries exist but aren't loaded, `complete` is false.
 
 A sign-off is `approved` only when its entry, the latest request and the images agree on one commit, as Council's gate
 requires. Its commit has 40 or 64 hex digits and isn't all zeros. Pass the answered request (`api.projectChat` without a limit) and `visuals`. Without them it is `unknown`.
+Pass `decisions` too, also when it is empty. Without that list a newer request could be missing, so only `pending` is certain.
 
 `openApprovals` has only requests of the run that waits now, from workers, the coordinator and the chat's reviewer, and
 only from a copy of the conversation that no later record outdates. `attention` lists each request once: a question stands

@@ -68,7 +68,7 @@ export function attention(m: ProjectModel): Attention[] {
     }
     if (w.status === "failed") add("failed", w.id, w.id, w.error ?? w.title, at, w.link);
     if (w.status === "usage_limit") add("usage_limit", w.id, w.id, w.error ?? w.title, at, w.link);
-    if (w.stage?.current && w.stage.value === "review_failed") add("review_failed", w.id, w.id, w.review.latest?.outcome === "failed" ? w.review.latest.summary : w.title, w.review.latest?.at ?? at, w.link);
+    if (w.stage?.current && w.stage.value === "review_failed") add("review_failed", w.id, w.id, w.review.standing?.outcome === "failed" ? w.review.standing.summary : w.title, w.review.standing?.at ?? at, w.link);
   }
   for (const s of [m.coordinator, m.chatReviewer]) {
     if (s?.status === "waiting_for_you" && !(s.id ? explained.has(s.id) : askedInChat)) add("answer", s.role.kind, null, "", s.lastObservation?.at ?? null, s.link);

@@ -51,6 +51,27 @@ export const UNWATCHED = [
 /** Whether this error says that Council doesn't know how the Codex task ended. */
 export const endUnknown = (error: string | null | undefined): boolean => !!error && [RECOVERY_EXPIRED, ...UNWATCHED].some(e => error.startsWith(e));
 
+/** Launches that created nothing, in the words of `cloud_launch_unconfirmed`. */
+export const neverSent = (error: string | null | undefined): boolean =>
+  !!error && (error.startsWith("Codex did not accept the cloud task") || error.includes("No prompt sent."));
+
+/** `pin_codex_receipt`: two task IDs came back for one launch. */
+export const SESSION_CONFLICT = "Codex cloud session conflict.";
+/** `LaunchSlot::acquire` gave up before it asked Claude for anything. */
+export const NOT_REQUESTED = "No new session requested";
+
+/**
+ * Whether something shows that a failed or stopped cloud worker has no task that could still run: none was made, or
+ * Codex reported how the turn ended. A task ID, a missing one, a launcher's error and a timeout show neither.
+ * A Claude web session never reports an end. Marking the worker done is the user's own answer.
+ */
+function cloudEnded(t: ActivityThread): boolean {
+  if (neverSent(t.error) || t.error?.includes(NOT_REQUESTED)) return true;
+  if (t.backend !== "codex" || t.error?.startsWith(SESSION_CONFLICT)) return false;
+  // A usage limit is Codex's own answer.
+  return t.cloud_monitor?.state === "completed" || t.cloud_monitor?.state === "failed" || t.status === "usage_limit";
+}
+
 /** `codex_history_only` leaves these reviewers out: they are live workers, although they are read-only. */
 const LIVE_REVIEWERS = ["autopilot", "cloud-review"];
 
@@ -81,6 +102,10 @@ function observedActivity(t: ActivityThread, running: boolean | null, now: numbe
   if (codexCloud && !["done", "queued", "starting", "working"].includes(t.status) && m?.state !== "completed" && m?.state !== "failed") {
     if (p?.recovery === "timed_out" || t.error?.startsWith(RECOVERY_EXPIRED)) return unconfirmed("recovery_timed_out");
     if (p?.recovery === "pending" || p?.recovery === "unconfirmed" || endUnknown(t.error)) return unconfirmed("monitor_stopped");
+  }
+  // The local status says how Council's own launcher or monitor ended. What the provider still does needs evidence.
+  if (t.cloud && ["failed", "stopped", "usage_limit"].includes(t.status) && !cloudEnded(t)) {
+    return unconfirmed(codexCloud ? "monitor_stopped" : "web_session");
   }
   switch (t.status) {
     case "queued": return { state: "not_running", reason: "queued" };
@@ -177,12 +202,16 @@ export interface EvidenceInput {
   invalidated: ReadonlySet<string>;
   /** This worker's visual sign-off requests. */
   requests: readonly Decision[];
+  /** Requests that a later one replaced, also when that one isn't loaded. */
+  superseded: ReadonlySet<string>;
+  /** Whether every open request is loaded. A newer one ends what an earlier answer said. */
+  requestsLoaded: boolean;
   visuals: ReadonlyMap<string, Visual>;
   knownWorker: (id: string) => boolean;
   now: number;
 }
 
-export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; orderConflict: boolean; verdictConflict: boolean; droppedByDashboard: boolean } {
+export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; orderConflict: boolean; verdictConflict: boolean; unsure: boolean } {
   const items = e.items ?? [];
   const loaded = e.items !== null;
   const complete = loaded && !e.hasOlder;
@@ -192,12 +221,10 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
   const orderConflict = !!last && reviews.some(r => r.item.created_at > last.item.created_at);
   // The dashboard leaves out invalidated verdicts. One that it could see, and that would be its latest,
   // was invalidated after this conversation was cached (`publication::invalidate` sends one event).
-  let droppedByDashboard = false;
   const history = reviews.map(r => {
     const v = verdictOf(r.item, e.projectId, e.knownWorker, e.now), d = e.dashboardVerdict;
     if (v.outcome === "stale") return v;
     const dropped = !orderConflict && v.at !== null && e.dashboardAt !== null && v.at < e.dashboardAt && (!d || (d.at !== null && v.at > d.at));
-    droppedByDashboard ||= dropped;
     return dropped || e.invalidated.has(r.item.id) ? { ...v, outcome: "stale" as const } : v;
   }).reverse();
   let latest = history[0] ?? null;
@@ -209,6 +236,14 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
     (d.at === null || latest.at === null || d.at === latest.at) && (d.outcome !== latest.outcome || d.recordedCommit !== latest.recordedCommit);
   if (verdictConflict) history[0] = latest = { ...latest!, outcome: "unknown" };
   if (ahead) history.unshift(latest = d!);
+  // What the work stands at (`dashboard::snapshot`): the latest verdict that wasn't invalidated.
+  const valid = history.find(v => v.outcome !== "stale") ?? null;
+  const standing = d && (!valid || (d.at ?? 0) > (valid.at ?? Infinity)) ? d : valid;
+  const unsure = orderConflict || verdictConflict || standing?.outcome === "unknown" ||
+    // The dashboard still lists a verdict that was invalidated since.
+    (!!d && d.at !== null && history.some(v => v.outcome === "stale" && v.at === d.at)) ||
+    // Two copies of it that differ.
+    (!!d && !!valid && valid !== d && valid.at === d.at && (valid.outcome !== d.outcome || valid.recordedCommit !== d.recordedCommit));
 
   let publication: PublicationRecord | null = null, publishedAt = -1;
   let askedSince: boolean | null = latest && loaded && !ahead && !e.laterRun ? false : null;
@@ -231,9 +266,9 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
   else binding = "unconfirmed";
 
   return {
-    orderConflict, verdictConflict, droppedByDashboard,
+    orderConflict, verdictConflict, unsure,
     evidence: {
-      workerId: e.workerId, link: threadLink(e.projectId, e.workerId), binding, latest, history,
+      workerId: e.workerId, link: threadLink(e.projectId, e.workerId), binding, latest, standing: unsure ? null : standing, history,
       complete: complete && !ahead, askedSince, publication: published,
       signoff: signoffEvidence(e, items, complete, latest?.revision ?? null), prUrl: e.prUrl,
     },
@@ -258,9 +293,10 @@ function signoffEvidence(e: EvidenceInput, items: readonly Item[], complete: boo
   const visual = (id: string) => { const v = e.visuals.get(id); return v?.thread_id === e.workerId ? v : undefined; };
 
   const decide = (): SignoffEvidence["state"] => {
-    if (top.length > 1 || e.recordConflict) return "unknown";
+    if (top.length > 1 || e.recordConflict || (request && e.superseded.has(request.id))) return "unknown";
     // The entry is written together with the answer, so this copy of the request is older. What the answer was isn't known.
     if (request && request.answer === null) return items.some(i => i.kind === "signoff" && i.data?.decision === request.id) ? "unknown" : "pending";
+    if (!e.requestsLoaded) return "unknown";
     if (request?.answer?.startsWith(EXPIRED)) return "expired";
     if (!item) return !complete || e.visual === null || request ? "unknown" : e.visual ? "missing" : "not_required";
     // As `verify_approval`: the entry, the latest request and the images must all say the same.

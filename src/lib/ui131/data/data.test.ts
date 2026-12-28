@@ -2,8 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import type { DashTask, Decision, DispatchHold, Item, OrchestrationDashboard, ProjectChat, Thread, ThreadView, Visual, WorkerRow } from "../../api.svelte";
 import type { View } from "../../state.svelte";
 import { workerStatus } from "../../projects.svelte";
-import { activityOf, deviceOf, RECOVERY_EXPIRED, UNWATCHED } from "./evidence";
+import { activityOf, deviceOf, NOT_REQUESTED, RECOVERY_EXPIRED, UNWATCHED } from "./evidence";
 import HOLDS_RS from "../../../../src-tauri/src/optimization/holds.rs?raw";
+import CLAUDE_CLOUD_RS from "../../../../src-tauri/src/projects/claude_cloud.rs?raw";
+import PROJECTS_MOD_RS from "../../../../src-tauri/src/projects/mod.rs?raw";
+import SCHEMA_RS from "../../../../src-tauri/src/store/schema.rs?raw";
 import PROJECTS_RS from "../../../../src-tauri/src/store/projects.rs?raw";
 import {
   attention, buildProjectModel, counts, DASHBOARD_FRESH_MS, selectCommand, selectMap, selectMonitor, selectReview, selectReviews,
@@ -130,7 +133,9 @@ describe("running", () => {
             expect(got.state === "running", JSON.stringify(t)).toBe(label === "Live stream");
             expect(got.reason === "saved_history").toBe(label === "Saved history");
             if (/unknown|Busy|Connecting|Starting/.test(label)) expect(got.state, label).toBe("unconfirmed");
-            if (/^(Idle|Done|Failed)$/.test(label)) expect(got.state, label).toBe("not_running");
+            // The label is the local status. A failed launcher doesn't show how the task ended.
+            if (label === "Failed") expect(got.state, state).toBe(state === "completed" || state === "failed" ? "not_running" : "unconfirmed");
+            if (/^(Idle|Done)$/.test(label)) expect(got.state, label).toBe("not_running");
             live += +(got.state === "running");
           }
     expect(live).toBeGreaterThan(0);
@@ -459,7 +464,7 @@ describe("review evidence", () => {
     const foreign = [verdict(A, true, { id: "theirs", thread_id: "x1", text: "SECRET" }), published(A, { thread_id: "x1" }),
       item("x1", "assistant", { created_at: NOW }), item("x1", "approval", { status: "open", text: "SECRET" }), item("x1", "signoff", { status: "approved", data: { approved: true, commit: A } })];
     const t = thread("w1", { status: "waiting_for_you", pr_url: PR });
-    const m = build({ views: [view(t, foreign)] }), w = m.workers[0];
+    const m = build({ views: [view(t, foreign)], decisions: [] }), w = m.workers[0];
     expect([m.events, m.openApprovals, w.lastConfirmedEvent, w.review.publication, w.review.binding, w.review.signoff.state]).toEqual([[], [], null, null, "none", "not_required"]);
     expect(m.issues.map(i => [i.code, i.workerId])).toEqual([["foreign_item", "w1"]]);
     // A foreign entry can't outdate or complete this worker's own verdict either.
@@ -773,8 +778,7 @@ describe("S3: evidence of an earlier runner", () => {
     expect(one({ dashboard: board([task("w1", t)]) }).activity).toEqual(unconfirmed);
     expect(one({ workers: [row({ ...stopped, status: "working", error: null, cloud_status: undefined, cloud_monitor: null })], dashboard: board([task("w1", t)]) }).activity).toEqual(unconfirmed);
     expect(counts(build({ workers: [row(stopped)] })).unconfirmed).toBe(1);
-    // An ordinary stop, and a task whose end was seen.
-    expect(one({ workers: [row({ ...stopped, error: null, cloud_status: { ...cloud_status!, recovery: "none" } })] }).activity.state).toBe("not_running");
+    // A task whose end was seen.
     expect(one({ workers: [row({ ...stopped, cloud_monitor: { ...cloud_monitor!, state: "completed" } })] }).activity.state).toBe("not_running");
   });
 });
@@ -1002,7 +1006,6 @@ describe("T4: Codex tasks that Council stopped watching", () => {
   it("end when Codex reported it, the user settled it, or the worker is local", () => {
     expect(activity(stopped({ error: interrupted, cloud_monitor: monitor({ state: "completed" }) })).state).toBe("not_running");
     expect(activity(stopped({ status: "done", error: interrupted, cloud_status: status("timed_out") }))).toEqual({ state: "not_running", reason: "ended" });
-    expect(activity(stopped({ error: null }))).toEqual({ state: "not_running", reason: "ended" });
     expect(activity(thread("w1", { status: "stopped", error: "Council was closed while this worker was running. Resume to continue." })).state).toBe("not_running");
   });
 
@@ -1014,6 +1017,268 @@ describe("T4: Codex tasks that Council stopped watching", () => {
       expect(reviewer({ status: "working" }), created_by).toEqual({ state: "unconfirmed", reason: "monitor_only" });
     }
     expect(activity(stopped({ profile: "read_only", created_by: "coordinator", cloud_status: status("timed_out") }))).toEqual({ state: "not_running", reason: "saved_history" });
+  });
+});
+
+// ---- The fourth review's findings (T719) ----
+describe("U1: a conversation's own revision orders its copies", () => {
+  /** As `thread_view` writes it. */
+  const rev = (n: number, limit: number | null = 40) => JSON.stringify(["w1", null, limit, n]);
+  const passed = item("w1", "review", { id: "pass", status: "passed", created_at: NOW - 9_000, data: { passed: true, commit: A, expected_sha: A, branch: "claude/w1" } });
+  const failed = item("w1", "review", { id: "fail", status: "failed", created_at: NOW - 6_000, data: { passed: false, commit: A, expected_sha: A, branch: "claude/w1" } });
+  const published = item("w1", "system", { label: "Council", text: `Verified ${PR} at ${A}; marked ready for review.`, created_at: NOW - 8_000 });
+  const at = (updated_at: number, over: Partial<Thread> = {}) => thread("w1", { status: "idle", pr_url: PR, updated_at, ...over });
+  const both = <T>(list: T[], check: (list: T[], name: string) => void) => { check(list, "in order"); check([...list].reverse(), "reversed"); };
+
+  it("uses the counter that every entry raises, and no worker time", () => {
+    expect(PROJECTS_MOD_RS).toContain("serde_json::to_string(&(thread_id, &thread.session_id, limit, st.store.thread_revision(thread_id)?))");
+    expect(SCHEMA_RS.match(/UPDATE threads SET history_rev = history_rev \+ 1/g)).toHaveLength(3);
+  });
+
+  it("never lets a stale copy with a later worker record hide a newer failure", () => {
+    for (const [older, newer, name] of [[rev(4), rev(5), "numbered"], ["", "", "cleared"], [rev(4), "", "older numbered"], ["", rev(5), "newer numbered"]]) {
+      for (const [a, b] of [[NOW - 1_000, NOW - 10_000], [NOW - 10_000, NOW - 10_000], [NOW - 10_000, NOW - 1_000]]) {
+        both([view(at(a), [passed, published], { revision: older }), view(at(b), [passed, published, failed], { revision: newer })], (views, order) => {
+          const m = build({ views }), e = m.workers[0].review;
+          expect([e.latest!.outcome, e.binding, e.history.length], [name, order, a - b].join()).toEqual(["failed", "unconfirmed", 2]);
+          expect(selectTimeline(m, { kinds: ["review"] }).events.map(v => v.status)).toEqual(["failed", "passed"]);
+        });
+      }
+    }
+  });
+
+  it("keeps a newer pass over an older failure too", () => {
+    const pass = { ...passed, id: "again", created_at: NOW - 3_000 };
+    both([view(at(NOW - 1_000), [failed], { revision: rev(4) }), view(at(NOW - 10_000), [failed, pass], { revision: rev(5) })], views => {
+      expect(one({ views }).review.latest!.outcome).toBe("passed");
+    });
+  });
+
+  it("claims nothing complete while a copy shows that entries are missing", () => {
+    const old = view(at(NOW - 10_000), [passed, published], { revision: rev(4) });
+    expect(one({ views: [old] }).review).toMatchObject({ binding: "published", complete: true });
+    for (const newer of [view(at(NOW - 10_000), [], { revision: rev(5), unchanged: true }), view(at(NOW - 10_000), [], { revision: rev(5, 0) })]) {
+      both([old, newer], views => expect(one({ views }).review).toMatchObject({ binding: "unconfirmed", complete: false, askedSince: null }));
+    }
+    // A read for Git metadata has no entries. It doesn't say that there are none.
+    expect(one({ views: [view(at(NOW), [], { revision: rev(5, 0) })] }).review).toMatchObject({ binding: "unknown", complete: false });
+    // Two pages with a gap between them: a verdict in the gap would be missed.
+    const page = view(at(NOW - 10_000), [item("w1", "assistant", { created_at: NOW - 1_000 })], { revision: "", has_older: true });
+    both([old, page], views => expect(one({ views }).review).toMatchObject({ latest: null, binding: "unknown", complete: false }));
+  });
+
+  it("never brings back a request that expired or was answered", () => {
+    const card = (status: string) => item("w1", "approval", { id: "ask", status, text: "Run it?" });
+    const waiting = (updated_at = NOW - 10_000) => thread("w1", { status: "waiting_for_you", updated_at });
+    const open = (views: ThreadView[], over: Partial<ModelInput> = {}) => build({ views, ...over }).openApprovals.map(a => a.itemId);
+    expect(open([view(waiting(), [card("open")], { revision: rev(4) })])).toEqual(["ask"]);
+    // `close_open_approvals` changes the entry and not the worker.
+    for (const revision of [rev(4), ""]) for (const status of ["expired", "allowed", "denied"]) for (const later of [NOW - 10_000, NOW - 1_000]) {
+      both([view(waiting(later), [card("open")], { revision }), view(waiting(), [card(status)], { revision: revision && rev(5) })],
+        views => expect(open(views), [revision, status, later].join()).toEqual([]));
+    }
+    // The newer page no longer has it, or isn't loaded.
+    both([view(waiting(), [card("open")], { revision: rev(4) }), view(waiting(), [item("w1", "assistant")], { revision: rev(6) })], views => expect(open(views)).toEqual([]));
+    both([view(waiting(), [card("open")], { revision: rev(4) }), view(waiting(), [], { revision: rev(6), unchanged: true })], views => expect(open(views)).toEqual([]));
+    // The same for the coordinator's request, once any copy shows it closed.
+    const seat = thread("C", { kind: "coordinator", status: "waiting_for_you" }), its = (status: string) => ({ ...card(status), thread_id: "C" });
+    const project = chat({ coordinator: seat, items: [its("open")] });
+    expect(open([], { chat: project })).toEqual(["ask"]);
+    expect(open([view(seat, [its("expired")])], { chat: project })).toEqual([]);
+  });
+
+  it("reads answers from every copy", () => {
+    const open = decision("d", { thread_id: "w1" });
+    both([view(at(NOW - 1_000), [], { decisions: [open] }), view(at(NOW - 10_000), [], { decisions: [{ ...open, answer: "Yes" }] })], views => {
+      expect(attention(build({ views }))).toEqual([]);
+    });
+  });
+});
+
+describe("U2: replaced sign-off requests and missing decisions", () => {
+  const request = (id: string, over: Partial<Decision> = {}) => decision(id, { signoff_for: "w1", signoff_sha: A, images: ["v"], ...over });
+  const signed = item("w1", "signoff", { status: "approved", created_at: NOW - 2_000, data: { approved: true, concept_only: false, commit: A, branch: "claude/w1", decision: "d2", images: ["v"] } });
+  const visuals = [{ id: "v", project_id: "P", thread_id: "w1", kind: "final", status: "approved", created_at: NOW - 5_000 } as Visual];
+  const got = (over: Partial<ModelInput>, items: Item[] = [], visual = true) => {
+    const m = build({ views: [view(thread("w1", { status: "idle", visual }), items)], visuals, ...over });
+    return [m.workers[0].review.signoff.state, m.workers[0].blocking?.reason ?? null, attention(m).map(a => a.key)];
+  };
+
+  it("drops an open request that a later, unloaded one replaced", () => {
+    // `resolve_signoff` writes an entry only for the latest request, so d2 came after d1.
+    expect(got({ decisions: [request("d1")] }, [signed])).toEqual(["unknown", "no_data", []]);
+    expect(got({ chat: chat({ decisions: [request("d1")] }) }, [signed])).toEqual(["unknown", "no_data", []]);
+    // An entry from before the request replaces nothing.
+    expect(got({ decisions: [request("d1", { ts: NOW - 1_000 })] }, [signed])).toEqual(["pending", "answer_needed", ["signoff:d1"]]);
+  });
+
+  it("keeps the sign-off unknown while the open requests aren't loaded", () => {
+    const answered = request("d2", { answer: "Approve" }), seen = chat({ decisions: [answered] });
+    expect(got({ decisions: [answered] }, [signed])[0]).toBe("approved");
+    // Even a newer waiting request ends an approval (`verify_approval`), and nothing here shows that there is none.
+    expect(got({ chat: seen }, [signed])[0]).toBe("unknown");
+    expect(got({ chat: seen, decisions: [] }, [signed])[0]).toBe("approved");
+    expect(got({ chat: seen, decisions: [request("d3", { ts: NOW - 1_000 })] }, [signed])[0]).toBe("pending");
+    for (const visual of [true, false]) {
+      expect(got({}, [], visual)[0]).toBe("unknown");
+      expect(got({ decisions: null }, [], visual)[0]).toBe("unknown");
+      expect(got({ decisions: [] }, [], visual)[0]).toBe(visual ? "missing" : "not_required");
+    }
+    expect(got({ decisions: [] }, [signed])[0], "the request behind the entry isn't loaded").toBe("unknown");
+  });
+});
+
+describe("U3: stopping the local monitor ends nothing remote", () => {
+  const monitor = (state: NonNullable<Thread["cloud_monitor"]>["state"], disconnected = true): Thread["cloud_monitor"] =>
+    ({ state, passive: false, disconnected, stream_generation: 1, since: NOW - 60_000, last_event: NOW - 20_000, last_activity: NOW - 20_000, activity: null, last_busy: null, last_check: null, transport_error: null, warned: false });
+  const cloud = (over: Partial<Thread> = {}) => thread("w1", { status: "stopped", cloud: true, backend: "codex", session_id: "s", error: null, cloud_monitor: monitor("unknown"), ...over });
+  const activity = (t: Thread, over: Partial<ModelInput> = {}) => one({ workers: [row(t, { running: false })], ...over }).activity;
+  const got = { state: "unconfirmed", reason: "monitor_stopped" };
+
+  it("leaves a stopped Codex task unconfirmed without an error or recovery", () => {
+    for (const state of ["connecting", "live", "busy", "unknown", "stale", "unsupported", "unavailable"] as const) {
+      for (const lost of [true, false]) expect(activity(cloud({ cloud_monitor: monitor(state, lost) })), state).toEqual(got);
+    }
+    expect(activity(cloud({ cloud_monitor: null }))).toEqual(got);
+    for (const created_by of ["autopilot", "cloud-review"]) expect(activity(cloud({ profile: "read_only", created_by })), created_by).toEqual(got);
+    expect(counts(build({ workers: [row(cloud())] })).unconfirmed).toBe(1);
+  });
+
+  it("also when only the dashboard knows of the stop", () => {
+    const stop = board([task("w1", { status: "stopped", stage: "stopped", cloud: true, backend: "codex", started_at: NOW - 60_000, updated_at: NOW - 100 })]);
+    expect(one({ dashboard: stop }).activity).toEqual(got);
+    // A result that a working record still shows is the previous turn's.
+    for (const state of ["live", "completed"] as const) expect(activity(cloud({ status: "working", cloud_monitor: monitor(state) }), { dashboard: stop }), state).toEqual(got);
+    expect(activity(cloud({ status: "idle", cloud_monitor: monitor("completed") }), { dashboard: stop }).state).toBe("not_running");
+  });
+
+  it("ends when Codex reported it, no task was made, or the user settled it", () => {
+    for (const state of ["completed", "failed"] as const) expect(activity(cloud({ cloud_monitor: monitor(state) })).state, state).toBe("not_running");
+    expect(activity(cloud({ session_id: null, cloud_monitor: null, error: "Codex did not accept the cloud task: quota" })).state).toBe("not_running");
+    expect(activity(cloud({ status: "done" })).state).toBe("not_running");
+    expect(activity(thread("w1", { status: "stopped" }))).toEqual({ state: "not_running", reason: "ended" });
+  });
+
+  it("leaves a stopped Claude web session unconfirmed", () => {
+    expect(activity(cloud({ backend: "claude", cloud_monitor: null }))).toEqual({ state: "unconfirmed", reason: "web_session" });
+  });
+});
+
+// ---- T726's cases ----
+describe("V1: the dashboard's stage once a cached pass was invalidated", () => {
+  const review = (id: string, passed: boolean, at: number, over: Partial<Item> = {}) => item("w1", "review", {
+    id, text: passed ? "Good" : "Broken", status: passed ? "passed" : "failed", created_at: at, data: { passed, commit: A, expected_sha: A, branch: "claude/w1" }, ...over,
+  });
+  const fail = review("fail", false, NOW - 9_000), pass = review("pass", true, NOW - 5_000);
+  const gone = { ...pass, status: "stale", data: { ...pass.data, invalidated: true } };
+  const t = thread("w1", { status: "idle" });
+  const listed = { passed: false, commit: A, summary: "Broken", by_thread: null, at: NOW - 9_000 };
+  const dash = (stage: DashTask["stage"], latest_review: DashTask["latest_review"], over: Partial<OrchestrationDashboard> = {}) =>
+    board([task("w1", { status: "idle", stage, latest_review })], over);
+  const got = (views: ThreadView[], dashboard: OrchestrationDashboard) => {
+    const m = build({ views, dashboard, workers: [row(t)] }), w = m.workers[0];
+    return { stage: w.stage, blocking: w.blocking, standing: w.review.standing?.outcome ?? null, attention: attention(m) };
+  };
+
+  it("stays the same with an absent, cached and refreshed conversation", () => {
+    for (const [stage, latest, reason, keys] of [
+      ["review_failed", listed, "review_failed", ["review_failed:w1"]], ["correcting", listed, "correcting", []],
+      ["awaiting_review", null, "awaiting_review", []], ["unreviewed", null, "not_reviewed", []],
+    ] as const) {
+      const failed = latest ? [fail] : [], absent = got([], dash(stage, latest));
+      expect(absent, stage).toMatchObject({ stage: { value: stage, current: true }, blocking: { reason }, standing: latest ? "failed" : null });
+      expect(absent.attention.map(a => a.key), stage).toEqual(keys);
+      const pages = { cached: [...failed, pass], "cached, without the failure": [pass], refreshed: [...failed, gone], "refreshed, without the failure": [gone] };
+      for (const [name, items] of Object.entries(pages)) {
+        const now = got([view(t, items, { has_older: true })], dash(stage, latest));
+        expect({ ...now, attention: now.attention.map(a => [a.key, a.text, a.at]) }, `${stage}, ${name}`)
+          .toEqual({ ...absent, attention: absent.attention.map(a => [a.key, a.text, a.at]) });
+      }
+      // The verdict itself stays invalidated.
+      expect(one({ views: [view(t, [...failed, pass])], dashboard: dash(stage, latest) }).review).toMatchObject({ latest: { outcome: "stale" }, binding: "stale" });
+    }
+  });
+
+  it("is still dropped when it doesn't fit, is old, or the records really differ", () => {
+    const current = (views: ThreadView[], dashboard: OrchestrationDashboard) => { const g = got(views, dashboard); return [g.stage!.current, g.attention.length]; };
+    expect(current([view(t, [fail, pass])], dash("verified", listed))).toEqual([false, 0]);
+    expect(current([view(t, [fail, pass])], dash("review_failed", listed, { generated_at: NOW - 60_000 })), "read long ago").toEqual([false, 0]);
+    expect(current([view(t, [fail, pass])], dash("review_failed", listed, { generated_at: NOW - 6_000 })), "read before the pass").toEqual([false, 0]);
+    // The failure that stands has other contents in the conversation.
+    const other = { ...fail, data: { ...fail.data, commit: B, expected_sha: B } };
+    expect(current([view(t, [other, pass])], dash("review_failed", listed))).toEqual([false, 0]);
+    expect(got([view(t, [other, pass])], dash("review_failed", listed)).standing).toBeNull();
+    // The verdict that the dashboard lists was invalidated since.
+    expect(current([view(t, [{ ...fail, status: "stale" }])], dash("review_failed", listed))).toEqual([false, 0]);
+  });
+});
+
+describe("V3: a cloud worker that ended here without evidence of its task", () => {
+  const monitor = (state: NonNullable<Thread["cloud_monitor"]>["state"]): Thread["cloud_monitor"] =>
+    ({ state, passive: false, disconnected: true, stream_generation: null, since: NOW - 60_000, last_event: null, last_activity: null, activity: null, last_busy: null, last_check: null, transport_error: null, warned: false });
+  const ended = (backend: "codex" | "claude", error: string | null, over: Partial<Thread> = {}) =>
+    thread("w1", { status: "failed", cloud: true, backend, session_id: null, worktree_path: null, error, ...over });
+  const URL = "https://claude.ai/code/session_1";
+  const cases: [string, Thread][] = [
+    ["Codex: no task ID", ended("codex", "No cloud task ID received (the stream closed without a result). Verify the task in Codex before creating another worker.", { cloud_monitor: monitor("unknown") })],
+    ["Codex: two task IDs", ended("codex", "Codex cloud session conflict. Saved a, received b. Check chatgpt.com/codex manually. Reconnect disabled.", { session_id: "a" })],
+    ["Codex: two task IDs after a finished turn", ended("codex", "Codex cloud session conflict. Saved a, received b. Check chatgpt.com/codex manually. Reconnect disabled.", { session_id: "a", cloud_monitor: monitor("completed") })],
+    ["Codex: launch interrupted", ended("codex", "Cloud launch interrupted. Check the provider manually. No automatic retry.")],
+    ["Codex: monitor detached by Stop", ended("codex", null, { status: "stopped", session_id: "a", cloud_monitor: monitor("unknown") })],
+    ["Codex: any other error", ended("codex", "disk I/O error", { session_id: "a", cloud_monitor: monitor("live") })],
+    ["Claude: launch interrupted", ended("claude", "Cloud launch interrupted. Check the provider manually. No automatic retry.")],
+    ["Claude: timed out", ended("claude", "Claude launch timed out after --cloud (waiting for a receipt, launcher still running). Check claude.ai/code manually. No automatic retry.")],
+    ["Claude: timed out after the receipt", ended("claude", `Claude launch timed out after --cloud (terminal EOF after receipt, awaiting launcher exit, launcher still running). ${URL} Check claude.ai/code manually. No automatic retry.`, { session_id: "session_1" })],
+    ["Claude: receipt not saved", ended("claude", `Save failed for ${URL}. Check it manually before retrying`)],
+    ["Claude: stopped", ended("claude", null, { status: "stopped", session_id: "session_1" })],
+  ];
+
+  it.each(cases)("is unconfirmed, and still held if Council holds it: %s", (_, t) => {
+    const activity = { state: "unconfirmed", reason: t.backend === "codex" ? "monitor_stopped" : "web_session" };
+    const dashboard = board([task("w1", { status: t.status, stage: t.status as "failed", cloud: true, backend: t.backend, session_id: undefined, error: t.error, started_at: t.started_at, updated_at: t.updated_at } as Partial<DashTask>)]);
+    for (const over of [{ workers: [row(t, { running: false })] }, { workers: [row(t, { running: false })], dashboard }, { dashboard }]) {
+      // From the dashboard alone the monitor isn't known. That is no evidence of an end either.
+      const m = build(over);
+      expect(m.workers[0].activity).toEqual(activity);
+      expect(counts(m)).toMatchObject({ unconfirmed: 1, running: 0, held: 0 });
+      expect(selectMonitor(m).unconfirmed.map(r => r.worker.id)).toEqual(["w1"]);
+      // It stays something to look at.
+      expect(attention(m).map(a => a.key)).toEqual(t.status === "failed" ? ["failed:w1"] : []);
+    }
+    const m = build({ workers: [row(t, { running: false })], holds: { rows: [hold("w1")], complete: true } }), monitorView = selectMonitor(m);
+    expect(m.workers[0]).toMatchObject({ activity, hold: { state: "held", ownerCanClear: true, nextAction: "Check the provider" }, blocking: { kind: "you", reason: "hold" } });
+    expect(counts(m)).toMatchObject({ unconfirmed: 1, held: 1 });
+    expect([monitorView.unconfirmed, monitorView.held].map(rows => rows.map(r => r.worker.id))).toEqual([["w1"], ["w1"]]);
+    expect(attention(m).map(a => a.key)).toEqual(["hold:w1"]);
+  });
+
+  it.each<[string, Thread]>([
+    ["Codex refused it", ended("codex", "Codex did not accept the cloud task: too many tasks")],
+    ["no prompt was sent", ended("codex", "Could not verify Codex exec --cloud --json support. No prompt sent.", { cloud_monitor: monitor("unsupported") })],
+    ["Claude was never asked", ended("claude", "Claude launcher is busy. No new session requested")],
+    ["Codex reported a failure", ended("codex", "The turn failed", { session_id: "a", cloud_monitor: monitor("failed") })],
+    ["Codex reported a limit", ended("codex", "Usage limit", { status: "usage_limit", session_id: "a", cloud_monitor: monitor("failed") })],
+    ["it was stopped after a finished turn", ended("codex", null, { status: "stopped", session_id: "a", cloud_monitor: monitor("completed") })],
+    ["it is saved history", ended("codex", "Cloud launch interrupted.", { session_id: "a", profile: "read_only" })],
+    ["the user marked the Codex task done", ended("codex", null, { status: "done", session_id: "a", cloud_monitor: monitor("unknown") })],
+    ["the user marked the web session done", ended("claude", null, { status: "done", session_id: "session_1" })],
+    ["it is local", thread("w1", { status: "failed", error: "The claude process ended: killed" })],
+    ["it is local and stopped", thread("w1", { status: "stopped", backend: "codex" })],
+  ])("is over when %s", (_, t) => {
+    const m = build({ workers: [row(t, { running: false })] });
+    expect(m.workers[0].activity.state).toBe("not_running");
+    expect([counts(m).unconfirmed, selectMonitor(m).unconfirmed]).toEqual([0, []]);
+  });
+
+  it("does not take an earlier turn's result for the end of a later one", () => {
+    const before = ended("codex", null, { status: "idle", session_id: "a", cloud_monitor: monitor("completed"), updated_at: NOW - 10_000 });
+    const failed = (status: "failed" | "stopped") => board([task("w1", { status, stage: status, cloud: true, backend: "codex", error: "x", started_at: before.started_at, updated_at: NOW - 100 })]);
+    expect(one({ workers: [row(before)], dashboard: failed("failed") }).activity.state).toBe("unconfirmed");
+    expect(one({ workers: [row(before)], dashboard: failed("stopped") }).activity.state).toBe("not_running");
+  });
+
+  it("uses Council's own words", () => {
+    expect(CLAUDE_CLOUD_RS).toContain(NOT_REQUESTED);
   });
 });
 

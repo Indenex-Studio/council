@@ -1,7 +1,7 @@
 // Joins the app's snapshots of one project into one model. Pure: no store, no request, no clock,
 // and the input is never changed.
 import type { DashTask, Decision, DispatchHold, Item, Thread, ThreadView, WorkerRow } from "../../api.svelte";
-import { activityOf, chatLink, deviceOf, endUnknown, exactRevision, lastEvent, publicationOf, reviewEvidence, signoffRevision, signoffSha, threadLink, time, verdictOf } from "./evidence";
+import { activityOf, chatLink, deviceOf, endUnknown, exactRevision, lastEvent, neverSent, publicationOf, reviewEvidence, SESSION_CONFLICT, signoffRevision, signoffSha, threadLink, time, verdictOf } from "./evidence";
 import { cycles } from "./graph";
 import type {
   Activity, Blocking, DecisionModel, Dependency, Hold, Issue, ModelInput, Observation, ProjectModel, Role, SeatModel, Stage,
@@ -32,11 +32,73 @@ function order(a: Thread, b: Thread): number {
   return (a.updated_at ?? 0) - (b.updated_at ?? 0);
 }
 
+/** Whether a turn that the older record doesn't show as over ended since. An earlier turn's result says nothing about it. */
+const newTurnEnded = (before: string, after: string) => before !== after &&
+  (after === "failed" || (after === "stopped" && !["idle", "failed", "usage_limit", "done"].includes(before)));
+
+/** What the loaded copies of one conversation say together. */
+interface History {
+  /** The copy that the entries start from. */
+  view: ThreadView;
+  /** Oldest first, or null when no copy has any loaded. */
+  items: Item[] | null;
+  hasOlder: boolean;
+  /** Another copy proves that the conversation went on after these entries. */
+  behind: boolean;
+}
+
+/**
+ * `thread_view` puts the conversation's own counter (`history_rev`) in the revision. Each added, changed or removed
+ * entry raises it, while a review or an expired request leaves the worker's `updated_at` alone. The app clears the
+ * revision of a page that it changed itself.
+ */
+function historyRevision(v: ThreadView): { at: number; limit: unknown } | null {
+  try {
+    const r: unknown = JSON.parse(v.revision);
+    return Array.isArray(r) && r.length === 4 && r[0] === v.thread.id && Number.isSafeInteger(r[3]) ? { at: r[3], limit: r[2] } : null;
+  } catch { return null; }
+}
+
+/** From here on a page has every entry. Open requests from before it are pinned to its top. */
+function pageStart(v: ThreadView, items: readonly Item[]): number {
+  if (!v.has_older) return -Infinity;
+  return items.find(i => i.kind !== "approval" && i.kind !== "user")?.created_at ?? Infinity;
+}
+
+/** The newest entries of a conversation, whichever copy of the worker's record came with them. */
+function reconcile(copies: readonly ThreadView[]): History {
+  const all = copies.map(view => ({ view, items: loadedItems(view), revision: historyRevision(view)?.at ?? null }));
+  const newest = all.reduce((at, c) => Math.max(at, c.revision ?? -1), -1);
+  const read = all.filter(c => c.items !== null) as { view: ThreadView; items: Item[]; revision: number | null }[];
+  if (!read.length) return { view: copies.reduce((a, b) => (order(b.thread, a.thread) >= 0 ? b : a)), items: null, hasOlder: false, behind: false };
+  const end = (items: readonly Item[]) => items.reduce((at, i) => Math.max(at, i.created_at), 0);
+  // Without a counter on both, the copy with the later entries.
+  let base = read.reduce((a, b) => {
+    const by = (b.revision !== null && a.revision !== null ? b.revision - a.revision || b.items.length - a.items.length : 0) ||
+      (b.revision !== null ? 1 : 0) - (a.revision !== null ? 1 : 0) || end(b.items) - end(a.items) || order(b.view.thread, a.view.thread);
+    return by >= 0 ? b : a;
+  });
+  // The counter puts numbered copies in order, so only one without a number can add something.
+  const loose = read.filter(c => c !== base && c.revision === null);
+  // A page that starts after everything in the others: what lies between isn't loaded.
+  for (const c of loose) if (c.items.length && pageStart(c.view, c.items) > end(base.items)) base = c;
+  const items = [...base.items], start = pageStart(base.view, base.items), ids = new Set(items.map(i => i.id));
+  for (const c of loose) {
+    for (const i of c.items) {
+      if (ids.has(i.id) || i.created_at < start) continue;
+      ids.add(i.id);
+      const next = items.findIndex(o => o.created_at > i.created_at);
+      items.splice(next < 0 ? items.length : next, 0, i);
+    }
+  }
+  return { view: base.view, items, hasOlder: base.view.has_older, behind: newest > (base.revision ?? -1) };
+}
+
 interface Source { thread: Thread; running: boolean }
 interface Known {
   thread: Thread | null;
   row: WorkerRow | null;
-  view: ThreadView | null;
+  history: History | null;
   task: DashTask | null;
   /** Null: no process evidence for this run, or it contradicts itself. */
   running: boolean | null;
@@ -144,13 +206,12 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
     if (before) issue("duplicate_worker", r.thread.id, "The worker list has this worker twice. The newer record is used.");
     if (!before || order(r.thread, before.thread) >= 0) rows.set(r.thread.id, r);
   }
-  const views = new Map<string, ThreadView>();
+  const copies = new Map<string, ThreadView[]>();
   for (const v of input.views ?? []) {
     if (v.thread.project_id !== projectId || v.thread.kind !== "worker") continue;
     push(sources, v.thread.id, v);
     if (v.items.some(i => i.thread_id !== v.thread.id)) issue("foreign_item", v.thread.id, "Its conversation has entries of another one. They are left out.");
-    const before = views.get(v.thread.id);
-    if (!before || order(v.thread, before.thread) >= 0) views.set(v.thread.id, v);
+    push(copies, v.thread.id, v);
   }
   const tasks = new Map<string, DashTask>();
   for (const t of dashboard?.tasks ?? []) {
@@ -164,15 +225,15 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
   }
 
   const known = new Map<string, Known>();
-  for (const id of new Set([...rows.keys(), ...views.keys(), ...tasks.keys()])) {
-    const row = rows.get(id) ?? null, view = views.get(id) ?? null, task = tasks.get(id) ?? null;
-    known.set(id, { row, view, task, ...newest(sources.get(id) ?? [], now) });
+  for (const id of new Set([...rows.keys(), ...copies.keys(), ...tasks.keys()])) {
+    const row = rows.get(id) ?? null, history = copies.has(id) ? reconcile(copies.get(id)!) : null, task = tasks.get(id) ?? null;
+    known.set(id, { row, history, task, ...newest(sources.get(id) ?? [], now) });
   }
   const isKnown = (id: string) => known.has(id);
 
   // ---- Decisions and holds, by worker ----
   const decided = new Map<string, Decision>();
-  for (const list of [input.decisions, chat?.decisions, ...[...views.values()].map(v => v.decisions)]) {
+  for (const list of [input.decisions, chat?.decisions, ...[...copies.values()].flat().map(v => v.decisions)]) {
     for (const d of list ?? []) {
       // An answer is final, so an older copy without it never reopens the question.
       if (d.project_id === projectId && (d.answer !== null || !decided.has(d.id))) decided.set(d.id, d);
@@ -182,10 +243,15 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
   for (const d of decided.values()) if (d.signoff_for) push(requests, d.signoff_for, d);
   // `resolve_signoff` writes the answer and the worker's entry together, so an entry closes an older copy of its request.
   const signed = new Set<string>(), invalidated = new Set<string>();
+  // It writes that entry only for the worker's latest request, so every other one from before the entry was replaced.
+  const replaced = new Set<string>();
   for (const v of input.views ?? []) {
     if (v.thread.project_id !== projectId) continue;
     for (const i of loadedItems(v) ?? []) {
       if (i.kind === "signoff" && typeof i.data?.decision === "string" && decided.get(i.data.decision)?.signoff_for === v.thread.id) signed.add(i.data.decision);
+      if (i.kind === "signoff" && typeof i.data?.decision === "string") {
+        for (const d of requests.get(v.thread.id) ?? []) if (d.id !== i.data.decision && d.ts < i.created_at) replaced.add(d.id);
+      }
       if (i.kind === "review" && (i.status === "stale" || i.data?.invalidated === true)) invalidated.add(i.id);
     }
   }
@@ -193,7 +259,7 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
   // `latest`: only the newest request of a worker can still be approved.
   const superseded = new Set([...requests.values()].flatMap(list => {
     const newest = list.reduce((at, d) => Math.max(at, d.ts), 0);
-    return list.filter(d => d.ts < newest).map(d => d.id);
+    return list.filter(d => d.ts < newest || replaced.has(d.id)).map(d => d.id);
   }));
   const asked = new Set<string>();
   for (const d of decided.values()) if (isOpen(d) && !superseded.has(d.id)) asked.add(d.signoff_for ?? d.thread_id);
@@ -248,7 +314,7 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
       : activityOf({
         ...(laterRun ? {} : thread ?? {}),
         // What the monitor showed before Council lost the task doesn't tell how it ended.
-        ...(by > 0 && endUnknown(task!.error) ? { cloud_monitor: null } : {}), status, error: by > 0 || !thread ? task!.error : thread.error,
+        ...(by > 0 && (endUnknown(task!.error) || newTurnEnded(thread!.status, status)) ? { cloud_monitor: null } : {}), status, error: by > 0 || !thread ? task!.error : thread.error,
         cloud: laterRun || !thread ? task!.cloud : thread.cloud, backend: laterRun || !thread ? task!.backend : thread.backend,
       } as Parameters<typeof activityOf>[0], running, now, connected);
     // The queue phase was read together with the dashboard's record, and counts only while nothing newer is known.
@@ -257,7 +323,7 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
     const phase = task?.queue_phase ?? null;
     // `completion::phase`: giving up a reservation removes its queue row and never settles the work. Only a cloud
     // launch without a session, or with two, can end that way, and the dashboard doesn't tell it from a direct launch.
-    const maybeRetired = phase === null && !!thread && !laterRun && thread.cloud && (!thread.session_id || !!thread.error?.startsWith("Codex cloud session conflict."));
+    const maybeRetired = phase === null && !!thread && !laterRun && thread.cloud && (!thread.session_id || !!thread.error?.startsWith(SESSION_CONFLICT));
     const settled = conflict ? "unknown" : status !== "done" || hold.state === "held" ? "open"
       : phase === "done" ? "done" : phase === null ? (maybeRetired ? "unknown" : "done") : phaseKnown ? "open" : "unknown";
     // A mark of done with an unsettled launch behind it is a contradiction.
@@ -318,9 +384,9 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
   // Only local workers share these slots, and only a fresh dashboard counts them.
   const slotsFull = !!dashboard && !dashboardStale && dashboard.summary.free_slots === 0;
   for (const [id, k] of known) {
-    const { thread, task, row, view } = k;
+    const { thread, task, row, history } = k;
     const { status, conflict, activity, stage, hold, settled, branch, prUrl, recordConflict, laterRun } = merged.get(id)!;
-    const items = loadedItems(view);
+    const items = history?.items ?? null, view = history?.view;
     // The later record. Of a later run only the dashboard's own fields are known.
     const record = thread && !laterRun && (task?.updated_at ?? 0) <= (thread.updated_at ?? 0) ? thread : task ?? thread!;
     const { cloud, backend } = laterRun || !thread ? task! : thread;
@@ -340,23 +406,19 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
         reviewerId: reviewer, reviewerLabel: null, at: time(v.at, now), source: "dashboard", link: threadLink(projectId, id),
       };
     }
-    const { evidence, orderConflict, verdictConflict, droppedByDashboard } = reviewEvidence({
+    const { evidence, orderConflict, verdictConflict, unsure } = reviewEvidence({
       projectId, workerId: id, visual: thread?.visual ?? null, recordConflict, branch, prUrl, items,
-      laterRun: !!view && (laterRun || order(view.thread, thread!) < 0 || (task?.updated_at ?? 0) > (view.thread.updated_at ?? 0)), hasOlder: !!view?.has_older, dashboardVerdict,
+      laterRun: !!view && (laterRun || history!.behind || order(view.thread, thread!) < 0 || (task?.updated_at ?? 0) > (view.thread.updated_at ?? 0)), hasOlder: !!history && (history.hasOlder || history.behind), dashboardVerdict,
       dashboardAt: task ? dashboardAt : null, invalidated,
-      requests: requests.get(id) ?? [], visuals, knownWorker: isKnown, now,
+      requests: requests.get(id) ?? [], superseded, requestsLoaded: !!input.decisions, visuals, knownWorker: isKnown, now,
     });
     if (orderConflict) issue("review_order", id, "Its reviews are saved in another order than their times, so which one counts is unknown.");
     if (verdictConflict) issue("review_conflict", id, "The dashboard and the conversation give its latest review different contents.");
     // The dashboard's stage follows the verdict and the reviewers it read. Beside other ones it is history.
     if (stage && role.reviewOf === null) {
-      const latest = evidence.latest, conversation = latest?.source === "conversation" ? latest : null;
-      const unsure = orderConflict || verdictConflict || droppedByDashboard || conversation?.outcome === "unknown" ||
-        (conversation?.outcome === "stale" && conversation.at !== null && conversation.at === dashboardVerdict?.at);
-      const verdict = conversation && conversation.outcome !== "stale" ? conversation : dashboardVerdict;
       const states = (reviewers.get(id) ?? []).map(r => merged.get(r)!);
       const active = states.some(m => !m.conflict && REVIEWING.includes(m.status)) ? true : states.some(m => m.conflict) ? null : false;
-      if (!fitsReviews(stage.value, status, unsure ? "unknown" : verdict?.outcome ?? null, active)) stage.current = false;
+      if (!fitsReviews(stage.value, status, unsure ? "unknown" : evidence.standing?.outcome ?? null, active)) stage.current = false;
     }
     const stageNow = stage?.current ? stage.value : null;
 
@@ -438,8 +500,9 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
   // `close_open_approvals` sends no event, so an open card counts only while its own run is still waiting,
   // and only from the latest read: the same run may have been answered since and wait for something else.
   const asking = new Set<string>();
-  for (const [id, v] of views) {
-    const t = known.get(id)!.thread!;
+  for (const [id, { history, thread }] of known) {
+    if (!history || history.behind) continue;
+    const v = history.view, t = thread!;
     if (merged.get(id)!.activity.state === "waiting" && v.running && v.thread.status === "waiting_for_you" &&
       v.thread.generation !== undefined && v.thread.generation === t.generation && v.thread.account_id === t.account_id &&
       order(v.thread, t) === 0 && (known.get(id)!.task?.updated_at ?? 0) <= (v.thread.updated_at ?? 0)) asking.add(id);
@@ -448,7 +511,7 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
   for (const s of [coordinator, chatReviewer]) if (s?.id && s.activity.state === "waiting" && !overtaken.has(s.id)) asking.add(s.id);
   // A page can hold an entry twice. One copy that was answered settles it.
   const cards = new Set<string>(), closed = new Set<string>();
-  for (const i of [...[...views.values()].flatMap(v => loadedItems(v) ?? []), ...(chat?.items ?? [])]) {
+  for (const i of [...(input.views ?? []).flatMap(v => (v.thread.project_id === projectId ? loadedItems(v) ?? [] : [])), ...(chat?.items ?? [])]) {
     if (i.kind === "approval" && i.status !== "open") closed.add(i.id);
   }
   const addItem = (i: Item, workerId: string | null) => {
@@ -473,7 +536,7 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
     const judged = workerId ? workerById.get(workerId)!.review.signoff : null;
     return judged?.link?.itemId === i.id ? judged.revision : signoffRevision(i);
   };
-  for (const [id, v] of views) for (const i of loadedItems(v) ?? []) addItem(i, id);
+  for (const [id, { history }] of known) for (const i of history?.items ?? []) addItem(i, id);
   for (const i of chat?.items ?? []) if (seatIds.has(i.thread_id)) addItem(i, null);
   for (const w of workers) {
     const v = w.review.latest;
@@ -518,7 +581,8 @@ function newestFirst(a: { at: number | null; id: string }, b: { at: number | nul
 }
 
 /** Only its own entries. An `unchanged` answer has no rows of its own: the caller's cached page has them. */
-const loadedItems = (v: ThreadView | null): Item[] | null => (!v || (v.unchanged && !v.items.length) ? null : v.items.filter(i => i.thread_id === v.thread.id));
+/** Null when this copy says nothing about the entries: it is unchanged, or was read for Git metadata only (limit 0). */
+const loadedItems = (v: ThreadView): Item[] | null => (!v.items.length && (v.unchanged || historyRevision(v)?.limit === 0) ? null : v.items.filter(i => i.thread_id === v.thread.id));
 
 function itemKind(i: Item, now: number): TimelineEvent["kind"] | null {
   switch (i.kind) {
@@ -539,8 +603,6 @@ function observation(t: Thread | null, updated: number, dashboardAt: number | nu
 }
 
 const ENDED = ["failed", "stopped", "done"];
-/** Launches that created nothing, in the words of `cloud_launch_unconfirmed`. */
-const neverSent = (error: string | null) => !!error && (error.startsWith("Codex did not accept the cloud task") || error.includes("No prompt sent."));
 
 /**
  * `HELD` in optimization/holds.rs. Only its list says what the user can clear, whatever the phase. A session doesn't
