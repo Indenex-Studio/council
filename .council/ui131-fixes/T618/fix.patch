@@ -1,0 +1,394 @@
+diff --git a/scripts/search-jump/README.md b/scripts/search-jump/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..63919c59a41271dea03e57286371a33677b67b45
+--- /dev/null
++++ b/scripts/search-jump/README.md
+@@ -0,0 +1,8 @@
++# Search jumps in real Chromium
++
++`python3 scripts/search-jump/check.py` opens the whole app (with the dev mock, no backend) at 320, 390,
++1100 and 1440 px, with and without the update banner. It searches the project chat and jumps to a worker
++notice, a reply and a reply that has to be loaded first. In every frame, only the conversation may scroll:
++the shell stays at the top and the header and composer don't move.
++
++Needs `npm ci`, Python Playwright and `chromium` on the `PATH`.
+diff --git a/scripts/search-jump/check.py b/scripts/search-jump/check.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..607219eeecf1ed2503f0b52b83985194da954237
+--- /dev/null
++++ b/scripts/search-jump/check.py
+@@ -0,0 +1,81 @@
++"""Run python3 scripts/search-jump/check.py after npm ci. Requires Python Playwright and Chromium."""
++import asyncio
++from pathlib import Path
++import shutil
++import socket
++import subprocess
++import time
++
++from playwright.async_api import async_playwright
++
++
++JUMPS = [("branch-6 ", "push-6"), ("recent entry3.", "tail-3"), ("history entry11.", "row-11")]
++
++
++async def jump(browser, origin, width, banner, query, item):
++    case = f"{width}px {'banner' if banner else 'no banner'} {item}"
++    page = await browser.new_page(viewport={"width": width, "height": 800})
++    page.set_default_timeout(15000)
++    errors = []
++    page.on("pageerror", lambda error: errors.append(str(error)))
++
++    async def local_only(route):
++        await (route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
++
++    async def fixture(route):
++        await route.fulfill(content_type="text/javascript", body='import "/scripts/search-jump/fixture.js"')
++
++    await page.route("**/*", local_only)
++    await page.route(origin + "/src/main.ts*", fixture)
++    try:
++        await page.goto(origin + ("/?banner" if banner else "/"))
++        await page.wait_for_selector("main .scroll [data-item='tail-29']")
++        if banner:
++            await page.wait_for_selector("main .banner")
++        await page.wait_for_timeout(300)
++        metrics = await page.evaluate("([query, id]) => window.measureJump(query, id)", [query, item])
++        print(case, metrics, flush=True)
++        return not errors and all(value <= 1 for value in metrics.values())
++    except Exception as error:
++        print(case, errors or error, flush=True)
++        return False
++    finally:
++        await page.close()
++
++
++async def run(origin):
++    async def width_cases(width):
++        return [await jump(browser, origin, width, banner, *case) for banner in (False, True) for case in JUMPS]
++
++    async with async_playwright() as pw:
++        browser = await pw.chromium.launch(executable_path=shutil.which("chromium"))
++        print("Chromium", browser.version)
++        results = await asyncio.gather(*(width_cases(width) for width in (320, 390, 1100, 1440)))
++        await browser.close()
++    passed = [ok for cases in results for ok in cases]
++    print(f"{sum(passed)} of {len(passed)} search jumps passed (1 CSS px tolerance)")
++    if not all(passed):
++        raise SystemExit(1)
++
++
++if __name__ == "__main__":
++    root = Path(__file__).resolve().parents[2]
++    with socket.socket() as sock:
++        sock.bind(("127.0.0.1", 0))
++        port = sock.getsockname()[1]
++    server = subprocess.Popen([root / "node_modules/.bin/vite", "--host", "127.0.0.1",
++                               "--port", str(port), "--strictPort"], cwd=root)
++    try:
++        for _ in range(150):
++            if server.poll() is not None:
++                raise SystemExit("Vite failed to start")
++            with socket.socket() as probe:
++                if probe.connect_ex(("127.0.0.1", port)) == 0:
++                    break
++            time.sleep(0.1)
++        else:
++            raise SystemExit("Vite startup timed out")
++        asyncio.run(run(f"http://127.0.0.1:{port}"))
++    finally:
++        server.terminate()
++        server.wait(timeout=10)
+diff --git a/scripts/search-jump/fixture.js b/scripts/search-jump/fixture.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0ef7637f136ef3e8fcf1301f536d39c880e24d9
+--- /dev/null
++++ b/scripts/search-jump/fixture.js
+@@ -0,0 +1,116 @@
++// Loaded only by check.py in a fresh browser context for each case.
++import "../../src/app.css";
++import { mount } from "svelte";
++import App from "../../src/App.svelte";
++import { app } from "../../src/lib/state.svelte";
++import { api } from "../../src/lib/api.svelte";
++import { projects } from "../../src/lib/projects.svelte";
++
++const banner = new URLSearchParams(location.search).has("banner");
++const project = { id: "P", name: "Layout", coordinator_account_id: "A", reviewer_account_id: null };
++const coordinator = {
++  id: "T", project_id: "P", account_id: "A", generation: 1, backend: "claude",
++  title: "Jumps", kind: "coordinator", status: "idle", profile: "read_only",
++};
++const start = new Date(2026, 4, 3, 9).getTime();
++const written = (id, i, words) => ({
++  id, thread_id: "T", kind: i % 2 ? "user" : "assistant", label: i % 2 ? "You" : "Claude",
++  text: words + ". " + "A paragraph in the current conversation. ".repeat(8), created_at: start + i * 1000,
++  data: null, ref: null, status: null,
++});
++const notice = n => ({
++  id: "push-" + n, thread_id: "T", kind: "note", label: "Council", created_at: start + (100 + n) * 1000,
++  data: null, ref: null, status: null,
++  text: `[Council] Claude web thread ${n} pushed claude/branch-${n} at ${n.toString(16).padStart(40, "a")}. ` +
++    "Council starts an independent review once the session marks its last commit finished, or when the branch stays unchanged for a while.",
++});
++const items = [
++  ...Array.from({ length: 100 }, (_, i) => written("row-" + i, i, "History entry" + i)),
++  ...Array.from({ length: 12 }, (_, i) => notice(i + 1)),
++  ...Array.from({ length: 30 }, (_, i) => written("tail-" + i, 200 + i, "Recent entry" + i)),
++];
++api.projectChat = async (_, limit) => structuredClone({
++  items: limit ? items.slice(-limit) : items, has_older: !!limit && items.length > limit,
++  decisions: [], revision: String(limit), unchanged: false,
++  coordinator, coordinator_running: true, reviewer: null, reviewer_running: false,
++});
++api.projectGroupChats = async () => [];
++api.indexList = async () => ({ items: [], categories: [], tags: [], unindexed: 0 });
++const status = await api.updateStatus();
++api.updateStatus = async () => ({ ...status, ready: banner ? "9.9.9" : null, available: null });
++app.load = async () => {};
++projects.list = [project];
++app.view = { kind: "project", id: "P", section: "chat" };
++mount(App, { target: document.getElementById("app") });
++
++const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
++const find = selector => document.querySelector("main.centre " + selector);
++const round = n => Math.round(n * 10) / 10;
++
++window.measureJump = async (query, id) => {
++  await document.fonts.ready;
++  // Not optional: with these cases the update banner has to be there, or not.
++  if (!!find(".banner") !== banner) throw Error("Wrong banner state");
++  const scroller = find(".chat > .scroll");
++  const fixed = () => [find(".chat > header"), find(".chat > .composer")].flatMap(el => {
++    const { x, y, width, height } = el.getBoundingClientRect();
++    return [x, y, width, height];
++  });
++  const result = { shellPx: 0, chatPx: 0, pagePx: 0, fixedPx: 0, clippedPx: 0 };
++  const before = fixed();
++  const sample = () => {
++    const now = fixed();
++    const centre = document.querySelector("main.centre").getBoundingClientRect();
++    const max = (key, value) => { result[key] = round(Math.max(result[key], value)); };
++    max("shellPx", document.querySelector("main.centre").scrollTop);
++    max("chatPx", find(".chat").scrollTop);
++    max("pagePx", document.scrollingElement.scrollTop + document.querySelector(".shell").scrollTop);
++    max("fixedPx", Math.max(...now.map((x, i) => Math.abs(x - before[i]))));
++    max("clippedPx", Math.max(0, centre.top - now[1], now[5] + now[7] - centre.bottom));
++  };
++  sample();
++  find('.chat button[aria-label="Index"]').click();
++  await frame();
++  const input = find('[aria-label="Search this chat"]');
++  input.value = query;
++  input.dispatchEvent(new Event("input", { bubbles: true }));
++  // The whole history is read for search only once the index is open.
++  let hits = [];
++  for (let i = 0; i < 120 && hits.length !== 1; i++) {
++    await frame();
++    hits = [...document.querySelectorAll(".cindex .list .line")];
++  }
++  if (hits.length !== 1) throw Error(`${hits.length} hits for ${query}`);
++  sample();
++  const from = scroller.scrollTop;
++  hits[0].click();
++  // A reply jump scrolls smoothly. Watch every frame until it has been still for a while.
++  let still = 0, last = NaN;
++  for (let i = 0; i < 600 && still < 30; i++) {
++    await frame();
++    sample();
++    still = scroller.scrollTop === last && find(`[data-item="${id}"]`) ? still + 1 : 0;
++    last = scroller.scrollTop;
++  }
++  if (still < 30) throw Error("Jump did not settle");
++  if (Math.abs(last - from) < 100) throw Error("The conversation did not scroll");
++  const target = find(`[data-item="${id}"]`);
++  const row = target.getBoundingClientRect();
++  // A row counts as reached when its middle shows in every box that clips it.
++  const middle = (row.top + row.bottom) / 2;
++  const tall = row.height > (target.closest("ol") ?? scroller).clientHeight;
++  for (const box of [target.closest("ol"), scroller]) {
++    if (!box) continue;
++    const { top, bottom } = box.getBoundingClientRect();
++    if (tall ? row.top > bottom || row.bottom < top : middle < top || middle > bottom) throw Error("Target not visible");
++  }
++  // Nothing hidden may reach past the shell either. That is what let it scroll.
++  const centre = document.querySelector("main.centre");
++  result.overflowPx = centre.scrollHeight - centre.clientHeight;
++  if (document.querySelector('.chat button[aria-label="Index"]').getAttribute("aria-expanded") === "true") {
++    find('.chat button[aria-label="Index"]').click();
++  }
++  await frame();
++  sample();
++  return result;
++};
+diff --git a/src/lib/ChatIndex.svelte b/src/lib/ChatIndex.svelte
+index 7f3849eebf8d8ee31b41a51e1479012da869ca54..087a2a0ed7b5b9f15ddeca9c8988a4b470fe6907 100644
+--- a/src/lib/ChatIndex.svelte
++++ b/src/lib/ChatIndex.svelte
+@@ -46,14 +46,23 @@
+   const shownTopics = $derived(topics.filter((t) => !words.length || has(`${t.title} ${t.category} ${t.tags.join(" ")}`)));
+   const indexed = $derived(new Set(topics.map(itemFor).filter(Boolean)));
+   // Without a search: your messages that aren't indexed yet. With one: every matching message.
+-  const messages = $derived(
+-    items
+-      .filter((i) => (i.kind === "user" || i.kind === "assistant" || (words.length && workerUpdate(i, coordinatorId))) && i.text.trim())
+-      .filter((i) => (words.length ? has(i.text) : i.kind === "user" && !indexed.has(i.id)))
+-      .slice()
+-      .reverse()
+-      .slice(0, 200),
+-  );
++  // Worker notices have their own limit, so a burst of them never pushes out what you or a seat wrote.
++  const messages = $derived.by(() => {
++    const found: Item[] = [];
++    let replies = 200;
++    let notices = words.length ? 200 : 0;
++    for (let k = items.length - 1; k >= 0 && (replies || notices); k--) {
++      const i = items[k];
++      const reply = i.kind === "user" || i.kind === "assistant";
++      if (!(reply ? replies : notices) || !i.text.trim()) continue;
++      if (!(words.length ? has(i.text) : i.kind === "user" && !indexed.has(i.id))) continue;
++      if (reply) replies--;
++      else if (workerUpdate(i, coordinatorId)) notices--;
++      else continue;
++      found.push(i);
++    }
++    return found;
++  });
+ 
+   function snippet(text: string): string {
+     const t = text.replace(/\s+/g, " ").trim();
+diff --git a/src/lib/projectChat.mounted.test.ts b/src/lib/projectChat.mounted.test.ts
+index 1bd2322e2070aaa7147d1906c3331abfb505516e..957289bcd3cf57ad4be7d93464688e8a21c7b1dc 100644
+--- a/src/lib/projectChat.mounted.test.ts
++++ b/src/lib/projectChat.mounted.test.ts
+@@ -339,21 +339,62 @@ it("finds a push in unloaded history and opens just its group at the matching it
+   expect(notices()).toHaveLength(0);
+   const result = target.querySelector<HTMLButtonElement>(".cindex .list button")!;
+   expect(result.textContent).toContain(search.value);
+-  // jsdom lacks scrollIntoView. Verify the actual target after the asynchronous expansion.
++  // jsdom lacks both scroll methods. Only the notice list and the conversation may move:
++  // scrollIntoView would scroll the shell too.
+   const scroll = vi.fn();
+-  HTMLElement.prototype.scrollIntoView = scroll;
++  const intoView = vi.fn();
++  HTMLElement.prototype.scrollTo = scroll;
++  HTMLElement.prototype.scrollIntoView = intoView;
+   try {
+     result.click();
+     await settle();
+     expect(read).toHaveBeenLastCalledWith(project.id, undefined);
+     expect(groups().map(g => g.open)).toEqual([true, false]);
+     expect(notices().map(row => row.dataset.item)).toEqual(["push-1", "push-2"]);
+-    expect(scroll.mock.contexts).toContain(notices()[1]);
++    expect(notices().map(row => row.classList.contains("flash"))).toEqual([false, true]);
++    expect(scroll.mock.contexts).toEqual([groups()[0].querySelector("ol"), target.querySelector(".scroll")]);
++    expect(intoView).not.toHaveBeenCalled();
+   } finally {
++    Reflect.deleteProperty(HTMLElement.prototype, "scrollTo");
+     Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+   }
+ });
+ 
++it("lists the newest 200 replies however many worker notices match, and still finds each notice", async () => {
++  const pushes = Array.from({ length: 230 }, (_, i) => pushNote(i + 1));
++  const start = pushes[0].created_at;
++  // More than fits, all older than the burst and matching the same words as every notice.
++  const written = Array.from({ length: 205 }, (_, i): Item => ({
++    ...question, id: "written-" + (i + 1), kind: i % 2 ? "user" : "assistant", label: i % 2 ? "You" : "Claude",
++    text: `Reply ${i + 1}: Claude web thread pushed`, created_at: start - 205 + i,
++  }));
++  vi.spyOn(api, "projectChat").mockResolvedValue({ ...snapshot(), items: [...written, ...pushes] });
++  vi.spyOn(api, "indexList").mockResolvedValue({ items: [], categories: [], tags: [], unindexed: 0 });
++  chat = mount(ProjectChat, { target, props: { project } });
++  await settle();
++  toggle("Index").click();
++  await settle();
++  const results = async (q: string) => {
++    const search = target.querySelector<HTMLInputElement>('[aria-label="Search this chat"]')!;
++    search.value = q;
++    search.dispatchEvent(new Event("input", { bubbles: true }));
++    await tick();
++    return [...target.querySelectorAll<HTMLElement>(".cindex .list .t")].map(row => row.textContent);
++  };
++  const all = await results("claude web thread pushed");
++  // Newest first: the newest 200 of each. The burst takes nothing from the replies.
++  expect(all.filter(text => text.startsWith("Reply"))).toEqual(written.slice(-200).reverse().map(i => i.text));
++  expect(all.filter(text => !text.startsWith("Reply"))).toHaveLength(200);
++  expect(all.findIndex(text => text.startsWith("Reply"))).toBe(200);
++  // The oldest notice is past the limit above. Its branch, commit and thread each still find it.
++  for (const q of ["claude/index-1 at", "a".repeat(39) + "1", "thread 1 pushed claude/index-1"]) {
++    const found = await results(q);
++    expect(found.some(text => text.includes("claude/index-1 at")), q).toBe(true);
++  }
++  // Without a search, only your own messages are listed, up to the same limit.
++  expect(await results("")).toEqual(written.filter(i => i.kind === "user").reverse().map(i => i.text));
++});
++
+ it("keeps a large batch with its coordinator and preserves keyboard access on narrow screens", async () => {
+   const pushes = Array.from({ length: 48 }, (_, i) => pushNote(i + 1));
+   const reply: Item = { ...question, id: "reply", kind: "assistant", created_at: pushes[0].created_at - 1 };
+diff --git a/src/views/ProjectTimeline.svelte b/src/views/ProjectTimeline.svelte
+index 041939c95261bebd8f638a58d63bc7b23a2c4dc7..ef8910bbfe3213addea88aab51a41281e3e3979f 100644
+--- a/src/views/ProjectTimeline.svelte
++++ b/src/views/ProjectTimeline.svelte
+@@ -75,33 +75,44 @@
+     const ok = await timeline.mutate(() => api.projectChatSend(project.id, opt));
+     if (ok !== undefined) await timeline.refresh();
+   }
++  // Like scrollIntoView, but moves only this box. scrollIntoView also scrolls every
++  // ancestor, which can push the header and composer out of the window.
++  function scrollWithin(box: HTMLElement, el: HTMLElement, block: "start" | "center", behavior: ScrollBehavior) {
++    const style = getComputedStyle(box);
++    const before = parseFloat(style.scrollPaddingTop) || 0;
++    const after = parseFloat(style.scrollPaddingBottom) || 0;
++    const row = el.getBoundingClientRect();
++    const spare = block === "center" ? (box.clientHeight - before - after - row.height) / 2 : 0;
++    const top = row.top - box.getBoundingClientRect().top - box.clientTop - before - spare;
++    box.scrollTo({ top: box.scrollTop + top, behavior });
++  }
+   async function jumpTo(id: string) {
+     if (c?.has_older && !c.items.some(i => i.id === id)) {
+       await timeline.older(true);
+       await tick();
+     }
+-    if (!timeline.active) return;
+-    scroller?.dispatchEvent(new Event("unpin"));
++    if (!timeline.active || !scroller) return;
++    scroller.dispatchEvent(new Event("unpin"));
+     const batch = containing(id);
+     if (batch) {
+       openUpdates[batch.id] = true;
+       await tick();
+       if (!timeline.active) return;
+     }
+-    const el = scroller?.querySelector<HTMLElement>(`[data-item="${CSS.escape(id)}"]`);
++    const el = scroller.querySelector<HTMLElement>(`[data-item="${CSS.escape(id)}"]`);
+     if (!el) return;
+     if (batch && el.parentElement) {
+       // A notice can be taller than the disclosure on a phone. Expose the
+       // timestamp and link, then bring the list into the chat viewport.
+       const list = el.parentElement;
+-      if (scroller && scroller.clientHeight < list.clientHeight) {
++      if (scroller.clientHeight < list.clientHeight) {
+         closeIndex();
+         await tick();
+         if (!timeline.active || !el.isConnected) return;
+       }
+-      el.scrollIntoView({ block: el.offsetHeight > list.clientHeight ? "start" : "center", behavior: "instant" });
+-      list.scrollIntoView({ block: "center", behavior: "instant" });
+-    } else el.scrollIntoView({ block: "center", behavior: "smooth" });
++      scrollWithin(list, el, el.offsetHeight > list.clientHeight ? "start" : "center", "instant");
++      scrollWithin(scroller, list, "center", "instant");
++    } else scrollWithin(scroller, el, "center", "smooth");
+     el.classList.add("flash");
+     setTimeout(() => el.classList.remove("flash"), 2200);
+   }
+@@ -632,6 +643,8 @@
+   .irow { text-align: left; flex: none; }
+   .irow .labels { max-width: 35%; }
+   .scroll {
++    /* Contain the hidden .sr labels. Otherwise they extend the shell to the full history's height. */
++    position: relative;
+     flex: 1 1 0;
+     width: 100%;
+     min-height: min(56px, 12cqh);
