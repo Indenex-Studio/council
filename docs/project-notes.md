@@ -146,6 +146,7 @@ The steps are in [proof.md](proof.md#releases). What went wrong before:
 | 0.1.67 | Work continues after a connection drop. Pull requests open by themselves |
 | 0.1.68 | Player reports, merge robot upkeep, rebuilt Optimization page |
 | 0.1.69 | Codex chats open in other apps |
+| 0.2.0 | Redesigned workspace: ten tabs, new themes, Studio, Review, Map, Timeline and Inbox. Safer Settings saves |
 
 The background check on 0.1.63 could stop for good after an update: Council had restarted on a log pipe that nobody read any more,
 and `eprintln!` panics on that. Log lines are safe since 0.1.64, but what Council writes there still can't be read
