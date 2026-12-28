@@ -32,17 +32,39 @@ HICCUP = ('Error: unable to start container "abc": creating temporary passwd fil
 
 # Runs the real launcher file with short limits. The launcher itself has no switch for this.
 DRIVER = """
-import importlib.util, json, sys
+import errno, importlib.util, json, os, pwd, sys, time, types
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("council_launcher", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 m.__file__ = sys.argv[2]
 m.CONTAINER_MARK = sys.argv[2] + ".inside"
-vars(m.T).update(json.loads(sys.argv[3]))
+limits = json.loads(sys.argv[3])
+
+# Faults of the computer itself, only in this process.
+writes = limits.pop("writes", None)   # how many writes to the lock file work before the disk is full
+account = limits.pop("lookup", None) # "slow", "missing", or either with "once"
+if writes is not None:
+    real, left = os.pwrite, [writes]
+    def pwrite(*args):
+        left[0] -= 1
+        if left[0] < 0:
+            raise OSError(errno.ENOSPC, "full")
+        return real(*args)
+    os.pwrite = pwrite
+if account:
+    faults = [account]
+    def getpwuid(uid):
+        kind = faults[0]
+        if "once" in kind: faults[0] = ""
+        if "slow" in kind: time.sleep(60)
+        if "missing" in kind: raise KeyError(uid)
+        return pwd.getpwuid(uid)
+    m.pwd = types.SimpleNamespace(getpwuid=getpwuid)
+vars(m.T).update(limits)
 sys.exit(m.main(sys.argv[4:]))
 """
 # Generous where a slow computer could decide the result. Tests that wait for a limit set it shorter.
-FAST = dict(ready=20, launch=8, stable=0.3, open=8, late=0.6, stall=10, query=4, start=4, poll=0.05,
+FAST = dict(ready=20, account=1, launch=8, stable=0.3, open=8, late=0.6, stall=10, query=4, start=4, poll=0.05,
             poll_max=0.2, settle=0.2, term=0.5, kill=0.5, write=0.5, watch=0.1, linger=1)
 
 # The box's main process: resting in Distrobox's loop, or under the name of an init system of its own.
@@ -539,11 +561,11 @@ class Refusing(Fixture):
         self.fails("not_on_host")
 
     def test_a_launcher_that_is_stuck_itself_still_reports(self):
-        attempt = launcher.Attempt("claude", self.app, None, launcher.Log(None))
-        attempt.run = lambda: time.sleep(3)
         old = dict(vars(launcher.T))
         self.addCleanup(vars(launcher.T).update, old)
         vars(launcher.T).update(ready=0, launch=0, stable=0, open=0, late=0, stall=0.2)
+        attempt = launcher.Attempt("claude", self.app, None, launcher.Log(None))
+        attempt.run = lambda: time.sleep(3)
         with self.assertRaises(launcher.Failed) as e:
             launcher.supervise(attempt)
         self.assertEqual(e.exception.reason, "launcher_stalled")
@@ -765,7 +787,8 @@ class HandingOver(Fixture):
         folder = self.root / "state/council/startup"
         folder.mkdir(parents=True)
         # The right pid, but another start: the number was used again.
-        note = {"pid": self.box.pid, "mark": "0" * 32, "known": [[self.box.pid, 1]], "seen": False}
+        note = {"pid": self.box.pid, "mark": "0" * 32, "known": [[self.box.pid, 1]], "seen": False,
+                "boot": launcher.boot_id()}
         (folder / "launcher.lock").write_text(json.dumps(note) + "\n")
         self.quit_app(self.opens())
         self.assertIsNone(self.box.poll())
@@ -804,6 +827,165 @@ class HandingOver(Fixture):
         child.wait(30)
         time.sleep(0.3)
         self.assertEqual(launcher.app_processes(self.app), self.apps())
+
+
+class FailingComputer(Fixture):
+    """The disk is full, or the account can't be looked up."""
+
+    def reasons(self):
+        return [e["reason"] for e in self.reached("result")() if "reason" in e]
+
+    def test_nothing_is_launched_when_it_cannot_be_noted(self):
+        self.plan(retries=1)
+        self.fails("state_unwritable", writes=0)
+        self.assertEqual(self.reasons(), ["state_unwritable"] * 2)
+        self.assertEqual(self.calls("distrobox"), [])
+        self.quit_app(self.opens())  # and once there is room again, it opens
+
+    def test_a_full_disk_never_leads_to_a_second_launch(self):
+        # However far the notes got, and with a wrapper that only descent can find.
+        for writes in (0, 1, 2, 3):
+            for enter in ("wrapped bare", "wrapped bare hang"):
+                with self.subTest(writes=writes, enter=enter):
+                    for name in ("calls", "apps", "go", "quit", "answer"):
+                        (self.root / name).unlink(missing_ok=True)
+                    self.plan(enter=enter, dialog="ok", retries=1, on_retry={"dialog": "wait"})
+                    first = self.launch(launch=1, writes=writes)
+                    self.wait_for(lambda: len(self.calls("dialog")) == 2)
+                    launches = len(self.calls("distrobox"))
+                    self.assertEqual(launches, 1 if writes else 0)
+                    # Two more clicks while the message is open, and two after it was closed.
+                    self.plan(dialog="ok")
+                    clicks = [self.launch(launch=1, writes=0) for _ in range(2)]
+                    self.assertTrue(all(c.wait(30) in (0, 1) for c in clicks))
+                    (self.root / "answer").touch()
+                    time.sleep(0.5)
+                    clicks = [self.launch(launch=1, writes=0) for _ in range(2)]
+                    self.assertTrue(all(c.wait(30) in (0, 1) for c in clicks))
+                    self.assertEqual(len(self.calls("distrobox")), launches)
+                    (self.root / "go").touch()
+                    if launches:
+                        self.wait_for(self.apps)
+                    self.assertEqual(first.wait(30), 1)
+                    self.assertEqual(len(self.apps()), launches)
+                    (self.root / "quit").touch()
+                    self.wait_for(lambda: not self.left_over() and not launcher.app_processes(self.app))
+                    (self.root / "state/council/startup/launcher.lock").unlink()
+
+    def test_a_note_that_only_says_that_a_launch_began_is_never_built_on(self):
+        self.plan(enter="wrapped bare")
+        first = self.launch(launch=20, writes=1)
+        self.wait_for(lambda: self.calls("distrobox"))
+        time.sleep(0.5)
+        first.kill()
+        first.wait()
+        # Nothing shows that the wrapper belongs to it, and nothing shows that there is none.
+        self.assertEqual(self.launch(launch=1).wait(30), 1)
+        self.assertEqual(self.reasons(), ["handoff_uncertain"])
+        self.assertEqual(len(self.calls("distrobox")), 1)
+        # Its Council settles it.
+        (self.root / "go").touch()
+        self.wait_for(self.apps)
+        self.assertEqual(self.launch().wait(30), 0)
+        (self.root / "quit").touch()
+        self.wait_for(lambda: not self.left_over())
+        (self.root / "quit").unlink()
+        self.plan(enter="ok")
+        self.quit_app(self.launch_and_open(2))
+
+    def launch_and_open(self, count):
+        child = self.launch()
+        self.wait_for(lambda: len(self.apps()) == count and self.entries()[-1].get("result") == "opened")
+        return child
+
+    def test_being_ended_with_a_full_disk_leaves_a_warning_for_the_next_click(self):
+        # The wrapper can only be found by descent, which ends with the launcher.
+        for writes in (1, 2, 3):
+            with self.subTest(writes):
+                for name in ("calls", "apps", "go", "quit"):
+                    (self.root / name).unlink(missing_ok=True)
+                self.plan(enter="wrapped bare hang")
+                first = self.launch(launch=20, writes=writes)
+                self.wait_for(lambda: self.calls("distrobox"))
+                time.sleep(0.5)
+                first.terminate()
+                self.assertEqual(first.wait(30), 128 + signal.SIGTERM)
+                self.assertEqual(self.launch(launch=1).wait(30), 1)
+                self.assertEqual(self.reasons()[-1], "handoff_uncertain")
+                self.assertEqual(self.calls("dialog")[-1][3:], ["--reason", "handoff_uncertain"])
+                self.assertEqual(len(self.calls("distrobox")), 1)
+                (self.root / "go").touch()
+                self.wait_for(self.apps)
+                self.assertEqual(self.launch().wait(30), 0)
+                (self.root / "quit").touch()
+                self.wait_for(lambda: not self.left_over())
+
+    def test_a_click_while_council_is_open_says_so_with_a_full_disk_too(self):
+        first = self.opens(writes=1)
+        self.assertEqual(self.launch(writes=0).wait(30), 0)
+        self.assertEqual(self.entries()[-1]["result"], "already_open")
+        self.assertIsNone(first.poll())
+        self.quit_app(first)
+
+    def test_a_damaged_note_or_one_from_before_a_restart(self):
+        folder = self.root / "state/council/startup"
+        folder.mkdir(parents=True)
+        note = folder / "launcher.lock"
+        note.write_text("damaged\n")
+        self.fails("handoff_uncertain")
+        self.assertEqual(self.calls("distrobox"), [])
+        os.utime(note, (1, 1))
+        child = self.launch_and_open(1)
+        self.quit_app(child)
+        # A launch that only began, before the computer was started again.
+        (self.root / "quit").unlink()
+        note.write_text(json.dumps({"boot": "earlier", "pid": 0, "mark": "0" * 32, "known": [], "seen": False}) + "\n")
+        self.quit_app(self.launch_and_open(2))
+
+    def test_a_full_disk_after_the_start_does_not_stop_the_next_one(self):
+        self.quit_app(self.opens(writes=1))
+        (self.root / "quit").unlink()
+        self.quit_app(self.launch_and_open(2))
+
+    def test_an_account_that_cannot_be_looked_up_is_reported_in_time(self):
+        for account in ("slow", "missing"):
+            for home in (str(self.root), None):
+                with self.subTest(lookup=account, home=home):
+                    begin = time.time()
+                    child = self.launch(env={"HOME": home, "XDG_STATE_HOME": None}, lookup=account, ready=4)
+                    self.assertEqual(child.wait(30), 1)
+                    self.assertLess(time.time() - begin, 8)
+                    self.assertEqual(self.calls("dialog")[-1][3:], ["--reason", "account_lookup_failed"])
+                    self.assertTrue(Path(self.calls("dialog")[-1][2]).exists())
+        self.assertEqual(self.calls("distrobox"), [])
+        self.assertEqual(self.left_over(), [])
+
+    def test_retry_after_the_account_is_back_opens_council(self):
+        for account in ("slow once", "missing once"):
+            with self.subTest(account):
+                for name in ("calls", "apps", "quit"):
+                    (self.root / name).unlink(missing_ok=True)
+                self.plan(retries=1)
+                child = self.launch(lookup=account)
+                self.wait_for(self.apps)
+                self.wait_for(lambda: self.entries()[-1].get("result") == "opened")
+                self.assertEqual(len(self.calls("dialog")), 1)
+                self.quit_app(child)
+
+    def test_an_open_council_is_found_and_left_alone_without_the_account(self):
+        first = self.opens()
+        for account in ("slow", "missing"):
+            self.assertEqual(self.launch(lookup=account).wait(30), 0)
+            self.assertEqual(self.entries()[-1]["result"], "already_open")
+        self.assertEqual(launcher.app_processes(self.app), self.apps())
+        self.assertIsNone(first.poll())
+
+    def test_being_ended_during_the_account_lookup_leaves_nothing_behind(self):
+        child = self.launch(lookup="slow", ready=20)
+        self.wait_for(self.reached("account"))
+        child.terminate()
+        self.assertEqual(child.wait(5), 128 + signal.SIGTERM)
+        self.assertEqual(self.left_over(), [])
 
 
 class Telling(Fixture):
@@ -966,7 +1148,7 @@ class Telling(Fixture):
             env = {} if home is None else {"HOME": home}
             with self.subTest(home), mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.object(launcher.pwd, "getpwuid", return_value=entry):
-                self.assertEqual(launcher.state_folder(), str(account / ".local/state/council/startup"))
+                self.assertEqual(launcher.state_folder(), (str(account / ".local/state/council/startup"), True))
         self.assertFalse((self.root / "nowhere").exists())
 
     def test_a_folder_that_cannot_be_used_falls_back_to_the_runtime_folder(self):

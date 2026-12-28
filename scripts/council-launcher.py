@@ -41,6 +41,7 @@ T = SimpleNamespace(
     late=3,           # a last look after giving up on a launch
     stall=40,         # on top of all of these: something in this program itself is stuck
     query=10, start=45,
+    account=5,        # to look up the user's account, which can depend on a server
     poll=0.25, poll_max=3,
     settle=2,         # a Council that is just closing isn't "already open"
     term=3, kill=1,
@@ -64,6 +65,7 @@ REASONS = {
     "launcher_stalled": "Starting Council got stuck on this computer.",
     "launcher_error": "The launcher ran into an unexpected problem.",
     "state_unwritable": "Council's launcher can't write to its folder. Check free disk space.",
+    "account_lookup_failed": "Your user account couldn't be looked up on this computer.",
     "podman_missing": "Podman wasn't found on this computer.",
     "podman_unresponsive": "Podman didn't answer in time.",
     "podman_error": "Podman reported an error.",
@@ -125,25 +127,37 @@ def own_folder(path):
     return path
 
 
+def account(seconds):
+    """The user's entry in the account database, or None. It can come from a server that doesn't answer."""
+    def look():
+        try:
+            return pwd.getpwuid(os.getuid())
+        except (KeyError, OSError):
+            return None
+    return within(seconds, look)
+
+
 def state_folder():
-    """Where the log and the lock live. Every launcher has to pick the same one."""
-    base = os.environ.get("XDG_STATE_HOME", "")
+    """Where the log and the lock live, and whether every launcher would pick the same one. Without that, only a
+    log may go there, because a lock would guard nothing."""
+    base, sure = os.environ.get("XDG_STATE_HOME", ""), True
     if not os.path.isabs(base):
         # HOME decides, as for every other program. The account's own folder only when HOME can't be one.
         home = os.environ.get("HOME", "")
         if not (os.path.isabs(home) and os.path.isdir(home)):
-            home = pwd.getpwuid(os.getuid()).pw_dir
-        base = os.path.join(home, ".local/state")
-    choices = [os.path.join(base, "council", "startup")]
+            entry = account(T.account)
+            home, sure = entry and entry.pw_dir, entry is not None
+        base = home and os.path.join(home, ".local/state")
+    choices = [os.path.join(base, "council", "startup")] if base else []
     runtime = os.environ.get("XDG_RUNTIME_DIR", "")
     if os.path.isabs(runtime):
         choices.append(os.path.join(runtime, "council-startup"))
     for path in choices:
         try:
-            return own_folder(path)
+            return own_folder(path), sure
         except OSError:
             continue
-    return None
+    return None, sure
 
 
 class Log:
@@ -374,36 +388,65 @@ def storage_hiccup(error):
 
 class Launch:
     """One `distrobox enter`, as noted in the lock file: the helper's pid, the mark that its environment
-    carries, every process found to belong to it, and whether Council was seen."""
+    carries, every process found to belong to it, and whether Council was seen.
+
+    The file gets a line before the launch, with no pid, and another one whenever more is known. So when the disk
+    fills up in between, what was written before still says that there was a launch."""
 
     def __init__(self, pid, mark, known=(), seen=False):
         self.pid, self.mark, self.known, self.seen = pid, mark, dict(known), seen
+        self.noted = False  # does the file say all of this?
+        self.first = None   # where the file's first line ends
 
     @classmethod
-    def load(cls, text):
-        try:
-            note = json.loads(text.split(b"\n")[0])
-            known = [(int(pid), int(start)) for pid, start in note["known"]]
-            if note["pid"] > 1 and re.fullmatch(r"[0-9a-f]{32}", note["mark"]):
-                return cls(note["pid"], note["mark"], known, note["seen"] is True)
-        except (ValueError, KeyError, TypeError):
-            pass
-        return None
+    def load(cls, text, changed):
+        """The launch in a lock file last changed at that time. None if there is none that can still be under way."""
+        last, broken = None, False
+        for line in text.split(b"\n")[:-1]:  # Without its line end, a line wasn't written completely.
+            if not line:
+                continue
+            try:
+                note = json.loads(line)
+                known = [(int(pid), int(start)) for pid, start in note["known"]]
+                if not isinstance(note["pid"], int) or not re.fullmatch(r"[0-9a-f]{32}", note["mark"]):
+                    raise ValueError
+                last = (note["boot"], cls(note["pid"], note["mark"], known, note["seen"] is True))
+            except (ValueError, KeyError, TypeError):
+                broken = True
+        if last is None:
+            if broken and changed > time.time() - time.clock_gettime(time.CLOCK_BOOTTIME):
+                raise Failed("handoff_uncertain")
+            return None
+        last[1].noted, last[1].first = True, text.index(b"\n", 1) + 1
+        return last[1] if last[0] == boot_id() else None
 
     def text(self):
-        return json.dumps({"pid": self.pid, "mark": self.mark, "known": list(self.known.items()),
-                           "seen": self.seen}).encode() + b"\n"
+        return b"\n" + json.dumps({"boot": boot_id(), "pid": self.pid, "mark": self.mark,
+                                   "known": list(self.known.items()), "seen": self.seen}).encode() + b"\n"
+
+
+def boot_id():
+    try:
+        return read(f"{PROC}/sys/kernel/random/boot_id").decode().strip()
+    except OSError:
+        return ""
+
+
+def keep():
+    """What outlasts one try: the helper of a Council that runs but isn't confirmed, a `podman start` that
+    couldn't be ended, the last try's end, the pids of other programs started here, the launch that may still be
+    under way, and the lock, if the lock file couldn't tell others about that launch."""
+    return SimpleNamespace(helper=None, start=None, done=None, own=set(), launch=None, lock=None)
 
 
 class Attempt:
     """One try, from the click or a Retry. `run` returns ("opened", helper), ("already_open", None) or
-    ("already_opening", None), or raises Failed. `kept` lives on from one try to the next: the helper of a
-    Council that runs but isn't confirmed, and a `podman start` that couldn't be ended."""
+    ("already_opening", None), or raises Failed. `kept` lives on from one try to the next (see `keep`)."""
 
-    def __init__(self, box, app, folder, log, kept=None):
-        self.box, self.app, self.folder, self.log = box, app, folder, log
-        self.kept = kept or SimpleNamespace(helper=None, start=None, own=set())
-        self.user = pwd.getpwuid(os.getuid()).pw_name
+    def __init__(self, box, app, folder, log, kept=None, sure=True, begin=None):
+        self.box, self.app, self.folder, self.log, self.sure = box, app, folder, log, sure
+        self.kept = kept or keep()
+        self.ready_by = (begin or time.monotonic()) + T.ready
         self.cancel = threading.Event()
         self.lock = None
         self.adopting = False
@@ -460,6 +503,9 @@ class Attempt:
 
     def take_lock(self):
         """One launcher at a time. The system drops the lock with the process, so it can't go stale."""
+        if self.kept.lock is not None:
+            self.lock, self.kept.lock = self.kept.lock, None
+            return True
         try:
             fd = os.open(os.path.join(self.folder, "launcher.lock"),
                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -476,16 +522,87 @@ class Attempt:
         self.lock = fd
         return True
 
-    def remember(self, launch=None):
-        """Note the launch under way in the lock file, for this launcher's next try and for one that comes after
-        this one ended. Without a launch: nothing of the last one is left."""
+    def drop_lock(self):
+        """Let other launchers go on, unless a launch may be under way that the lock file doesn't fully tell
+        them about. Then this one has to stay and keep them out."""
+        if self.kept.launch is not None and not self.kept.launch.noted:
+            self.kept.lock = self.lock
+        else:
+            os.close(self.lock)
+        self.lock = None
+
+    def remember(self, launch):
+        """Add to the lock file what is known of a launch. If that fails, cut the file back to what stays true:
+        that a launch began, or nothing once its Council was seen. Cutting needs no room on the disk."""
         try:
-            # In this order, being killed in between leaves a first line that can be read.
-            text = launch.text() if launch else b"\n"
-            os.pwrite(self.lock, text, 0)
-            os.ftruncate(self.lock, len(text))
+            text, at = launch.text(), os.fstat(self.lock).st_size
+            while text:
+                done = os.pwrite(self.lock, text, at)
+                text, at = text[done:], at + done
+            launch.noted, launch.first = True, launch.first or at
         except OSError:
-            self.log("note", result="not_written")
+            if launch.noted or not launch.known:
+                self.log("note", result="not_written")
+            launch.noted = False
+            try:
+                if launch.seen:
+                    os.ftruncate(self.lock, 0)
+                    launch.noted = True  # There is nothing left that another launcher has to know.
+                elif launch.first:
+                    os.ftruncate(self.lock, launch.first)
+            except OSError:
+                pass
+        return launch.noted
+
+    def settled(self):
+        """Nothing of the last launch is left."""
+        self.kept.launch = None
+        try:
+            os.ftruncate(self.lock, 0)
+        except OSError:
+            self.log("note", result="not_cleared")
+
+    def earlier(self):
+        """The launch that may still be under way, from this launcher's last try or from the lock file."""
+        if self.kept.launch is None:
+            try:
+                info = os.fstat(self.lock)
+                self.kept.launch = Launch.load(os.pread(self.lock, info.st_size, 0), info.st_mtime)
+            except OSError:
+                raise Failed("handoff_uncertain")
+        return self.kept.launch
+
+    def guard(self):
+        """Stay with a launch that the lock file doesn't tell others about, until it is over or noted after all."""
+        self.lock, self.kept.lock = self.kept.lock, None
+        self.log("guarding")
+        while True:
+            launch = self.kept.launch
+            left = any(self.under_way(launch))
+            if app_processes(self.app):
+                launch.seen = True
+                self.remember(launch)
+                break
+            if not left:
+                self.settled()
+                break
+            if launch.noted or self.remember(launch):
+                break
+            time.sleep(T.watch)
+        os.close(self.lock)
+
+    def finish(self):
+        """After Council and its helper have ended: clear the note, unless another launcher is at work."""
+        mark = self.kept.launch.mark
+        try:
+            if self.take_lock():
+                self.kept.launch = None
+                launch = self.earlier()
+                if launch is not None and launch.mark == mark:
+                    self.settled()
+                os.close(self.lock)
+        except Failed:
+            pass
 
     def under_way(self, launch):
         """The processes of a launch that can still turn into Council: (in the helper's own group on the host,
@@ -515,8 +632,12 @@ class Attempt:
 
         if not council and not launch.seen:
             now = {pid: table[pid][3] for pid in found}
+            if now and not launch.pid:  # Noted before it began. The helper came first, and leads its group.
+                launch.pid = table[min(now, key=now.get)][1]
             if not now.items() <= launch.known.items():
                 launch.known.update(now)
+                launch.noted = False
+            if launch.known and not launch.noted:
                 self.remember(launch)
         host = [pid for pid in found if table[pid][1] == launch.pid]
         box = found.difference(host)
@@ -528,15 +649,19 @@ class Attempt:
     def settle_earlier(self):
         """Deal with a launch that didn't come to an end. True if it opened Council after all. Returns only
         when nothing of it is left, so that a new launch can't make a second Council."""
-        try:
-            launch = Launch.load(os.pread(self.lock, 1024 * 1024, 0))
-        except OSError:
-            launch = None
-        if launch is None or not any(self.under_way(launch)):
+        launch = self.earlier()
+        if launch is None:
             return False
+        if not any(self.under_way(launch)):
+            if not launch.pid and not launch.seen:
+                # It was about to begin, and nobody could write down what became of it. Nothing to be seen
+                # doesn't mean that nothing is there.
+                raise Failed("handoff_uncertain")
+            self.settled()
+            return self.already_open()
         self.log("earlier_launch", result="found")
         until = time.monotonic() + T.launch
-        while any(self.under_way(launch)) and not app_processes(self.app):
+        while self.kept.launch and any(self.under_way(launch)) and not app_processes(self.app):
             if launch.seen:
                 self.give_up(launch)  # Its Council has come and gone: only a stuck helper is left.
                 break
@@ -567,7 +692,7 @@ class Attempt:
             return
         if left:
             raise Failed("handoff_uncertain")
-        self.remember()
+        self.settled()
 
     # -- Is Council there?
 
@@ -784,6 +909,11 @@ class Attempt:
                # If the box vanished this instant, distrobox must not make a new one: it asks, and gets no answer.
                "DBX_NON_INTERACTIVE": "0"}
         self.sleep(0)  # Not after all, if this program was told to end or gave up on this try.
+        launch = Launch(0, mark)
+        if not self.remember(launch):
+            # Then nobody else could know of it, should this launcher end.
+            raise Failed("state_unwritable")
+        self.kept.launch = launch
         self.adopting = True
         adopt(True)
         try:
@@ -793,8 +923,9 @@ class Attempt:
         except OSError:
             self.adopting = False
             adopt(False)
+            self.settled()
             raise Failed("launch_failed")
-        launch = Launch(helper.pid, mark)
+        launch.pid = helper.pid
         launch.known[helper.pid] = (status(helper.pid) or (0,) * 4)[3]
         self.remember(launch)
         self.log("launch")
@@ -805,6 +936,7 @@ class Attempt:
         except BaseException:
             helper.poll()
             if app_processes(self.app):
+                launch.seen = True
                 self.kept.helper = helper  # Council is there, so nothing here may end anything any more.
             else:
                 self.give_up(launch)
@@ -865,7 +997,6 @@ class Attempt:
             self.sleep(T.poll)
 
     def run(self):
-        self.ready_by = time.monotonic() + T.ready
         self.waiting_for = "container_init_timeout"
         if os.path.exists(CONTAINER_MARK):
             raise Failed("not_on_host")
@@ -873,15 +1004,29 @@ class Attempt:
             raise Failed("no_graphical_session")
         self.socket = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}",
                                    "council", "mcp.sock")
-        if self.folder is None:
-            raise Failed("state_unwritable")
-        if not self.take_lock():
-            return "already_opening", None
-        try:
-            if self.already_open() or self.settle_earlier():
+        if self.folder is None or not self.sure:
+            # No lock without a folder, but a Council that is open can be found without one.
+            if self.already_open():
                 return "already_open", None
-            self.podman = find("podman")
-            self.distrobox = find("distrobox")
+            raise Failed("state_unwritable" if self.sure else "account_lookup_failed")
+        if not self.take_lock():
+            return ("already_open" if self.answers() else "already_opening"), None
+        try:
+            if self.already_open():
+                launch = self.earlier()
+                if launch is not None and not launch.seen:
+                    launch.seen = True  # Whatever was open about that launch, this is its Council.
+                    self.remember(launch)
+                return "already_open", None
+            if self.settle_earlier():
+                return "already_open", None
+            entry = account(min(T.account, self.ready_by - time.monotonic()))
+            self.log("account", result="failed" if entry is None else "found")
+            if entry is None:
+                raise Failed("account_lookup_failed")
+            self.user, self.home = entry.pw_name, entry.pw_dir
+            self.podman = find("podman", self.home)
+            self.distrobox = find("distrobox", self.home)
             for name, path in (("podman", self.podman), ("distrobox", self.distrobox)):
                 if path is None:
                     raise Failed(name + "_missing")
@@ -891,13 +1036,13 @@ class Attempt:
                 return "already_open", None
             return "opened", self.hand_over()
         finally:
-            os.close(self.lock)
+            self.drop_lock()
 
 
-def find(name):
+def find(name, home):
     """A program on PATH, or where the Distrobox installers put it: a menu entry's PATH can be short."""
-    home = os.path.expanduser("~/.local/bin")
-    return shutil.which(name) or shutil.which(name, path=f"{home}:/usr/local/bin:/usr/bin")
+    home = os.environ.get("HOME") or home
+    return shutil.which(name) or shutil.which(name, path=f"{home}/.local/bin:/usr/local/bin:/usr/bin")
 
 
 # ---- What the user sees ---------------------------------------------------------------------------
@@ -991,7 +1136,7 @@ def supervise(attempt):
         finally:
             done.set()
 
-    before = getattr(attempt.kept, "done", None)
+    before = attempt.kept.done
     # Still stuck since the last try, with the lock? Nothing can be tried beside it.
     if before is not None and not before.wait(T.term):
         raise Failed("launcher_stalled")
@@ -999,7 +1144,7 @@ def supervise(attempt):
     threading.Thread(target=work, args=(done,), daemon=True).start()
     try:
         # Not the thread's own join: before Python 3.13, a signal during it makes the thread count as ended.
-        in_time = done.wait(T.ready + 2 * T.open + T.launch + T.stable + T.late + T.stall)
+        in_time = done.wait(attempt.ready_by - time.monotonic() + 2 * T.open + T.launch + T.stable + T.late + T.stall)
     except BaseException:
         attempt.cancel.set()
         done.wait(2 * (T.term + T.kill) + T.late + T.write)
@@ -1059,9 +1204,17 @@ def stop(signum, _frame):
 def main(argv=None):
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, stop)
-    # In a thread, in case the disk doesn't answer.
-    folder, log = within(T.query, lambda: (lambda f: (f, Log(f)))(state_folder()), (None, None))
-    log = log or Log(None)
+    begin = time.monotonic()
+
+    def prepare(log):
+        folder, sure = state_folder()
+        return folder, sure, Log(folder) if log.path is None else log
+
+    def prepared(log):
+        """In a thread, in case the disk or the account database doesn't answer."""
+        return within(T.account + T.query, lambda: prepare(log), (None, True, log))
+
+    folder, sure, log = prepared(Log(None))
     try:
         args = parse(argv)
     except ValueError as e:
@@ -1070,30 +1223,38 @@ def main(argv=None):
         report("invalid_arguments", log)
         log.flush()
         return 2
-    kept = SimpleNamespace(helper=None, start=None, done=None, own=set())
+    kept = keep()
     tries = 0
     while True:
         tries += 1
         log("begin", attempt=tries)
         code, helper = 0, None
+        attempt = Attempt(args.box, args.app, folder, log, kept, sure, begin)
         try:
-            result, helper = supervise(Attempt(args.box, args.app, folder, log, kept))
+            result, helper = supervise(attempt)
         except Failed as e:
             log("result", result="failed", reason=e.reason, attempt=tries)
             if report(e.reason, log):
+                begin = time.monotonic()
+                if kept.lock is None:
+                    folder, sure, log = prepared(log)
                 continue
             code = 1
+            if kept.lock is not None:
+                attempt.guard()
         else:
             log("result", result=result, attempt=tries)
             if result == "already_open" and kept.helper is None:
                 notify("Council is already open, or still closing.")
             elif result == "already_opening":
-                notify("Council is already opening.")
+                notify("Council is already opening, or an earlier attempt hasn't come to an end yet.")
         helper = helper or kept.helper
         if helper is not None:
             # Stay as long as Council does, as `distrobox enter` did: the desktop may end what is left of a
             # menu entry when its first process ends.
             log("ended", exit_code=stay(helper, args.app))
+            if kept.launch is not None:
+                attempt.finish()
         log.flush()
         return code
 

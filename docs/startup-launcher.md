@@ -30,13 +30,14 @@ council-startup-dialog.py --diagnostics ABSOLUTE_SANITIZED_LOG_PATH --reason SAF
 
 Exit 10 means the user chose Retry, 0 that they closed it. Anything else, including a missing file, means
 the window couldn't be shown: the launcher then tries `kdialog`, `zenity`, `xmessage` and `notify-send`, and
-always writes the same sentence to its own error output. The start-up lock is free while the window is open,
+always writes the same sentence to its own error output. The start-up lock is free while the window is open, unless
+a launch is open that couldn't be noted (see below),
 and the window has no time limit, since it waits for a person. So it must exit non-zero by itself when it
 can't draw.
 
 **Reasons** (`REASONS` in the launcher is the full list):
 `invalid_arguments` `not_on_host` `no_graphical_session` `launcher_stalled` `launcher_error` `state_unwritable`
-`podman_missing` `podman_unresponsive` `podman_error` `distrobox_missing`
+`account_lookup_failed` `podman_missing` `podman_unresponsive` `podman_error` `distrobox_missing`
 `container_missing` `container_paused` `container_removing` `container_transition_timeout`
 `container_unhealthy` `container_state_unknown` `container_exited` `container_start_failed`
 `container_start_timeout` `storage_mount_failure` `dependency_missing`
@@ -89,6 +90,7 @@ Anyone who changes `mcp::socket_path` or the `mcp`/`node` arguments in `main.rs`
 | Limit | Seconds |
 |---|---|
 | From the click until the box is ready | 120 |
+| Looking up the user's account, within the limit above | 5 |
 | `podman start` / any other Podman question | 45 / 10, never past the limit above |
 | Until Council's process is there / answers | 30 / 45 |
 | The whole start, checked from another thread | about 5 minutes |
@@ -112,6 +114,21 @@ these processes by pid and start time, for Retry and for a later launcher.
   at any moment. The reason is then `handoff_uncertain`, and neither Retry nor a new click launches again while it is
   there. They wait for it, and use the Council it brings.
 - If the helper ends with code 0 and Council never showed, the launcher still waits for the full time limit.
+
+**When the note can't be written**, as on a full disk:
+
+- A launch is noted before it begins. If that fails, nothing is launched: `state_unwritable`.
+- If a later note fails, the file is cut back to that first one, which needs no room. The launcher then keeps the
+  lock through Retry, and after its window is closed, until the launch is over, Council is there, or the note can
+  be written. Other clicks meanwhile only say that an earlier attempt hasn't come to an end.
+- If such a launcher is ended, the next one finds only that a launch began. It never launches on that, even when it
+  sees nothing of it: `handoff_uncertain`, until Council shows up or the computer is restarted.
+- Once Council was seen there is nothing left to protect, and the note is cleared if it can't be updated.
+
+**The account.** Its name and home can come from a server, so the lookup runs in a thread with its own limit. Too slow
+and unknown are both `account_lookup_failed`. A Council that is already open is found without it. Without `HOME`, the
+folder for the log and the lock depends on it too. Then the log goes to `$XDG_RUNTIME_DIR/council-startup/`, and
+nothing is launched, because a lock there wouldn't keep out a launcher that did find the account.
 
 After Council opened, the launcher looks once a second whether it is still there. A helper that outlives it by 10
 seconds is ended. If the launcher was killed meanwhile, the next one does that. What Council itself leaves running, such
@@ -139,6 +156,10 @@ paths. A thread of its own writes it, so a disk that doesn't answer delays neith
 - A launch that hands Council to a service outside its own process tree, and drops the environment too, can't be
   followed. In a box made with unshared groups the mark can't be read, so there only descent counts, which a killed
   launcher can't note any more. Council's own database lock still keeps two from running on the same data.
+- The uncertain state above can outlast a launch that did end, if the disk was full and the launcher was killed. Only
+  opening Council another way or restarting the computer clears it.
+- On a file system that turned read-only during a launch, the file can't be cut back either. If the launcher is then
+  ended too, the next one relies on the last note that was written.
 - A launcher frozen in the system itself keeps the lock, so further clicks only say that Council is opening.
 - The failure window has no time limit. If it hangs without showing, only the log tells.
 
