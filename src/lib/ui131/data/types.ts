@@ -2,7 +2,7 @@
 // Types only. What each source can and can't prove is in docs/ui131-data.md.
 import type {
   BackendKind, Chat, Decision, DashStage, DispatchHold, OrchestrationDashboard, Project, ProjectChat,
-  Thread, ThreadStatus, ThreadView, Visual, WorkerRow,
+  ThreadStatus, ThreadView, Visual, WorkerRow,
 } from "../../api.svelte";
 
 /** Snapshots the app already holds. Leave out what isn't loaded: absent means unknown, never empty. */
@@ -281,4 +281,3 @@ export interface ProjectModel {
   groupChats: { id: string; title: string; link: Link }[];
   issues: Issue[];
 }
-export type { BackendKind, Thread };
