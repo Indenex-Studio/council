@@ -39,6 +39,19 @@ struct Visit {
     at: i64,
 }
 
+/// When the start checks found a worker held: first, last, and the longest time between two of them.
+/// In between it may have been ready, whether or not anyone looked.
+#[derive(Clone, Copy)]
+pub(crate) struct Held {
+    pub first: i64,
+    pub last: i64,
+    pub widest: i64,
+}
+
+/// Workers remembered as held, and for how long after the last time.
+const HELD: usize = 2000;
+const HELD_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// Totals over one complete project scan.
 #[derive(Debug, Default, PartialEq, serde::Serialize)]
 pub(crate) struct Total {
@@ -91,6 +104,8 @@ struct Progress {
 #[derive(Default)]
 pub(crate) struct State {
     visits: HashMap<Key, Visit>,
+    /// Outlasts the visits, so a worker's wait can be judged once it has left the queue.
+    held: HashMap<Key, Held>,
     pass: u64,
     cycle_start: u64,
     /// The queue was read from head to tail since the history began.
@@ -105,6 +120,10 @@ impl State {
     /// finds anything else, or another queue generation, restarts it.
     pub(crate) fn observe(&mut self, pass: Pass, now: i64) {
         self.pass += 1;
+        // What is forgotten counts as not known.
+        if self.held.len() > HELD {
+            self.held.clear();
+        }
         if pass.from_head {
             self.cycle_start = self.pass;
         }
@@ -115,6 +134,11 @@ impl State {
                 (Some(false), _) => Verdict::Held,
                 (None, _) => Verdict::Unknown,
             };
+            if ready == Some(false) {
+                let h = self.held.entry(key.clone()).or_insert(Held { first: now, last: now, widest: 0 });
+                h.widest = h.widest.max(now - h.last);
+                h.last = now;
+            }
             self.visits.insert(key, Visit { verdict, pass: self.pass, at: now });
         }
         if pass.to_tail && self.cycle_start > 0 {
@@ -122,6 +146,7 @@ impl State {
             // Anything a whole cycle missed is no longer waiting.
             let start = self.cycle_start;
             self.visits.retain(|_, v| v.pass >= start);
+            self.held.retain(|_, h| now - h.last < HELD_MS);
         }
     }
 
@@ -132,6 +157,11 @@ impl State {
             Verdict::Ready { since } if p == project && v.pass == self.pass && v.at - since >= min => Some((id.clone(), *generation, since)),
             _ => None,
         }).collect()
+    }
+
+    /// When the start checks found a project's workers held, by thread and queue generation.
+    pub(crate) fn held(&self, project: &str) -> HashMap<(String, i64), Held> {
+        self.held.iter().filter(|((p, ..), _)| p == project).map(|((_, id, generation), h)| ((id.clone(), *generation), *h)).collect()
     }
 
     /// The pass stopped early. Nothing about the queue can be carried over.

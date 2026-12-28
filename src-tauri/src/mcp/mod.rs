@@ -126,9 +126,12 @@ pub async fn handle_line(st: &Arc<AppState>, line: &str) -> Value {
                 Err(e) => (format!("{e:#}"), true),
             };
             // A coordinator in a long turn gets its due follow-ups and notes now, not at its end.
-            // First, so a CLI that shortens long tool output never cuts them off.
+            // First, so a CLI that shortens long tool output never cuts them off. An improvement
+            // advisory comes only this way, because a waiting note would start the coordinator.
             if grant.owner == Owner::Coordinator {
-                if let Some(notes) = crate::projects::coordinator::take_for_tool(st, &st.sink(), &grant.thread_id) {
+                let notes = crate::projects::coordinator::take_for_tool(st, &st.sink(), &grant.thread_id);
+                let advice = crate::projects::improvement::take(st, &st.sink(), &grant.thread_id);
+                if let Some(notes) = notes.into_iter().chain(advice).reduce(|a, b| format!("{a}\n\n{b}")) {
                     text = format!("[Council] Updates that arrived while you were working:\n{notes}\n\n[Tool result]\n{text}");
                 }
             }

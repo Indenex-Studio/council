@@ -26,14 +26,21 @@ project with a coordinator, and with the heartbeat off it is off. It reuses what
 |---|---|
 | Timeline entries of reviewers with the reference `disconnect-…` | Lost review streams, with Council's own label for the cause |
 | `review` entries of workers | Verdicts per commit |
-| `orchestration_tasks` | Which thread reviews which worker |
-| `throughput_events` | Workers that entered the queue, and restarts of Council |
-| The queue pass's own start checks (`projects/queue_health.rs`) | Since when a queued worker could have started |
+| `orchestration_tasks`, else the `review:…` step in `autopilot_actions` | Which thread reviews which worker, as `autopilot::review_target` finds it |
+| Completed `correct` steps in `autopilot_actions` | Findings that Council really sent back |
+| `throughput_events` | When workers entered and left the queue, and restarts of Council |
+| The queue pass's own start checks (`projects/queue_health.rs`) | When a queued worker could have started, and when it was held |
 | `decisions` | The user's answer that a change was applied |
-| `coordinator_notes` | Delivery, across restarts, like every other note |
 
 `track_record` isn't used: it keeps only accepted work, so it can't show what is still going wrong. The dashboard and
 Knowledge aren't read either. They repeat the same rows with titles and text that a note must not contain.
+
+## How it reaches the coordinator
+
+**An advisory never wakes anyone.** It waits in Council's database and goes with the result of the next Council tool that the
+coordinator calls in a turn of its own, once, and is then a note in its chat. It isn't one of the coordinator's waiting notes
+(`coordinator_notes`), because those start a stopped coordinator, give an idle one a turn, and are reported when they can't be delivered.
+Advice that isn't taken within 3 days is dropped and worked out again from what is true then.
 
 ## What counts
 
@@ -42,19 +49,29 @@ Over the last 14 days, per project:
 | Pattern | Cases | Out of | Not a case |
 |---|---|---|---|
 | Lost review streams | Codex cloud reviews that lost their stream | Codex cloud reviews that ended or lost it | A loss within 5 minutes of a restart, a result Council couldn't save, a usage limit, sign-in problem or stop (those record no loss) |
-| Repeated corrections | Workers that failed review at two or more commits | Workers whose last review passed, that are done, or that had no verdict for 3 days | The same commit reviewed again, a commit that another review passed, a withdrawn or blocked review |
-| Stalls in the queue | Workers that waited 30 minutes after passing every start check | Workers that entered the queue | Holds, prerequisites, full slots, account limits, and anything the queue didn't check |
+| Repeated corrections | Workers sent back for correction at two or more commits | Workers whose last review passed, that are done, or that had no verdict for 3 days | The same commit reviewed again, a commit that another review passed, a withdrawn or blocked review, a failed review nobody acted on |
+| Stalls in the queue | Workers that waited 30 minutes after passing every start check | Workers that stalled, or that are known not to have | Holds, prerequisites, full slots, account limits |
 
-It is a pattern with at least 3 cases out of at least 5, a share of 20%, 12 hours between the first and the last case, and one in
-the last 3 days. Lost reviews must concern two different workers. Cases are workers, so pushing or reviewing again adds none.
+- **A correction** is a failed commit whose findings Council sent back (the completed `correct` step), or that another commit for review
+  followed. The second covers corrections by the coordinator or the user, which leave no step.
+- **Unknown is never "fine".** A worker is known not to have stalled only if it left the queue within 30 minutes, or if the checks kept
+  finding it held, never 30 minutes apart. All other waits are unknown. Unknown waits and records that can't be read in full are in
+  neither column. The advisory says how many there are.
+
+It is a pattern with at least 3 cases out of at least 5, a share of 20% even if everything unknown was fine, 12 hours between the first and
+the last case, and one in the last 3 days. Lost reviews must concern two different workers. Cases are workers, so pushing or reviewing
+again adds none.
 
 ## Limits
 
 - **Work:** a pass reads at most 32 threads whose timeline changed, each at most once an hour, and the newest 5,000 entries of
-  each. Nothing is judged until all changed threads were read. Unchanged projects cause no writes.
-- **Storage:** one small row per thread and per stall for 42 days, and 20 advisories per project.
-- **Notes:** one a day per project. The same pattern comes back only after 14 days, with 3 new cases and 1.5 times the
-  share. A coordinator that was never used, failed or is at its limit gets none.
+  each, and follows at most 200 queue entries. Nothing is judged until all changed threads were read. Unchanged projects cause no writes,
+  apart from one a day for the whole of Council.
+- **Verdicts of lost reviews** are searched for in the newest 5,000 entries of at most 32 reviewed workers. When that isn't enough, the
+  advisory says for how many reviews it can't tell, instead of calling them "without a verdict".
+- **Storage:** one small row per thread and per wait in the queue for 42 days, and 20 advisories per project.
+- **Notes:** one a day per project. The same pattern comes back only after 14 days, with 3 cases that are newer than the last advisory
+  or result about it, and 1.5 times the share that was last reported. While a change is being compared, its result says it instead.
 - **Content:** counts, UTC dates, thread numbers and fixed labels. No titles, messages, findings, logs or errors, and nothing of
   another project.
 
@@ -62,19 +79,21 @@ the last 3 days. Lost reviews must concern two different workers. Cases are work
 
 When an approved change is in use, the coordinator asks with `ask_user`:
 `Improvement IMP-7 applied at revision <commit or version>?`, with the options `Applied` and `Not applied`. Only the user's `Applied` on
-exactly that card starts a comparison. Another revision starts a new one, and `Not applied` ends it. The answer approves nothing.
+exactly that card starts a comparison. Another revision starts a new one, the same revision again doesn't, and `Not applied` ends it. The
+answer approves nothing.
 
-Council then takes the same count for the 14 days before the card and for the time since. `improvement_advisories`, a read-only
-tool for coordinators, shows both:
+Council then takes the same count for the 14 days before the card and the 14 days after the answer, once those are over and 3 more
+days have passed for them to settle. Work that went on past the end of its 14 days is left out on both sides. `improvement_advisories`, a
+read-only tool for coordinators, shows both sides, and why a result is unknown:
 
 | Result | When |
 |---|---|
-| `unknown` | Fewer than 3 days or 10 workers since the change, or fewer than 5 before it |
+| `unknown` | The time isn't over. Or on either side there are fewer than 10 workers, a record that can't be read, an unchecked wait, work that isn't over, or a time that Council didn't follow or keep. Or another change for the same pattern falls in that time |
 | `improved`, `regression` | The shares differ by more than chance usually explains (about 90%) |
 | `no_clear_change` | Anything else |
 
-A clear result is told once, "no clear change" only after 14 days, and a regression also when an earlier result was better. Council
-undoes nothing. A comparison shows that something changed, not that the improvement caused it.
+A result is told once and then kept as it was. Council undoes nothing. A comparison shows that something changed, not that the
+improvement caused it.
 
 ## Example
 
@@ -85,16 +104,19 @@ From the tests, with a made-up history:
 > (2026-12-22), T6 (2026-12-21). First loss as Council saw it: launcher exit 2, stream error 1. Impact: 2 of them have no recorded verdict.
 > Not known: why the streams were lost. The labels are what Council saw of its local stream, not what happened at the provider. Claude web
 > reviews have no stream, so they aren't in these counts. Not counted as lost: 2 next to a restart of Council or with a result it couldn't
-> save. Threads whose records couldn't be read in full: 1.
+> save. Left out: 1 whose records couldn't be read in full.
 > Next: read these with read_worker and compare the length, account and time of day of these reviews with those that kept their stream. […]
 
 ## What is missing
 
 - **Causes.** Council keeps no output of the Codex launcher, on purpose, so an advisory can't say why a stream was lost.
 - **Claude web reviews.** They have no stream. One that goes silent is replaced (`web_watch`), and that isn't counted yet.
-- **Stalls** are known only from the first start of a version with this check, while Council runs, and when a full pass falls into the
-  stall. Reviews that need their own claim are never checked by the queue pass. A restart starts the 30 minutes again.
-- **Work on hold** is left out rather than measured: Council doesn't record when a hold began and ended.
-- **When a change took effect.** Council counts from when it read the card, so cases between the question and then are in
-  neither count.
+- **Waits in the queue** are known only from the first start of a version with this check. What the checks found is kept in memory, so a
+  restart makes the longer waits around it unknown. So do delivery notices being off. Reviews that need their own claim are never checked by
+  the queue pass, so their longer waits are always unknown.
+- **`unknown` will be common.** One unreadable record or unchecked wait in the four weeks is enough, and a result takes 17 days, also a
+  regression.
+- **When a change took effect.** Council only knows when it asked. If the change was in use earlier, the time before contains some of it.
+  Cases between the question and the answer are in neither count.
 - **The mix of work** isn't corrected for. Harder tasks after a change look like a regression.
+- **Deleted workers** are gone from both counts.
