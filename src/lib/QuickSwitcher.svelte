@@ -34,10 +34,12 @@
     app.switcherOpen = false;
   }
   function onKey(e: KeyboardEvent) {
-    if (e.key === "ArrowDown") { index = Math.min(shown.length - 1, index + 1); e.preventDefault(); }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      app.switcherOpen = false;
+    } else if (e.key === "ArrowDown") { index = Math.min(shown.length - 1, index + 1); e.preventDefault(); }
     else if (e.key === "ArrowUp") { index = Math.max(0, index - 1); e.preventDefault(); }
     else if (e.key === "Enter") pick(shown[index]);
-    else if (e.key === "Escape") app.switcherOpen = false;
   }
   $effect(() => { input?.focus(); });
   $effect(() => { void query; index = 0; });

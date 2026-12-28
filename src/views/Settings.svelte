@@ -75,7 +75,18 @@
     }
   })();
   let tab = $state<Tab>(TABS.some((t) => t.id === stored) ? (stored as Tab) : "general");
+  // A shell shortcut targets the existing editor without changing the saved settings tab.
+  $effect(() => {
+    const target = app.view.kind === "settings" && app.view.appearance;
+    if (!target) return;
+    tab = TABS.find(t => String(t.id) === "appearance")?.id ?? "general";
+    const frame = requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>(target === "type" ? ".settings .fonts button, .settings input[type=range]" : ".settings .seg button, .settings [role=radio]")?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  });
   function pick(t: Tab) {
+    if (app.view.kind === "settings" && app.view.appearance) app.view = { kind: "settings" };
     tab = t;
     saveMsg = saveErr = null;
     try {
