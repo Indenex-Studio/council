@@ -1,8 +1,11 @@
 <script lang="ts">
+  import { api } from "./api.svelte";
   import { renderMarkdown } from "./markdown";
+  import { app } from "./state.svelte";
   import { linkThreads, openWorker, threadsNamed } from "./threadLinks";
   // With a project, the worker threads the text names link to them.
-  let { text, streaming = false, projectId = null }: { text: string; streaming?: boolean; projectId?: string | null } = $props();
+  // A link that couldn't be opened is reported in the window's error banner, or to onLinkError.
+  let { text, streaming = false, projectId = null, onLinkError }: { text: string; streaming?: boolean; projectId?: string | null; onLinkError?: (message: string) => void } = $props();
   const named = $derived(threadsNamed(text, projectId));
   const html = $derived(linkThreads(renderMarkdown(text, !streaming), named));
   let root: HTMLDivElement | undefined = $state();
@@ -39,7 +42,16 @@
     }
   }
 
-  // Links must never navigate the app window. Copy the address instead.
+  async function openLink(href: string) {
+    try {
+      await api.openWebLink(href);
+    } catch (e) {
+      if (onLinkError) onLinkError(String(e));
+      else app.error = String(e);
+    }
+  }
+
+  // Links must never navigate the app window. Web links open in the browser, once per double click.
   function onClick(e: MouseEvent) {
     const btn = (e.target as HTMLElement).closest("button.codecopy");
     if (btn) {
@@ -54,15 +66,23 @@
     e.preventDefault();
     if (a.dataset.thread && projectId) return openWorker(a.dataset.thread, projectId);
     const href = a.getAttribute("href");
-    if (href && !href.startsWith("#")) {
-      void navigator.clipboard?.writeText(href);
-      a.title = "Link copied";
-    }
+    if (href && !href.startsWith("#") && e.detail < 2) void openLink(href);
+  }
+  // The middle button. (WebKit before 2.46 sends it as an ordinary click instead.)
+  function onAuxClick(e: MouseEvent) {
+    const href = (e.target as HTMLElement).closest("a")?.getAttribute("href");
+    if (e.button !== 1 || !href || href.startsWith("#")) return;
+    e.preventDefault();
+    if (e.detail < 2) void openLink(href);
+  }
+  // A held Enter key clicks a link again and again.
+  function onKeyDown(e: KeyboardEvent) {
+    if (e.key === "Enter" && e.repeat && (e.target as HTMLElement).closest("a")) e.preventDefault();
   }
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="md" bind:this={root} onclick={onClick}>{@html html}</div>
+<div class="md" bind:this={root} onclick={onClick} onauxclick={onAuxClick} onkeydown={onKeyDown}>{@html html}</div>
 
 <style>
   /* Messages: the user's text size, roomy lines, and structure that stands out so long answers read

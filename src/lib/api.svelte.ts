@@ -1,6 +1,7 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
 import { forgetHistory } from "./historyCache";
 import { readGroupList } from "./groupLists";
+import { NOT_A_WEB_LINK, webAddress } from "./webLink";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 
@@ -1042,6 +1043,17 @@ export const api = {
       return;
     }
     return invoke<void>("open_github", { url });
+  },
+  /** A link from a message: in the default browser, or on Council Remote in a new tab of this device. */
+  openWebLink: async (href: string) => {
+    const url = webAddress(href);
+    if (!url) throw NOT_A_WEB_LINK;
+    if (isRemote) {
+      // With noopener the browser returns null whether or not the tab opened.
+      window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    return invoke<void>("open_web_link", { url });
   },
   repoCheck: (path: string) => invoke<string>("repo_check", { path }),
   repoClone: (path: string, repo: string, branch: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<string>("repo_clone", { path, repo, branch }),

@@ -503,6 +503,8 @@ mod tests {
     #[test]
     fn generated_dispatch_is_current() {
         assert!(!REMOTE_COMMANDS.iter().any(|name| name.starts_with("orchestration_")));
+        // A paired device opens links itself, never in this computer's browser.
+        assert!(!REMOTE_COMMANDS.iter().any(|name| name.starts_with("open_")));
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/gen-remote-dispatch.py");
         let ok = std::process::Command::new("python3").arg(script).arg("--check").status().map(|s| s.success()).unwrap_or(true);
         assert!(ok, "remote/dispatch.rs is out of date: run python3 scripts/gen-remote-dispatch.py");

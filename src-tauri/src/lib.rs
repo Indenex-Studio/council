@@ -42,6 +42,7 @@ pub mod verify;
 pub mod priority;
 pub mod user_env;
 pub mod visuals;
+mod weblink;
 
 use state::{AppState, Shared};
 use tauri::Manager;
@@ -230,6 +231,7 @@ pub fn run() {
             commands::thread_pr_state,
             commands::from_issue,
             commands::open_github,
+            commands::open_web_link,
             commands::open_claude_cloud,
             commands::update_status,
             commands::update_check,

@@ -186,7 +186,7 @@
         {:else if a.kind === "svg" && url}
           <div class="img"><img src={url} alt={a.title} /></div>
         {:else if a.kind === "md"}
-          <div class="doc"><Markdown text={content} /></div>
+          <div class="doc"><Markdown text={content} onLinkError={(e) => (err = e)} /></div>
         {:else if a.kind === "csv"}
           <CsvTable text={content} />
         {:else}
