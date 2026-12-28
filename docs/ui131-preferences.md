@@ -1,42 +1,48 @@
 # Appearance preferences for the redesign (PR #131)
 
-`src/lib/ui131/preferences/index.ts` resolves, migrates and saves theme and typography choices. It is data only:
-no component, style or live preference uses it yet.
+Mount `src/views/Appearance.svelte` without props inside a scrollable page. Settings mounts this same
+component in its Appearance section. T616 owns the two-row shell, centered tab list and horizontal
+tab scrolling. The appearance component does not mount navigation or change the active project.
 
-## What works today, and what needs a schema change
+## CSS contract
 
-| Value | Kept in | Today |
+`src/lib/themes.ts` installs every key of `Tokens` as a root custom property. The shell can use these
+values without branching on theme IDs. Use `--text` on the bar and inactive tabs. The active pair
+remains independent of the chosen accent.
+
+| Token | Linen Cream (`linen-cream`) | Driftwood (`driftwood`) |
 |---|---|---|
-| Theme, light and dark theme, font, text size, zoom | their existing `Settings` fields | works |
-| Weight, line height, letter and word spacing | `ui_preferences` | needs the follow-up below |
-| Project overrides (theme and typography) | `ui_preferences` | needs the follow-up below |
+| `--nav-bar` | #e5ceb0 | #332c2a |
+| `--nav-tab` | #fff5e5 | #493e39 |
+| `--nav-active` | #50362b | #ffc29d |
+| `--nav-active-text` | #fffcf5 | #241f20 |
+| `--bg` | #fffcf5 | #241f20 |
+| `--sidebar` | #ecdfcb | #332c2a |
+| `--surface` | #fff8ee | #2d2727 |
+| `--text` | #382a28 | #fff0db |
+| `--muted` | #68554c | #d0bdb0 |
+| `--border` | #dbcab8 | #574842 |
+| `--accent` (default) | #64355d | #ffc29d |
+| `--accent-text` | #fffcf5 | #241f20 |
+| `--code-bg` | #f4ebdc | #332c2a |
 
-`Settings` in `settings.rs` has no such field, and serde drops fields it doesn't know. A save would seem to work and
-lose the values, so until `settings_get` returns `ui_preferences` those saves are refused with `unsupported` before
-anything is written. There is no `localStorage` copy: Remote, sync and backups would not see it.
+Paper and Deep navy use sidebar, surface, text and background respectively for the four navigation
+tokens. The control accent also supplies `--selected` at 12% opacity in light themes and 18% in dark
+themes. Pair `--accent-text` with `--accent` for filled controls.
 
-## Required follow-up in `settings.rs`
+Reading text uses `--font`, `--text-size`, `--text-weight`, `--text-leading`, `--letter-spacing` and
+`--word-spacing`. Lexend Open sets these to Lexend Variable, 16px, 550, 1.75, 0.02em and 0.10em.
+Use `--mono` and normal spacing on code. Lexend is bundled through Fontsource under SIL OFL 1.1
+(see `public/lexend-OFL.txt`).
 
-One field, no command and no database change:
+## Startup and storage
 
-```rust
-/// Appearance choices of the redesign. The front end owns the format (src/lib/ui131/preferences).
-/// Empty = saved before they existed.
-#[serde(default)]
-pub ui_preferences: toml::Table,
-```
-
-- `Settings::default()` uses an empty table. The field needs its own `#[serde(default)]`, like `settings_version`, and
-  must always be serialized: an empty table is how the front end knows that the backend keeps the record.
-- A free table, not a typed struct, so an older Council passes on values that a newer one wrote.
-- `validate` should limit its size.
-- `newer_files_keep_everything` expects every key that turns into a table to be dropped. Exempt this one.
-  With the field added on a scratch copy, the record survived saving and loading, and this was the only settings test to fail.
-- `Settings` in `api.svelte.ts` and `devmock.ts` get `ui_preferences`.
-- **New installs.** Only the backend can tell a new install from an old one that never saved settings. When there is
-  neither a settings file nor a database, start with `font = "lexend"`, `text_size = 16`, the redesign's two themes and
-  `ui_preferences = { version = 1, preset = "open" }`. Don't put these in `Settings::default()`: it also fills in keys that
-  older files lack, and would change the look of existing installs. The theme ids must exist in `themes.ts` first.
+After restore and sync, before opening SQLite, Council initializes Linen Cream and Lexend Open only
+when both the settings file and the database are absent. Existing files keep their original defaults.
+`settings.rs` persists the versioned `ui_preferences` table. The frontend keeps global theme, font,
+size and zoom in their original settings fields. Other choices use this table. The optional `accent`
+key at the root or under a project accepts `default`, `clay`, `pine`, `ocean`, `rose` or `ochre`.
+Omitting a project key inherits the global choice. The default accent uses the theme's own color.
 
 ## The record
 
@@ -78,32 +84,11 @@ weight = 500
   a project it removes the project's typography and keeps its theme.
 - **Unreadable settings** give the classic look with `ok: false`. Never save that result.
 
-## Using it (theme worker)
+## Integration
 
-```ts
-// Once for the app:
-const preferences = createPreferenceStore({
-  read: api.settingsGet,
-  write: async (s) => { await app.saveSettings(s); return app.settings!; },
-});
-
-// Shown now. Derive it from the settings already loaded; switching projects needs no request:
-const look = resolvePreferences(app.settings, projectId);
-applyThemeChoice(look.theme);            // follows the OS while it is "system"
-const css = typographyCss(look.typography);
-
-await preferences.set({ project: projectId }, { line_height: 180 });  // null = inherit again
-await preferences.resetTypography("global");
-```
-
-- `app.load` and `app.saveSettings` apply the global look themselves. Once projects can override it, both must
-  apply the resolved look instead, or saving any setting drops the project's look from the screen. The same goes for the
-  live preview in `Settings.svelte`.
-- `applyThemeChoice` remembers the last theme for the next start, so after leaving a project apply the global one.
-- `Settings.svelte` saves its whole draft. A preference saved while it has unsaved edits must also go into its draft and
-  baseline, as `setTheme` there does, or Save puts the old one back.
-- Code keeps `--mono`. Letter and word spacing are inherited, so set both to `normal` on code.
-- `Markdown.svelte` shows bold at weight 650. Above about 550, bold needs to go up with the text.
-- Atkinson Hyperlegible and IBM Plex Sans have two weights each. `typographyCss` picks the nearest one.
-- As with every settings save today, the last writer wins between two computers or windows.
-- Overrides of a deleted project stay in the record, unused.
+`applyCurrentAppearance` resolves the current project or thread from the view. The app effect runs
+on view or settings changes. A scoped preview never updates the global startup theme cache.
+The editor uses the serialized preference store in `state.svelte.ts` to save colors immediately and
+apply staged typography and zoom to freshly read settings. Settings keeps those values when saving
+an unrelated draft. Two different windows still use last-writer-wins semantics. Older clients or
+backups without the table can clear the record. Deleted projects leave unused overrides behind.

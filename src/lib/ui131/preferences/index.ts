@@ -377,6 +377,7 @@ export function createPreferenceStore(port: PreferencePort) {
     });
 
   return {
+    save,
     load: (projectId?: string | null) =>
       queued(async (): Promise<LoadResult> => {
         try {

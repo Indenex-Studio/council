@@ -208,12 +208,12 @@ let current: (ThemeChoice & { accent: Accent }) | null = null;
 let listening = false;
 
 /** Applies a theme choice and keeps following the OS while it is "system". */
-export function applyThemeChoice(c: ThemeChoice, accent: Accent = "default") {
+export function applyThemeChoice(c: ThemeChoice, accent: Accent = "default", remember = true) {
   current = { ...c, accent };
   const t = accented(resolveTheme(c), accent);
   setTokens(t);
   try {
-    localStorage.setItem(CACHE_KEY, t.id);
+    if (remember) localStorage.setItem(CACHE_KEY, t.id);
   } catch {
     /* private window */
   }

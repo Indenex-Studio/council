@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { app } from "./lib/state.svelte";
+  import { app, applyCurrentAppearance } from "./lib/state.svelte";
   import Sidebar from "./lib/Sidebar.svelte";
   import RightPane from "./lib/RightPane.svelte";
   import QuickSwitcher from "./lib/QuickSwitcher.svelte";
@@ -32,6 +32,8 @@
   import { installShortcut } from "./lib/voice.svelte";
   import LiveCaption from "./lib/LiveCaption.svelte";
   import SyncBanner from "./lib/SyncBanner.svelte";
+
+  $effect(applyCurrentAppearance);
 
   const byId = $derived(new Map(projects.list.map(p => [p.id, p])));
   const currentProject = $derived(app.view.kind === "project" ? byId.get(app.view.id) : undefined);

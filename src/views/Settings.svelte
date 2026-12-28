@@ -1,7 +1,7 @@
 <script lang="ts">
   import { autoClear } from "../lib/flash.svelte";
-  import { app, applyTheme } from "../lib/state.svelte";
-  import { THEMES, GROUPS, resolveTheme, type Theme } from "../lib/themes";
+  import { app } from "../lib/state.svelte";
+  import Appearance from "./Appearance.svelte";
   import { api, backendLabel, inTauri, isRemote, type BackendKind, type McpServer, type Settings } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import { updates } from "../lib/updates.svelte";
@@ -11,7 +11,6 @@
   import VoiceSettings from "../lib/VoiceSettings.svelte";
   import RoutingPanel from "../lib/RoutingPanel.svelte";
   import DispatchHolds from "../lib/DispatchHolds.svelte";
-  import { FONTS, applyLook } from "../lib/fonts";
   import { notify, askNotifications } from "../lib/remote.svelte";
   import OptimizationSettings from "../lib/optimization/SettingsPanel.svelte";
 
@@ -38,6 +37,11 @@
     saveErr = saveMsg = null;
     const s: Settings = { ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] };
     try {
+      // The appearance editor saves independently, including while this form has other edits.
+      if (app.settings) {
+        const { theme, theme_light, theme_dark, font, text_size, ui_zoom, ui_preferences } = $state.snapshot(app.settings);
+        Object.assign(s, { theme, theme_light, theme_dark, font, text_size, ui_zoom, ui_preferences });
+      }
       await app.saveSettings(s);
       saveMsg = "Saved.";
       baseline = current();
@@ -51,6 +55,7 @@
   // ---- sections ----
   const TABS = [
     { id: "general", label: "General", icon: "⚙" },
+    { id: "appearance", label: "Appearance", icon: "Aa" },
     { id: "accounts", label: "Accounts", icon: "◉" },
     { id: "workers", label: "Workers", icon: "⚒" },
     { id: "routing", label: "Model routing", icon: "⇄" },
@@ -87,55 +92,12 @@
   const current = () => (draft ? JSON.stringify({ ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] }) : "");
   let baseline = $state("");
   const dirty = $derived(!!draft && baseline !== "" && current() !== baseline);
-  // Font, text size and zoom show as you change them; Discard (or leaving unsaved) puts them back.
-  $effect(() => {
-    if (draft) applyLook({ font: draft.font, text_size: draft.text_size, ui_zoom: draft.ui_zoom });
-  });
-  $effect(() => () => {
-    if (app.settings) applyLook(app.settings);
-  });
   function discard() {
     if (!app.settings) return;
     draft = structuredClone($state.snapshot(app.settings));
     allowText = draft.command_allowlist.join("\n");
     sitesText = (draft.allowed_sites ?? []).join("\n");
     baseline = current();
-  }
-
-  // ---- theme (applied and saved on click, apart from the Save bar) ----
-  type ThemePatch = Partial<Pick<Settings, "theme" | "theme_light" | "theme_dark">>;
-  const followSystem = $derived(draft?.theme === "system");
-  const shown = $derived(draft ? resolveTheme(draft) : null);
-  async function setTheme(patch: ThemePatch) {
-    if (!draft || !app.settings) return;
-    Object.assign(draft, patch);
-    applyTheme(draft);
-    try {
-      const b = JSON.parse(baseline);
-      Object.assign(b, patch);
-      baseline = JSON.stringify(b);
-    } catch {
-      /* no baseline yet */
-    }
-    try {
-      await app.saveSettings({ ...$state.snapshot(app.settings), ...patch });
-    } catch (e) {
-      saveErr = String(e);
-    }
-  }
-  const themesIn = (g: string) => THEMES.filter((t) => t.group === g);
-  function pickTheme(t: Theme) {
-    if (!followSystem) void setTheme({ theme: t.id });
-    else void setTheme(t.dark ? { theme_dark: t.id } : { theme_light: t.id });
-  }
-  /** Role of a theme in the current choice, for its card's badge. */
-  function themeRole(t: Theme): string | null {
-    if (!draft) return null;
-    if (!followSystem) return shown?.id === t.id ? "In use" : null;
-    // Resolved, so a removed theme still in settings badges its fallback.
-    if (t.id === resolveTheme({ ...draft, theme: "light" }).id) return "Light";
-    if (t.id === resolveTheme({ ...draft, theme: "dark" }).id) return "Dark";
-    return null;
   }
 
   // ---- shared tools (MCP servers) ----
@@ -218,7 +180,7 @@
       {/each}
     </nav>
     <section class="body">
-      {#if tab !== "optimization"}
+      {#if tab !== "optimization" && tab !== "appearance"}
         <h2 class="title">{TABS.find((t) => t.id === tab)?.label}</h2>
       {/if}
       {#if tab === "accounts"}
@@ -285,6 +247,8 @@
         <BackupSettings />
       {:else if tab === "devices"}
         <DeviceSettings />
+      {:else if tab === "appearance"}
+        <Appearance />
       {:else if draft}
         {#if tab === "general"}
     <div class="grid">
@@ -292,67 +256,11 @@
       <input id="un" type="text" bind:value={draft.user_name} />
       <span>Notifications</span>
       <label class="check"><input type="checkbox" bind:checked={draft.notifications} /> Desktop notification when a worker needs me or finishes</label>
-      <span>Theme</span>
-      <div>
-        <div class="seg" role="radiogroup" aria-label="Theme mode">
-          <button role="radio" aria-checked={followSystem} class:on={followSystem} onclick={() => setTheme({ theme: "system" })}>Follow system</button>
-          <button role="radio" aria-checked={!followSystem} class:on={!followSystem} onclick={() => shown && setTheme({ theme: shown.id })}>One theme</button>
-        </div>
-        <p class="small muted hint">{followSystem ? "Pick one light and one dark theme; Council switches with your desktop." : "Click a theme to use it all the time."} Changes apply and save at once.</p>
-      </div>
+      <span>Appearance</span>
+      <button onclick={() => pick("appearance")}>Theme, typography and zoom</button>
+      <span>Replies</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.chunked_replies} /> Ask models for short, skimmable replies: the answer first, then small sections, bullets and bold key points</label>
     </div>
-    <div class="themes">
-      <div class="row theme-tools">
-        <span class="small muted">{THEMES.length} themes{#if shown} · showing {shown.name}{/if}</span>
-      </div>
-      {#each GROUPS as g (g.id)}
-        {@const list = themesIn(g.id)}
-        {#if list.length}
-        <h4 class="small muted">{g.label} <span class="count">{list.length}</span></h4>
-        <div class="swatches">
-          {#each list as t (t.id)}
-            {@const role = themeRole(t)}
-            {@const k = t.tokens}
-            <button class="swatch" class:on={!!role} aria-pressed={!!role} title={t.name} onclick={() => pickTheme(t)}
-              style="--s-bg:{k.bg};--s-surface:{k.surface};--s-sidebar:{k.sidebar};--s-border:{k.border};--s-text:{k.text};--s-muted:{k.muted};--s-accent:{k.accent};--s-ok:{k.ok};--s-bad:{k.bad}">
-              <span class="mini" aria-hidden="true">
-                <span class="mini-side"><i></i><i></i><i></i></span>
-                <span class="mini-main">
-                  <span class="mini-card"><b>Aa</b><span class="mini-line"></span><span class="mini-line short"></span></span>
-                  <span class="mini-row"><span class="mini-btn"></span><span class="mini-dot ok"></span><span class="mini-dot bad"></span></span>
-                </span>
-              </span>
-              <span class="swatch-name">{t.name}{#if role}<span class="badge">{role}</span>{/if}</span>
-            </button>
-          {/each}
-        </div>
-        {/if}
-      {/each}
-    </div>
-          <h3>Reading</h3>
-          <div class="fonts" role="radiogroup" aria-label="Font">
-            {#each FONTS as f (f.id)}
-              <button type="button" class="fontcard" class:on={draft.font === f.id} role="radio" aria-checked={draft.font === f.id} onclick={() => (draft!.font = f.id)} style="font-family: {f.stack}">
-                <span class="fname">{f.label}</span>
-                <span class="fsample">The quick brown fox jumps over 0Oo 1lI</span>
-                <span class="small muted fnote">{f.note}</span>
-              </button>
-            {/each}
-          </div>
-          <div class="grid sizes">
-            <label for="ts">Message text size</label>
-            <div class="row small"><input id="ts" type="range" min="12" max="22" step="1" bind:value={draft.text_size} /> <span class="val">{draft.text_size} px</span></div>
-            {#if !isRemote}
-              <label for="zm">Zoom (whole window)</label>
-              <div class="row small"><input id="zm" type="range" min="70" max="175" step="5" bind:value={draft.ui_zoom} /> <span class="val">{draft.ui_zoom}%</span><button class="ghost small" onclick={() => (draft!.ui_zoom = 100)} disabled={draft.ui_zoom === 100}>Reset</button></div>
-            {/if}
-            <span>Replies</span>
-            <label class="check"><input type="checkbox" bind:checked={draft.chunked_replies} /> Ask models for short, skimmable replies: the answer first, then small sections, bullets and bold key points</label>
-          </div>
-          <div class="preview card" style="font-size: {draft.text_size}px">
-            <strong>Preview.</strong> Loot rolls once per drop, weighted by zone level. <strong>Legendaries</strong> only drop from bosses, so world drops never feel like a jackpot.
-          </div>
-
           <h3>Programs</h3>
     <div class="grid">
       <label for="cp">Claude Code path</label>
@@ -520,15 +428,6 @@
   .body { min-width: 0; }
   .title { margin-top: 0; }
   h3 { margin: 24px 0 8px; font-size: 14px; }
-  .fonts { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; margin-bottom: 12px; }
-  .fontcard { display: flex; flex-direction: column; gap: 2px; text-align: left; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
-  .fontcard.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-  .fname { font-weight: 600; }
-  .fsample { font-size: 15px; }
-  .fnote { font-family: var(--font); }
-  .sizes input[type="range"] { width: 220px; }
-  .val { min-width: 4em; font-variant-numeric: tabular-nums; }
-  .preview { margin-top: 10px; line-height: 1.62; max-width: 60ch; }
   .savebar { position: sticky; bottom: 0; margin-top: 20px; display: flex; gap: 8px; align-items: center; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 -2px 10px rgb(0 0 0 / 0.08); }
   .savebar.dirty { border-color: var(--accent); }
   .bad-text { color: var(--bad); }
@@ -547,34 +446,6 @@
   .grid > label, .grid > span { padding-top: 6px; }
   .block { display: block; }
   .narrow { max-width: 200px; }
-  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
-  .seg button { border: 0; border-radius: 0; background: transparent; }
-  .seg button + button { border-left: 1px solid var(--border); }
-  .seg button.on { background: var(--selected); color: var(--text); font-weight: 600; }
-  .hint { margin: 6px 0 0; }
-  .themes { margin: 8px 0 4px; }
-  .theme-tools { gap: 12px; margin-bottom: 4px; }
-  .themes h4 .count { font-weight: 400; margin-left: 4px; }
-  .themes h4 { margin: 14px 0 6px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; font-size: 11px; }
-  .swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 10px; }
-  .swatch { display: flex; flex-direction: column; gap: 6px; padding: 6px; text-align: left; border-radius: 10px; }
-  .swatch.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-  .mini { display: flex; height: 64px; border-radius: 6px; overflow: hidden; background: var(--s-bg); border: 1px solid var(--s-border); }
-  .mini-side { width: 22%; background: var(--s-sidebar); border-right: 1px solid var(--s-border); display: flex; flex-direction: column; gap: 4px; padding: 6px 4px; }
-  .mini-side i { display: block; height: 3px; border-radius: 2px; background: var(--s-muted); opacity: 0.6; }
-  .mini-side i:first-child { background: var(--s-accent); opacity: 1; }
-  .mini-main { flex: 1; display: flex; flex-direction: column; gap: 5px; padding: 6px; min-width: 0; }
-  .mini-card { display: flex; flex-direction: column; gap: 3px; background: var(--s-surface); border: 1px solid var(--s-border); border-radius: 4px; padding: 3px 5px; }
-  .mini-card b { color: var(--s-text); font-size: 11px; line-height: 1.1; }
-  .mini-line { height: 3px; border-radius: 2px; background: var(--s-muted); width: 80%; }
-  .mini-line.short { width: 50%; }
-  .mini-row { display: flex; align-items: center; gap: 4px; }
-  .mini-btn { width: 26px; height: 8px; border-radius: 3px; background: var(--s-accent); }
-  .mini-dot { width: 6px; height: 6px; border-radius: 50%; }
-  .mini-dot.ok { background: var(--s-ok); }
-  .mini-dot.bad { background: var(--s-bad); }
-  .swatch-name { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
-  .badge { margin-left: auto; font-size: 10.5px; padding: 0 6px; border-radius: 8px; background: var(--accent); color: var(--accent-text); }
   .check { display: flex; gap: 8px; align-items: center; padding-top: 6px; }
   .tool { padding: 8px 12px; }
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
