@@ -1,6 +1,6 @@
 // Read-only project data for the redesign (PR #131). How to use it: docs/ui131-data.md.
 export { buildProjectModel, DASHBOARD_FRESH_MS } from "./model";
-export { CLOCK_SLACK_MS, exactRevision } from "./evidence";
+export { CLOCK_SLACK_MS, exactRevision, STREAM_QUIET_MS } from "./evidence";
 export {
   attention, counts, selectCommand, selectMap, selectMonitor, selectReview, selectReviews, selectTimeline, selectWorkers, traceBlocking,
 } from "./selectors";

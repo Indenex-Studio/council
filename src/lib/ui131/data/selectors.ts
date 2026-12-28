@@ -33,6 +33,7 @@ export interface Attention {
   key: string;
   kind: "approval" | "signoff" | "decision" | "answer" | "hold" | "cycle" | "failed" | "usage_limit" | "review_failed";
   workerId: string | null;
+  /** Empty when a seat waits and its question isn't loaded. */
   text: string;
   at: number | null;
   link: Link;
@@ -46,9 +47,7 @@ export function attention(m: ProjectModel): Attention[] {
     void out.push({ key: `${kind}:${id}`, kind, workerId, text, at, link });
   const explained = new Set<string>();
   for (const a of m.openApprovals) {
-    // A request left over from a worker that no longer waits can't be answered.
-    if (m.workerById.get(a.workerId)?.status !== "waiting_for_you") continue;
-    explained.add(a.workerId);
+    explained.add(a.threadId);
     add("approval", a.itemId, a.workerId, a.text, a.at, a.link);
   }
   for (const d of m.decisions) if (d.open) add(d.kind === "question" ? "decision" : "signoff", d.id, d.workerId, d.question, d.at, d.link);
@@ -60,6 +59,9 @@ export function attention(m: ProjectModel): Attention[] {
     if (w.status === "failed") add("failed", w.id, w.id, w.error ?? w.title, at, w.link);
     if (w.status === "usage_limit") add("usage_limit", w.id, w.id, w.error ?? w.title, at, w.link);
     if (w.stage?.current && w.stage.value === "review_failed") add("review_failed", w.id, w.id, w.review.latest?.summary ?? w.title, w.review.latest?.at ?? at, w.link);
+  }
+  for (const s of [m.coordinator, m.chatReviewer]) {
+    if (s?.status === "waiting_for_you" && !(s.id && explained.has(s.id))) add("answer", s.role.kind, null, "", s.lastObservation?.at ?? null, s.link);
   }
   for (const h of m.unmatchedHolds) add("hold", h.hold.id, null, h.next_action, null, { view: { kind: "project", id: m.projectId, section: "chat" }, itemId: null });
   for (const g of m.cycles) {

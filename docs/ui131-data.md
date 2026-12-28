@@ -35,14 +35,15 @@ Each `link.view` can be assigned to `app.view`, and `link.itemId` to `app.focusI
 ## What the words mean
 
 - **Running** needs current evidence: a live process of the same run, or a confirmed Codex stream. This follows
-  `workerStatus`. Everything else that is saved as working is `unconfirmed`, with a reason. Claude web sessions always
+  `workerStatus`, and drops a stream after 45 quiet minutes, as Council does. Everything else that is saved as working is `unconfirmed`, with a reason. Claude web sessions always
   are. When Remote is offline, nothing is running. Never add the two counts together.
 - **`lastConfirmedEvent`** is something the worker's CLI or provider did. It is null when neither the cloud monitor nor a
   loaded conversation shows one, which is normal for a local worker that isn't open. **`lastObservation`** is only when
   Council last looked or wrote. Don't show it as progress.
-- **`dependencies: null`** means not known. `[]` means there are none. A `done` dependency carries the worker's mark
-  only. Admission checks more, so don't say that a worker may start.
-- **`stage.current: false`** means the dashboard is older than 30 seconds or a newer record disagrees.
+- **`dependencies: null`** means not known. `[]` means there are none. A `done` dependency is marked done, and no
+  known hold or queue phase contradicts it. Admission also checks the saved result and released reservations, which the
+  app doesn't get, so don't say that a worker may start.
+- **`stage.current: false`** means the dashboard is older than 30 seconds or other records contradict it.
 - **`blocking`** says who can move the worker on. Null means that nothing recorded holds it up.
 - **`hold: unknown`** differs from `none`. Acknowledging a hold stays in Settings, with the exact `record`.
 - Times more than five seconds after `now` are dropped.
@@ -58,10 +59,15 @@ Nothing here authorizes anything. Council's own gate (`projects/publication.rs`)
 | `stale` | Council invalidated the verdict, or it is for another branch |
 | `unbound` | It doesn't name one exact commit |
 | `none` | The whole conversation is loaded and has no verdict |
-| `unknown` | Not loaded, or the saved order and times contradict each other |
+| `unknown` | Only the dashboard's verdict is known, or the records contradict each other |
 
 Load the worker's conversation (`views`) for full evidence. The dashboard gives only the latest verdict that wasn't
-invalidated. A sign-off is `approved` only for one exact commit and the latest known request. A concept approval never is.
+invalidated, and not whether it names one exact commit, so its `revision` is null. Show `recordedCommit` as text.
+
+A sign-off is `approved` only when its entry, the latest request and the images agree on one commit, as Council's gate
+requires. Pass the answered request (`api.projectChat` without a limit) and `visuals`. Without them it is `unknown`.
+
+`openApprovals` has only requests of the run that waits now, from workers, the coordinator and the chat's reviewer.
 
 ## Not available from the app today
 

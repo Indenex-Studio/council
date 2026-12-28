@@ -71,7 +71,7 @@ export interface Role {
 
 export interface Dependency {
   id: string;
-  /** "done" is only the worker's mark. Admission checks more, so never read it as "may start". */
+  /** "done": marked done, and no hold or queue phase contradicts it. Admission checks more, so never read it as "may start". */
   state: "done" | "open" | "unknown";
   /** Null when the task isn't in this project's data (removed, or another project's). */
   number: number | null;
@@ -97,20 +97,22 @@ export interface Blocking {
   reason:
     | "hold" | "answer_needed" | "dependencies" | "dependency_unknown" | "dependency_cycle" | "waiting_for_slot"
     | "in_review" | "awaiting_review" | "correcting" | "usage_limit" | "failed" | "stopped"
-    | "review_failed" | "not_reviewed" | "no_data";
+    | "review_failed" | "not_reviewed" | "no_data"
+    /** Marked done, but the queue has no verified result of it. */
+    | "result_unverified";
   /** Workers it waits for, in this project. */
   workers: string[];
 }
 
 export interface Stage {
   value: DashStage;
-  /** False when the dashboard is old or a newer worker record disagrees. Show it as past. */
+  /** False when the dashboard is old, or other records contradict it. Show it as past. */
   current: boolean;
 }
 
 export interface Verdict {
   outcome: "passed" | "failed" | "stale" | "unknown";
-  /** The full commit it names. Null when it doesn't name exactly one. */
+  /** The full commit it names. Null when it doesn't name exactly one, or when that can't be checked (dashboard). */
   revision: string | null;
   /** What was recorded, exact or not. For display only. */
   recordedCommit: string | null;
@@ -152,7 +154,7 @@ export interface ReviewEvidence {
    * - stale: Council invalidated it, or the worker is on another branch
    * - unbound: it doesn't name one exact commit
    * - none: the whole conversation is loaded and has no verdict
-   * - unknown: not loaded, or the records contradict each other
+   * - unknown: only the dashboard's verdict is known, or the records contradict each other
    */
   binding: "published" | "unconfirmed" | "stale" | "unbound" | "none" | "unknown";
   latest: Verdict | null;
@@ -183,6 +185,7 @@ export interface WorkerModel {
   model: string | null;
   accountName: string | null;
   device: Device;
+  /** Null when unset, or when records of the same time disagree. The same for `prUrl`. */
   branch: string | null;
   prUrl: string | null;
   generation: number | null;
@@ -222,7 +225,7 @@ export interface SeatModel {
 export interface Issue {
   code:
     | "foreign_snapshot" | "duplicate_worker" | "status_conflict" | "future_timestamp" | "missing_dependency"
-    | "dependency_cycle" | "foreign_review_target" | "review_order" | "dashboard_stale";
+    | "dependency_cycle" | "foreign_review_target" | "foreign_item" | "record_conflict" | "review_order" | "dashboard_stale";
   workerId: string | null;
   detail: string;
 }
@@ -276,7 +279,8 @@ export interface ProjectModel {
   cycles: string[][];
   /** Newest first; entries without a usable time come last. */
   events: TimelineEvent[];
-  openApprovals: { itemId: string; workerId: string; text: string; at: number | null; link: Link }[];
+  /** Requests of a run that waits right now. `workerId` is null for the coordinator and the chat's reviewer. */
+  openApprovals: { itemId: string; threadId: string; workerId: string | null; text: string; at: number | null; link: Link }[];
   capacity: { maxWorkers: number; localRunning: number; freeSlots: number } | null;
   groupChats: { id: string; title: string; link: Link }[];
   issues: Issue[];

@@ -121,7 +121,7 @@ describe("running", () => {
           for (const last_event of [null, NOW - 1_000, NOW + 3_600_000]) for (const profile of ["read_only", "edit_in_worktree"] as const) {
             const t = thread("w1", {
               status, cloud: true, backend: "codex", profile, session_id: "s",
-              cloud_monitor: { state, passive, disconnected, stream_generation, since: 1, last_event, last_activity: null, activity: null, last_busy: last_event, last_check: null, transport_error: null, warned: false },
+              cloud_monitor: { state, passive, disconnected, stream_generation, since: NOW - 60_000, last_event, last_activity: null, activity: null, last_busy: last_event, last_check: null, transport_error: null, warned: false },
               cloud_status: provider_status && { connectivity: provider_status === "live" ? "confirmed" : "unknown", provider_status, passive_reconciliation: "unsupported", provider_progress_age_minutes: null, inactivity_age_minutes: null, busy_age_minutes: null },
             });
             const label = workerStatus(t, NOW)!.label, got = activityOf(t, true, NOW);
@@ -394,32 +394,222 @@ describe("review evidence", () => {
   it("puts a newer dashboard verdict ahead of an older conversation", () => {
     const latest_review = { passed: false, commit: B, summary: "New problem", by_thread: "w2", at: NOW - 100 };
     const e = evidence([verdict(A, true), published(A)], {}, { dashboard: board([task("w1", { latest_review })]) });
-    expect(e).toMatchObject({ binding: "unconfirmed", complete: false, askedSince: null, latest: { source: "dashboard", revision: B, outcome: "failed" } });
+    expect(e).toMatchObject({ binding: "unknown", complete: false, askedSince: null, latest: { source: "dashboard", revision: null, recordedCommit: B, outcome: "failed" } });
     expect(e.history).toHaveLength(2);
     // The dashboard skips invalidated verdicts, so its older one never replaces them.
     const old = evidence([verdict(B, true, { status: "stale" })], {}, { dashboard: board([task("w1", { latest_review: { ...latest_review, at: NOW - 60_000 } })]) });
     expect(old.latest!.outcome).toBe("stale");
   });
 
-  it("binds a sign-off to its commit and its latest request", () => {
-    const sign = (over: object = {}, status = "approved") => item("w1", "signoff", { status, data: { approved: status === "approved", concept_only: false, commit: A, branch: "claude/w1", decision: "d1", images: ["v1", "v2"], ...over } });
-    const visuals = [{ id: "v1", project_id: "P", thread_id: "w1", kind: "final", status: "approved", created_at: NOW } as Visual];
-    const signoff = (items: Item[], decisions: Decision[] = [], t: Partial<Thread> = { visual: true }) => evidence(items, t, { decisions, visuals }).signoff;
+  it("tells a waiting, expired, missing and unneeded sign-off apart", () => {
+    const signoff = (decisions: Decision[], t: Partial<Thread> = { visual: true }) => evidence([], t, { decisions }).signoff;
     const request = (id: string, over: Partial<Decision> = {}) => decision(id, { signoff_for: "w1", signoff_sha: A, answer: "Approve", ...over });
+    expect(signoff([request("d1"), request("d2", { ts: NOW - 100, answer: null, signoff_sha: B })])).toMatchObject({ state: "pending", decisionId: "d2", revision: B });
+    expect(signoff([request("d1", { answer: "Expired visual request. No approval granted. Share the current visuals and request sign-off again." })]).state).toBe("expired");
+    expect([signoff([]).state, signoff([], { visual: false }).state]).toEqual(["missing", "not_required"]);
+  });
 
-    expect(signoff([verdict(A, true), sign()], [request("d1")])).toMatchObject({
-      state: "approved", revision: A, matchesReview: true, images: [{ id: "v1", kind: "final", status: "approved" }, { id: "v2", kind: null, status: null }],
+  describe("R1: a sign-off needs its decision, commit and images to agree", () => {
+    const data = { approved: true, concept_only: false, commit: A, branch: "claude/w1", decision: "d1", images: ["v1", "v2"] };
+    const image = (id: string, over: Partial<Visual> = {}) => ({ id, project_id: "P", thread_id: "w1", kind: "progress", status: "approved", created_at: NOW, ...over }) as Visual;
+    const request = (over: Partial<Decision> = {}) => decision("d1", { signoff_for: "w1", signoff_sha: A, answer: "Approve", images: ["v1", "v2"], ...over });
+    const signoff = (o: { data?: object; status?: string; decisions?: Decision[]; visuals?: Visual[]; commit?: string } = {}) =>
+      evidence([verdict(o.commit ?? A, true), item("w1", "signoff", { status: o.status ?? "approved", data: { ...data, ...o.data } })], { visual: true },
+        { decisions: o.decisions ?? [request()], visuals: o.visuals ?? [image("v1", { kind: "final" }), image("v2")] }).signoff;
+
+    it("reports an approval only when everything matches", () => {
+      expect(signoff()).toMatchObject({ state: "approved", revision: A, matchesReview: true, images: [{ id: "v1", kind: "final", status: "approved" }, { id: "v2" }] });
+      expect(signoff({ commit: B }).matchesReview).toBe(false);
     });
-    expect(signoff([verdict(B, true), sign()]).matchesReview).toBe(false);
-    expect(signoff([sign({ concept_only: true, commit: null })])).toMatchObject({ state: "concept_only", revision: null, matchesReview: null });
-    expect(signoff([sign({}, "changes")]).state).toBe("changes_requested");
-    expect(signoff([sign({ approved: false })]).state).toBe("unknown");
-    expect(signoff([sign({ commit: "abc" })]).state).toBe("unknown");
-    expect(signoff([sign({ branch: "claude/other" })]).state).toBe("unknown");
-    expect(signoff([sign()], [request("d1"), request("d2", { ts: NOW - 100, answer: null, signoff_sha: B })])).toMatchObject({ state: "pending", decisionId: "d2", revision: B });
-    expect(signoff([sign()], [request("d1", { ts: NOW - 100 }), request("d2", { ts: NOW - 100, answer: null })]).state).toBe("unknown");
-    expect(signoff([], [request("d1", { answer: "Expired visual request. No approval granted. Share the current visuals and request sign-off again." })]).state).toBe("expired");
-    expect([signoff([]).state, signoff([], [], { visual: false }).state]).toEqual(["missing", "not_required"]);
+
+    it.each<[string, Parameters<typeof signoff>[0]]>([
+      ["the decision requested changes", { decisions: [request({ answer: "Request changes" })] }],
+      ["the decision was about a concept", { decisions: [request({ concept_only: true, signoff_sha: null })] }],
+      ["the decision named other images", { decisions: [request({ images: ["v1"] })] }],
+      ["the decision named them in another order", { decisions: [request({ images: ["v2", "v1"] })] }],
+      ["the decision named another commit", { decisions: [request({ signoff_sha: B })] }],
+      ["the decision named no commit", { decisions: [request({ signoff_sha: null })] }],
+      ["another decision is the latest", { decisions: [request(), request({ id: "d2", ts: NOW - 100 })] }],
+      ["two decisions are the latest", { decisions: [request(), request({ id: "d2" })] }],
+      ["the decision isn't loaded", { decisions: [] }],
+      ["the entry isn't an approval", { data: { approved: false } }],
+      ["the entry names a short commit", { data: { commit: "abc" }, decisions: [request({ signoff_sha: "abc" })] }],
+      ["the entry is for another branch", { data: { branch: "claude/other" } }],
+      ["no image is final", { visuals: [image("v1"), image("v2")] }],
+      ["an image needs changes", { visuals: [image("v1", { kind: "final" }), image("v2", { status: "changes" })] }],
+      ["an image isn't loaded", { visuals: [image("v1", { kind: "final" })] }],
+      ["an image is another worker's", { visuals: [image("v1", { kind: "final" }), image("v2", { thread_id: "w2" })] }],
+      ["there are no images", { data: { images: [] }, decisions: [request({ images: [] })] }],
+      ["changes were noted for an approval", { status: "changes", data: { approved: false } }],
+    ])("is unknown, without a commit, when %s", (_, o) => {
+      expect(signoff(o)).toMatchObject({ state: "unknown", revision: null, matchesReview: null });
+    });
+
+    it("keeps requested changes and concept approvals as what they are", () => {
+      expect(signoff({ status: "changes", data: { approved: false }, decisions: [request({ answer: "Make it blue" })] })).toMatchObject({ state: "changes_requested", revision: A });
+      const concept = { data: { concept_only: true, commit: null }, decisions: [request({ concept_only: true, signoff_sha: null })] };
+      expect(signoff({ ...concept, visuals: [image("v1", { kind: "concept" }), image("v2", { kind: "concept" })] })).toMatchObject({ state: "concept_only", revision: null });
+      expect(signoff(concept).state).toBe("unknown");
+    });
+  });
+
+  it("R2: takes no evidence from another conversation's entries", () => {
+    const foreign = [verdict(A, true, { id: "theirs", thread_id: "x1", text: "SECRET" }), published(A, { thread_id: "x1" }),
+      item("x1", "assistant", { created_at: NOW }), item("x1", "approval", { status: "open", text: "SECRET" }), item("x1", "signoff", { status: "approved", data: { approved: true, commit: A } })];
+    const t = thread("w1", { status: "waiting_for_you", pr_url: PR });
+    const m = build({ views: [view(t, foreign)] }), w = m.workers[0];
+    expect([m.events, m.openApprovals, w.lastConfirmedEvent, w.review.publication, w.review.binding, w.review.signoff.state]).toEqual([[], [], null, null, "none", "not_required"]);
+    expect(m.issues.map(i => [i.code, i.workerId])).toEqual([["foreign_item", "w1"]]);
+    // A foreign entry can't outdate or complete this worker's own verdict either.
+    const own = verdict(B, true, { id: "ours" });
+    expect(evidence([own, ...foreign])).toMatchObject({ binding: "unconfirmed", latest: { revision: B }, history: { length: 1 }, askedSince: false });
+    // The worker list says whose worker it is.
+    const mixed = build({ workers: [row(thread("w1", { project_id: "X" }))], dashboard: board([task("w1", { title: "SECRET" })]) });
+    expect([mixed.workers, mixed.issues.map(i => i.code)]).toEqual([[], ["foreign_snapshot"]]);
+  });
+
+  it("R3: gives Review and Timeline the same commit, or none", () => {
+    const revisions = (items: Item[], over: Partial<ModelInput> = {}) => {
+      const m = build({ views: [view(thread("w1", { status: "idle", pr_url: PR }), items)], ...over });
+      return [selectReview(m, "w1")!.evidence.latest!.revision, selectTimeline(m, { kinds: ["review"] }).events[0].revision];
+    };
+    expect(revisions([verdict(A, true)])).toEqual([A, A]);
+    expect(revisions([verdict(A, true, {}, { expected_sha: B })])).toEqual([null, null]);
+    expect(revisions([verdict(A, true, {}, { expected_sha: undefined })])).toEqual([null, null]);
+    const latest_review = { passed: true, commit: A, summary: "", by_thread: null, at: NOW - 100 };
+    expect(revisions([], { dashboard: board([task("w1", { status: "idle", stage: "verified", latest_review })]) })).toEqual([null, null]);
+    const m = build({ views: [view(thread("w1"), [item("w1", "signoff", { status: "approved", data: { approved: true, commit: A, branch: "claude/w1", decision: "gone" } })])] });
+    expect([m.workers[0].review.signoff.revision, selectTimeline(m).events[0].revision]).toEqual([null, null]);
+  });
+
+  it("R3: checks publication against the newest branch and pull request", () => {
+    const items = [verdict(A, true), published(A)];
+    const at = (over: Partial<DashTask>) => {
+      const m = build({ views: [view(thread("w1", { status: "idle", pr_url: PR }), items)], dashboard: board([task("w1", { status: "idle", stage: "verified", pr_url: PR, ...over })]) });
+      return [m.workers[0].review.binding, m.workers[0].branch, m.workers[0].prUrl, m.issues.map(i => i.code)];
+    };
+    expect(at({})).toEqual(["published", "claude/w1", PR, []]);
+    expect(at({ updated_at: NOW - 100, branch: "claude/new" })).toEqual(["stale", "claude/new", PR, []]);
+    expect(at({ updated_at: NOW - 100, pr_url: PR + "1" })).toEqual(["unconfirmed", "claude/w1", PR + "1", []]);
+    expect(at({ updated_at: NOW - 60_000, branch: "claude/old", pr_url: null })).toEqual(["published", "claude/w1", PR, []]);
+    expect(at({ branch: "claude/new" })).toEqual(["unknown", null, null, ["record_conflict"]]);
+    // Started again after this conversation was read: what it was asked isn't known.
+    expect(evidence(items, {}, { workers: [row(thread("w1", { generation: 2, pr_url: PR }))] })).toMatchObject({ binding: "unconfirmed", askedSince: null });
+  });
+});
+
+describe("R4: cloud streams and launches", () => {
+  const MIN = 60_000;
+  const cloud = (monitor: Partial<NonNullable<Thread["cloud_monitor"]>> = {}, over: Partial<Thread> = {}): Thread => thread("w1", {
+    cloud: true, backend: "codex", session_id: "s", worktree_path: null,
+    cloud_monitor: { state: "live", stream_generation: 1, passive: false, disconnected: false, since: NOW - 60 * MIN, last_event: NOW - MIN, last_activity: NOW - MIN, activity: null, last_busy: null, last_check: null, transport_error: null, warned: false, ...monitor },
+    cloud_status: { connectivity: "confirmed", provider_status: "live", passive_reconciliation: "unsupported", provider_progress_age_minutes: 1, inactivity_age_minutes: 1, busy_age_minutes: null }, ...over,
+  });
+  const lost = (monitor: Parameters<typeof cloud>[0] = {}, over: Partial<Thread> = {}) => cloud({ state: "unknown", stream_generation: null, disconnected: true, ...monitor },
+    { cloud_status: { connectivity: "unknown", provider_status: "unknown", passive_reconciliation: "unsupported", provider_progress_age_minutes: 1, inactivity_age_minutes: 1, busy_age_minutes: null }, ...over });
+  const both = (inList: Thread, open: Thread) => one({ workers: [row(inList)], views: [view(open)] }).activity.state;
+
+  it("never lets a cached live stream hide a disconnect", () => {
+    expect(both(cloud(), cloud())).toBe("running");
+    expect([both(lost(), cloud()), both(cloud(), lost())]).toEqual(["unconfirmed", "unconfirmed"]);
+    // Monitor writes don't move `updated_at`, and a disconnect can carry its own time.
+    const later = lost({ transport_error: NOW - 1_000 });
+    expect([both(later, cloud()), both(cloud(), later)]).toEqual(["unconfirmed", "unconfirmed"]);
+    expect(both(lost({}, { updated_at: NOW - 100 }), cloud({ last_event: NOW - 200 }))).toBe("unconfirmed");
+    // Connected again: the stream has shown something since.
+    expect(both(lost(), cloud({ last_event: NOW - 1_000 }))).toBe("running");
+  });
+
+  it("stops confirming a stream after 45 quiet minutes, whatever the saved verdict says", () => {
+    const at = (ms: number, monitor: Parameters<typeof cloud>[0] = {}) => activityOf(cloud({ last_event: NOW - ms, last_activity: NOW - ms, ...monitor }), true, NOW);
+    expect(at(45 * MIN - 1).state).toBe("running");
+    expect(at(45 * MIN)).toEqual({ state: "unconfirmed", reason: "stream_stale" });
+    expect(at(45 * MIN, { last_event: NOW - 1 }).state, "a stream without progress").toBe("unconfirmed");
+    expect(at(45 * MIN, { last_activity: NOW - 1 }).state).toBe("unconfirmed");
+    expect(at(MIN, { last_activity: null, since: NOW - 46 * MIN }).state).toBe("unconfirmed");
+    // Snapshots from before `cloud_status` have the same limit.
+    expect(activityOf({ ...cloud({ stream_generation: undefined, last_event: NOW - 46 * MIN, last_activity: NOW - 46 * MIN }), cloud_status: undefined }, true, NOW).state).toBe("unconfirmed");
+  });
+
+  it("knows a refused launch that went back to the queue as run 0", () => {
+    const failed = cloud({}, { generation: 1, status: "failed", session_id: null, cloud_monitor: null, cloud_status: null });
+    const queued = { ...failed, generation: 0, status: "queued" as const, updated_at: NOW - 5_000 };
+    for (const input of [{ workers: [row(queued)], views: [view(failed)] }, { workers: [row(failed)], views: [view(queued)] }, { workers: [row(queued), row(failed)] }]) {
+      expect(one(input)).toMatchObject({ status: "queued", generation: 0, activity: { reason: "queued" } });
+    }
+    expect(one({ workers: [row({ ...queued, updated_at: failed.updated_at })], views: [view(failed)] }).status).toBe("queued");
+    // An older run 0, a run with a session and a local worker keep the ordinary order.
+    expect(one({ workers: [row({ ...queued, updated_at: NOW - 50_000 })], views: [view(failed)] }).status).toBe("failed");
+    expect(one({ workers: [row(queued)], views: [view({ ...failed, session_id: "s" })] }).status).toBe("failed");
+    expect(one({ workers: [row({ ...queued, cloud: false })], views: [view({ ...failed, cloud: false })] }).status).toBe("failed");
+    // Sent again as run 1, later than the failure.
+    expect(one({ workers: [row({ ...failed, status: "starting", updated_at: NOW - 100 })], views: [view(queued)] }).status).toBe("starting");
+  });
+});
+
+describe("R5: approval requests", () => {
+  const ask = (id: string) => item(id, "approval", { id: "ask-" + id, status: "open", text: "Run it" });
+  const waiting = (over: Partial<Thread> = {}) => thread("w1", { status: "waiting_for_you", ...over });
+  const shown = (input: Partial<ModelInput>) => { const m = build(input); return [m.openApprovals.map(a => a.itemId), attention(m).map(a => a.kind)]; };
+
+  it("come only from the run that waits now", () => {
+    const old = view(waiting(), [ask("w1")]);
+    expect(shown({ workers: [row(waiting())], views: [old] })).toEqual([["ask-w1"], ["approval"]]);
+    // The newer run waits too, for something that isn't loaded.
+    expect(shown({ workers: [row(waiting({ generation: 2 }))], views: [old] })).toEqual([[], ["answer"]]);
+    expect(shown({ workers: [row(waiting({ account_id: "other", updated_at: NOW - 100 }))], views: [old] })).toEqual([[], ["answer"]]);
+    expect(shown({ workers: [row(waiting(), { running: false })], views: [old] })).toEqual([[], ["answer"]]);
+    expect(shown({ workers: [row(waiting({ status: "working", updated_at: NOW - 100 }))], views: [old] })).toEqual([[], []]);
+    expect(shown({ views: [old], connected: false })).toEqual([[], ["answer"]]);
+    expect(shown({ views: [view(waiting({ generation: undefined }), [ask("w1")])] })[0]).toEqual([]);
+  });
+
+  it("include the coordinator's and the chat reviewer's", () => {
+    const seat = (id: string, kind: Thread["kind"], over: Partial<Thread> = {}) => thread(id, { kind, status: "waiting_for_you", ...over });
+    const both = { coordinator: seat("C", "coordinator"), reviewer: seat("R", "reviewer"), coordinator_running: true, reviewer_running: true, items: [ask("C"), ask("R")] };
+    const m = build({ chat: chat(both) });
+    expect(attention(m).map(a => [a.kind, a.workerId, a.link.itemId, a.link.view.kind])).toEqual([["approval", null, "ask-C", "project"], ["approval", null, "ask-R", "project"]]);
+    expect(m.openApprovals.map(a => a.threadId)).toEqual(["C", "R"]);
+    expect(shown({ chat: chat({ ...both, coordinator_running: false, reviewer: seat("R", "reviewer", { status: "idle" }) }) })).toEqual([[], ["answer"]]);
+    expect(shown({ chat: chat({ ...both, items: [] }) })).toEqual([[], ["answer", "answer"]]);
+  });
+});
+
+describe("R6: a parent marked done with an unsettled launch", () => {
+  const parent = (over: Partial<DashTask> = {}) => task("w1", { status: "done", stage: "done", cloud: true, ...over });
+  const child = task("w2", { stage: "ready", dependencies: ["w1"], ready_since: NOW - 9_000 });
+
+  it("keeps its child waiting and stays at the end of the trace", () => {
+    for (const input of [
+      { dashboard: board([parent(), child]), holds: { rows: [hold("w1")], complete: true } },
+      { dashboard: board([parent({ queue_phase: "launch_unknown" }), child]) },
+    ]) {
+      const m = build(input), [w1, w2] = m.workers;
+      expect(w1).toMatchObject({ hold: { state: "held" }, blocking: { kind: "you", reason: "hold" }, stage: { value: "done", current: false } });
+      expect(w2).toMatchObject({ dependencies: [{ id: "w1", state: "open" }], blocking: { kind: "worker", reason: "dependencies", workers: ["w1"] }, stage: { value: "ready", current: false }, readySince: null });
+      expect(traceBlocking(m, "w2").roots).toMatchObject([{ workerId: "w1", path: ["w2", "w1"], blocking: { kind: "you", reason: "hold" } }]);
+      expect(selectMap(m).edges).toEqual([{ from: "w1", to: "w2", kind: "dependency", state: "open" }]);
+      expect(attention(m).map(a => [a.kind, a.workerId])).toEqual([["hold", "w1"]]);
+    }
+  });
+
+  it("follows the queue as completion.rs does", () => {
+    const state = (queue_phase: string | null, over: Partial<ModelInput> = {}) => one({ dashboard: board([parent({ queue_phase }), child]), ...over }, "w2");
+    for (const phase of [null, "done"]) expect(state(phase)).toMatchObject({ dependencies: [{ state: "done" }], blocking: { reason: "waiting_for_slot" }, stage: { current: true }, readySince: NOW - 9_000 });
+    for (const phase of ["queued", "unsent", "uncertain", "running", "launch_unknown", "worker_missing", "worker_died"]) {
+      expect(state(phase).dependencies, phase).toMatchObject([{ state: "open" }]);
+    }
+    expect(one({ dashboard: board([parent({ queue_phase: "running" }), child]) }).blocking).toEqual({ kind: "unassigned", reason: "result_unverified", workers: [] });
+    // The phase was read before the worker was marked done, so it may have moved since.
+    expect(state("running", { workers: [row(thread("w1", { status: "done", updated_at: NOW - 100 }))], dashboard: board([parent({ status: "working", stage: "running", queue_phase: "running" }), child]) }))
+      .toMatchObject({ dependencies: [{ state: "unknown" }], blocking: { kind: "unknown", reason: "dependency_unknown" }, stage: { current: false } });
+  });
+
+  it("drops a stage that its parents contradict", () => {
+    const stage = (parentStatus: string, value: DashTask["stage"]) => one({ dashboard: board([parent({ status: parentStatus, stage: "running" }), { ...child, stage: value }]) }, "w2").stage;
+    expect(stage("done", "blocked")).toEqual({ value: "blocked", current: false });
+    expect(stage("idle", "blocked")).toEqual({ value: "blocked", current: true });
+    expect(stage("idle", "ready")).toEqual({ value: "ready", current: false });
   });
 });
 

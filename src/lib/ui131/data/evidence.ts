@@ -33,6 +33,9 @@ export function deviceOf(t: Pick<Thread, "cloud" | "backend" | "worktree_path">)
   return end > 1 ? { kind: "device", name: path.slice(1, end) } : { kind: "unknown" };
 }
 
+/** `CloudMonitor::QUIET_MS`: a stream that showed nothing for this long is no evidence any more. */
+export const STREAM_QUIET_MS = 45 * 60_000;
+
 type ActivityThread = Pick<Thread, "status" | "cloud" | "backend" | "generation" | "cloud_monitor" | "cloud_status"> & Partial<Thread>;
 
 /** Whether a turn runs now. `running`: Council's process registry for this run, null when not known. */
@@ -47,7 +50,11 @@ function observedActivity(t: ActivityThread, running: boolean | null, now: numbe
   if (isSavedHistory(t as Thread)) return { state: "not_running", reason: "saved_history" };
   const codexCloud = t.cloud && t.backend === "codex";
   const m = t.cloud_monitor, p = t.cloud_status;
-  const stale = m?.state === "stale" || p?.provider_status === "stale";
+  // `cloud_status` was worked out when it was read. Its limits are applied again at this moment.
+  const recent = (at: unknown) => { const v = time(at, now); return v !== null && now - v < STREAM_QUIET_MS; };
+  const progress = time(m?.last_activity, now) ?? time(m?.since, now);
+  const quiet = !!m && progress !== null && !recent(progress) && m.state !== "completed" && m.state !== "failed";
+  const stale = m?.state === "stale" || p?.provider_status === "stale" || quiet;
   // Restoring an observer registers a local process, even for a completed turn.
   if (codexCloud && m?.passive && ["starting", "working", "idle"].includes(t.status)) {
     return unconfirmed(stale ? "stream_stale" : "monitor_only");
@@ -74,9 +81,11 @@ function observedActivity(t: ActivityThread, running: boolean | null, now: numbe
   if (m?.state === "live") {
     const confirmed = p?.connectivity === "confirmed" && p.provider_status === "live" &&
       m.stream_generation != null && m.stream_generation === t.generation;
-    if ((legacy || confirmed) && m.disconnected === false && time(m.last_event, now)) return { state: "running", reason: "live_stream" };
+    if ((legacy || confirmed) && m.disconnected === false && !m.passive && time(m.last_event, now)) {
+      return recent(m.last_event) ? { state: "running", reason: "live_stream" } : unconfirmed("stream_stale");
+    }
   }
-  if (m?.state === "busy" && (legacy || p?.provider_status === "busy_at_last_attempt") && time(m.last_busy, now)) {
+  if (m?.state === "busy" && (legacy || p?.provider_status === "busy_at_last_attempt") && recent(m.last_busy)) {
     return unconfirmed("busy_at_last_attempt");
   }
   if (m?.state === "completed") return { state: "not_running", reason: "turn_finished" };
@@ -125,8 +134,12 @@ export function verdictOf(i: Item, projectId: string, knownWorker: (id: string) 
 export interface EvidenceInput {
   projectId: string;
   workerId: string;
-  /** The newest record of the worker. Null when only the dashboard knows it. */
-  thread: Pick<Thread, "branch" | "visual" | "pr_url"> | null;
+  /** Graphical work. Null when not known. */
+  visual: boolean | null;
+  /** Records of the same time name different branches or pull requests. */
+  recordConflict: boolean;
+  /** The worker was started again after this conversation was read. */
+  laterRun: boolean;
   branch: string | null;
   prUrl: string | null;
   /** The loaded conversation, oldest first, or null. */
@@ -156,7 +169,7 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
   if (ahead) history.unshift(latest = e.dashboardVerdict!);
 
   let publication: PublicationRecord | null = null, publishedAt = -1;
-  let askedSince: boolean | null = latest && loaded && !ahead ? false : null;
+  let askedSince: boolean | null = latest && loaded && !ahead && !e.laterRun ? false : null;
   items.forEach((i, at) => {
     const p = publicationOf(i, e.now);
     if (p) { publication = p; publishedAt = at; }
@@ -165,12 +178,12 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
   const published = publication as PublicationRecord | null;
 
   let binding: ReviewEvidence["binding"];
-  if (orderConflict) binding = "unknown";
+  if (orderConflict || e.recordConflict || latest?.source === "dashboard") binding = "unknown";
   else if (!latest) binding = complete ? "none" : "unknown";
   else if (latest.outcome === "stale") binding = "stale";
   else if (!latest.revision) binding = "unbound";
-  else if (latest.source === "conversation" && latest.branch !== e.branch) binding = "stale";
-  else if (!ahead && last && latest.outcome === "passed" && published && publishedAt > last.at && askedSince === false &&
+  else if (latest.branch !== e.branch) binding = "stale";
+  else if (last && latest.outcome === "passed" && published && publishedAt > last.at && askedSince === false &&
       published.revision === latest.revision && published.url === e.prUrl) binding = "published";
   else binding = "unconfirmed";
 
@@ -187,39 +200,49 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
 // `EXPIRED` in store/signoff.rs: the answer of a request that no longer covered the work.
 const EXPIRED = "Expired visual request. No approval granted.";
 
+/** The commit a sign-off entry covers. A concept approval covers none. */
+export const signoffRevision = (i: Item): string | null => (i.data?.concept_only === true ? null : exactRevision(i.data?.commit));
+
+const same = (a: unknown, b: readonly string[]) => Array.isArray(a) && a.length === b.length && a.every((v, n) => v === b[n]);
+
 function signoffEvidence(e: EvidenceInput, items: readonly Item[], complete: boolean, reviewed: string | null): SignoffEvidence {
   const newest = Math.max(...e.requests.map(d => d.ts));
   const top = e.requests.filter(d => d.ts === newest);
   const request = top.length === 1 ? top[0] : null;
   const item = items.filter(i => i.kind === "signoff").at(-1) ?? null;
   const d = item?.data ?? {};
-  const revision = exactRevision(d.commit);
+  // `check_images`: only this worker's own images count.
+  const visual = (id: string) => { const v = e.visuals.get(id); return v?.thread_id === e.workerId ? v : undefined; };
 
   const decide = (): SignoffEvidence["state"] => {
-    if (top.length > 1) return "unknown";
+    if (top.length > 1 || e.recordConflict) return "unknown";
     if (request && request.answer === null) return "pending";
     if (request?.answer?.startsWith(EXPIRED)) return "expired";
-    if (!item) {
-      if (!complete || !e.thread || request) return "unknown";
-      return e.thread.visual ? "missing" : "not_required";
-    }
-    // An answered request without its own entry: the entry shown is from an earlier round.
-    if (request && d.decision !== request.id) return "unknown";
-    if (item.status === "changes" && d.approved !== true) return "changes_requested";
-    if (item.status !== "approved" || d.approved !== true) return "unknown";
-    if (d.concept_only === true) return "concept_only";
-    return revision && d.branch === e.branch && (!request?.signoff_sha || request.signoff_sha === revision) ? "approved" : "unknown";
+    if (!item) return !complete || e.visual === null || request ? "unknown" : e.visual ? "missing" : "not_required";
+    // As `verify_approval`: the entry, the latest request and the images must all say the same.
+    // An approval without its request can't be checked, so it isn't reported as one.
+    if (!request || d.decision !== request.id || d.branch !== e.branch) return "unknown";
+    const concept = request.concept_only;
+    if ((d.concept_only === true) !== concept || !same(d.images, request.images)) return "unknown";
+    if (concept ? d.commit != null || request.signoff_sha !== null : !exactRevision(d.commit) || d.commit !== request.signoff_sha) return "unknown";
+    if (item.status === "changes" && d.approved === false && request.answer !== "Approve") return "changes_requested";
+    if (item.status !== "approved" || d.approved !== true || request.answer !== "Approve") return "unknown";
+    const images = request.images.map(visual);
+    if (!images.length || new Set(request.images).size !== images.length || images.some(v => v?.status !== "approved")) return "unknown";
+    if (concept) return images.every(v => v?.kind === "concept") ? "concept_only" : "unknown";
+    return images.some(v => v?.kind === "final") ? "approved" : "unknown";
   };
   const state = decide();
   const asked = state === "pending" || state === "expired";
-  const sha = asked ? exactRevision(request?.signoff_sha) : revision;
+  const settled = state === "approved" || state === "changes_requested";
+  const sha = asked ? exactRevision(request?.signoff_sha) : settled ? signoffRevision(item!) : null;
   const images: unknown = asked ? request?.images : d.images;
   return {
     state, revision: sha,
     matchesReview: sha && reviewed ? sha === reviewed : null,
     decisionId: asked ? request!.id : typeof d.decision === "string" ? d.decision : null,
     images: (Array.isArray(images) ? images : []).filter(id => typeof id === "string").map(id => {
-      const v = e.visuals.get(id);
+      const v = visual(id);
       return { id, kind: v?.kind ?? null, status: v?.status ?? null };
     }),
     at: asked ? time(request!.ts, e.now) : time(item?.created_at, e.now),
