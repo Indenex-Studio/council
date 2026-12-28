@@ -403,7 +403,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "github_issue": { const c = mockBoard.cards.find((x) => x.number === args.number)!; return { number: c.number, title: c.title, state: "OPEN", url: c.url, labels: c.labels, assignees: c.assignees, body: "Make the grip follow the haft for every race.\n\n- [ ] Dwarf\n- [ ] Elf", comments: [{ author: "Indenex", body: "Starting with dwarves.", created_at: new Date().toISOString() }], updated_at: null }; }
       case "github_issues": return mockBoard.cards.map((c) => ({ number: c.number, title: c.title, state: "OPEN", url: c.url, labels: c.labels, assignees: c.assignees, body: null, comments: [], updated_at: null }));
-      case "github_issue_update": case "from_issue": case "open_claude_cloud": case "open_github": case "thread_release": return null;
+      case "github_issue_update": case "from_issue": case "open_claude_cloud": case "open_github": case "open_web_link": case "thread_release": return null;
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "thread_running": return mockThreads.some(t => t.id === args.id && ["working", "waiting_for_you"].includes(t.status));

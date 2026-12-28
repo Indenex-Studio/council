@@ -18,7 +18,7 @@ DESKTOP_ONLY = {
     "orchestration_migration_preview",
     "clipboard_image", "account_add", "account_remove", "artifact_export", "artifact_open_external", "pane_popout",
     "selftest_mode", "selftest_artifact", "selftest_probe", "selftest_report", "file_open_external",
-    "open_github", "open_claude_cloud", "update_install", "update_check", "visual_upload",
+    "open_github", "open_claude_cloud", "open_web_link", "update_install", "update_check", "visual_upload",
     "remote_status", "remote_set", "remote_pair", "remote_revoke",
     "backup_configure", "backup_create_repo", "backup_restore", "repo_clone", "voice_download", "voice_transcribe", "sync_resolve", "devices_set", "device_check", "device_clone", "runners_rule", "runners_patterns",
 }

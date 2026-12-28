@@ -1109,6 +1109,12 @@ pub fn open_github(url: String) -> R<()> {
     Ok(())
 }
 
+/// Open a link from a message in the user's default browser (plain http(s) addresses only).
+#[tauri::command]
+pub async fn open_web_link(url: String) -> R<()> {
+    crate::weblink::open(&url).await
+}
+
 #[tauri::command]
 pub fn update_status(st: State<'_, Shared>) -> crate::updater::Status {
     crate::updater::status(st.inner())
