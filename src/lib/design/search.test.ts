@@ -13,7 +13,7 @@ it("puts an exact title or ID first", () => {
 });
 it("opens a page at the heading that holds the words, with the text around them", () => {
   const hit = find("sells in every town").find(g => g.group === "page")!.hits[0];
-  expect(hit).toMatchObject({ open: "first-trophy", anchor: "trade-it", title: "Trade it", detail: "A first trophy" });
+  expect(hit).toMatchObject({ open: "using-fangs", anchor: "trade-it", title: "Trade it", detail: "What a fang is for" });
   expect(hit.snippet!.filter(p => p.match).map(p => p.text)).toEqual(["sells", "in", "every", "town"]);
   expect(find("reward").find(g => g.group === "page")!.hits[0]).toMatchObject({ open: "orchard", anchor: "reward" });
 });

@@ -33,7 +33,7 @@ const records: DesignRecord[] = [
   recipe("r-handle", "Wrap a handle", "Carving", 3, [["ash", "Ash branch", 1, 2], ["cord", "Reed cord", 1]], { tool: "Knife", station: "Bench" }),
   recipe("r-blade", "Forge a short blade", "Smithing", 14, [["bar", "Iron bar", 2, 3], ["coal", "Charcoal", 2, 0]], { tool: "Hammer", station: "Anvil", minigame: "Strike" }),
   recipe("r-iron-knife", "Fit an iron knife", "Smithing", 16, [["blade", "Short blade", 1, 3], ["handle", "Wrapped ash handle", 1, 1]], { station: "Bench" }),
-  recipe("craft", "Bind a fang knife", "Carving", 8, [["fang", "Briar fang", 1, 4], ["handle", "Wrapped ash handle", 1, 1], ["cord", "Reed cord", 2, 1]], { state: "proposal", tool: "Knife", station: "Bench", minigame: "Coil", summary: "Proposed: a first trophy weapon that two friends can finish on the day they win the fang.", missing: ["Grade range", "Effect strength"], media: ["m-knife-a", "m-knife-b"] }),
+  recipe("craft", "Bind a fang knife", "Carving", 8, [["fang", "Briar fang", 1, 4], ["handle", "Wrapped ash handle", 1, 1], ["cord", "Reed cord", 2, 1]], { state: "proposal", tool: "Knife", station: "Bench", minigame: "Coil", summary: "Proposed: a knife that two friends can finish on the day they win the fang.", missing: ["Grade range", "Effect strength"], media: ["m-knife-a", "m-knife-b"] }),
   recipe("r-spear", "Set a tusk spear", "Carving", 18, [["tusk", "Boar tusk", 2, 3], ["ash", "Ash branch", 2, 1], ["cord", "Reed cord", 3, 1]], { state: "playtest", tool: "Knife", station: "Bench" }),
   recipe("r-coat", "Sew a fox coat", "Tanning", 22, [["leather", "Soft leather", 4, 3], ["cord", "Reed cord", 4, 1]], { tool: "Needle", station: "Bench" }),
   rec("knife", "weapon", "Fang knife", { state: "proposal", media: ["m-knife-a", "m-knife-b"], missing: ["Damage", "Weight"] }),
@@ -55,7 +55,7 @@ const edges: Edge[] = [
   ...records.filter(r => r.kind === "recipe").map(r => edge(r.profession!.toLowerCase(), "teaches", r.id)),
   edge("knife", "hasEffect", "bleed", { basis: "hypothesis" }), edge("coat", "hasEffect", "warmth"),
   edge("knife", "canBeUsedIn", "trial"), edge("iron-knife", "canBeUsedIn", "trial"), edge("spear", "canBeUsedIn", "den", { basis: "hypothesis" }),
-  edge("first-trophy", "relatedTo", "fang"), edge("first-trophy", "relatedTo", "craft"), edge("first-trophy", "relatedTo", "knife"),
+  edge("using-fangs", "relatedTo", "fang"), edge("using-fangs", "relatedTo", "craft"), edge("using-fangs", "relatedTo", "knife"),
   edge("orchard", "relatedTo", "trial"), edge("orchard", "relatedTo", "beast", { basis: "name", note: "Mentioned in “The flooded orchard”" }),
   edge("dust", "relatedTo", "bleed", { basis: "name", note: "Both pages mention thorns. Not confirmed." }),
 ];
@@ -65,7 +65,7 @@ const page = (id: string, title: string, system: string, markdown: string, more:
   headings: [...markdown.matchAll(/^(#{1,3}) (.+)$/gm)].map(m => ({ level: m[1].length, title: m[2], id: m[2].toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "") })), ...more,
 });
 const pages: Page[] = [
-  page("first-trophy", "A first trophy", "Combat", "# A first trophy\n\nTwo friends win a **briar fang**. What can they do with it today?\n\n## Keep it\n\nBind it into a knife. A carver of rank 8 can do it at any bench.\n\n## Trade it\n\nA fang is light and rare, so it sells in every town.\n\n## Open questions\n\n- Should the knife cause a bleed?\n- Is one fang enough?\n", { state: "proposal", owner: "Mara", pinned: true }),
+  page("using-fangs", "What a fang is for", "Combat", "# What a fang is for\n\nTwo friends win a **briar fang**. What can they do with it today?\n\n## Keep it\n\nBind it into a knife. A carver of rank 8 can do it at any bench.\n\n## Trade it\n\nA fang is light and rare, so it sells in every town.\n\n## Open questions\n\n- Should the knife cause a bleed?\n- Is one fang enough?\n", { state: "proposal", owner: "Mara", pinned: true }),
   page("crafting", "How crafting works", "Crafting", "# How crafting works\n\nEvery recipe names its materials, a station and sometimes a tool.\n\n## Quality\n\nThe quality of a piece depends on the stock, the maker's rank and how well the work was done. A rank sets the best quality that can be reached.\n\n| Rank | Best quality |\n|---:|---:|\n| 0 | 30 |\n| 50 | 70 |\n| 100 | 100 |\n\n## Batches\n\nExperienced makers can work several pieces at once.\n", { state: "implemented", owner: "Ilse", pinned: true }),
   page("coin", "Where the coin goes", "Economy", "# Where the coin goes\n\nCoin that one player pays another only changes hands. Coin paid to the game is gone.\n\n## The market fee\n\nA stall sale of 100c destroys 2c.\n\n## A proposed order fee\n\nAn order fee of 4c that replaces three stall sales removes 2c **less** than before.\n", { state: "proposal", owner: "Mara", pinned: true }),
   page("orchard", "The flooded orchard", "Quests", "# The flooded orchard\n\nThe gate stands open and the water has no current.\n\n## Alone or together\n\nBoth ways reach the end. Together, one of you can hold the gate.\n\n## Reward\n\nBring proof back to the miller.\n", { state: "playtest", owner: "Tove" }),
@@ -114,7 +114,7 @@ export const sample: Snapshot = {
     { record: "craft", url: "https://github.com/example/sample-game/issues/15", note: "Fang knife proposal" },
   ],
   decisions: [
-    { id: "d1", record: "knife", revision: "sample-v1", scope: "concept", verdict: "revise", reason: "Simplify the handle.", by: "Mara", media: { id: "m-knife-a", sha256: "0".repeat(64) }, alternatives: "Keep the carved grip and raise the rank to 14.", tradeoffs: "Less of a trophy, but two friends can finish it on the first day." },
+    { id: "d1", record: "knife", revision: "sample-v1", scope: "concept", verdict: "revise", reason: "Simplify the handle.", by: "Mara", media: { id: "m-knife-a", sha256: "0".repeat(64) }, alternatives: "Keep the carved grip and raise the rank to 14.", tradeoffs: "Less special, but two friends can finish it on the first day." },
   ],
   problems: [],
 };

@@ -33,7 +33,7 @@ function drawing(path: string): string {
 const evidence: Evidence[] = [
   { url: "https://github.com/example/sample-game/pull/12", kind: "pull", access: "ok", title: "Open the orchard gate", state: "merged", number: 12, head: "2".repeat(40), mergeCommit: "3".repeat(40), checks: "passed", labels: ["quest"], boardStatus: "In playtest", release: null, checkedAt: now },
   { url: "https://github.com/example/sample-game/pull/7", kind: "pull", access: "ok", title: "Iron knife", state: "merged", number: 7, head: "4".repeat(40), mergeCommit: "5".repeat(40), checks: "passed", labels: [], boardStatus: "Done", release: { tag: "v0.4", url: "https://github.com/example/sample-game/releases/tag/v0.4", publishedAt: "2026-12-01T10:00:00Z" }, checkedAt: now },
-  { url: "https://github.com/example/sample-game/issues/15", kind: "issue", access: "ok", title: "Fang knife as a first trophy", state: "open", number: 15, labels: ["design"], boardStatus: "Todo", checkedAt: now },
+  { url: "https://github.com/example/sample-game/issues/15", kind: "issue", access: "ok", title: "Fang knife for beginners", state: "open", number: 15, labels: ["design"], boardStatus: "Todo", checkedAt: now },
 ];
 
 export const isDesign = (cmd: string) => cmd.startsWith("design_");
@@ -42,7 +42,7 @@ export async function mockDesign(cmd: string, a: Record<string, unknown>, change
   switch (cmd) {
     case "design_get": return state;
     case "design_enable": state = { ...state, enabled: !!a.enabled }; changed(String(a.projectId)); return state;
-    case "design_preview": return { revision: "sample-v3", label: "Sample, version 3", files: 15, bytes: 430_000, added: ["art/m-den.webp"], changed: ["data/records.json", "docs/first-trophy.md"], removed: ["docs/old-prices.md"], renamed: [["docs/orchard.md", "docs/flooded-orchard.md"]], skipped: [{ path: "Fieldbook.html", reason: "Interactive pages aren't imported. Open them in your browser." }], same: false } satisfies ImportPreview;
+    case "design_preview": return { revision: "sample-v3", label: "Sample, version 3", files: 15, bytes: 430_000, added: ["art/m-den.webp"], changed: ["data/records.json", "docs/using-fangs.md"], removed: ["docs/old-prices.md"], renamed: [["docs/orchard.md", "docs/flooded-orchard.md"]], skipped: [{ path: "guide.html", reason: "Interactive pages aren't imported. Open them in your browser." }], same: false } satisfies ImportPreview;
     case "design_import": state = { ...state, current: sample.revision }; return state;
     case "design_cancel": return null;
     case "design_switch": state = { ...state, current: String(a.revision) }; return state;

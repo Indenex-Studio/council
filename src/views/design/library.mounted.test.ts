@@ -49,7 +49,7 @@ it("searches with the keyboard alone and opens the exact heading", async () => {
   const active = () => document.getElementById(input.getAttribute("aria-activedescendant")!)!;
   expect(active().textContent).toContain("Trade it");
   press(input, "Enter");
-  expect(studio.place).toEqual({ tab: "library", subject: "first-trophy", anchor: "trade-it" });
+  expect(studio.place).toEqual({ tab: "library", subject: "using-fangs", anchor: "trade-it" });
   expect(input.getAttribute("aria-expanded")).toBe("false");
 
   input.focus();
@@ -117,7 +117,7 @@ it("draws a page without anything it could run, and keeps its links inside the a
 
 it("compares a page with another stored version and says in words what changed", async () => {
   show(Library);
-  studio.go({ tab: "library", subject: "first-trophy" });
+  studio.go({ tab: "library", subject: "using-fangs" });
   await settle();
   const select = $<HTMLSelectElement>(".compare select");
   select.value = "old";
