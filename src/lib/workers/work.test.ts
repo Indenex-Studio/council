@@ -30,7 +30,7 @@ it("requires a live process or a matching confirmed stream and never promotes a 
 
 it("filters projects, separates conflicts and does not turn tentative delivery into a hold", () => {
   const d = mockDashboard(now);
-  const items = () => workItems("p1", [worker(), worker({ project_id: "other", title: "Other" })], d, now, true);
+  const items = () => workItems("p1", [worker(), worker({ id: "other-id", project_id: "other", title: "Other" })], d, now, true);
   d.tasks[0].updated_at = now;
   expect(items()[0]).toMatchObject({ conflict: true, label: "Unknown", title: "Index" });
   expect(workItems("other", [worker()], d, now, true)).toEqual([]);
@@ -55,4 +55,26 @@ it("handles a long chain, missing owners, finished edges, loops and self-loops w
   expect(rows[0].blockers).toEqual(["a0", "missing"]);
   d.tasks[5999].status = "done";
   expect(workItems("p1", [], d, now, true).filter(r => r.cycle).map(r => r.number)).toEqual([0]);
+});
+
+it("never clears a dependency because a worker with a missing result was marked done", () => {
+  const d = mockDashboard(now);
+  d.tasks[0].queue_phase = "worker_missing";
+  const items = workItems("p1", [], d, now, true);
+  expect(items[0]).toMatchObject({ label: "On hold", finished: false });
+  expect(items[5]).toMatchObject({ blockers: ["w1"], label: "Blocked" });
+});
+
+it("expires quiet streams even if a cached provider record still says live", () => {
+  const stream = worker({ cloud: true, cloud_monitor: {
+    state: "live", stream_generation: 3, last_event: now - 1, last_activity: now - 45 * 60_000, disconnected: false,
+  } as CloudMonitor, cloud_status: { connectivity: "confirmed", provider_status: "live" } as Thread["cloud_status"] });
+  expect(workItems("p1", [stream], null, now, true)[0]).toMatchObject({ label: "Unknown", detail: "Stale · status unknown" });
+});
+
+it("does not route a dependency when its dashboard ID belongs to another project's worker", () => {
+  const d = mockDashboard(now);
+  const items = workItems("p1", [worker({ project_id: "other" })], d, now, true);
+  expect(items.some(w => w.id === "w1")).toBe(false);
+  expect(items.find(w => w.id === "w6")?.detail).toBe("Dependency unknown");
 });

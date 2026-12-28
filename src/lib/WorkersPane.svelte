@@ -9,6 +9,7 @@
   import { isCodexHistory } from "./codexHistory";
   import { replyTime } from "./replyTime";
   import { workItems } from "./workers/work";
+  import { activeRows, observationTime } from "./workers/active.svelte";
   import WorkerIcon from "./workers/WorkerIcon.svelte";
 
   const devices = $derived(app.settings?.devices ?? []);
@@ -52,13 +53,15 @@
       if (!grouped.has(id)) grouped.set(id, []);
       grouped.get(id)!.push(row);
     }
-    const now = Date.now();
+    const now = observationTime();
     return [...grouped].flatMap(([id, workers]) => {
       const byId = new Map(workers.map(w => [w.thread.id, w]));
-      return workItems(id, workers, null, now, connected).map(item => {
+      const shared = activeRows(id);
+      const items = shared ? [...shared.values()].filter(item => byId.has(item.id)) : workItems(id, workers, null, now, connected);
+      return items.map(item => {
         const w = byId.get(item.id)!;
         const of = item.reviewOf ? byId.get(item.reviewOf)?.thread.number : undefined;
-        return { w, item, of, finished: isFinished(w) };
+        return { w, item, of, finished: item.archived || (isFinished(w) && item.finished) };
       });
     });
   });
@@ -109,7 +112,7 @@
       <strong class="name">{item.cloud ? "☁ " : ""}{item.title}</strong>
     </span>
     <span class="status">
-      <strong>{item.label}</strong>{#if item.detail && item.detail !== item.label} · {item.detail}{/if}
+      <strong>{item.label}</strong>{#if item.detail && item.detail !== item.label}{` · ${item.detail}`}{/if}
     </span>
     {#if activity && activity !== item.detail}
       <span class="muted activity">{activity}</span>
@@ -121,7 +124,7 @@
     <span class="muted small">
       <span class="tag">{item.role}{of != null ? ` of T${of}` : ""}</span>
       {#if openProject !== t.project_id} · {w.project_name}{/if}
-      {#if updated} · <time title={updated.full} datetime={updated.iso}>{updated.short}</time>{/if}
+      {#if updated && (details || !event)} · <time title={updated.full} datetime={updated.iso}>{updated.short}</time>{/if}
     </span>
     {#if details}
       <span class="row small meta">

@@ -12,18 +12,35 @@ interface Evidence {
   id: string;
   status: string;
   statusConflict: boolean;
-  activity: { state: string };
-  role: { kind: string };
+  activity: { state: string; reason: string };
+  role: { kind: string; reviewOf: string | null };
+  device: { kind: string; name?: string };
+  branch: string | null;
+  dependencies: { id: string; state: string }[] | null;
+  blocking: { reason: string } | null;
   lastConfirmedEvent: { at: number } | null;
   hold: { state: string; phase?: string };
   stage: { current: boolean } | null;
 }
 interface Selectors {
+  STREAM_QUIET_MS: number;
   buildProjectModel(input: { projectId: string; workers: WorkerRow[]; dashboard: OrchestrationDashboard | null;
     now: number; connected: boolean; holds?: Holds }): { cycles: string[][] };
   selectWorkers(model: { cycles: string[][] }, options: { archived: boolean }): { workers: Evidence[] };
 }
 const selectors = Object.values(import.meta.glob<Selectors>("../ui131/data/index.ts", { eager: true }))[0];
+
+// Match CloudMonitor::QUIET_MS. Observing the process again is not
+// evidence of a new event or provider progress.
+const quiet = selectors?.STREAM_QUIET_MS ?? 45 * 60_000;
+export function streamExpiry(t: Thread) {
+  const monitor = t.cloud_monitor;
+  if (!t.cloud || t.backend !== "codex" || !monitor || !["connecting", "live"].includes(monitor.state)) return null;
+  const progress = monitor.last_activity ?? monitor.since;
+  const event = monitor.state === "live" ? monitor.last_event : null;
+  const at = progress && event ? Math.min(progress, event) : progress || event;
+  return at && at > 0 && Number.isSafeInteger(at) ? at + quiet : null;
+}
 
 export const categories = {
   run: ["Running", "var(--ok)"], pending: ["Pending", "var(--accent)"],
@@ -43,7 +60,10 @@ export interface WorkItem {
 export const fresh = (d: OrchestrationDashboard, now: number) =>
   Number.isSafeInteger(d.generated_at) && d.generated_at > 0 && d.generated_at <= now + 5000 && now - d.generated_at <= 30_000;
 
-function device(t: Thread | undefined, cloud: boolean, backend: string) {
+function device(t: Thread | undefined, cloud: boolean, backend: string, proof?: Evidence) {
+  if (proof?.device.kind === "device") return proof.device.name!;
+  if (proof?.device.kind === "unknown") return "Device unknown";
+  if (proof?.device.kind === "this_computer") return "This computer";
   if (cloud) return backend + " Cloud";
   const path = t?.worktree_path;
   if (!path) return "Device unknown";
@@ -62,14 +82,16 @@ function state(w: WorkItem, row: WorkerRow | undefined, proof: Evidence | undefi
   const status = (label: string, icon: WorkerIconName, tone: string, detail = "") => ({ label, icon, tone, detail });
   if (w.conflict) return category("unknown", "Records disagree");
   if (w.hold) return category("hold", w.hold);
+  if (w.status === "done" && !w.finished) return category("unknown", "Result unverified");
   if (t && t.status === w.status && isSavedHistory(t)) return status("Saved history", "done", "var(--muted)");
   if (w.status === "queued") {
+    if (!connected) return category("unknown", "Last recorded as queued");
     if (w.cycle) return category("blocked", "Dependency cycle");
     if (w.blockers.length) return category("blocked", "Waiting for dependencies");
     return status("Queued", "time", "var(--muted)", w.dependencies ? "Waiting for dispatch" : "Dependencies unknown");
   }
   if (["working", "starting", "cloud_pending", "waiting_for_you"].includes(w.status) || t?.cloud_monitor?.passive && w.status === "idle") {
-    if (!connected) return category("unknown", "Disconnected");
+    if (!connected) return category("unknown", "No current update");
     if (w.status === "waiting_for_you") return status("Needs you", "warn", "var(--warn)", "Waiting for an answer");
     if (w.status === "starting") return category("pending", "Starting");
     if (w.status === "cloud_pending") return category("pending", "Web session unconfirmed");
@@ -77,8 +99,10 @@ function state(w: WorkItem, row: WorkerRow | undefined, proof: Evidence | undefi
     if (w.cloud) {
       if (t.backend !== "codex") return category("unknown", "Cloud status unknown");
       const info = workerStatus(t, now);
-      if (info.label === "Live stream" && (!proof || proof.activity.state === "running")) return category("run", "Live stream");
       if (t.cloud_monitor?.passive || info.label.includes("Stale")) return category("unknown", info.label);
+      if (proof?.activity.reason === "stream_stale" || (streamExpiry(t) ?? Infinity) <= now) return category("unknown", "Stale · status unknown");
+      if (info.label === "Live stream") return !proof || proof.activity.state === "running"
+        ? category("run", "Live stream") : category("unknown", "Stream unconfirmed");
       if (info.label === "Connecting") return category("pending", info.label);
       if (t.cloud_monitor?.state === "completed") return status("Turn finished", "done", "var(--muted)");
       return category("unknown", t.cloud_monitor?.disconnected ? "Stream disconnected" : info.label);
@@ -99,7 +123,7 @@ function state(w: WorkItem, row: WorkerRow | undefined, proof: Evidence | undefi
 function cyclicIds(items: Map<string, WorkItem>) {
   const back = new Map<string, string[]>(), seen = new Set<string>(), order: string[] = [];
   for (const w of items.values()) {
-    if (w.status === "done") continue;
+    if (w.status === "done" && w.finished) continue;
     for (const id of w.blockers) {
       if (!back.has(id)) back.set(id, []);
       back.get(id)!.push(w.id);
@@ -113,7 +137,7 @@ function cyclicIds(items: Map<string, WorkItem>) {
       if (next === undefined) {
         order.push(frame.row.id);
         stack.pop();
-      } else if (!seen.has(next) && items.has(next) && items.get(next)!.status !== "done") {
+      } else if (!seen.has(next) && items.has(next)) {
         seen.add(next);
         stack.push({ row: items.get(next)!, at: 0 });
       }
@@ -137,17 +161,25 @@ const phases: Record<string, string> = {
 export function workItems(projectId: string, workers: WorkerRow[], dashboard: OrchestrationDashboard | null,
   now: number, connected: boolean, holds?: Holds): WorkItem[] {
   const snapshot = dashboard?.project_id === projectId ? dashboard : null;
-  const live = !!snapshot && fresh(snapshot, now) && connected;
+  connected = connected && (!snapshot || fresh(snapshot, now));
+  const live = !!snapshot && connected;
   const model = selectors?.buildProjectModel({ projectId, workers, dashboard: snapshot, now, connected, holds: live ? holds : undefined });
   const evidence = new Map(model && selectors.selectWorkers(model, { archived: true }).workers.map(w => [w.id, w]));
   const rows = new Map<string, WorkerRow>();
+  const foreign = new Set<string>();
   for (const r of workers) {
     const t = r.thread;
-    if (t.project_id !== projectId || t.kind !== "worker") continue;
+    if (t.project_id !== projectId) { foreign.add(t.id); continue; }
+    if (t.kind !== "worker") continue;
     const old = rows.get(t.id)?.thread;
     if (!old || ((t.generation ?? 0) - (old.generation ?? 0) || (t.updated_at ?? 0) - (old.updated_at ?? 0)) >= 0) rows.set(t.id, r);
   }
-  const tasks = new Map(snapshot?.tasks.map(t => [t.id, t]));
+  const tasks = new Map<string, DashTask>();
+  for (const task of snapshot?.tasks ?? []) {
+    if (foreign.has(task.id)) continue;
+    const before = tasks.get(task.id);
+    if (!before || (task.updated_at ?? 0) >= (before.updated_at ?? 0)) tasks.set(task.id, task);
+  }
   const held = new Map(holds?.rows.filter(h => h.hold.project === projectId).map(h => [h.hold.id, h.hold.phase]));
   const items = new Map<string, WorkItem>();
   const time = (at?: number | null) => at && Number.isSafeInteger(at) && at > 0 && at <= now ? at : null;
@@ -159,33 +191,42 @@ export function workItems(projectId: string, workers: WorkerRow[], dashboard: Or
     const conflict = proof?.statusConflict ?? (differs && delta === 0);
     const status = proof?.status ?? (differs && delta > 0 ? task!.status : source.status);
     const stage = live && (proof ? proof.stage?.current : !differs || delta > 0);
-    const target = row?.review_of ?? task?.review_of ?? null;
+    const target = proof ? proof.role.reviewOf : row?.review_of ?? task?.review_of ?? null;
     const reviewOf = target && (rows.has(target) || tasks.has(target)) ? target : null;
     const reviewer = proof ? proof.role.kind === "reviewer" : !!target || task?.task_kind === "review" || !!t && isReviewer(t);
     const backend = source.backend === "codex" ? "Codex" : "Claude";
     const last = Math.max(time(t?.cloud_monitor?.last_event) ?? 0, time(t?.cloud_monitor?.last_activity) ?? 0);
+    const queue = stage ? task?.queue_phase : null;
     const phase = proof ? proof.hold.phase : held.get(id) ??
-      (task?.queue_phase === "uncertain" || (task?.queue_phase === "launch_unknown" && holds?.complete) ? null : task?.queue_phase);
+      (queue === "uncertain" || (queue === "launch_unknown" && holds?.complete) ? null : queue);
+    const hold = live && phase && Object.hasOwn(phases, phase) ? phases[phase] : null;
+    const unresolved = hold || conflict || proof?.blocking?.reason === "result_unverified"
+      || (status === "done" && task?.queue_phase && task.queue_phase !== "done");
     items.set(id, {
       ...category("unknown", ""), id, number: source.number, title: reviewer ? reviewTitle(source.title) : source.title,
-      role: reviewer ? "Reviewer" : "Worker", backend, device: device(t, source.cloud, backend), cloud: source.cloud,
-      status, conflict, archived: task?.archived ?? !!row?.archived, account: row?.account_name ?? null, branch: source.branch,
-      eventAt: proof ? time(proof.lastConfirmedEvent?.at) : last || null, activity: source.last_activity,
+      role: reviewer ? "Reviewer" : "Worker", backend, device: device(t, source.cloud, backend, proof), cloud: source.cloud,
+      status, conflict, archived: task?.archived ?? !!row?.archived, account: row?.account_name ?? null, branch: proof ? proof.branch : source.branch,
+      eventAt: proof ? time(proof.lastConfirmedEvent?.at) : last || null, activity: source.cloud && source.backend === "codex" ? (time(t?.cloud_monitor?.last_activity) ? t?.cloud_monitor?.activity ?? null : null) : source.last_activity,
       updated: time(Math.max(t?.updated_at ?? 0, task?.updated_at ?? 0)),
-      dependencies: task ? [...new Set(task.dependencies)] : null, reviewOf, blockers: [], cycle: false,
-      task: stage ? task : undefined, hold: live && phase && Object.hasOwn(phases, phase) ? phases[phase] : null,
-      finished: ["done", "stopped"].includes(status) || stage && task?.stage === "finished" || !!t && t.status === status && isSavedHistory(t),
+      dependencies: proof ? proof.dependencies?.map(d => d.id) ?? null : task ? [...new Set(task.dependencies)] : null,
+      reviewOf, blockers: [], cycle: false,
+      task: stage && !unresolved ? task : undefined, hold,
+      finished: !unresolved && (["done", "stopped"].includes(status) || stage && task?.stage === "finished" || !!t && t.status === status && isSavedHistory(t)),
     });
   }
-  for (const w of items.values()) w.blockers = (w.dependencies ?? []).filter(id => {
-    const dep = items.get(id);
-    return dep?.status !== "done" || dep.conflict;
-  });
+  for (const w of items.values()) {
+    const deps = evidence.get(w.id)?.dependencies;
+    w.blockers = deps ? deps.filter(d => d.state !== "done").map(d => d.id)
+      : (w.dependencies ?? []).filter(id => {
+        const dep = items.get(id);
+        return dep?.status !== "done" || !dep.finished;
+      });
+  }
   const cyclic = model ? new Set(model.cycles.flat()) : cyclicIds(items);
   for (const w of items.values()) {
     w.cycle = cyclic.has(w.id);
     Object.assign(w, state(w, rows.get(w.id), evidence.get(w.id), now, connected));
-    if (w.status === "queued" && w.blockers.length && !w.cycle && !w.hold && !w.conflict) {
+    if (connected && w.status === "queued" && w.blockers.length && !w.cycle && !w.hold && !w.conflict) {
       const dep = items.get(w.blockers[0]);
       w.detail = dep && !dep.conflict ? "Waiting for T" + dep.number : "Dependency unknown";
       if (w.blockers.length > 1) w.detail += " +" + (w.blockers.length - 1);
