@@ -1,0 +1,10 @@
+# Inputs of combined.patch, in the order applied. Each patch was applied to the tree on the line above it.
+# Columns: role task branch commit path patch_sha256 tree_after_applying
+base main main afa015e47d5ddbfa2a7ae506106873cc41c8487a - - 48267d9f1fb15ce95e473165a5d97ae35fd26382
+candidate T769 claude/council-t769-ui-131-combined-six-section-integration 611d6c5706faac89a7c3e2c241bf7aaaeb67153e .council/ui131-integration/combined.patch 7fcc91a0dd72a7fe1a398ad6ce4435963ab247239cebb3a9e45699f63b198245 51f5fc54a3ee66694b3cbd2eff618ed2dceaa0d1
+increment T780 claude/council-t780-ui131-atomic-appearance-save-integration aef8b7ea646a3a7c69fd2afafc7b009f646062b3 .council/ui131-preference-fix/fix.patch ae382f063cb5298d0d0e1d88fbe16791bb9ffaa141a063e2ad58d871e4c5b54b db7f2535d697d53f72798864eb95526337e4726e
+increment T763 claude/council-t763-focus-keyboard-and-preview-fixes-replace 00ff4045117f5f44dd6f06ec1388c57462495a4a .council/ui131-fixes/T616/t769-increment.patch 6b649ecf7cb712510382245168606f92e1d543053b4a22424e17c477a5d1d599 933631d2cffcef6055f3ff02f881835e16673f49
+increment T765 claude/council-t765-worker-holds-and-reconnect-fixes-replace bdcc8601b5e4b711452e04c7f41fdca5f6eaab84 .council/ui131-fixes/T619/t769-increment.patch 7192040d77dcefea2f0e6c0fbede452225cde6d460061f1a5830b4e55498a5da 1b607ee70c5b2a07828e45d2d9ebe4d7310a24f1
+increment T767 claude/council-t767-review-evidence-and-selection-fixes-repl da4676f31e39f42a4712572407917b0ac32e996e .council/ui131-fixes/T620/t769-incremental.patch f47ab9ffbd2470d23b6d590e5e95d64f4e8e53959fb17f5326a36e9548f033a7 81d029930d59a41e30cac909e10dc447de519367
+increment T768 claude/council-t768-search-results-and-chat-scroll-fixes-rep 91c6b7538869b1af463d4cdd3b2c853922bb05c8 .council/ui131-fixes/T618/t769-tests.patch 42ebf2c856d47a8e5a1d65036ed44eb6ca3ae8b044dd6ab57b630ff3e8c4e169 20d9d8aded759324139d2f22e07461059c51f025
+result T789 claude/council-t789-ui131-verify-combined-appearance-saves-a - .council/ui131-integration-2/combined.patch 004f8611256e6cbaeaea16092e8a61a1c10d1e2a7e6177cf4a7d4ce0336f1709 20d9d8aded759324139d2f22e07461059c51f025
