@@ -78,7 +78,9 @@ fn new_lines(st: &AppState, project: Option<&str>, kind: &str, source_id: &str, 
             .store
             .items(source_id, Some(since + 1))?
             .into_iter()
-            .filter(|i| i.kind == "user" || i.kind == "assistant")
+            // A message that is still being sent, or failed, hasn't been said. It must not count as read:
+            // it keeps its time, and may be sent again while a scan is reading.
+            .filter(|i| i.kind == "assistant" || (i.kind == "user" && !matches!(i.status.as_deref(), Some("sending" | "failed"))))
             .map(|i| Line { human: human.contains(&i.id), second: false, ours: true, generated: false, send: i.ref_, id: i.id, who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
             .collect(),
         _ => st

@@ -28,7 +28,7 @@ fn fx() -> Fx {
     let d = tmp.path().display().to_string();
     let paths = crate::paths::Paths::under(tmp.path());
     paths.ensure().unwrap();
-    let cli = fake_cli(tmp.path(), "claude", &format!("cat > '{d}/prompt'; echo x >> '{d}/calls'\nif grep -q 'things that were overlooked' '{d}/prompt'; then cat '{d}/review'; else cat '{d}/ideas'; fi"));
+    let cli = fake_cli(tmp.path(), "claude", &format!("cat > '{d}/prompt'; echo x >> '{d}/calls'\nwhile [ -e '{d}/hold' ]; do sleep 0.02; done\nif grep -q 'things that were overlooked' '{d}/prompt'; then cat '{d}/review'; else cat '{d}/ideas'; fi"));
     let s = crate::settings::Settings { claude_path: cli.display().to_string(), ..Default::default() };
     let st = Arc::new(AppState::new(paths, Store::in_memory().unwrap(), s));
     st.store.add_account(BackendKind::Claude, "Claude", None).unwrap();
@@ -950,4 +950,98 @@ async fn words_a_worker_once_used_are_still_the_users_to_use() {
     f.user("We could add a replay system for races there.", 1);
     assert!(park_said(&f.st, &f.p, &f.c, "Map editor", "", "map editor for players", "Coordinator").unwrap().is_some());
     assert!(park_said(&f.st, &f.p, &f.c, "Replay system", "", "add a replay system for races there", "Coordinator").is_err(), "pasted from the worker");
+}
+
+/// The user presses send. Whether it gets through is up to `ok`.
+async fn send(f: &Fx, thread: &str, id: &str, text: &str, ok: bool) {
+    let sink: crate::chats::Sink = Arc::new(|_, _| {});
+    let attempt = crate::outgoing::Attempt::begin(Some(id)).unwrap();
+    let went = attempt.deliver(&f.st.store, &sink, thread, "You", text, None, async { if ok { Ok(()) } else { anyhow::bail!("offline") } }).await;
+    assert_eq!(went.is_ok(), ok);
+}
+
+#[tokio::test]
+async fn a_failed_message_that_gets_through_while_a_scan_reads_makes_one_card() {
+    // Its place is among the lines the scan reads, or before all of them.
+    for (why, seen_before) in [(For::Parking, false), (For::Turn, false), (For::Parking, true), (For::Turn, true)] {
+        let f = fx();
+        let id = uuid::Uuid::new_v4().to_string();
+        f.st.store.record_human_send(&id, &f.p).unwrap();
+        let text = "Some day I want a map editor for players.";
+        send(&f, &f.c, &id, text, false).await;
+        let item = f.st.store.items(&f.c, None).unwrap()[0].id.clone();
+        f.age(&item, 5);
+        let hello = f.user(&format!("Hello. {LONG}"), 4);
+        if seen_before {
+            let at = f.st.store.item(&hello).unwrap().created_at;
+            f.st.store.set_park_scan(&scan_key("ideas", &f.p, &f.c), at).unwrap();
+            f.st.store.set_index_scan(Some(&f.p), &f.c, at).unwrap();
+            // As if that was a while ago.
+            f.st.store.conn().execute("UPDATE park_scans SET scanned_at = 0", []).unwrap();
+        }
+        f.user(&format!("The shadows look good. {LONG}"), 3);
+
+        let hold = f.tmp.path().join("hold");
+        std::fs::write(&hold, "").unwrap();
+        let (st, p, c) = (f.st.clone(), f.p.clone(), f.c.clone());
+        let running = tokio::spawn(async move { scan(&st, Some(&p), "thread", &c, why).await.unwrap() });
+        for _ in 0..2400 {
+            if f.calls() == 1 { break }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(f.calls(), 1, "the model is reading");
+        assert!(!f.prompt().contains("map editor"), "a message that failed hasn't been said");
+        send(&f, &f.c, &id, text, true).await;
+        std::fs::remove_file(&hold).unwrap();
+        assert_eq!(running.await.unwrap().1, 0);
+
+        f.answer("ideas", idea(1, "Map editor", "I want a map editor"));
+        for _ in 0..3 {
+            f.st.store.conn().execute("UPDATE park_scans SET scanned_at = 0", []).unwrap();
+            scan(&f.st, Some(&f.p), "thread", &f.c, why).await.unwrap();
+            assert_eq!(f.cards().iter().map(|c| c.source_item.as_deref()).collect::<Vec<_>>(), [Some(item.as_str())], "seen before: {seen_before}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn either_seat_being_held_up_means_nothing_is_overlooked() {
+    async fn run(held: &str, status: &str, half: Option<&str>) -> usize {
+        let f = fx();
+        let a = f.st.store.accounts().unwrap()[0].id.clone();
+        let second = f.st.store.create_thread_kind(&f.p, "Reviewer", "chat", "claude", &a, None, "read_only", "user", "reviewer").unwrap().id;
+        f.st.store.set_thread_status(&second, "idle", None).unwrap();
+        neglected(&f);
+        let seat = if held == "first" { f.c.clone() } else { second };
+        f.st.store.set_thread_status(&seat, status, None).unwrap();
+        if let Some(s) = half {
+            f.st.store.add_item(&seat, "user", "You", "And the harbor?", None, Some(s), None).unwrap();
+        }
+        f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+        f.look().await
+    }
+    let mut runs = vec![];
+    for seat in ["first", "second"] {
+        for (status, half, want) in [("idle", None, 1), ("stopped", None, 1), ("idle", Some("sent"), 1), ("idle", Some("cloud_acknowledged"), 1),
+            ("usage_limit", None, 0), ("failed", None, 0), ("running", None, 0), ("queued", None, 0), ("idle", Some("sending"), 0), ("idle", Some("failed"), 0), ("idle", Some("cloud_sending"), 0)] {
+            runs.push(async move { assert_eq!(run(seat, status, half).await, want, "{seat} seat, {status}, {half:?}") });
+        }
+    }
+    futures_util::future::join_all(runs).await;
+}
+
+#[tokio::test]
+async fn words_shared_with_a_card_leave_it_open_in_a_scan() {
+    let f = fx();
+    neglected(&f);
+    f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+    assert_eq!(f.look().await, 1);
+    for (text, by_user, want) in [("I fixed the quest log icon in the savegame menu.", false, "parked"), ("The savegame lost the quest log again.", true, "parked"), ("Please get the savegame quest log fixed.", true, "parked"),
+        ("Never mind the lamps, the savegame loses the quest log.", true, "parked"), ("I fixed the quest log in the savegame.", false, "done")] {
+        if by_user { f.user(text, 0) } else { f.says(text, 0) };
+        let line = f.st.store.items(&f.c, None).unwrap().len();
+        f.answer("review", json!({"resolved": [{"card": 1, "line": line, "quote": text}]}));
+        f.turn("thread", &f.c).await;
+        assert_eq!(f.cards()[0].status, want, "{text}");
+    }
 }

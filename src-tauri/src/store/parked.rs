@@ -384,7 +384,8 @@ impl Store {
     }
 
     /// Keep a scan's place under `keys`: `to`, or before a message that came in below it meanwhile, as when
-    /// a failed one is sent again during the scan. `read` are the messages the scan knew about.
+    /// a failed one is sent again during the scan. `read` are the messages the scan has read from `since`
+    /// on. One from before that has already moved the place back (`park_scan_again`), and it stays there.
     pub fn finish_scan(&self, keys: &[String], kind: &str, source: &str, read: &HashSet<String>, since: i64, to: i64) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -400,7 +401,8 @@ impl Store {
         };
         let to = new.map_or(to, |at| at - 1);
         for k in keys {
-            tx.execute("INSERT INTO park_scans(source_id, scanned_to, scanned_at) VALUES (?1, ?2, ?3) ON CONFLICT(source_id) DO UPDATE SET scanned_to = ?2, scanned_at = ?3", params![k, to, now_ms()])?;
+            tx.execute("INSERT INTO park_scans(source_id, scanned_to, scanned_at) VALUES (?1, ?2, ?3) ON CONFLICT(source_id)
+                DO UPDATE SET scanned_to = CASE WHEN scanned_to < ?4 THEN scanned_to ELSE ?2 END, scanned_at = ?3", params![k, to, now_ms(), since])?;
         }
         tx.commit()?;
         Ok(())

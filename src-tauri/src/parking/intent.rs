@@ -485,52 +485,145 @@ const OPEN: &[&str] = &[
     " waiting ", " blocked ", " need to ", " needs to ", " next ", " might ", " could be ", " may be ", " probably ", " perhaps ", " maybe ", " dont know ", " not sure ", " unclear ", " doesnt work ", " didnt work ", " dont work ", " isnt working ", " not working ", " doesnt save ", " doesnt load ", " doesnt keep ", " isnt saved ", " not saved ", " isnt there ",
     " didnt get to ", " didnt fix ", " didnt help ", " wasnt fixed ", " nobody ", " no one ", " should ", " would ", " please ", " tomorrow ", " forgot ", " forgotten ", " remains ", " remain ", " broken ", " gone ", " never ", " let me ", " checking ", " investigating ", " started ", " unfortunately ", " if ", " once ", " until ",
 ];
-const ENDED: &[&str] = &["fixed", "solved", "resolved", "works", "working", "done", "finished", "completed", "implemented", "corrected", "patched", "restored", "sorted", "answered", "fine"];
-/// It does what it should, or why it didn't.
-const ANSWERED: &[&str] = &[" because ", " caused by ", " the cause ", " due to ", " turned out ", " turns out ", " the reason "];
-const NEGATION: &[&str] = &["not", "isnt", "wasnt", "arent", "werent", "never", "no", "nothing", "hasnt", "havent", "dont", "doesnt", "didnt", "cant", "hardly", "barely", "almost", "nearly", "half", "partly", "nobody", "without"];
+/// It does what it should again.
+const FIXED: &[&str] = &["fixed", "solved", "resolved", "corrected", "patched"];
+/// Before one of those it is a statement: "I fixed", "is fixed". Not "the fixed savegame", "get it fixed".
+const STATES: &[&str] = &["i", "we", "ive", "weve", "is", "are", "was", "were", "been", "got", "have", "has", "now", "already", "finally", "just"];
+/// Why it happened.
+const CAUSE: &[&str] = &[" because ", " caused by ", " due to "];
+const NEGATION: &[&str] = &["not", "isnt", "wasnt", "arent", "werent", "never", "no", "longer", "nothing", "hasnt", "havent", "dont", "doesnt", "didnt", "cant", "hardly", "barely", "almost", "nearly", "half", "partly", "nobody", "without"];
+/// Asks for it, hopes for it, doubts it, or tells of a time when it was so.
+const UNPROVEN: &[&str] = &[
+    " want ", " make sure ", " ensure ", " expect ", " expected ", " hope ", " wish ", " id like ", " id love ", " get ", " need ", " verify ", " check ", " supposed ", " says ", " claims ", " think ", " believe ", " assume ", " seems ", " seem ", " looks like ", " apparently ", " how ", " whether ", " since ", " when ",
+    " while ", " although ", " unless ", " until ", " before ", " after i ", " after we ", " after you ", " only ", " sometimes ", " except ", " used to ", " as if ",
+    // Some trouble there, not this one.
+    " a bug ", " a problem ", " an issue ", " bugs ", " problems ", " issues ",
+];
+/// Words that add nothing to what a clause is about, so they name no other thing.
+const NEUTRAL: &[&str] = &[
+    "been", "were", "being", "than", "which", "very", "here", "where", "your", "their", "am", "did", "got", "thanks", "thank", "great", "nice", "yes", "hi", "hey", "ok", "okay", "good", "today", "yesterday", "finally", "correctly", "properly", "completely", "fully", "always", "already", "myself", "me", "again", "longer", "anymore",
+    "more", "never", "mind", "nevermind", "forget", "cancel", "skip", "drop", "scrap", "bother", "needed", "important", "care", "worth", "leave", "keeps", "keep", "saves", "stores", "remembers", "survives", "fine", "solved", "resolved", "corrected", "patched", "ive", "weve", "im", "dont", "doesnt", "didnt", "isnt", "wasnt", "arent",
+    "actually", "well", "so", "case", "cause", "caused", "because", "due", "really", "just", "don", "doesn", "itself", "still", "even", "right", "why", "losing", "whole", "entire", "confirmed", "said", "works", "working", "fixed", "fix", "still", "again", "after", "before", "first", "now", "they", "them", "then", "please", "problem", "issue", "bug", "gets", "does", "done", "game",
+];
+/// Kinds of the same trouble: something that ought to be there isn't.
+const LOSS: &[&str] = &["lose", "losing", "lost", "loss", "drop", "forget", "missing", "disappear", "vanish", "gone", "empty"];
 
-/// It is over: "is fixed", "keeps it", "doesn't lose it anymore". Not "isn't fixed", "keeps losing it".
-fn ended(words: &str) -> bool {
-    let v: Vec<&str> = words.split_whitespace().collect();
-    let negated = |i: usize| v[i.saturating_sub(3)..i].iter().any(|w| NEGATION.contains(w));
-    let trouble = |s: &[&str]| fails(&s.join(" "));
-    v.iter().enumerate().any(|(i, w)| {
-        let next = &v[i + 1..];
-        (ENDED.contains(w) && !negated(i))
-            || (matches!(*w, "keeps" | "saves" | "stores" | "remembers" | "survives" | "includes") && !negated(i) && !next.first().is_some_and(|n| n.ends_with("ing")) && !trouble(next))
-            || (*w == "no" && next.first() == Some(&"longer") && trouble(&next[1..next.len().min(3)]))
-            || (matches!(*w, "doesnt" | "dont" | "isnt" | "arent") && trouble(&next[..next.len().min(2)]) && (words.contains(" anymore ") || words.contains(" any more ") || words.contains(" now ")))
-    })
+/// What a card is about, and what would settle it.
+struct Issue {
+    /// The words that name its subject.
+    core: Vec<String>,
+    /// Every word of its title and quote.
+    all: Vec<String>,
+    /// It is about something that gets lost.
+    loss: bool,
+    /// It asks for the reason, so that the reason is an answer.
+    why: bool,
 }
 
-/// The quoted words settle this very card: their sentence names what the card is about and says that it
-/// is done, answered or no longer wanted. A plan, a doubt, thanks or a question settles nothing.
+fn stems(list: &[&str]) -> Vec<String> {
+    list.iter().map(|w| super::stem(w)).collect()
+}
+
+impl Issue {
+    fn new(title: &str, quote: &str) -> Self {
+        let both = format!("{title}\n{quote}");
+        let (all, loss) = (terms(&both), stems(LOSS));
+        let trouble = |w: &String| loss.contains(w) || fails(w);
+        let mut core: Vec<String> = without(&both, GENERAL).into_iter().filter(|w| !trouble(w)).collect();
+        // One word, as in "Savegame bug", names no issue. All of the title does.
+        if core.len() < 2 {
+            core = terms(title);
+        }
+        let w = words(&both);
+        Issue { loss: all.iter().any(|w| loss.contains(w)), why: has(&w, &[" why ", " reason ", " cause ", " how come "]), core, all }
+    }
+
+    /// The clause is about this and nothing else: it names enough of the subject, and no word in it is
+    /// about another thing. "The quest log icon in the savegame menu" is not the quest log in the savegame.
+    fn is_all(&self, clause: &str, least: usize) -> bool {
+        shared(&self.core, &terms(clause)) >= self.core.len().min(least) && self.nothing_else(clause)
+    }
+
+    fn nothing_else(&self, clause: &str) -> bool {
+        let skip = stems(NEUTRAL);
+        let loss = stems(LOSS);
+        terms(clause).iter().all(|w| skip.contains(w) || self.all.contains(w) || (self.loss && loss.contains(w)))
+    }
+
+    /// The clause says that the trouble is over, whatever it is about.
+    fn over(&self, clause: &str) -> bool {
+        let v: Vec<&str> = clause.split_whitespace().collect();
+        let negated = |i: usize| v[i.saturating_sub(3)..i].iter().any(|w| NEGATION.contains(w));
+        let known = |w: &str| self.all.contains(&super::stem(w)) && fails(&super::stem(w));
+        let lost = |s: &[&str]| s.iter().any(|w| known(w) || (self.loss && stems(LOSS).contains(&super::stem(w))));
+        let again = has(clause, &[" now ", " again ", " correctly ", " properly "]);
+        v.iter().enumerate().any(|(i, w)| {
+            let next = &v[i + 1..];
+            let before = i.checked_sub(1).map(|i| v[i]);
+            (FIXED.contains(w) && !negated(i) && before.is_none_or(|b| STATES.contains(&b)))
+                || (*w == "works" && !negated(i) && !fails(clause))
+                || (matches!(*w, "fine" | "working") && !negated(i) && !fails(clause) && before.is_some_and(|b| matches!(b, "is" | "are" | "now")))
+                // This speaks of loss, and only settles that.
+                || (self.loss && again && matches!(*w, "keeps" | "saves" | "stores" | "remembers") && !negated(i) && !next.first().is_some_and(|n| n.ends_with("ing")) && !fails(&next.join(" ")))
+                || (*w == "no" && next.first() == Some(&"longer") && lost(&next[1..next.len().min(3)]))
+                || (matches!(*w, "doesnt" | "dont" | "isnt" | "arent") && lost(&next[..next.len().min(2)]) && has(clause, &[" anymore ", " any more ", " now "]))
+        })
+    }
+}
+
+/// The quoted words settle this very card. One clause has to say both: what the card is about, with
+/// nothing else in it, and that this is over, or for the user that they no longer want it. Sharing words
+/// with the card isn't enough, and neither is a cancellation in the clause next to it. A plan, a doubt,
+/// thanks, a question or anything else that isn't clear settles nothing.
 pub fn settles(text: &str, quote: &str, card: &str, evidence: &str, by_user: bool) -> bool {
     let t = Text::new(text);
-    t.own.find(quote).iter().any(|r| {
-        (0..t.sentences.len()).filter(|&n| t.sentences[n].start < r.end && r.start < t.sentences[n].end).any(|n| {
-            let said = t.said(n);
-            let w = words(said);
-            if !mentions(said, card, evidence) || said.ends_with('?') || t.asks(n) || told(&w) {
-                return false;
-            }
-            let raw = format!(" {} ", said.replace(',', " , "));
-            let open = has(&w, OPEN) || has(&raw, &[" i'll ", " we'll ", " i will ", " we will ", " it'll ", " will be ", " going to ", " yet ", " i can "]);
-            let over = t.sentence(n).any(|i| ended(&t.pieces[i].words));
-            let dropped = t.sentence(n).any(|i| {
-                let w = &t.pieces[i].words;
-                has(w, WITHDRAWN) || [" forget ", " skip ", " drop ", " cancel ", " scrap "].iter().any(|s| w.starts_with(s))
-            });
-            if by_user {
-                (dropped && !defers(&w) && !has(&w, &[" still ", " again ", " every time ", " please "])) || ((over || has(&w, SEEN_TO)) && !open)
-            } else {
-                let why = has(&w, ANSWERED) && !has(&w, &[" no reason ", " not because ", " no cause "]);
-                (over || why) && !open
-            }
-        })
-    })
+    let issue = Issue::new(card, evidence);
+    let settled = |i: usize| {
+        let p = &t.pieces[i];
+        let n = p.sentence;
+        let said = t.said(n);
+        let w = words(said);
+        if said.ends_with('?') || t.asks(n) || told(&w) {
+            return false;
+        }
+        let raw = format!(" {} ", said.replace(',', " , "));
+        // "The savegame lost the quest log because …": the subject is before the reason.
+        let cause = CAUSE.iter().filter_map(|c| p.words.find(c)).min();
+        let mut clause = cause.map_or(p.words.clone(), |at| format!("{} ", &p.words[..at]));
+        // Whom it is for isn't what it is about.
+        for name in t.own.s[p.at.clone()].split_whitespace().filter(|w| w.starts_with('@')) {
+            clause = clause.replacen(&words(name), " ", 1);
+        }
+        // "The savegame quest log, I fixed it": the clause before it names it.
+        let names = |least: usize| {
+            issue.is_all(&clause, least)
+                || (clause.split_whitespace().any(|w| PRONOUNS.contains(&w)) && shared(&issue.core, &terms(&clause)) == 0 && issue.nothing_else(&clause)
+                    && i > 0 && t.pieces[i - 1].sentence == n && issue.is_all(&t.pieces[i - 1].words, least))
+        };
+        let dropped = has(&clause, WITHDRAWN) || [" forget ", " skip ", " drop ", " cancel ", " scrap "].iter().any(|s| clause.starts_with(s));
+        if by_user && dropped {
+            return names(2) && !defers(&w) && !raw.contains(" for now") && !has(&w, &[" still ", " again ", " every time ", " please ", " until "]);
+        }
+        let open = has(&w, OPEN) || has(&w, UNPROVEN) || has(&raw, &[" i'll ", " we'll ", " i will ", " we will ", " it'll ", " will be ", " going to ", " yet ", " i can "]);
+        // Another clause has trouble to tell of, other than what it was: "…, it was a missing field".
+        let trouble = t.sentence(n).filter(|&j| j != i).any(|j| {
+            let w = &t.pieces[j].words;
+            fails(w) && !issue.over(w) && !(j > i && [" it was ", " that was ", " this was ", " the cause ", " the reason ", " because "].iter().any(|s| w.starts_with(s))) && !(j + 1 == i && issue.is_all(w, 3))
+        });
+        let why = !by_user && issue.why && cause.is_some() && !has(&clause, &[" not ", " no "]);
+        let mine = by_user && has(&clause, SEEN_TO);
+        names(3) && !open && !trouble && (issue.over(&clause) || why || mine)
+    };
+    // The same message takes it back again: "… After a reload the savegame loses the quest log."
+    let doubted = |n: usize| (n + 1..t.sentences.len()).any(|k| {
+        let w = words(t.said(k));
+        let about = shared(&issue.core, &terms(&w)) >= issue.core.len().min(2) || (k == n + 1 && w.split_whitespace().any(|w| PRONOUNS.contains(&w)));
+        about && !has(&w, &[" let me know ", " tell me "]) && (t.said(k).ends_with('?') || has(&w, OPEN) || has(&w, NEGATION_OF_IT) || (fails(&w) && !issue.over(&w) && !has(&w, &[" was ", " were "])))
+    });
+    t.own.find(quote).iter().any(|r| (0..t.pieces.len()).any(|i| t.pieces[i].at.start < r.end && r.start < t.pieces[i].at.end && settled(i) && !doubted(t.pieces[i].sentence)))
 }
+
+const NEGATION_OF_IT: &[&str] = &[" isnt true ", " not true ", " not really ", " isnt so ", " not fixed ", " isnt fixed ", " wasnt fixed "];
 
 #[cfg(test)]
 mod tests {
@@ -678,7 +771,7 @@ mod tests {
     fn only_words_about_the_card_settle_it() {
         let s = |t: &str, q: &str, user| settles(t, q, "Quest log lost in savegame", "check why the savegame loses the quest log", user);
         assert!(s("The savegame keeps the quest log now, it was a missing field.", "keeps the quest log now", false));
-        assert!(s("Never mind the quest log, that was my mistake.", "Never mind the quest log", true) && s("Thanks, the quest log works.", "the quest log works", true));
+        assert!(s("Never mind the quest log, that was my mistake.", "Never mind the quest log", true) && s("Thanks, the quest log in the savegame works.", "the quest log in the savegame works", true));
         for t in ["The savegame doesn't lose the quest log anymore.", "The savegame lost the quest log because the loader didn't read that field.", "The savegame keeps the quest log again.", "The savegame no longer loses the quest log."] {
             assert!(s(t, t, false), "{t}");
         }
@@ -695,5 +788,39 @@ mod tests {
             assert!(!s(t, t, true), "{t}");
         }
         assert!(!s("The lamps are fixed. The savegame keeps the quest log now.", "The lamps are fixed", false), "the quoted part itself");
+    }
+
+    #[test]
+    fn sharing_words_with_a_card_does_not_settle_it() {
+        let s = |t: &str, user| settles(t, t, "Quest log lost in savegame", "check why the savegame loses the quest log", user);
+        let either = [
+            // Another thing in the same corner of the game.
+            "I fixed the quest log icon in the savegame menu.", "The quest log font in the savegame screen is fixed.", "The quest log icon is fixed in the savegame.", "Fixed the savegame quest log font.", "The savegame keeps the quest log font now.", "The savegame keeps the quest log icon now.",
+            "The quest log works.", "The quest log is fixed.", "The savegame works again.", "The savegame doesn't lose the lamps anymore, and the quest log is fixed.", "The savegame is fixed, the quest log has a new icon.",
+            // It is reported, or asked for, anew.
+            "The savegame loses the quest log.", "The savegame lost the quest log again.", "The savegame quest log is lost now.", "The savegame quest log works, but it is empty.", "The savegame quest log is fixed, but it still gets lost.", "The savegame quest log is fixed. After a reload it is gone.", "The savegame quest log is not fixed.",
+            "Please get the savegame quest log fixed.", "I want the savegame quest log fixed.", "Make sure the savegame keeps the quest log now.", "Is the savegame quest log fixed now?", "The savegame quest log should be fixed.", "I hope the savegame quest log is fixed.", "Can you check whether the savegame quest log is fixed?", "The savegame quest log is fixed. Is it?",
+            // Something else is called off beside it.
+            "Forget the lamps, the savegame loses the quest log.", "Never mind the lamps, check the quest log in the savegame.", "The savegame loses the quest log, never mind the lamps.", "Skip the icon and look at the quest log in the savegame.", "Cancel the font change, the quest log in the savegame matters more.", "We don't need the icon, the savegame lost the quest log.",
+            "Never mind the quest log icon.", "Never mind the quest log font in the savegame menu.", "Drop the quest log icon from the savegame screen.",
+            // Nobody can tell.
+            "The savegame quest log is fixed sometimes.", "I think the savegame quest log is fixed.", "Something in the savegame quest log is fixed for Linux.", "The savegame used to keep the quest log.", "Quest log savegame tests are fixed.", "I fixed the look of the savegame quest log.", "I fixed a bug in the savegame quest log.", "The savegame quest log text is now the right colour and fixed.", "The quest log in the savegame is fine on Windows.",
+            "The savegame quest log was fixed in March but broke since.", "The savegame quest log isn't lost now, it's corrupted.", "The savegame doesn't lose the lamps now, but the quest log.", "Forget it, the savegame loses the quest log.", "The savegame saves the quest log twice now.",
+        ];
+        for t in either {
+            assert!(!s(t, false) && !s(t, true), "{t}");
+        }
+        assert!(!s("The savegame lost the quest log because nobody checked, and it still does.", false));
+        for t in ["I fixed the quest log in the savegame.", "The savegame keeps the quest log now.", "The savegame no longer loses the quest log.", "The savegame doesn't lose the quest log anymore.", "The quest log lost in the savegame is fixed.", "The lamps are done, and the savegame quest log is fixed.", "The savegame quest log is fixed now, it was a missing field."] {
+            assert!(s(t, false) && s(t, true), "{t}");
+        }
+        assert!(s("The savegame loses the quest log because the loader skips that field.", false), "the reason was asked for");
+        for t in ["Never mind the quest log in the savegame.", "Forget about the quest log in the savegame, make the lamps brighter.", "@reviewer never mind the quest log, I fixed it myself"] {
+            assert!(s(t, true), "{t}");
+        }
+        let crash = |t: &str| settles(t, t, "Harbor map crashes", "look at why the harbor map crashes", false);
+        assert!(crash("The harbor map no longer crashes.") && crash("The harbor map doesn't crash anymore.") && !crash("The harbor map music is fixed.") && !crash("The harbor map crashes again."));
+        // A reason is no answer to a request to repair it.
+        assert!(!settles("The savegame loses the quest log because a field is missing.", "The savegame loses the quest log", "Quest log lost in savegame", "fix the savegame, it loses the quest log", false));
     }
 }

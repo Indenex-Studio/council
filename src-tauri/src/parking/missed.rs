@@ -6,7 +6,7 @@
 
 use super::{evidence, new_lines, number, Line};
 use crate::state::AppState;
-use crate::store::{scan_key, now_ms, Parked, Proposal, Said, Seen, MISSED};
+use crate::store::{scan_key, now_ms, Parked, Proposal, Said, Seen, Thread, MISSED};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -61,18 +61,23 @@ struct Resolved {
     quote: String,
 }
 
-/// Nothing is running, queued, half-sent or waiting for an answer in this conversation.
+/// Nothing is running, queued, half-sent or waiting for an answer in this seat's thread. The same for
+/// either seat: one at its usage limit, or one that failed, is held up. It hasn't forgotten anything.
+fn seat_quiet(st: &AppState, t: &Thread) -> Result<bool> {
+    let items = st.store.items(&t.id, None)?;
+    // The user's last words here never arrived.
+    let undelivered = items.iter().rev().find(|i| i.kind == "user").is_some_and(|i| i.status.as_deref() == Some("failed"));
+    Ok(matches!(t.status.as_str(), "idle" | "stopped") && !undelivered && !items.iter().any(|i| {
+        (i.kind == "approval" && i.status.as_deref() == Some("open"))
+            || (i.kind == "user" && i.status.as_deref().is_some_and(|s| s == "sending" || (s.starts_with("cloud_") && s != "cloud_acknowledged")))
+    }))
+}
+
+/// Nothing is going on in this conversation.
 async fn quiet(st: &AppState, project: &str, kind: &str, source: &str) -> Result<bool> {
     if kind == "thread" {
         let t = st.store.thread(source)?;
-        // A seat at its usage limit, or one that failed, is held up. It hasn't forgotten anything.
-        if t.project_id != project || t.kind != "coordinator" || !matches!(t.status.as_str(), "idle" | "stopped") {
-            return Ok(false);
-        }
-        return Ok(!st.store.items(source, None)?.iter().any(|i| {
-            (i.kind == "approval" && i.status.as_deref() == Some("open"))
-                || (i.kind == "user" && i.status.as_deref().is_some_and(|s| s == "sending" || (s.starts_with("cloud_") && s != "cloud_acknowledged")))
-        }));
+        return Ok(t.project_id == project && t.kind == "coordinator" && seat_quiet(st, &t)?);
     }
     let c = st.store.chat(source)?;
     // A summary being written holds nothing up.
@@ -108,7 +113,7 @@ pub(super) async fn prepare(st: &AppState, project: &str, kind: &str, source: &s
     lines.retain(|l| l.ours && !l.generated);
     // The second seat has a thread of its own, with its answers and what the user told only it.
     if let Some(second) = second {
-        quiet &= !crate::projects::status::RUNNING.contains(&second.status.as_str()) && second.status != "queued";
+        quiet &= seat_quiet(st, &second)?;
         let both: HashSet<String> = lines.iter().filter(|l| l.human).filter_map(|l| l.send.clone()).collect();
         lines.extend(new_lines(st, Some(project), kind, &second.id, -1)?.into_iter()
             .filter(|l| !l.user || (l.human && l.send.as_ref().is_some_and(|s| !both.contains(s)))).map(|l| Line { second: true, ..l }));

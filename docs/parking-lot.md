@@ -81,7 +81,7 @@ promise is considered when:
 - it is between 24 hours and 14 days old
 - the user has said something else since, and got an answer to that
 - nothing about it came up again since, from either side: no answer, reminder, withdrawal, "I'll do it myself" or "put it on hold"
-- the conversation is quiet: nothing running, queued, half sent, waiting for approval or held by a usage limit
+- the conversation is quiet: nothing running, queued, half sent, waiting for approval, failed or held by a usage limit, at either seat
 - the whole conversation since then fits in what the model reads
 
 A model reads from there to the end, so a later answer counts whichever scan saw it. A finding must name the
@@ -92,8 +92,11 @@ waiting note, a question answered since or a card seems to be about the same sub
 By itself this runs at most once a day per conversation. While there is an open finding, each new message is
 read, with no waiting time, also one the user sends only to the second seat or posts without starting a round.
 When a later reply settles the finding, its card moves to done. That only happens to a card nobody has edited
-or moved. The sentence that settles it has to name what the card is about and say that it is done, answered or no
-longer wanted, in words that say so. A plan, a question, thanks, or news about something else settles nothing.
+or moved. One clause has to name what the card is about and nothing else, and say that this trouble is over or, from
+the user, that they no longer want it. The reason for it counts only when the reason was asked for. Sharing words with
+the card is not enough: "I fixed the quest log icon in the savegame menu" leaves "Quest log lost in savegame" open. So
+do a new report of it, a request, a plan, a doubt, and calling off something else in the same sentence. When it isn't
+clear, the card stays open, and the user can mark it done.
 
 The place kept for this is a checksum of the finished messages, not the newest one. A slow or retried reply
 changes it when it is finished, even when later messages were read before that.
