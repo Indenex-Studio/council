@@ -352,6 +352,10 @@ pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &s
     if let Some(r) = &report {
         // A blocking finding this reviewer confirmed on this commit doesn't go away by being left out.
         let named = store::numbered(&st.store, &reviewer.id, &t.id, head, r)?;
+        let blocked = r.blocked_findings();
+        for (i, n) in named.iter().filter(|(i, n)| blocked.contains(n) && r.findings[*i].known().is_none()) {
+            problems.push(format!("Finding {} is R{n}, which is marked blocked. Mark R{n} checked and say what you saw, or leave the finding out.", r.findings[*i].id.trim()));
+        }
         for k in store::own_open(&st.store, &reviewer.id, &t.id, head)?.iter().filter(|k| k.finding.blocking()) {
             // Under whatever id it comes back, it is the same finding.
             if let Some((i, _)) = named.iter().find(|(_, n)| *n == k.n) {

@@ -87,17 +87,21 @@ fn told(i: &Item, t: &Thread) -> bool {
     i.kind == "user" && i.label != "Council" && !i.text.trim().is_empty() && arrived && i.text.trim() != t.task.trim()
 }
 
-/// Whether a text names this worker: by its id, as `T12`, or as "thread 12" or "worker 12".
+/// Whether a text names this worker: by its id, as `T12`, or as "thread 12" or "worker 12". The number
+/// has to be the whole word: "thread 2a5b81ec-..." is an id and says nothing about thread 2.
 pub fn names(text: &str, id: &str, number: i64) -> bool {
     let low = text.to_lowercase();
-    if text.split(|c: char| !c.is_alphanumeric()).any(|w| w.strip_prefix('T').is_some_and(|n| n.parse() == Ok(number))) {
+    let number = number.to_string();
+    if text.split(|c: char| !c.is_alphanumeric()).any(|w| w.strip_prefix('T') == Some(number.as_str())) {
         return true;
     }
     low.contains(id) || ["thread", "worker"].iter().any(|w| {
         low.match_indices(w).any(|(at, _)| {
             let rest = low[at + w.len()..].trim_start_matches([' ', '#']);
-            let n: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            n.parse() == Ok(number)
+            let word = rest.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_')).next().unwrap_or_default();
+            // "thread 2.5" is no whole number either.
+            let more = rest[word.len()..].strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_alphanumeric()));
+            word.trim_end_matches(['-', '_']) == number && !more
         })
     })
 }

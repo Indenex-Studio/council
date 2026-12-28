@@ -98,13 +98,17 @@ impl Spec {
     }
 
     /// Where the user says that this build or test isn't needed. Only the user can: a commit that takes
-    /// it out of the rules can't. The newest word about it counts, and only a clear one excuses it.
+    /// it out of the rules can't. The newest word about it counts, and only a clear one excuses it: a later
+    /// one that names the command in any way, or asks for "it" or the tests, takes the excuse back.
     pub fn waived(&self, need: &Required) -> Option<String> {
         let mut by = need.waived.clone();
         for n in self.notes.iter().filter(|n| n.from == super::decisions::USER && n.superseded_by.is_none()) {
-            if super::proof::waives(&n.said, &need.command) {
+            // "Yes, run it" belongs to its question, which can be about something else.
+            let about = super::proof::mentions(&n.question, &need.command);
+            let asked = (n.question.is_empty() || about) && super::proof::asks(&n.said, &need.command);
+            if super::proof::waives(&n.said, &need.command) && !asked {
                 by = Some(n.id.clone());
-            } else if super::proof::mentions(&n.said, &need.command) {
+            } else if about || asked || super::proof::mentions(&n.said, &need.command) {
                 by = None;
             }
         }

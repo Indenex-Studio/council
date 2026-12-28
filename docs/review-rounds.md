@@ -129,13 +129,14 @@ placeholders, and what a sentence advises against ("never run ..."). The reposit
 command that the commit itself took out of the rules stays as mandatory as it was. A script such as `scripts/proof.py` is the project's own
 proof: it is run whole or `blocked`. Any other command may be not applicable only when that whole proof ran. Only the user can excuse a command: a plain sentence
 without a condition ("`make old-test` is no longer needed", "Reviewers don't need to run `make old-test`") in the house rules, the project instructions, a message to the worker or an answer. The whole sentence has to be of
-that form, with nothing around it that limits it (`proof::waives`): "no longer optional" or "not needed on Windows" excuses nothing. The newest word about a command counts, so any later mention that isn't as clear takes the excuse back. Arguments and variables belong to the command: with `PYTEST_ADDOPTS=...`, `CI=1` or a filter it is another one. Only options and
+that form, with nothing around it that limits it (`proof::waives`): "no longer optional" or "not needed on Windows" excuses nothing. The newest word about a command counts, so any later mention that isn't as clear takes the excuse back (`proof::mentions`, `proof::asks`): inside a longer line, by another path to the same script, with other
+options, without code marks, or as "run it after all", "run the tests" or a word about the proof. The same words next to the waiver in one text keep it from counting. Arguments and variables belong to the command: with `PYTEST_ADDOPTS=...`, `CI=1` or a filter it is another one. Only options and
 variables that can't choose tests are ignored (`HARMLESS` and `plain` in `proof.rs`). The folder belongs to it too:
 `cd ui && npm test` is no proof for `cd api && npm test`, and a command without a folder is one for the top of the checkout. In a block of code a `cd` line holds for the lines
 below it. If the project names none, a PASS needs some build or test that really ran.
 
 **Decisions.** One belongs to the job when the worker asked it, when it is the worker's visual sign-off, or when the question names the worker (its id,
-`T12`, "thread 12", "worker 12"). Allow/Deny cards are permissions for one action, so they are left out. When the same question is answered
+`T12`, "thread 12", "worker 12"). The number has to be the whole word, so an id that starts with digits names no other worker. Allow/Deny cards are permissions for one action, so they are left out. When the same question is answered
 again, the newest answer stands, by when the user answered and not by when the question was asked (`review_answers`). Questions are compared as they were asked, before anything is withheld from a cloud. The older one is shown as replaced and asks for nothing, and a finding that rests on it is refused.
 A message counts only once it has reached the worker: one that failed, still waits or may not have arrived is no item.
 What the user decides or tells the worker while a review runs joins its checklist. What the coordinator says meanwhile doesn't.
@@ -285,7 +286,7 @@ A report doesn't count when:
 | `review_findings` | Finding of a complete report: its R number, unique in the job, and what follows from all opinions at the newest commit it was judged at |
 
 A finding keeps its number when a later review reports it again under it. It is open as long as one reviewer
-of the newest judged commit says it is there, and blocking as long as one of those does. So the order of the reports makes no difference, and a reviewer can only take back its own word. While a blocking one
+of the newest judged commit says it is there, and blocking as long as one of those does. So the order of the reports makes no difference, and a reviewer can only take back its own word. An earlier finding marked `blocked` stays exactly as it was, whatever the verdict. While a blocking one
 is open at a commit, that commit isn't published (`review_rounds::held`), whoever passed it: it takes a new commit, or the reviewer's own word that it isn't so. Every reviewer of the next commit is asked about it. The coordinator reads all of it with `review_reports`. Follow-ups pass, stay in the `review` entry and
 `review_reports`, and later reviewers are told about them. Deleting a worker deletes its rows.
 

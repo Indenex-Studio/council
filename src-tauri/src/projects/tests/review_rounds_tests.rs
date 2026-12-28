@@ -710,6 +710,53 @@ async fn a_confirmed_blocker_cant_be_made_small_under_its_first_id() {
     }
 }
 
+/// A recheck that couldn't look at a confirmed blocker leaves it open: the commit stays held although
+/// another reviewer passes it, the next checklist has it, and nobody is charged for it twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_recheck_leaves_the_blocker_open() {
+    for route in ROUTES {
+        for word in ["BLOCKED", "FAIL"] {
+            let h = Handoff::start(route).await;
+            h.verdict("FAIL", &fixture::report(&h.spec, "FAIL", "Loses the last line")).await.unwrap();
+            assert_eq!(h.corrections().await, 1, "{route}, {word}");
+            let spec = fixture::round(&h.st, &h.r.id, &h.t.id, &h.head).await.unwrap().spec;
+            let mut again = fixture::report(&spec, word, "Another crash");
+            *again["checks"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == "R1").unwrap() = json!({"id": "R1", "status": "blocked", "reason": "No display to run its reproduction"});
+            if word == "FAIL" {
+                // Its first id is still that finding, so it can't be reported as well.
+                let e = h.verdict(word, &{ let mut v = again.clone(); v["findings"][0]["title"] = json!("Loses the last line"); v }).await.unwrap_err();
+                assert!(e.contains("Finding F1 is R1, which is marked blocked"), "{route}: {e}");
+                again["findings"][0]["id"] = json!("F2");
+            }
+            h.verdict(word, &again).await.unwrap();
+            let mut want = vec![("Loses the last line".to_string(), true, true)];
+            if word == "FAIL" { want.push(("Another crash".into(), true, true)); }
+            assert_eq!(fixture::confirmed(&h.st.store, &h.t.id), want, "{route}, {word}");
+            // One correction for the commit, and a blocked review adds no verdict.
+            assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (1, if word == "FAIL" { 2 } else { 1 }), "{route}, {word}");
+            // Another reviewer passes it.
+            std::thread::sleep(Duration::from_millis(3));
+            let other = h.st.store.create_thread(&h.t.project_id, "Review", "Inspect", "codex", h.t.account_id.as_deref().unwrap(), None, "read_only", "user").unwrap();
+            let g = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: other.id.clone(), project_id: h.t.project_id.clone() };
+            fixture::record(&h.st, &g, &json!({"id": h.t.id, "expected_sha": h.head, "passed": true, "summary": "All good."})).await.unwrap();
+            assert_eq!(verdicts(&h.st, &h.t).last().unwrap().0, "passed", "{route}, {word}");
+            assert!(h.held().unwrap().contains("R1"), "{route}, {word}");
+            let e = review_gate(&h.st, &h.t).await.err().unwrap().to_string();
+            assert!(e.contains("must change: R1"), "{route}, {word}: {e}");
+            assert_eq!(h.corrections().await, 1, "{route}, {word}");
+            // The next commit is asked about it.
+            let next = "d".repeat(40);
+            let text = crate::projects::review_rounds::open(&h.st, &h.t, &next, crate::projects::review_rounds::Route::Codex).await.unwrap();
+            assert!(text.contains("[R1] Loses the last line"), "{route}, {word}: {text}");
+            // Its own reviewer looks at it after all.
+            let spec = fixture::round(&h.st, &h.r.id, &h.t.id, &h.head).await.unwrap().spec;
+            h.verdict("PASS", &fixture::report(&spec, "PASS", "")).await.unwrap();
+            assert!(h.held().is_none(), "{route}, {word}");
+            review_gate(&h.st, &h.t).await.unwrap();
+        }
+    }
+}
+
 /// A run that was stopped is no failure of the commit: nobody is charged, nothing is recorded, and a
 /// run that did fail counts once.
 #[tokio::test(flavor = "multi_thread")]
@@ -763,6 +810,44 @@ async fn an_unclear_word_doesnt_excuse_the_proof() {
             }
             v.end().await;
         }
+    }
+}
+
+/// Each newer word about the proof that isn't a plain waiver makes it required again, also in the
+/// message that waives it: a pass without it isn't recorded, and nothing can be published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_request_takes_the_waiver_back() {
+    const FREE: &str = "`python3 scripts/proof.py` is no longer needed.";
+    for route in ROUTES {
+        let v = start_on(route, "Review it", |d, _, _| fs::write(d.path().join("rules"), "Prove changes with `python3 scripts/proof.py`.\n").unwrap()).await;
+        if route == "local" { fixture::seen(&v.st, &v.r.id, &v.head, "cargo test", "passed"); }
+        let say = |text: &str| {
+            std::thread::sleep(Duration::from_millis(3));
+            v.st.store.add_item(&v.t.id, "user", &v.st.settings().user_name, text, None, None, None).unwrap();
+        };
+        let pass = || async {
+            let mut report = v.report("PASS", "").await;
+            *report["checks"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == "run:python3 scripts/proof.py").unwrap() =
+                json!({"id": "run:python3 scripts/proof.py", "status": "not_applicable", "reason": "The user said that nobody needs it"});
+            report["proof"]["runs"] = json!([{"command": "cargo test", "result": "passed", "exit_code": 0, "summary": "12 tests"}]);
+            let given = crate::projects::review_rounds::Given::arguments(true, "All good.", Some(&report));
+            crate::mcp::tools::record_verdict(&v.st, &v.r, &mut v.st.store.thread(&v.t.id).unwrap(), &given, &v.head, &v.r.backend, "Reviewer").await.map_err(|e| e.to_string())
+        };
+        let later = ["Do run `python3 scripts/proof.py && make test` after all.", "Do run `python3 ./scripts/proof.py` after all.", "Do run `./scripts/proof.py` after all.", "`scripts/proof.py`", "Do run python3 scripts/proof.py after all.",
+            "Do run scripts/proof.py after all.", "Do run it after all."].map(String::from);
+        let same = ["X Run `python3 scripts/proof.py && make test`.", "X Not true: always run it.", "X\n\n- Only on Windows.", "X Do run ./scripts/proof.py on Fridays."].map(|t| t.replace('X', FREE));
+        for text in later.iter().chain(&same) {
+            say(FREE);
+            say(text);
+            let e = pass().await.unwrap_err();
+            assert!(e.contains("Only the user can say that it isn't needed"), "{route}, {text}: {e}");
+            v.counts_for_nothing(text).await;
+        }
+        say(FREE);
+        pass().await.unwrap();
+        assert_eq!(v.verdicts(), ["passed"], "{route}");
+        review_gate(&v.st, &v.t).await.unwrap();
+        v.end().await;
     }
 }
 

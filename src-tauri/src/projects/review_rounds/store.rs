@@ -260,16 +260,19 @@ pub fn save(store: &Store, n: &New) -> Result<(String, Vec<i64>)> {
     // Only a report that counts says anything about the job's findings. What another one saw stays in
     // that report.
     if let Some(r) = n.report.filter(|_| n.state == "complete") {
+        // Nobody could look at these, so nothing about them changes, whatever the verdict.
+        let blocked = r.blocked_findings();
         for f in &r.findings {
             let k = number(&tx, n, f, &id, now)?;
+            anyhow::ensure!(!blocked.contains(&k), "R{k} is marked blocked and reported as well");
             anyhow::ensure!(!numbers.contains(&k), "Two findings of one report are R{k}");
             numbers.push(k);
         }
         // An earlier finding that was looked at and not reported again, and what this reviewer said
         // about this commit before and doesn't say any more.
-        let mut gone: std::collections::BTreeSet<i64> = r.checks.iter().filter(|e| e.status != "blocked").filter_map(|e| super::report::r_number(&e.id)).collect();
+        let mut gone: std::collections::BTreeSet<i64> = r.checks.iter().filter_map(|e| super::report::r_number(&e.id)).collect();
         gone.extend(own(&tx, n.reviewer, n.target, n.head)?.into_iter().map(|k| k.n));
-        for k in gone.into_iter().filter(|k| !numbers.contains(k)) {
+        for k in gone.into_iter().filter(|k| !numbers.contains(k) && !blocked.contains(k)) {
             opinion(&tx, n, k, None, &id, now)?;
         }
     }

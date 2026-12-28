@@ -181,6 +181,19 @@ fn the_projects_own_proof_cant_be_replaced() {
         assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), ok, "{:?}", check(&of, &v, Outcome::Pass));
         assert_eq!(brief::text("x", &job().1, &of, Route::Local, &Default::default()).contains("isn't needed any more by MSG-1"), ok);
     }
+    let ask = |id: &str, q: &str, said: &str| Note { question: q.into(), ..note(id, decisions::USER, said) };
+    for (later, excused) in [(note("MSG-2", decisions::USER, "Do run `python3 scripts/proof.py && make test` after all."), false), (note("MSG-2", decisions::USER, "Do run it after all."), false),
+        (note("MSG-2", decisions::USER, &format!("{free} Not true: always run it.")), false), (ask("DEC-1", "Should scripts/proof.py still run?", "Yes"), false),
+        (ask("DEC-1", "May I run the migration?", "Yes, run it"), true), (note("MSG-2", decisions::USER, "Also make it round."), true)] {
+        let of = Spec { notes: vec![note("MSG-1", decisions::USER, free), later.clone()], ..s.clone() };
+        assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), excused, "{later:?}");
+        // The same after a waiver in the user's instructions, and until the user waives it again.
+        let mut of = Spec { notes: vec![later.clone()], ..s.clone() };
+        of.commands.as_mut().unwrap()[0].waived = Some("the user's instructions".into());
+        assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), excused, "{later:?}");
+        of.notes.push(note("MSG-3", decisions::USER, free));
+        assert!(check(&of, &v, Outcome::Pass).is_empty(), "{later:?}");
+    }
     // Something else can't stand in for all of it.
     s.commands.as_mut().unwrap().remove(0);
     let mut v = complete(&s, "PASS", "");
@@ -420,6 +433,37 @@ fn decisions_are_scoped_dated_and_superseded() {
     assert!(text.contains("DEC-1, replaced by DEC-5, no requirement") && text.contains("[DEC-5]"));
 }
 
+/// Half of all ids start with a digit. That digit is no worker's number.
+#[test]
+fn an_id_names_no_other_worker() {
+    let id = "2a5b81ec-7c1d-4e2f-9a3b-5c6d7e8f9012";
+    let digits = "12345678-1111-4222-8333-444444444444";
+    for text in [format!("Review thread {id} and record it"), format!("Ask worker #{id}."), "thread 2a5b81ec".into(), "thread 2_old".into(), "thread 2-7c1d".into(), "worker 2.5".into(), "T2a5b81ec".into(), "thread 02".into(), "thread 22".into()] {
+        assert!(!decisions::names(&text, "x", 2), "{text}");
+    }
+    assert!(!decisions::names(&format!("thread {digits}"), "x", 12345678) && decisions::names(&format!("thread {digits}"), digits, 1));
+    assert!(decisions::names(&format!("Review thread {id}"), id, 7));
+    for text in ["thread 2", "Thread #2: go on", "worker 2's border", "(thread 2)", "Is it thread 2?", "thread 2.", "thread 2, then 3", "worker 2 - the red one", "May T2 go on?", "T2-fix", "thread **2** or T2"] {
+        assert!(decisions::names(text, "x", 2), "{text}");
+    }
+    // A question about another worker by such an id is no decision for this one.
+    let (s, t) = job();
+    let other = s.create_thread(&t.project_id, "Other", "x", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+    renamed(&s, &other.id, &format!("{}a5b81ec-7c1d-4e2f-9a3b-5c6d7e8f9012", t.number));
+    let other = s.threads(Some(&t.project_id)).unwrap().into_iter().find(|x| x.number == other.number).unwrap();
+    for (q, a) in [(format!("Should thread {} keep the border?", other.id), "Not ours"), (format!("Should thread {} keep the border?", t.number), "Ours")] {
+        let d = s.add_decision(&t.project_id, &other.id, "Worker", &q, &[], None).unwrap();
+        s.answer_decision(&d.id, a).unwrap();
+    }
+    let said = |t: &Thread| decisions::collect(&s, t, "Ana", false, None).unwrap().into_iter().map(|n| n.said).collect::<Vec<_>>();
+    assert_eq!(said(&t), ["Ours"]);
+}
+
+/// Give a new worker a fixed id.
+fn renamed(s: &Store, id: &str, to: &str) {
+    assert_eq!(s.conn().execute("UPDATE threads SET id=?2 WHERE id=?1", [id, to]).unwrap(), 1);
+}
+
 /// What counts is when the user answered, not when the question was asked.
 #[test]
 fn the_newest_answer_wins() {
@@ -571,12 +615,50 @@ fn one_reviewer_cant_clear_what_another_confirmed() {
     assert!(check(&s, &v, Outcome::Pass).join("\n").contains("R1 was confirmed as blocking"));
 }
 
+/// A finding that couldn't be checked stays as it was, whatever the verdict and whoever says so.
+#[test]
+fn a_blocked_recheck_changes_no_finding() {
+    for (word, who, later) in [("BLOCKED", "r1", false), ("FAIL", "r1", false), ("BLOCKED", "r2", false), ("FAIL", "r2", false), ("BLOCKED", "r1", true), ("FAIL", "r1", true)] {
+        let (s, t) = job();
+        let next = "d".repeat(40);
+        let save = |reviewer: &str, head: &str, v: &Value| {
+            let r = report::parse(&v.to_string()).unwrap();
+            store::save(&s, &store::New { round: None, reviewer, target: &t.id, head, state: "complete", verdict: &r.verdict, source: None, body: "raw", report: Some(&r), problems: &[] }).map(|x| x.1)
+        };
+        let first = complete(&spec(), "FAIL", "Loses a line");
+        save("r1", HEAD, &first).unwrap();
+        let state = || { let k = store::findings(&s, &t.id).unwrap().remove(0); (k.n, k.open, k.head, serde_json::to_value(&k.finding).unwrap()) };
+        let before = state();
+        let blocked = json!({"id": "R1", "status": "blocked", "reason": "No display to run its reproduction"});
+        let mut again = complete(&spec(), word, "Another crash");
+        again["checks"].as_array_mut().unwrap().push(blocked.clone());
+        if word == "FAIL" { again["findings"][0]["id"] = json!("F2"); }
+        let at = if later { next.as_str() } else { HEAD };
+        assert_eq!(save(who, at, &again).unwrap(), if word == "FAIL" { vec![2] } else { vec![] });
+        assert_eq!(state(), before, "{word}, {who}, {later}");
+        assert!(before.1 && held(&s, &t.id, HEAD).unwrap().unwrap().contains("R1"), "{word}, {who}, {later}");
+        assert!(store::open_before(&s, &t.id, &"e".repeat(40)).unwrap().iter().any(|k| k.n == 1 && k.finding.blocking()));
+        // Reported under its first id and blocked at once is a contradiction, and nothing of it is saved.
+        let mut both = first.clone();
+        both["checks"].as_array_mut().unwrap().push(blocked);
+        let count = store::reports(&s, &t.id).unwrap().len();
+        assert!(save("r1", HEAD, &both).is_err() && store::reports(&s, &t.id).unwrap().len() == count && state() == before);
+    }
+}
+
 /// Upgrading: a review that was under way finishes without a report, once, on its worker and for its
 /// commit. A read-only worker that was doing something else gets no exception.
 #[test]
 fn only_reviews_under_way_at_the_update_are_legacy() {
     let (s, t) = job();
     let other = s.create_thread(&t.project_id, "Other", "y", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+    // Each id starts with the other one's number.
+    let fixed = |x: &Thread, digit: i64| {
+        let id = format!("{digit}a5b81ec-7c1d-4e2f-9a3b-5c6d7e8f9012");
+        renamed(&s, &x.id, &id);
+        s.thread(&id).unwrap()
+    };
+    let (t, other) = (fixed(&t, other.number), fixed(&other, t.number));
     let thread = |profile: &str, kind: &str, status: &str, task: &str| {
         let r = s.create_thread_kind(&t.project_id, "R", task, "codex", "a", None, profile, "user", kind).unwrap();
         s.conn().execute("UPDATE threads SET status=?2 WHERE id=?1", [&r.id, status]).unwrap();

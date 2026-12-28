@@ -64,6 +64,13 @@ pub struct Run {
     pub summary: String,
 }
 
+impl Report {
+    /// The numbers of the earlier findings that couldn't be checked.
+    pub fn blocked_findings(&self) -> BTreeSet<i64> {
+        self.checks.iter().filter(|e| e.status == "blocked").filter_map(|e| r_number(&e.id)).collect()
+    }
+}
+
 impl Run {
     pub fn passed(&self) -> bool {
         self.result == "passed" && self.exit_code == Some(0)
