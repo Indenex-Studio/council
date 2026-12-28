@@ -34,8 +34,13 @@ Beside the symlink a test may write:
           a folder that `claude` uses instead of the one it was given, as when its settings set
           CLAUDE_CONFIG_DIR. Status names it in `configDirectory`, and a sign-in is stored there
   keyring/
-          if this folder exists, sign-ins are stored in it, one per profile path, instead of in the profile.
-          They outlive the profile folder, as in a system keyring
+          if this folder exists, this computer's default is to store sign-ins in a keyring (the folder
+          `keyring-entries`), one per profile path, instead of in the profile. They outlive the profile folder, as in a system keyring. As in 0.180.0,
+          an entry belongs to the path with its links resolved, so an alias shares it (assumed for `claude`)
+
+`codex` also reads `fake-store`, the word `file` or `keyring`, for where it stores sign-ins: from .codex/ in
+the folder it is started in, if a line of `fake-trusted` in the profile names that folder, else from the
+profile, else the computer's default. A profile never reads another profile's.
 
 The folder that holds the symlink stands for one computer. As in 0.180.0, `codex` takes port 1455 and ends
 another `codex` sign-in that waits there. If another program holds it, `codex` takes 1457, but only if that
@@ -45,8 +50,12 @@ is free: it ends nobody there and exits 1. (The real one tries each port for abo
 in .config/anthropic under HOME. `oidc_federation` in it ranks above a stored subscription and `user_oauth`
 below. How the real status shows either isn't known; here it is an unknown method.
 
+With CLAUDE_CODE_SIMPLE `claude` can't see a stored subscription, and a sign-in gives a Console account: it goes
+to the shared store as `user_oauth`, and the profile's subscription is removed. With CLAUDE_SECURESTORAGE_CONFIG_DIR
+sign-ins are stored in that folder instead of the profile's. (That variable isn't documented: this is an assumption.)
+
 It appends each call to `calls` as JSON: arguments, profile folder, whether the folder variable was
-set, the shared Anthropic folder (`claude` only), and names (never values) of the credential variables.
+set, the shared Anthropic folder (`claude`) or SQLite folder (`codex`), and names (never values) of the credential variables.
 
 The profile's state is one word in `fake-account-state` in its folder: CLAUDE_CONFIG_DIR or
 CODEX_HOME, else the default folder under HOME, which the first sign-in creates. Tests must set
@@ -91,9 +100,26 @@ def fail(text, code=1):
     return code
 
 
+def codex_store(folder, default):
+    here, trusted = Path.cwd(), folder / "fake-trusted"
+    layers = [folder / "fake-store"]
+    if trusted.exists() and str(here) in trusted.read_text().splitlines():
+        layers.insert(0, here / ".codex/fake-store")
+    return next((f.read_text().strip() for f in layers if f.exists()), default)
+
+
 def state_file(folder):
-    keyring = HERE / "keyring"
-    return keyring / hashlib.sha256(str(folder).encode()).hexdigest() if keyring.is_dir() else folder / STATE
+    if KIND == "claude" and os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+        folder = Path(os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"])
+    default = "keyring" if (HERE / "keyring").is_dir() else "file"
+    if (codex_store(folder, default) if KIND == "codex" else default) == "keyring":
+        (HERE / "keyring-entries").mkdir(exist_ok=True)
+        return HERE / "keyring-entries" / hashlib.sha256(os.path.realpath(folder).encode()).hexdigest()
+    return folder / STATE
+
+
+def simple():
+    return KIND == "claude" and bool(os.environ.get("CLAUDE_CODE_SIMPLE"))
 
 
 def anthropic_folder():
@@ -127,7 +153,10 @@ def status(folder):
     for name, case in OVERRIDES[KIND].items():
         if os.environ.get(name):
             return show(case, folder)
-    if any(os.environ.get(n) for n in DATA["credential_variables"][KIND]):
+    if simple():
+        return show("signed_out", folder)
+    modelled = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+    if any(os.environ.get(n) for n in DATA["credential_variables"][KIND] if n != modelled):
         return show(FORGOTTEN[KIND], folder)
     if KIND == "codex" and (HERE / "policy_hides").exists():
         return show("signed_out", folder)
@@ -199,9 +228,17 @@ def finish_login(folder, device, lost):
     if device and does in ("browser_failed", "unreachable"):
         does = "success"
     folder.mkdir(parents=True, exist_ok=True)
-    state = state_file(folder)
+
+    def store():
+        if simple():
+            state_file(folder).unlink(missing_ok=True)
+            anthropic_folder().mkdir(parents=True, exist_ok=True)
+            (anthropic_folder() / "fake-active-profile").write_text("user_oauth")
+        else:
+            state_file(folder).write_text(STORES[does])
+
     if does == "stored_then_wait":
-        state.write_text(STORES[does])
+        store()
     # Said every time: the CLI doesn't know whether a browser opened.
     print("If your browser did not open, navigate to this URL to authenticate: "
           "https://signin.example.invalid/synthetic", flush=True)
@@ -218,7 +255,7 @@ def finish_login(folder, device, lost):
     if does in ("denied", "not_saved"):
         return fail("Synthetic sign-in failure: " + does)
     if does in STORES:
-        state.write_text(STORES[does])
+        store()
     print("Synthetic sign-in finished")
     return 0
 
@@ -230,7 +267,8 @@ def main():
     var, default, logins, statuses = KINDS[KIND]
     chosen = os.environ.get(var)
     folder = Path(chosen or Path(os.environ["HOME"]) / default)
-    shared = {"anthropic_folder": str(anthropic_folder())} if KIND == "claude" else {}
+    shared = ({"anthropic_folder": str(anthropic_folder())} if KIND == "claude" else
+              {"sqlite_folder": os.environ.get("CODEX_SQLITE_HOME") or str(folder)})
     with (HERE / "calls").open("a") as log:
         log.write(json.dumps({"args": args, "folder": str(folder), "explicit": var in os.environ, **shared,
                               "credential_vars": [n for n in DATA["credential_variables"][KIND] if n in os.environ]}) + "\n")

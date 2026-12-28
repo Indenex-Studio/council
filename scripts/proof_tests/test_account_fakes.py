@@ -1,6 +1,6 @@
 """The synthetic sign-in CLI and its status cases (docs/account-provider-compatibility.md).
 
-`classify`, `clashes`, `preflight`, `child_env` and `holds` are the document's rules in code, as a reference for the
+`classify`, `clashes`, `shares_anthropic`, `preflight`, `child_env` and `holds` are the document's rules in code, as a reference for the
 app's own.
 """
 import json
@@ -43,6 +43,21 @@ def clashes(folder, taken):
     return any(within(folder, t) or within(t, folder) for t in taken)
 
 
+def shares_anthropic(profile, shared):
+    """Whether a named Claude profile's own ANTHROPIC_CONFIG_DIR leads into another store. Checked before every use.
+
+    `shared` holds ~/.config/anthropic, an inherited ANTHROPIC_CONFIG_DIR and every other profile's own folder.
+    Only names and links are looked at, never contents."""
+    own = Path(profile) / "anthropic"
+    if not os.path.lexists(own):
+        return False
+    if own.is_symlink() or not own.is_dir():
+        return True
+    inside = [own / "active_config", own / "configs", own / "credentials"]
+    inside += [f for d in inside[1:] if d.is_dir() and not d.is_symlink() for f in d.iterdir()]
+    return any(f.is_symlink() for f in inside) or clashes(own, shared)
+
+
 def preflight(kind, folder, fresh, code, out, err):
     """What to do before a sign-in: "stop", "ask" for an explicit Replace, or "start".
 
@@ -59,9 +74,13 @@ def child_env(kind, folder, inherited):
     env = {k: v for k, v in inherited.items()
            if k not in {*CASES["credential_variables"][kind], VARS[kind]} and (kind, k) != ("claude", "ANTHROPIC_CONFIG_DIR")}
     if folder is not None:
-        env[VARS[kind]] = str(folder)
+        # One spelling everywhere: a keyring entry belongs to the resolved path.
+        folder = os.path.realpath(folder)
+        env[VARS[kind]] = folder
         if kind == "claude":
-            env["ANTHROPIC_CONFIG_DIR"] = str(Path(folder) / "anthropic")
+            env["ANTHROPIC_CONFIG_DIR"] = os.path.join(folder, "anthropic")
+        else:
+            env.pop("CODEX_SQLITE_HOME", None)
     return env
 
 
@@ -137,8 +156,8 @@ class AccountFakes(unittest.TestCase):
         (self.home / name).mkdir()
         return self.home / name
 
-    def run_cli(self, kind, *args, **env):
-        r = subprocess.run([self.home / kind, *args], env=self.env(**env), stdin=subprocess.DEVNULL,
+    def run_cli(self, kind, *args, cwd="/", **env):
+        r = subprocess.run([self.home / kind, *args], cwd=cwd, env=self.env(**env), stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=20)
         return r.returncode, r.stdout, r.stderr
 
@@ -153,6 +172,9 @@ class AccountFakes(unittest.TestCase):
 
     def status(self, kind, **env):
         return self.snapshot(kind, **env)[0]
+
+    def last_call(self):
+        return json.loads((self.home / "calls").read_text().splitlines()[-1])
 
     def login(self, kind, word=None, *more, **env):
         if word:
@@ -340,6 +362,146 @@ class AccountFakes(unittest.TestCase):
         self.assertEqual(self.snapshot("claude", CLAUDE_CONFIG_DIR=victim)[1], "second@example.com")
         self.assertEqual(self.status("claude", CLAUDE_CONFIG_DIR=mine), "signed_out")
 
+    def test_a_keyring_entry_follows_the_resolved_path(self):
+        (self.home / "keyring").mkdir()
+        for kind, var in VARS.items():
+            with self.subTest(kind=kind):
+                real, moved = self.profile(f"{kind}-real"), self.profile(f"{kind}-moved")
+                alias, parent = self.home / f"{kind}-alias", self.home / f"{kind}-parent"
+                alias.symlink_to(real)
+                parent.symlink_to(self.home)
+                spellings = [real, alias, f"{real}/", f"{real}/../{real.name}", parent / real.name]
+                self.login(kind, **{var: alias})
+                self.assertEqual([self.status(kind, **{var: f}) for f in spellings], ["subscription"] * 5)
+                # An alias looks like a new, empty folder. Status and `clashes` both show that it isn't one.
+                self.assertEqual(self.preflight(kind, True, **{var: alias}), "ask")
+                self.assertTrue(all(clashes(f, [real]) for f in spellings))
+                self.assertEqual({child_env(kind, f, {})[var] for f in spellings}, {os.path.realpath(real)})
+                # Through any of them the one sign-in is replaced, or for Codex lost.
+                self.cancel(kind, **{var: parent / real.name})
+                self.assertEqual(self.status(kind, **{var: real}), "subscription" if kind == "claude" else "signed_out")
+                self.login(kind, **{var: real})
+                # Pointed elsewhere, the alias names another entry, and the first one stays.
+                alias.unlink()
+                alias.symlink_to(moved)
+                self.assertEqual(self.status(kind, **{var: alias}), "signed_out")
+                self.assertEqual(self.status(kind, **{var: real}), "subscription")
+
+    # ---- what a new Codex profile still inherits
+
+    def test_a_new_codex_profile_does_not_copy_the_users_store(self):
+        default, named = self.profile(".codex"), self.profile("named")
+        (default / "fake-store").write_text("keyring")
+        self.login("codex", CODEX_HOME=named)
+        self.assertTrue((named / "fake-account-state").exists())
+        self.login("codex")
+        self.assertFalse((default / "fake-account-state").exists())
+        self.assertEqual([self.status("codex"), self.status("codex", CODEX_HOME=named)], ["subscription"] * 2)
+
+    def test_the_folder_codex_starts_in_can_move_the_sign_in(self):
+        default, named = self.profile(".codex"), self.profile("named")
+        (default / "fake-store").write_text("keyring")
+        env = {"CODEX_HOME": named}
+        # In a trusted home folder the default profile's config is a project config for every other profile.
+        (named / "fake-trusted").write_text(f"{self.home}\n")
+        self.assertEqual(self.run_cli("codex", "login", cwd=self.home, **env)[0], 0)
+        self.assertEqual(self.status("codex", **env), "signed_out")
+        self.assertEqual(self.status("codex", cwd=self.home, **env), "subscription")
+        # Started from one neutral folder, sign-in and status agree.
+        self.login("codex", **env)
+        self.assertEqual(self.status("codex", **env), "subscription")
+        # Untrusted, as in any new profile, it isn't read at all.
+        (named / "fake-trusted").unlink()
+        self.assertEqual(self.status("codex", cwd=self.home, **env), "subscription")
+
+    def test_named_codex_profiles_do_not_share_inherited_state(self):
+        one, two, shared = (self.profile(n) for n in ("one", "two", "shared"))
+        dirty = {"CODEX_SQLITE_HOME": str(shared), "CODEX_REFRESH_TOKEN_URL_OVERRIDE": "https://example.invalid"}
+        for folder in (one, two):
+            self.run_cli("codex", *STATUS["codex"], **{**dirty, "CODEX_HOME": folder})
+            self.assertEqual(self.last_call()["sqlite_folder"], str(shared))
+            self.run_cli("codex", *STATUS["codex"], **child_env("codex", folder, dirty))
+            self.assertEqual((self.last_call()["sqlite_folder"], self.last_call()["credential_vars"]), (os.path.realpath(folder), []))
+        # The default account keeps it: its chats are there.
+        self.assertEqual(child_env("codex", None, dirty), {"CODEX_SQLITE_HOME": str(shared)})
+
+    # ---- Claude's second place for sign-ins
+
+    def test_a_profiles_own_anthropic_folder_must_not_lead_elsewhere(self):
+        default, one, two = self.home / ".config/anthropic", self.profile("one"), self.profile("two")
+        default.mkdir(parents=True)
+        (default / "fake-active-profile").write_text("oidc_federation")
+        own, shared = one / "anthropic", [default, two / "anthropic"]
+        self.assertFalse(shares_anthropic(one, shared))
+        own.mkdir()
+        self.assertFalse(shares_anthropic(one, shared))
+        (two / "anthropic").mkdir()
+        for target in (default, two / "anthropic", self.home / "gone"):
+            with self.subTest(target=target.name):
+                own.rmdir() if not own.is_symlink() else own.unlink()
+                own.symlink_to(target)
+                self.assertTrue(shares_anthropic(one, shared))
+                # The two profile folders themselves don't clash, so that check alone misses it.
+                self.assertFalse(clashes(one, [two, self.home / ".claude"]))
+        # Why it matters: the variable is set, and the shared profile still wins over the sign-in.
+        own.unlink()
+        own.symlink_to(default)
+        env = child_env("claude", one, {})
+        self.login("claude", **env)
+        self.assertEqual(self.status("claude", **env), "unknown")
+        own.unlink()
+        own.mkdir()
+        self.assertEqual(self.status("claude", **env), "subscription")
+        # A link further in is enough, and so is a mount.
+        for name in ("active_config", "configs", "credentials", "credentials/default.json"):
+            with self.subTest(name=name):
+                (own / name).parent.mkdir(exist_ok=True)
+                (own / name).symlink_to(default / name)
+                self.assertTrue(shares_anthropic(one, shared))
+                (own / name).unlink()
+        samefile = os.path.samefile
+        with mock.patch("os.path.samefile", lambda a, b: samefile(*(default if Path(p) == own else p for p in (a, b)))):
+            self.assertTrue(shares_anthropic(one, shared))
+        self.assertFalse(shares_anthropic(one, shared))
+
+    def test_inherited_secure_storage_joins_profiles(self):
+        one, two, store = (self.profile(n) for n in ("one", "two", "store"))
+        dirty = {"CLAUDE_SECURESTORAGE_CONFIG_DIR": str(store)}
+        self.login("claude", **{**dirty, "CLAUDE_CONFIG_DIR": one})
+        # The other profile reads as signed in, and `configDirectory` matches: only the environment shows it.
+        self.assertEqual(self.status("claude", **{**dirty, "CLAUDE_CONFIG_DIR": two}), "subscription")
+        self.assertEqual(self.status("claude", **child_env("claude", two, dirty)), "signed_out")
+
+    # ---- CLAUDE_CODE_SIMPLE
+
+    def test_simple_mode_hides_and_then_removes_the_subscription(self):
+        named = self.profile("named")
+        clean = child_env("claude", named, {"CLAUDE_CODE_SIMPLE": "1"})
+        self.assertNotIn("CLAUDE_CODE_SIMPLE", clean)
+        simple = {**clean, "CLAUDE_CODE_SIMPLE": "1"}
+        self.login("claude", **clean)
+        before = self.snapshot("claude", **clean)
+        # "Signed out" here doesn't mean that nothing is stored.
+        self.assertEqual((self.status("claude", **simple), self.status("claude", **clean)), ("signed_out", "subscription"))
+        # Cancelled before anything was stored, the fake keeps it. That is no promise about the real CLI.
+        self.cancel("claude", **simple)
+        self.assertEqual(self.snapshot("claude", **clean), before)
+        # Finished, it exits 0 with a Console account, and the subscription is gone.
+        self.assertEqual(self.login("claude", **simple), 0)
+        self.assertEqual(holds(before, self.snapshot("claude", **clean)), "unknown")
+        # Removing the variable afterwards doesn't bring it back.
+        self.assertFalse((named / "fake-account-state").exists())
+        # Without an own Anthropic folder, that one sign-in would reach every other profile too.
+        (named / "anthropic/fake-active-profile").unlink()
+        self.login("claude", CLAUDE_CONFIG_DIR=named, CLAUDE_CODE_SIMPLE="1")
+        self.assertEqual(self.status("claude"), "unknown")
+
+    def test_simple_mode_cancelled_too_late(self):
+        self.login("claude")
+        before = self.snapshot("claude")
+        self.cancel("claude", "stored_then_wait", CLAUDE_CODE_SIMPLE="1")
+        self.assertEqual(holds(before, self.snapshot("claude")), "unknown")
+
     # ---- Claude's shared Anthropic profiles
 
     def test_a_shared_anthropic_profile_reaches_every_claude_profile(self):
@@ -375,13 +537,13 @@ class AccountFakes(unittest.TestCase):
                 dirty["ANTHROPIC_CONFIG_DIR"] = "/example/shared"
             with self.subTest(kind=kind):
                 self.assertEqual(child_env(kind, None, dirty), {"DISPLAY": ":0"})
-                named = child_env(kind, self.home / "named", dirty)
-                self.assertEqual(named.pop(VARS[kind]), str(self.home / "named"))
+                named, home = child_env(kind, self.home / "named", dirty), Path(os.path.realpath(self.home))
+                self.assertEqual(named.pop(VARS[kind]), str(home / "named"))
                 if kind == "claude":
                     self.run_cli("claude", *STATUS["claude"], **child_env(kind, self.home / "named", dirty))
-                    last = json.loads((self.home / "calls").read_text().splitlines()[-1])
-                    self.assertEqual((last["anthropic_folder"], last["credential_vars"]), (str(self.home / "named/anthropic"), []))
-                    self.assertEqual(named.pop("ANTHROPIC_CONFIG_DIR"), str(self.home / "named/anthropic"))
+                    last = self.last_call()
+                    self.assertEqual((last["anthropic_folder"], last["credential_vars"]), (str(home / "named/anthropic"), []))
+                    self.assertEqual(named.pop("ANTHROPIC_CONFIG_DIR"), str(home / "named/anthropic"))
                 self.assertEqual(named, {"DISPLAY": ":0"})
 
     # ---- how a sign-in ends
@@ -561,7 +723,10 @@ class AccountFakes(unittest.TestCase):
         for kind, names in CASES["credential_variables"].items():
             for name in names:
                 with self.subTest(name=name):
-                    self.assertIn(self.status(kind, **{name: "fixture"}), ("other_method", "unknown"))
+                    # These two hide it by looking elsewhere, or not at all.
+                    elsewhere = name in ("CLAUDE_CODE_SIMPLE", "CLAUDE_SECURESTORAGE_CONFIG_DIR")
+                    self.assertIn(self.status(kind, **{name: "/example/fixture"}),
+                                  ("signed_out",) if elsewhere else ("other_method", "unknown"))
         for name in ("MANTLE", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD"):
             self.assertEqual(self.status("claude", **{f"CLAUDE_CODE_USE_{name}": "1"}), "other_method")
         self.assertEqual([self.status(k) for k in VARS], ["subscription", "subscription"])

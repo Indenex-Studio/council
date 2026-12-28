@@ -77,11 +77,13 @@ Claude: ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_PROF
         CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN CLAUDE_CODE_OAUTH_SCOPES
         CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
         CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD
-        ANTHROPIC_CUSTOM_HEADERS CLAUDECODE
+        ANTHROPIC_CUSTOM_HEADERS CLAUDE_CODE_SIMPLE CLAUDE_SECURESTORAGE_CONFIG_DIR CLAUDECODE
 Codex:  OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN
         OPENAI_FEDERATION_RULE_ID OPENAI_IDENTITY_TOKEN_FILE OPENAI_IDENTITY_TOKEN_SOURCE
         OPENAI_SPIFFE_ID OPENAI_SPIFFE_AUDIENCE SPIFFE_ENDPOINT_SOCKET
         OPENAI_WORKLOAD_IDENTITY_CONTEXT
+        CODEX_REFRESH_TOKEN_URL_OVERRIDE CODEX_REVOKE_TOKEN_URL_OVERRIDE
+        CODEX_APP_SERVER_LOGIN_ISSUER CODEX_APP_SERVER_LOGIN_CLIENT_ID
 ```
 
 - Claude ranks all of its provider, key and token variables above the stored subscription, and with
@@ -91,6 +93,10 @@ Codex:  OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN
   changes. Keys of a single provider, such as `ANTHROPIC_FOUNDRY_API_KEY`, aren't listed: we expect them to matter only with its switch. [unverified]
 - `ANTHROPIC_CUSTOM_HEADERS` adds headers to every request [doc], which can include one that authenticates. Status may not show it
   [unverified], so look at the variable itself.
+- `CLAUDE_CODE_SIMPLE` is the same as `--bare`; see [below](#claude_code_simple).
+- `CLAUDE_SECURESTORAGE_CONFIG_DIR` is in Claude Code 2.1.358 [package] but in none of its docs. By its name it moves stored sign-ins away from
+  `CLAUDE_CONFIG_DIR` [unverified]. Two profiles would then share one sign-in while `configDirectory` still matches, so status can't show it.
+- The last four Codex names are in the 0.180.0 package only. By their names they send token refresh, revocation and sign-in to another server. [unverified]
 - **Workload identity** is a sign-in that a managed computer supplies through the environment, and it overrides the user's own.
   While it is selected, Codex refuses `codex login` and `codex logout` [doc], and status says
   `Logged in using workload identity` [package]. Claude's federation variables rank above the stored subscription. [doc] Claude's
@@ -125,12 +131,51 @@ An API key that `/login` saved ranks above all three, unless `CI` is set. [doc] 
 send the work of every Claude account to one other organization, and bill it there.
 
 - **Named accounts:** set `ANTHROPIC_CONFIG_DIR` to `<CLAUDE_CONFIG_DIR>/anthropic`, the same for sign-in, status and launches. If only sign-in
-  and status have it, a worker can still use the shared profile. That a folder which doesn't exist counts as "no profiles" is [unverified].
+  and status have it, a worker can still use the shared profile. Make that folder yourself (mode 0700), after noting whether the profile is fresh. That an
+  empty one counts as "no profiles" is [unverified].
+- **That second folder can be an alias too.** The profile folders may be separate while `<profile>/anthropic` is a link or mount to
+  `~/.config/anthropic` or to another account's. The variable is set then, and the shared profile still wins. So before every sign-in, status and
+  launch, refuse the profile if `anthropic` is a link or no folder, if `active_config`, `configs`, `credentials` or anything directly in those two is
+  a link, or if it is the same as, inside or around the default folder, an inherited `ANTHROPIC_CONFIG_DIR` or another account's own one. This looks
+  at names and links only, never at contents. Don't repair it: say which folder leads elsewhere.
 - **Default account:** remove an inherited `ANTHROPIC_CONFIG_DIR`, as for the list above. `~/.config/anthropic` still applies, as in the user's own
   terminal. Don't change, sign out or delete what is there. If status then doesn't show the subscription, say that something else is selected.
 - `authMethod` has no documented value for such a profile, so what status shows is [unverified]. Anything but `claude.ai` isn't the subscription.
 - A Console sign-in without an API key signs the user out of the claude.ai sign-in stored on the machine. [doc] That is one more reason not to offer `--console`.
 - Council never reads the files in either folder: `credentials/` holds tokens.
+
+### CLAUDE_CODE_SIMPLE
+
+A user may have this set for scripts. In that mode Claude Code uses neither the claude.ai nor the Console sign-in nor `CLAUDE_CODE_OAUTH_TOKEN`
+[doc: [bare mode](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode)], and it doesn't read shared profiles [doc]. For sign-in that matters twice:
+
+- **Status isn't evidence.** A stored subscription isn't read, so it can look signed out. What status prints then is [unverified].
+- **Signing in gives another kind of account.** The package says: "CLAUDE_CODE_SIMPLE, so signing in gives an Anthropic Console account, not a Claude
+  account." [package] A Console sign-in without an API key also signs the user out of the claude.ai sign-in stored on the machine. [doc] So the button could
+  exit 0, bill the API and have removed the subscription's sign-in.
+
+Remove the variable for sign-in, status and launches. Limits of that:
+
+- It protects what is stored *before* a sign-in starts. It brings nothing back: a sign-in already replaced or removed needs a new sign-in.
+- Claude settings can set variables for the CLI as well. Removing it from the environment doesn't reach those, so the check after the sign-in still decides.
+- A `--bare` session already running keeps its own mode and credentials. Signing in changes neither.
+
+### What a new Codex profile still inherits
+
+An own `CODEX_HOME` moves config, sign-in, logs and sessions [doc], but not everything:
+
+| Source | Effect on a named account | What to do |
+|---|---|---|
+| `CODEX_SQLITE_HOME` | Keeps the state database, for agent jobs and resumable work, in one folder for all accounts; a relative path depends on the folder Codex starts in [doc] | Remove it for named accounts. Leave it for the default account: its earlier state is there |
+| `/etc/codex/config.toml` | Applies to every `CODEX_HOME`. Can set `cli_auth_credentials_store` or `sqlite_home`, which wins over the variable [doc] | Can't be separated by environment. Report it, don't override an administrator |
+| `.codex/config.toml` in the folder Codex starts in, and above it up to the project root | Read when that project is trusted. The documented list of keys it may *not* set has neither `cli_auth_credentials_store` nor `sqlite_home` [doc], so it may move the sign-in [unverified] | Start sign-in and status in one neutral folder, `/`, never in a project or the home folder |
+
+- The home folder is the trap: `~/.codex/config.toml` is the default account's own config, but for a named account started in `~` it is a *project* config.
+- The user's `~/.codex/config.toml` is **not** inherited. If it says `keyring`, a new profile stores its sign-in in a file all the same. Say where a new
+  profile stores it. Don't copy the config, or the choice, silently.
+- Launches start in the project and can't avoid its config. If a sign-in is saved but a worker finds none, name this as a possible cause.
+- A named account that already ran with an inherited `CODEX_SQLITE_HOME` has earlier state there. Removing the variable hides that state from Council but
+  deletes nothing. Don't move it. Ask before changing such an account.
 
 ## Reading status
 
@@ -205,8 +250,9 @@ Codex's text has no email, but `account/read` does. Without it, ask after every 
 **Cancel and retry.** Start the CLI in its own process group. On Cancel, on closing Council, or after a limit of about 10
 minutes, send SIGTERM to the group, then SIGKILL after a few seconds, wait for it to exit, and only then check status once. Retry starts
 a fresh process with the same folder, after the same question as for any used profile ([Profiles](#profiles)). Never reuse an old URL or code. For Codex, expect the profile's earlier sign-in to be gone
-as soon as the command has started. For Claude, the docs say the old one is kept until the new one is saved (2.1.318 or later), but not what
-stopping the command does [unverified]. Never run `logout`, delete files or clear a folder to "reset". Claude's
+as soon as the command has started. For Claude, nothing promises that the old one survives. The docs only say that
+since 2.1.318 a sign-in to the *same claude.ai account and organization* no longer removes the old one before saving the new one. They don't cover another account,
+or stopping the command [unverified], and a Console sign-in does remove a claude.ai one. Never run `logout`, delete files or clear a folder to "reset". Claude's
 logout also removes saved MCP sign-ins and plugin secrets. [doc]
 
 **Output.** Read stdout and stderr so the CLI can't block, keep them in memory only until it exits, and never write
@@ -233,7 +279,7 @@ write nothing to it. Codex also writes its own `codex-login.log`. [doc] Don't re
   excluded one reads as `Not logged in`, and `codex login` then clears it all the same. [review: 0.180.0 source; the docs describe
   `allowed_login_methods` and `allowed_chatgpt_workspaces`] In a fresh folder with a keyring the same could happen; a name never used before is the protection.
 - **The question:** "This replaces any sign-in saved in this profile, even one Council can't see, and even if you cancel." Offer **Use a new profile** beside
-  **Replace**. If status names the account, name it. Claude normally keeps the old sign-in until the new one is saved, so there leave out "even if you cancel".
+  **Replace**. If status names the account, name it. For Claude end it with "and you may lose it even if you cancel", because keeping it isn't promised.
 - **One folder, one account.** Before adding or signing in, compare the folder with every other account of that provider *and* the provider's
   default folder, even when the default isn't in Council. Refuse it when it is the same folder on disk, or lies inside or around one.
   To find nesting, walk up from each of the two folders to `/` and compare every folder on the way with the other one by device and inode.
@@ -256,13 +302,15 @@ write nothing to it. Codex also writes its own `codex-login.log`. [doc] Don't re
 - **Claude account that already works:** signing in again replaces the profile's sign-in when it succeeds, for workers and the user's
   terminal as well. Ask first, and use a new folder for a *different* account.
 - **Claude on Linux** stores the sign-in in the profile folder, so folders are separate. On macOS it uses the Keychain with
-  one entry per folder, or a file in the folder if the Keychain refuses. [doc] One exception: a Console sign-in without an API key is
+  one entry per folder (whether links are resolved first is [unverified]; passing only the resolved path makes it not matter), or a file in the folder if the Keychain refuses. [doc] One exception: a Console sign-in without an API key is
   stored outside the folder; see [Claude's shared Anthropic profiles](#claudes-shared-anthropic-profiles).
 - **Codex** stores to `CODEX_HOME/auth.json` by default. `cli_auth_credentials_store` can choose `keyring`, `auto` or
   `ephemeral`. [doc: [sample config](https://learn.chatgpt.com/docs/config-file/config-sample)] Three consequences:
   - With `ephemeral`, a finished `codex login` leaves nothing for the next process.
   - With `keyring`, each `CODEX_HOME` has an entry of its own, named after that folder's path, so two folders don't overwrite each other.
-    [review; the package has the matching `Codex Auth` service and `cli|` prefix] A folder that is moved or renamed loses
+    [review; the package has the matching `Codex Auth` service and `cli|` prefix] Links in the path are resolved first [review], so an alias is
+    the same entry: signing in through it replaces or removes the first account's, though the alias looks like a new folder. A bind mount is another path to the
+    same folder and can have an entry of its own. So store the resolved path once and pass only that. A folder that is moved or renamed loses
     its entry. A container without a keyring service can't use this setting, and `auto` falls back to the file. [doc]
   - Chat seats run with `--ignore-user-config` [code], which may also ignore this setting, so status could say signed in while
     a chat seat finds nothing [unverified].
@@ -379,15 +427,16 @@ one. [doc]
   account, an API key, refusal, a sign-in that wasn't saved, false success, waiting for cancel, a browser that finished just before the
   cancel, a browser that didn't open, an unreachable callback, a device code, and a hanging status, with a separate state for each profile. All `codex`
   symlinks in one folder share the two callback ports: a second sign-in ends one that waits on 1455, but not on 1457, and `callback_busy` lists ports
-  that another program holds. `redirect` makes `claude` use another profile than it was given, `keyring/` keeps sign-ins by path outside the profile, and
+  that another program holds. `redirect` makes `claude` use another profile than it was given, `keyring/` keeps sign-ins by resolved path outside the
+  profile, `fake-store` and `fake-trusted` stand for Codex's config layers, `CLAUDE_CODE_SIMPLE` turns a sign-in into a Console one, and
   `fake-active-profile` in the shared Anthropic folder stands for an active Anthropic profile. `policy_hides` makes a stored Codex sign-in read as signed out. Any listed credential variable hides a stored subscription, so a forgotten one
   shows; for most of them that is a safety choice of the fake, not known behaviour.
   As `codex` it clears the profile's sign-in as soon as a sign-in starts, like 0.180.0. As `claude` it keeps it until a new one is stored.
   The default folder may be missing, as on first use, and is made by the first sign-in; a folder named in `CODEX_HOME` must exist. Unsupported
   arguments exit 64 and change nothing. Each call records the names of all listed credential variables it was given, never their values, so a T579
-  test can require that list to be empty. For `claude` it also records the shared Anthropic folder.
+  test can require that list to be empty. It also records the Anthropic folder of `claude` and the SQLite folder of `codex`.
 - `scripts/proof_tests/test_account_fakes.py` checks both and holds small reference versions of the rules: `classify` (status), `clashes`
-  (folders), `preflight` (stop, ask or start), `child_env` (the environment) and `holds` (what changed). It runs with the proof.
+  (folders), `shares_anthropic` (Claude's second folder), `preflight` (stop, ask or start), `child_env` (the environment) and `holds` (what changed). It runs with the proof.
 
 ```python
 (tmp / "claude").symlink_to(FAKES / "fake_account_cli.py")
@@ -410,4 +459,5 @@ Only the user can settle most of these, with their own real sign-in on their com
 | 5 | With `keyring` set, do Codex chat seats, which ignore the user's settings, find the sign-in? | Say that Council needs Codex's default file storage |
 | 6 | Does a second Codex sign-in really end the first one, and is a late browser tab refused? | The check before starting is still right; drop the hint about closing the tab |
 | 7 | Does Codex make a missing default `~/.codex` itself on first use? Its docs only require a folder named in `CODEX_HOME` to exist. | Make the default folder before starting |
-| 8 | Does Claude Code treat an `ANTHROPIC_CONFIG_DIR` that doesn't exist as "no profiles", and what does status show for a shared profile? | Make the folder before starting; keep treating any other method as "not your subscription" |
+| 8 | Does Claude Code treat an empty `ANTHROPIC_CONFIG_DIR` as "no profiles", and what does status show for a shared profile? | Keep treating any other method as "not your subscription" |
+| 9 | Does Codex let a trusted project's config choose `cli_auth_credentials_store`? | The neutral start folder is still right; drop the hint for workers |
