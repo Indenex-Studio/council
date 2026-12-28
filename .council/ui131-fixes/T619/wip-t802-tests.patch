@@ -1,0 +1,219 @@
+diff --git a/src/lib/workers/reconnect.remote.test.ts b/src/lib/workers/reconnect.remote.test.ts
+index a0c12b9fdb90f22b480200daabcb616f646843b9..742c7019645ff3c2d55b085f17aa87be42ebaf58 100644
+--- a/src/lib/workers/reconnect.remote.test.ts
++++ b/src/lib/workers/reconnect.remote.test.ts
+@@ -11,6 +11,7 @@ const net = vi.hoisted(() => {
+     sources: [] as EventSource[],
+     calls: [] as string[],
+     workers: (): unknown => [],
++    projects: (): unknown => ({ ok: [] }),
+   };
+   vi.stubGlobal("EventSource", class extends EventTarget {
+     static CLOSED = 2;
+@@ -24,7 +25,8 @@ const net = vi.hoisted(() => {
+   vi.stubGlobal("fetch", async (url: string) => {
+     const cmd = url.split("/").pop()!;
+     net.calls.push(cmd);
+-    const answer = cmd === "workers_list" ? await net.workers() : { ok: empty[cmd] ?? null };
++    const answer = cmd === "workers_list" ? await net.workers()
++      : cmd === "projects_list" ? await net.projects() : { ok: empty[cmd] ?? null };
+     return { status: 200, json: async () => answer };
+   });
+   return net;
+@@ -94,6 +96,7 @@ afterEach(async () => {
+   for (const view of views) await unmount(view);
+   views = [];
+   // Settle whatever a test left failed or lost.
++  net.projects = () => ({ ok: [] });
+   net.workers = () => list();
+   await outage(10);
+   await wait(minutes);
+@@ -598,3 +601,188 @@ it("opens the monitor with a newer list while its own first request is still wai
+   expect(monitor()).toContain("Process confirmed");
+   expect(monitor()).not.toContain("Refresh failed.");
+ });
++
++const changed = () => net.sources[0].onmessage!(new MessageEvent("message", { data: JSON.stringify({ name: "projects-changed", payload: {} }) }));
++const current = () => {
++  known();
++  expect(monitor()).toContain("Process confirmed");
++  expect(monitor()).not.toMatch(/No current update|Loading|Refresh failed|Disconnected/);
++};
++
++it.each<[string, "answered" | "waiting"]>([["answered", "answered"], ["still waiting", "waiting"]])(
++  "asks once when a project refresh from before the drop continues while the reconnect request is %s", async (_, state) => {
++  await both();
++  const list1 = deferred(), after = deferred();
++  net.projects = () => list1.promise;
++  changed();
++  await wait();
++  net.workers = () => after.promise;
++  await outage();
++  await wait();
++  expect(requests()).toBe(1);
++  if (state === "answered") { after.resolve(list()); await wait(); }
++  list1.resolve({ ok: [] });
++  await wait();
++  after.resolve(list());
++  await wait();
++  current();
++  await wait(10 * minutes);
++  expect(requests()).toBe(1);
++});
++
++it("leaves the workers to the reconnect when a project refresh continues during the drop", async () => {
++  await both();
++  const projectList = deferred();
++  net.projects = () => projectList.promise;
++  changed();
++  await wait();
++  drop();
++  projectList.resolve({ ok: [] });
++  await wait(2000);
++  expect(requests()).toBe(0);
++  unknown();
++  reopen();
++  await wait();
++  current();
++  await wait(10 * minutes);
++  expect(requests()).toBe(1);
++});
++
++it("covers a waiting worker refresh and a waiting project refresh with one request", async () => {
++  await both();
++  const projectList = deferred();
++  net.projects = () => projectList.promise;
++  changed();
++  event();
++  await wait(100);
++  await outage(100);
++  projectList.resolve({ ok: [] });
++  await wait(10 * minutes);
++  current();
++  expect(requests()).toBe(1);
++});
++
++it("still asks for a project change reported after the reconnect request", async () => {
++  await both();
++  await outage();
++  await wait();
++  net.workers = () => list("idle", false);
++  changed();
++  await wait();
++  expect(requests()).toBe(2);
++  expect(status(1)).toContain("Turn finished");
++});
++
++it("still asks for the workers when the reconnect request fails and the project refresh follows", async () => {
++  await both();
++  const projectList = deferred();
++  net.projects = () => projectList.promise;
++  changed();
++  await wait();
++  net.workers = () => ({ error: "Council is busy" });
++  await outage();
++  await wait();
++  net.workers = () => list();
++  projectList.resolve({ ok: [] });
++  await wait();
++  current();
++  await wait(10 * minutes);
++  expect(requests()).toBe(2);
++});
++
++/** A reconnect request that hangs, and a newer list shown since. */
++async function superseded() {
++  const older = deferred();
++  net.workers = () => older.promise;
++  await outage();
++  net.workers = () => list();
++  event();
++  await wait(300);
++  known();
++  expect(requests()).toBe(2);
++  return older;
++}
++const endings: [string, (d: ReturnType<typeof deferred>) => void][] = [
++  ["hangs", () => {}],
++  ["fails", d => d.resolve({ error: "Council is busy" })],
++  ["loses the network", d => d.reject(new TypeError("Failed to fetch"))],
++  ["resolves late", d => d.resolve({ ok: [] })],
++];
++
++it.each(endings)("opens Monitor on the newer list when the superseded request %s", async (_, end) => {
++  show(WorkersPane);
++  const older = await superseded();
++  show(Workspace, { projectId: "p1" });
++  await wait();
++  current();
++  expect(requests()).toBe(3);
++  end(older);
++  await wait();
++  current();
++  await wait(10 * minutes);
++  current();
++  expect(requests()).toBe(3);
++});
++
++it.each(endings)("shows the newer list in Monitor and Activity at once when the request made on opening %s", async (_, end) => {
++  show(WorkersPane);
++  await superseded();
++  const own = deferred();
++  net.workers = () => own.promise;
++  show(Workspace, { projectId: "p1" });
++  await wait();
++  current();
++  net.workers = () => list("idle", false);
++  event();
++  await wait(300);
++  end(own);
++  await wait();
++  expect(status(1)).toContain("Turn finished");
++  expect(monitor()).toContain("Turn finished");
++  expect(monitor()).not.toMatch(/No current update|Loading|Refresh failed|Disconnected/);
++});
++
++it("asks again after the newest request fails while an older one hangs", async () => {
++  await both();
++  net.workers = () => deferred().promise;
++  await outage();
++  net.workers = () => ({ error: "Council is busy" });
++  event();
++  await wait(300);
++  expect(requests()).toBe(2);
++  unknown();
++  net.workers = () => list();
++  await wait(1000);
++  current();
++  await wait(10 * minutes);
++  expect(requests()).toBe(3);
++});
++
++it("drops the retry when the older request answers first", async () => {
++  await both();
++  const older = deferred();
++  net.workers = () => older.promise;
++  await outage();
++  net.workers = () => ({ error: "Council is busy" });
++  event();
++  await wait(300);
++  older.resolve(list());
++  await wait();
++  current();
++  await wait(10 * minutes);
++  expect(requests()).toBe(2);
++});
++
++it("lets whoever waits for a hanging request go on once a newer list is shown", async () => {
++  await both();
++  net.workers = () => deferred().promise;
++  const waiting = vi.fn();
++  void projects.loadWorkers().then(waiting);
++  await wait(1000);
++  expect(waiting).not.toHaveBeenCalled();
++  net.workers = () => list();
++  event();
++  await wait(300);
++  expect(waiting).toHaveBeenCalledTimes(1);
++  current();
++});
