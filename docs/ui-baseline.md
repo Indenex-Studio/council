@@ -2,8 +2,8 @@
 
 What Council's interface does today, recorded so that each slice of the redesign (#131) can be held to it.
 `scripts/ui-baseline/` opens the production front end, as `vite build` makes it, in Chromium with generated
-data. It drives the page like a person would and compares the result with `baseline.json`, recorded from
-production `afa015e47d5ddbfa2a7ae506106873cc41c8487a`.
+data and drives the page like a person would. It does the same with production `afa015e47d5ddbfa2a7ae506106873cc41c8487a`,
+built from the repository and run beside it in the same browser, and compares the two. `baseline.json` is the published record of production.
 
 It changes nothing in the app and adds nothing to it. No real account, project or computer is involved.
 
@@ -12,13 +12,15 @@ It changes nothing in the app and adds nothing to it. No real account, project o
 In a cloud container that has Playwright for Node and Chromium (Claude's have both), after `npm ci`:
 
 ```bash
-node scripts/ui-baseline/run.mjs                                  # is this tree worse than production? 45 s
+node scripts/ui-baseline/run.mjs                                  # is this tree worse than production? 100 s
 node scripts/ui-baseline/run.mjs --only keyboard                  # some of the scenarios
 node scripts/ui-baseline/run.mjs --slice command                  # with what that slice may change
 node scripts/ui-baseline/run.mjs --shots                          # also save a picture of each size
-node scripts/ui-baseline/run.mjs --faults                         # do the checks still catch 26 planted faults? 70 s
+node scripts/ui-baseline/run.mjs --faults                         # do the checks still catch 33 planted faults? 3 min
 node scripts/ui-baseline/run.mjs --measure --against origin/main  # is it slower or heavier? 2 min, with nothing else running
 ```
+
+`--browser <path>` runs any of these in another Chromium. The clone needs the production commit: `git fetch --unshallow` if it is missing.
 
 It exits with 1 when something is worse, slower or missed. Details go to `src-tauri/target/ui-baseline/`.
 
@@ -29,7 +31,8 @@ needs no browser. It fails when a backend command has no class in `commands.mjs`
 
 1. Branch from `main`. The slice builds and passes without any other slice.
 2. If a control moved or was renamed, change `surface.mjs`, the one list of how a person finds things. If
-   something in it can't be found any more, the slice lost it.
+   something in it can't be found any more, the slice lost it. The same list drives production, so a renamed control needs both
+   names (`.or()`). The run says so and fails when it can't get through production.
 3. Run the check with `--slice <name>`. Everything that passes on production still passes, and no step reads more
    than it does today. A failure production already has may stay as bad as it is, and is listed. The baseline records
    how bad: which controls and how many, how many pixels, how many reads. More of the same is worse, and so is something new.
@@ -67,6 +70,13 @@ Before review, run all scenarios whatever the slice.
   since the start. What a scenario does on purpose, such as Approve, covers one call with exactly those arguments.
 - Fewer reads count only while the view still shows its content and every worker's row shows its real state, also
   after 100 changes at once, changes during a read and a lost connection.
+- Whatever goes outside, mixes projects, breaks or asks for an action is reported to the harness at once and also written down, so
+  a reload loses nothing, not even what a page does while it is being replaced.
+- Browsers draw text a little differently and fetch files of their own: the full Chromium loads the tab's icon at each start, the
+  headless one doesn't. So amounts and files are compared only with production in the same browser. The record still
+  decides what production passes: there a browser may shift an amount, but never a yes or a no. Chromium 153 and 159 both give 0 worse.
+- A planted fault counts as caught only for a failure that is new beside the same build without it, in the same browser. That
+  clean build runs twice first and has to agree with itself.
 - Each generated project's text carries its own marker. A watcher reports two markers in the main area, even for one task.
 
 ## What production does today

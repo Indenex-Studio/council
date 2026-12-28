@@ -27,8 +27,8 @@ async function start(t, options = {}) {
     text: () => w.main.innerText(),
     draft: () => surface(w).composer.inputValue(),
     async quiet(name, mark = 0) {
-      const acts = w.backend.unasked(mark).map(c => `${c.cmd} (${c.class})`);
-      const { outside, leaks, errors } = await w.trouble();
+      const { outside, cancelled, leaks, errors } = await w.trouble();
+      const acts = [...w.backend.unasked(mark).map(c => `${c.cmd} (${c.class})`), ...cancelled.map(cmd => `${cmd} (asked for as the page went away)`)];
       t.check(`${name}: starts, approves and changes nothing`, !acts.length, acts);
       t.check(`${name}: reaches nothing outside Council`, !outside.length, outside);
       t.check(`${name}: never mixes two projects`, !leaks.length, leaks);
@@ -486,6 +486,7 @@ async function media(t, options) {
   await w.worker(1);
   await w.advance(1000);
   await w.project("p5");
+  await w.advance(1000);
   await w.step("visuals with missing files", () => w.section("Visuals"));
   const text = await w.text();
   t.check("every shared item is listed, missing or not", [1, 2, 3, 4].every(n => text.includes(`Frame ${n}`)), text.slice(0, 300));
@@ -535,24 +536,27 @@ async function network(t, options) {
   // The browser's own cache stays on: it is what makes a later start warm.
   const w = await start(t, { ...options, intercept: false });
   let calls = 0, sent = 0;
-  const note = name => {
-    const files = {};
-    for (const s of t.site.sent.slice(sent)) if (s.kind !== "api") files[`file .${s.kind}`] = (files[`file .${s.kind}`] ?? 0) + 1;
-    t.reads[name] = { ...w.backend.counts(calls), ...files };
+  const note = async name => {
+    // Fonts load once something is drawn with them, so wait for those too.
+    await w.page.evaluate(() => document.fonts.ready.then(() => 0));
+    await w.settle();
+    t.files[name] = {};
+    for (const s of w.files(sent)) t.files[name][`file .${s.kind}`] = (t.files[name][`file .${s.kind}`] ?? 0) + 1;
+    t.reads[name] = w.backend.counts(calls);
     calls = w.backend.mark();
     sent = t.site.sent.length;
   };
-  note("cold start");
+  await note("cold start");
   for (const n of [1, 2]) {
     await w.page.reload();
     await w.advance(1000);
-    note(n === 1 ? "warm start" : "warm start again");
+    await note(n === 1 ? "warm start" : "warm start again");
   }
-  t.check("a second warm start costs what the first did", JSON.stringify(t.reads["warm start"]) === JSON.stringify(t.reads["warm start again"]), t.reads);
+  t.check("a second warm start costs what the first did", ["reads", "files"].every(k => JSON.stringify(t[k]["warm start"]) === JSON.stringify(t[k]["warm start again"])), t.files);
   for (const [name, go] of [["project", () => w.project("p0")], ["worker", () => w.worker(1)], ["other project", () => w.project("p1")], ["project", () => w.project("p0")], ["worker", () => w.worker(1)], ["other project", () => w.project("p1")]]) {
     await go();
     await w.advance(1000);
-    note(`${`cold ${name}` in t.reads ? "warm" : "cold"} ${name}`);
+    await note(`${`cold ${name}` in t.reads ? "warm" : "cold"} ${name}`);
   }
   await w.quiet("starting and opening twice");
 }

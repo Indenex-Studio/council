@@ -5,6 +5,7 @@
 // in the same pull request. The reviewer reads the reason; the runner refuses everything else.
 //
 //   reads: { "scenario": { "step": { command: extra } } }   more calls than production makes
+//          (files fetched count here too, as "file .js": extra)
 //   unread: { "scenario": { "step": { command: "why" } } }  a read that production makes and the slice doesn't
 //   gone:  { "scenario": { "check": "why" } }               a check that no longer means anything
 //
@@ -32,13 +33,34 @@ function grown(before, after) {
   return Object.entries(after ?? {}).filter(([k, n]) => n > (before[k] ?? 0)).map(([k, n]) => `${k}: ${before[k] ?? 0} → ${n}`);
 }
 
-export function compare(baseline, result, slice) {
+/** Where production in this browser isn't what baseline.json says: for the reader, not a verdict. */
+export function shifted(recorded, now) {
+  const all = [];
+  for (const [name, { reads }] of Object.entries(now)) for (const [step, counts] of Object.entries(reads)) {
+    const was = recorded.scenarios[name]?.reads[step];
+    if (was && JSON.stringify(was) !== JSON.stringify(counts)) all.push(`${name} › reads for "${step}": ${JSON.stringify(was)} → ${JSON.stringify(counts)}`);
+  }
+  for (const [name, { checks }] of Object.entries(now)) for (const [id, c] of Object.entries(checks)) {
+    const was = recorded.scenarios[name]?.checks[id];
+    if (was && (was.ok !== c.ok || JSON.stringify(was.at) !== JSON.stringify(c.at))) all.push(`${name} › ${id}: ${was.ok ? "passes" : JSON.stringify(was.at ?? "fails")} → ${c.ok ? "passes" : JSON.stringify(c.at ?? "fails")}`);
+  }
+  return all;
+}
+
+/**
+ * @param production how production did just now, in the same browser as `result`. Browsers draw text a little
+ *   differently and fetch files of their own, so a number is only ever compared with one from the same browser.
+ * @param recorded baseline.json. It says what production is known to do. A check that it calls passed may fail on
+ *   production here only by an amount (`at`), which is what a browser can shift. Any other means that the harness
+ *   no longer drives production, and then nothing here is compared with anything.
+ */
+export function compare(production, result, slice, recorded = production) {
   const allowed = slice ? SLICES[slice] : { reads: {}, unread: {}, gone: {} };
   if (!allowed) throw new Error(`No slice called ${slice}. There are: ${Object.keys(SLICES).join(", ")}`);
   const worse = [], better = [], open = [], fresh = [], allowedNotes = [];
   let passed = 0;
   for (const [name, now] of Object.entries(result)) {
-    const was = baseline.scenarios[name] ?? { checks: {}, reads: {} };
+    const was = production.scenarios[name] ?? { checks: {}, reads: {} }, known = recorded.scenarios[name]?.checks ?? {};
     for (const id of new Set([...Object.keys(was.checks), ...Object.keys(now.checks)])) {
       const before = was.checks[id], after = now.checks[id], at = `${name} › ${id}`;
       const why = allowed.gone[name]?.[id];
@@ -48,13 +70,20 @@ export function compare(baseline, result, slice) {
         else if (!before) fresh.push(at);
       } else if (why && !after && !FIRM.test(id)) allowedNotes.push(`${at}: gone. ${why}`);
       else if (!after) worse.push(`${at}: no longer checked`);
-      else if (before && !before.ok && !FIRM.test(id)) {
+      else if (before && !before.ok && !FIRM.test(id) && known[id] && (!known[id].ok || before.at)) {
         const more = grown(before.at, after.at);
         if (more.length) worse.push(`${at}: worse than it already was\n      ${more.join("\n      ")}`);
         else open.push(at);
       }
       else worse.push(`${at}\n      ${JSON.stringify(after.detail)?.slice(0, 600)}`);
     }
+    for (const [step, files] of Object.entries(now.files ?? {})) for (const kind of new Set([...Object.keys(files), ...Object.keys(was.files?.[step] ?? {})])) {
+      const before = was.files?.[step]?.[kind] ?? 0, count = files[kind] ?? 0, line = `${name} › ${step}: ${kind} ${before} → ${count}`;
+      if (count > before + (allowed.reads[name]?.[step]?.[kind] ?? 0)) worse.push(line);
+      else if (count > before) allowedNotes.push(line);
+      else if (count < before) better.push(line);
+    }
+    for (const step of Object.keys(was.files ?? {})) if (!now.files?.[step]) worse.push(`${name} › files for "${step}" are no longer measured`);
     for (const step of new Set([...Object.keys(was.reads), ...Object.keys(now.reads)])) {
       if (!now.reads[step]) {
         worse.push(`${name} › reads for "${step}" are no longer measured`);

@@ -210,12 +210,16 @@ export class Backend {
       case "board_get": return { owner: "example-owner", number: 1, title: "Generated board", url: "https://github.com/example-owner", project_id: "x", status_field_id: "f",
         columns: [{ id: "1", name: "Todo" }, { id: "2", name: "Done" }], cards: [], fetched_at: d.now };
       // Actions the scenarios take on purpose. Anything else that acts is refused and stays on the record.
-      case "project_chat_send": this.item(project + "-c", { id: `sent-${++this.#sent}`, kind: "user", label: "Tester", text: args.text }); return null;
+      case "project_chat_send":
+        this.thread(project + "-c");
+        // The page may be gone by the time it would hear of it.
+        this.item(project + "-c", { id: `sent-${++this.#sent}`, kind: "user", label: "Tester", text: args.text }).catch(() => {});
+        return null;
       case "thread_answer": {
         const row = d.items[args.id].find(i => i.id === args.itemId);
         row.status = args.allow ? "approved" : "denied";
         this.#touch(args.id);
-        this.#event(args.id, { kind: "item_updated", item: row });
+        this.#event(args.id, { kind: "item_updated", item: row }).catch(() => {});
         return null;
       }
     }

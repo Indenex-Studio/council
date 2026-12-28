@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
 import { Backend } from "./backend.mjs";
 import { acts, classify, CLASSES } from "./commands.mjs";
-import { compare, SLICES } from "./contract.mjs";
+import { compare, shifted, SLICES } from "./contract.mjs";
 import { generate, MARKERS } from "./data.mjs";
 import { FAULTS } from "./faults.mjs";
 import { judge } from "./measure.mjs";
@@ -62,6 +62,36 @@ test("a check that production fails may not fail for more, or for something else
   expect(ok({ a: 2 }, { b: 1 })).toBe(false);
   expect(ok({ a: 2 }, undefined)).toBe(false);
   expect(ok(undefined, undefined)).toBe(true);
+});
+
+test("amounts are compared with production in the same browser, and only amounts may differ from the record", () => {
+  const as = c => ({ s: { checks: { c }, reads: {} } });
+  const ok = (here, now, record) => compare({ scenarios: as(here) }, as(now), undefined, { scenarios: as(record) }).ok;
+  const off = n => ({ ok: false, at: { "pixels off below": n } }), no = { ok: false }, yes = { ok: true };
+  // Another browser's text is a little taller, so production itself is 14 pixels off here.
+  expect(ok(off(14), off(14), yes)).toBe(true);
+  expect(ok(off(14), off(15), yes)).toBe(false);
+  // Production here is better than the record. That is what counts.
+  expect(ok(off(10), off(14), off(14))).toBe(false);
+  expect(ok(yes, off(14), off(14))).toBe(false);
+  // Production can't suddenly fail a yes-or-no check: then the harness is broken, and hides nothing.
+  expect(ok(no, no, yes)).toBe(false);
+  expect(ok(no, no, no)).toBe(true);
+  // A new check has to pass, also when production fails it.
+  expect(compare({ scenarios: as(no) }, as(no), undefined, { scenarios: {} }).ok).toBe(false);
+  expect(shifted({ scenarios: as(yes) }, as(off(14)))).toHaveLength(1);
+  expect(shifted({ scenarios: as(yes) }, as(yes))).toEqual([]);
+});
+
+test("files are compared with production beside it, and never with a recorded number", () => {
+  const files = f => ({ s: { checks: {}, reads: {}, files: { start: f } } });
+  const ok = (here, now) => compare({ scenarios: files(here) }, files(now)).ok;
+  expect(ok({ "file .js": 1, "file .png": 1 }, { "file .js": 1, "file .png": 1 })).toBe(true);
+  expect(ok({ "file .js": 1 }, { "file .js": 1, "file .png": 1 })).toBe(false);
+  expect(ok({ "file .js": 2 }, { "file .js": 1 })).toBe(true);
+  expect(ok({ "file .js": 2 }, {})).toBe(true);
+  expect(compare({ scenarios: files({}) }, { s: { checks: {}, reads: {} } }).ok).toBe(false);
+  expect(JSON.stringify(baseline)).not.toContain('"file .');
 });
 
 test("a read that is gone needs a reason", () => {

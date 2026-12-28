@@ -33,7 +33,7 @@ const median = list => {
 const high = list => [...list].sort((a, b) => a - b)[Math.ceil(list.length * 0.95) - 1];
 
 async function behaved(w) {
-  const { outside, errors } = await w.trouble(), acts = w.backend.unasked();
+  const { outside, cancelled, errors } = await w.trouble(), acts = [...w.backend.unasked(), ...cancelled];
   if (outside.length || errors.some(e => !e.includes("font-src data")) || acts.length) throw new Error("The measured page misbehaved: " + JSON.stringify({ outside, errors, acts }));
 }
 
@@ -42,7 +42,7 @@ async function startAndOpen(site, w, out, label) {
   const { page, backend } = w, s = surface(w);
   let calls = 0, sent = 0;
   const cost = (what, files) => {
-    const read = backend.since(calls), got = site.sent.slice(sent).filter(r => r.kind !== "api");
+    const read = backend.since(calls), got = w.files(sent);
     if (files) {
       out[`${label}: ${what}, files fetched`] = got.length;
       out[`${label}: ${what}, KB of files`] = got.reduce((n, r) => n + r.bytes, 0) / 1024;

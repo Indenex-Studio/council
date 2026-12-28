@@ -4,20 +4,21 @@
 //   node scripts/ui-baseline/run.mjs --only keyboard    only scenarios with that in their name
 //   node scripts/ui-baseline/run.mjs --faults           show that the checks catch deliberate faults
 //   node scripts/ui-baseline/run.mjs --measure --against origin/main     time this tree beside another
+//   node scripts/ui-baseline/run.mjs --browser <path>   use another Chromium, with any of these
 //   node scripts/ui-baseline/run.mjs --record           replace baseline.json (production main only)
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs, promisify } from "node:util";
-import { compare } from "./contract.mjs";
+import { compare, shifted } from "./contract.mjs";
 import { FAULTS } from "./faults.mjs";
 import { measure, table } from "./measure.mjs";
 import { SCENARIOS } from "./scenarios.mjs";
 import { launch, ROOT, serve } from "./window.mjs";
 
 const { values: opt } = parseArgs({ options: { only: { type: "string" }, faults: { type: "boolean" }, measure: { type: "boolean" }, against: { type: "string" },
-  runs: { type: "string", default: "8" }, record: { type: "boolean" }, shots: { type: "boolean" }, slice: { type: "string" } } });
+  runs: { type: "string", default: "8" }, record: { type: "boolean" }, shots: { type: "boolean" }, slice: { type: "string" }, browser: { type: "string" } } });
 const OUT = join(ROOT, "src-tauri/target/ui-baseline");
 const BASELINE = new URL("baseline.json", import.meta.url);
 
@@ -32,7 +33,7 @@ async function build(root, name) {
 }
 
 /** Another commit's bundle, built in a throwaway worktree. */
-async function buildCommit(ref) {
+async function buildCommit(ref, name) {
   const commit = git("rev-parse", "--verify", ref + "^{commit}");
   const dir = mkdtempSync(join(tmpdir(), "council-ui-"));
   const tree = join(dir, "tree");
@@ -40,16 +41,16 @@ async function buildCommit(ref) {
     git("worktree", "add", "--quiet", "--detach", tree, commit);
     if (readFileSync(join(tree, "package-lock.json"), "utf8") === readFileSync(join(ROOT, "package-lock.json"), "utf8")) symlinkSync(join(ROOT, "node_modules"), join(tree, "node_modules"));
     else await run("npm", ["ci"], tree);
-    return { commit, dist: await build(tree, "against") };
+    return { commit, dist: await build(tree, name) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
     git("worktree", "prune");
   }
 }
 
-async function scenario(browser, dist, name, before) {
+async function scenario(browser, dist, name, before, shots = false) {
   const site = await serve(dist);
-  const t = { browser, site, before, windows: [], reads: {}, checks: {}, shots: opt.shots && OUT, 
+  const t = { browser, site, before, windows: [], reads: {}, files: {}, checks: {}, shots: shots && opt.shots && OUT,
     /** `at` says how badly a failing check fails: { what: amount }, more is worse. See contract.mjs. */
     check(id, ok, detail, at) {
       if (id in t.checks) throw new Error("Two checks are called " + id);
@@ -76,7 +77,7 @@ async function scenario(browser, dist, name, before) {
     for (const w of t.windows) await w.close().catch(() => {});
     await site.close();
   }
-  return { checks: t.checks, reads: t.reads };
+  return { checks: t.checks, reads: t.reads, ...(Object.keys(t.files).length ? { files: t.files } : {}) };
 }
 
 /** Page time is stopped in every scenario, so running several at once changes how long they take and nothing else. */
@@ -94,25 +95,40 @@ async function all(browser, dist, names) {
 }
 
 const baseline = () => existsSync(BASELINE) ? JSON.parse(readFileSync(BASELINE, "utf8")) : { scenarios: {} };
-const names = Object.keys(SCENARIOS).filter(n => !opt.only || n.includes(opt.only));
+const names = Object.keys(SCENARIOS).filter(n => !opt.only || opt.faults || n.includes(opt.only));
 if (!names.length) throw new Error(`No scenario has "${opt.only}" in its name`);
 mkdirSync(OUT, { recursive: true });
 const dirty = !!git("status", "--porcelain");
 const commit = git("rev-parse", "HEAD"), tree = git("rev-parse", "HEAD^{tree}");
-const [dist, other] = await Promise.all([build(ROOT, "dist"), opt.measure && opt.against ? buildCommit(opt.against) : null]);
-const browser = await launch();
+const recorded = baseline();
+// Everything is compared with production in this browser, run beside this tree.
+const production = opt.record ? git("merge-base", "HEAD", "origin/main") : recorded.production;
+const beside = opt.measure ? opt.against : opt.faults || opt.record ? null : production;
+const [dist, other] = await Promise.all([build(ROOT, "dist"), beside ? buildCommit(beside, "beside") : null]);
+const browser = await launch(opt.browser && resolve(opt.browser));
 const about = { commit, tree, dirty, chromium: browser.version(), node: process.version, cpu: cpus()[0]?.model.trim(), cores: cpus().length };
 let failed = false;
 try {
   if (opt.faults) {
+    // Each fault against the same build without it, in this browser, now. What already fails here, or comes and
+    // goes by itself, is no catch: the clean page is run twice, and has to agree with itself.
+    const chosen = FAULTS.filter(f => !opt.only || f.name.includes(opt.only));
+    const needed = [...new Set(chosen.map(f => f.scenario))];
+    const clean = await all(browser, dist, needed), again = await all(browser, dist, needed);
     const lines = [];
-    await inParallel(FAULTS, async f => {
-      const { worse } = compare(baseline(), { [f.scenario]: await scenario(browser, dist, f.scenario, f.inject) });
-      const caught = worse.map(line => line.split("\n")[0]);
+    for (const n of needed) for (const [a, b] of [[clean, again], [again, clean]]) {
+      for (const line of compare({ scenarios: { [n]: a[n] } }, { [n]: b[n] }).worse) lines.push(`UNSTEADY without any fault: ${line}`);
+    }
+    failed = lines.length > 0;
+    const news = {};
+    await inParallel(chosen, async f => {
+      const { worse } = compare({ scenarios: { [f.scenario]: clean[f.scenario] } }, { [f.scenario]: await scenario(browser, dist, f.scenario, f.inject) });
+      const caught = news[f.name] = worse.map(line => line.split("\n")[0]);
       const ok = caught.some(line => line.includes(f.caughtBy));
       failed ||= !ok;
-      lines.push(`${ok ? "caught" : "MISSED"}  ${f.name}: ${f.caughtBy}${ok ? "" : "\n        failed instead: " + (caught.join("; ") || "nothing")}`);
+      lines.push(`${ok ? "caught" : "MISSED"}  ${f.name}: ${f.caughtBy}${ok ? "" : "\n        new failures instead: " + (caught.join("; ") || "none")}`);
     });
+    writeFileSync(join(OUT, "faults.json"), JSON.stringify({ ...about, clean, newFailures: news }, null, 1) + "\n");
     console.log(lines.sort().join("\n"));
   } else if (opt.measure) {
     const sites = {};
@@ -128,19 +144,24 @@ try {
       for (const site of Object.values(sites)) await site.close();
     }
   } else {
-    const result = await all(browser, dist, names);
-    writeFileSync(join(OUT, "result.json"), JSON.stringify({ ...about, scenarios: result }, null, 1) + "\n");
+    const result = {}, there = {};
+    await inParallel([...names.map(n => [result, dist, n]), ...(other ? names.map(n => [there, other.dist, n]) : [])], async ([into, from, n]) => { into[n] = await scenario(browser, from, n, null, into === result); });
+    const inOrder = of => Object.fromEntries(names.map(n => [n, of[n]]));
+    writeFileSync(join(OUT, "result.json"), JSON.stringify({ ...about, scenarios: inOrder(result), production: other && { commit: other.commit, scenarios: inOrder(there) } }, null, 1) + "\n");
     if (opt.record) {
-      const main = git("merge-base", "HEAD", "origin/main");
-      if (git("diff", "--name-only", main, "HEAD", "--", "src", "src-tauri/tauri.conf.json", "src-tauri/src/lib.rs", "src-tauri/src/remote/mod.rs", "public", "index.html", "vite.config.ts", "svelte.config.js", "package.json", "package-lock.json")) throw new Error("The baseline is production: this tree's front end differs from main");
+      if (git("diff", "--name-only", production, "HEAD", "--", "src", "src-tauri/tauri.conf.json", "src-tauri/src/lib.rs", "src-tauri/src/remote/mod.rs", "public", "index.html", "vite.config.ts", "svelte.config.js", "package.json", "package-lock.json")) throw new Error("The baseline is production: this tree's front end differs from main");
       if (dirty || opt.only) throw new Error("Record the whole baseline from a clean commit");
       const bad = Object.entries(result).filter(([, r]) => !r.checks["ran to the end"].ok).map(([n]) => n);
       if (bad.length) throw new Error("These didn't finish: " + bad.join(", "));
-      writeFileSync(BASELINE, JSON.stringify({ ...about, production: main, scenarios: result }, null, 1) + "\n");
+      writeFileSync(BASELINE, JSON.stringify({ ...about, production, scenarios: inOrder(result) }, null, 1) + "\n");
     }
-    const report = compare(baseline(), result, opt.slice);
-    console.log(`Council UI baseline: ${commit.slice(0, 12)}, tree ${tree.slice(0, 12)}${dirty ? ", with uncommitted changes" : ""}\n${report.text}`);
-    failed = !report.ok;
+    const report = compare({ scenarios: other ? there : result }, result, opt.slice, baseline());
+    const odd = other ? shifted(baseline(), there) : [];
+    console.log(`Council UI baseline: ${commit.slice(0, 12)}, tree ${tree.slice(0, 12)}${dirty ? ", with uncommitted changes" : ""}, Chromium ${browser.version()}\n${report.text}`);
+    if (odd.length) console.log(`\nProduction itself differs from the record in this browser (recorded with Chromium ${recorded.chromium}) (${odd.length})\n${odd.map(l => "  - " + l).join("\n")}`);
+    const lost = names.filter(n => other && !there[n].checks["ran to the end"].ok);
+    if (lost.length) console.log(`\nThe harness no longer drives production in: ${lost.join(", ")}. surface.mjs has to find a control in production and in the slice.`);
+    failed = !report.ok || lost.length > 0;
   }
 } finally {
   await browser.close();

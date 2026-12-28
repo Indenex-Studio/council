@@ -7,11 +7,12 @@ import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
+import { acts } from "./commands.mjs";
 import { MARKERS, T0 } from "./data.mjs";
 
 export const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 /** Playwright is not one of Council's packages. The cloud containers already have it. */
-export const launch = () => createRequire(import.meta.url)("playwright").chromium.launch();
+export const launch = executablePath => createRequire(import.meta.url)("playwright").chromium.launch({ executablePath });
 
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".woff2": "font/woff2", ".woff": "font/woff",
   ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json", ".json": "application/json", ".wasm": "application/wasm" };
@@ -33,7 +34,7 @@ export async function serve(dist, root = ROOT) {
     const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
     const send = (status, type, body, headers = {}) => {
       // Bodies only: headers and compression differ between this server and the app's.
-      site.sent.push({ path, kind: path.startsWith("/api/") ? "api" : extname(path).slice(1) || "page", status, bytes: Buffer.byteLength(body) });
+      site.sent.push({ path, url: req.url, kind: path.startsWith("/api/") ? "api" : extname(path).slice(1) || "page", status, bytes: Buffer.byteLength(body) });
       res.writeHead(status, { "content-type": type, "content-security-policy": site.remote ? csp.remote : csp.desktop, ...headers });
       res.end(body);
     };
@@ -96,11 +97,28 @@ export async function serve(dist, root = ROOT) {
 
 /** Runs before the app: Tauri's IPC, and a record of anything that would reach outside or leak. */
 function prepare({ desktop, markers, watch }) {
-  const probe = window.__probe = { outside: [], leaks: [], errors: [], asked: 0, answered: 0, heard: 0, emit() {} };
+  // Told to the harness at once: anything kept in the page would be gone after a reload. What a page says while it
+  // is being replaced doesn't get through, so it is written down as well, and the next page passes it on.
+  const tell = window.__councilSaw, page = `ui-baseline.saw ${performance.timeOrigin} ${Math.random()}`;
+  try {
+    for (const key of Object.keys(sessionStorage).filter(k => k.startsWith("ui-baseline.saw "))) {
+      for (const line of JSON.parse(sessionStorage.getItem(key))) tell(JSON.stringify(line));
+      sessionStorage.removeItem(key);
+    }
+  } catch { /* a sandboxed frame has no storage, and can't reload the page */ }
+  let said = 0;
+  const journal = [];
+  const saw = (kind, what) => {
+    const line = [`${page} ${said++}`, kind, what];
+    journal.push(line);
+    try { sessionStorage.setItem(page, JSON.stringify(journal)); } catch { /* as above */ }
+    tell(JSON.stringify(line));
+  };
+  const probe = window.__probe = { asked: 0, answered: 0, heard: 0, emit() {} };
   // Taken before page time is stopped: scroll, resize and visibility events only arrive with a drawn frame.
   const frame = window.requestAnimationFrame.bind(window);
   probe.drawn = () => new Promise(done => frame(() => frame(() => done())));
-  const note = what => probe.outside.push(what);
+  const note = what => void saw("outside", what);
   window.open = url => (note("window.open " + url), null);
   navigator.sendBeacon = url => (note("sendBeacon " + url), true);
   window.Notification = class { static permission = "granted"; static requestPermission = async () => (note("asked for notifications"), "granted"); constructor(t) { note("notification " + t); } };
@@ -108,7 +126,7 @@ function prepare({ desktop, markers, watch }) {
   HTMLMediaElement.prototype.play = function () { note("media play"); return play.call(this); };
   document.addEventListener("play", () => note("media started"), true);
   if (navigator.mediaDevices) navigator.mediaDevices.getUserMedia = async () => { note("microphone"); throw new Error("not in tests"); };
-  window.addEventListener("securitypolicyviolation", e => probe.errors.push(`blocked by policy: ${e.effectiveDirective} ${e.blockedURI}`));
+  window.addEventListener("securitypolicyviolation", e => saw("error", `blocked by policy: ${e.effectiveDirective} ${e.blockedURI}`));
 
   // One conversation never shows two projects' text, not even for one frame.
   const pattern = new RegExp(markers, "g");
@@ -121,7 +139,7 @@ function prepare({ desktop, markers, watch }) {
     while (walk.nextNode()) if (walk.currentNode.nodeType === Node.TEXT_NODE) text += walk.currentNode.data;
     text += [...main.querySelectorAll("textarea, input")].map(f => " " + f.value).join("");
     const found = [...new Set(text.match(pattern) ?? [])].sort().join(" + ");
-    if (found.includes("+") && !probe.leaks.includes(found)) probe.leaks.push(found);
+    if (found.includes("+")) saw("leak", found);
   };
   if (watch) new MutationObserver(scan).observe(document, { childList: true, subtree: true, characterData: true });
 
@@ -129,7 +147,11 @@ function prepare({ desktop, markers, watch }) {
     const real = window.fetch;
     window.fetch = async (url, init) => {
       const counted = String(url).startsWith("/api/invoke/");
-      if (counted) probe.asked++;
+      if (counted) {
+        probe.asked++;
+        // A reload can cancel a request on its way out. Having asked is what counts.
+        saw("asked", String(url).slice(12));
+      }
       try {
         const r = await real.call(window, url, init);
         const body = await r.blob();
@@ -172,6 +194,7 @@ function prepare({ desktop, markers, watch }) {
       }
       if (cmd === "plugin:event|unlisten") return void listening.delete(args.eventId);
       probe.asked++;
+      saw("asked", cmd);
       const r = await window.__councilCall(cmd, args instanceof Uint8Array ? { bytes: args.length } : JSON.parse(JSON.stringify(args ?? {})));
       probe.answered++;
       if ("error" in r) throw r.error;
@@ -185,18 +208,33 @@ function prepare({ desktop, markers, watch }) {
  * scenario proves depends on how fast this computer is. Measurements
  * pass clock: false, which also leaves out the watching that would slow the page.
  */
-export async function open(browser, site, backend, { remote = false, width = 1400, height = 900, touch = false, scale = 1, clock = true, intercept = clock, dark = false, before, context } = {}) {
+export async function open(browser, site, backend, { remote = false, width = 1400, height = 900, touch = false, scale = 1, clock = true, intercept = clock, dark = false, before } = {}) {
   Object.assign(site, { remote, backend, paired: true, refuse: false, media: [], sent: [] });
-  const outside = [], errors = [];
-  if (!context) {
-    context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: scale, hasTouch: touch, isMobile: touch, colorScheme: dark ? "dark" : "light",
-      reducedMotion: "reduce", locale: "en-US", timezoneId: "UTC", serviceWorkers: "block" });
-    await context.exposeBinding("__councilCall", (_, cmd, args) => site.backend.call(cmd, args));
-    await context.addInitScript(prepare, { desktop: !remote, markers: MARKERS.source, watch: clock });
-    if (before) await context.addInitScript(before);
-  }
+  const outside = [], errors = [], leaks = new Set(), asked = [];
+  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: scale, hasTouch: touch, isMobile: touch, colorScheme: dark ? "dark" : "light",
+    reducedMotion: "reduce", locale: "en-US", timezoneId: "UTC", serviceWorkers: "block" });
+  await context.exposeBinding("__councilCall", (_, cmd, args) => site.backend.call(cmd, args));
+  await context.addInitScript(prepare, { desktop: !remote, markers: MARKERS.source, watch: clock });
+  if (before) await context.addInitScript(before);
   const page = await context.newPage();
-  page.on("request", r => { if (!r.url().startsWith(site.origin + "/") && !/^(data|blob|council-visual):/.test(r.url())) outside.push("request " + r.url()); });
+  const told = new Set();
+  const cdp = await context.newCDPSession(page);
+  cdp.on("Runtime.bindingCalled", ({ name, payload }) => {
+    if (name !== "__councilSaw") return;
+    const [id, kind, what] = JSON.parse(payload);
+    if (told.has(id)) return;
+    told.add(id);
+    ({ outside: () => outside.push(what), error: () => errors.push(what), leak: () => leaks.add(what), asked: () => asked.push(what) })[kind]();
+  });
+  await cdp.send("Runtime.enable");
+  await cdp.send("Runtime.addBinding", { name: "__councilSaw" });
+  /** What the page itself asked for. The full Chromium also fetches the tab's icon, which has no kind of its own. */
+  const requested = new Set();
+  page.on("request", r => {
+    if (r.url().startsWith(site.origin + "/")) {
+      if (r.resourceType() !== "other") requested.add(r.url().slice(site.origin.length));
+    } else if (!/^(data|blob|council-visual):/.test(r.url())) outside.push("request " + r.url());
+  });
   page.on("websocket", s => outside.push("websocket " + s.url()));
   page.on("popup", p => outside.push("window " + p.url()));
   // Intercepting requests turns the browser's cache off, which a warm start needs.
@@ -204,9 +242,7 @@ export async function open(browser, site, backend, { remote = false, width = 140
     const url = route.request().url();
     // The window's own scheme for shared images, which Rust answers (visuals::respond).
     const id = !remote && url.match(/^council-visual:\/\/localhost\/([0-9a-f-]{36})$/)?.[1];
-    if (!id) {
-      return route.abort();
-    }
+    if (!id) return route.abort();
     site.media.push(id);
     const v = backend.data.visuals.find(v => v.id === id);
     return v?.state === "ok" ? route.fulfill({ contentType: v.mime, body: PNG }) : route.fulfill({ status: 404, body: "" });
@@ -252,10 +288,15 @@ export async function open(browser, site, backend, { remote = false, width = 140
         await w.settle();
       }
     },
-    /** Everything that went outside, leaked between projects or broke. Empty is good. */
+    /** The files the server sent because the page asked, after the first `from` answers. */
+    files: from => site.sent.slice(from).filter(r => r.kind !== "api" && requested.has(r.url)),
+    /** Everything that went outside, leaked between projects or broke since the window opened, whatever was reloaded since. */
     async trouble() {
-      const p = await page.evaluate(() => window.__probe).catch(() => ({ outside: [], leaks: [], errors: [] }));
-      return { outside: [...outside, ...p.outside], leaks: p.leaks, errors: [...errors, ...p.errors, ...backend.failures] };
+      // One round trip on the same channel, so that whatever the page said before it has arrived.
+      await cdp.send("Runtime.evaluate", { expression: "0" }).catch(() => {});
+      const arrived = backend.calls.map(c => c.cmd);
+      const cancelled = asked.filter(cmd => { const n = arrived.indexOf(cmd); if (n >= 0) arrived.splice(n, 1); return n < 0 && acts(cmd); });
+      return { outside: [...outside], cancelled, leaks: [...leaks], errors: [...errors, ...backend.failures] };
     },
     close: () => context.close(),
   };
