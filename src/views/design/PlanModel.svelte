@@ -36,7 +36,7 @@
   const current = $derived(nodes.find(n => n.part.id === open) ?? null);
   let side = $state<HTMLElement>();
   /** The part whose form is open, or `new`. */
-  const keyOf = (id: string) => project.id + "/" + id;
+  const keyOf = (id: string, of = project.id) => of + "/" + id;
   const form = $derived(writing === null ? null : drafts.get(keyOf(writing)));
   $effect(() => { const id = writing; if (id !== null) { const key = keyOf(id); return () => drafts.leave(key); } });
   function write(f: PartForm) { const id = f.id ?? "new"; if (!drafts.changed(keyOf(id))) drafts.start(keyOf(id), f); writing = id; }
@@ -66,9 +66,12 @@
   async function save(e: SubmitEvent) {
     e.preventDefault();
     const f = { ...form! }, was = f.id ?? "new", before = new Set(plan.parts.map(p => p.id));
-    if (!await change(() => api.designPlanPartSave(project.id, { ...f } satisfies PartChange))) return;
-    const made = f.id ?? plan.parts.find(p => !before.has(p.id))?.id ?? null;
-    drafts.saved(keyOf(was), f, keyOf(made ?? was), made ? { id: made } : {});
+    const of = project.id;
+    let after: Plan | undefined;
+    if (!await change(async () => (after = await api.designPlanPartSave(of, { ...f } satisfies PartChange)))) return;
+    // After the wait this page may show another project, or be gone. So neither `project` nor `plan` is read from here on.
+    const made = f.id ?? after?.parts.find(p => !before.has(p.id))?.id ?? null;
+    drafts.saved(keyOf(was, of), f, keyOf(made ?? was, of), made ? { id: made } : {});
     // Something else may have been opened while it was saved.
     if (writing !== was) return;
     open = made;

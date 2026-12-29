@@ -373,3 +373,61 @@ it("keeps what is written while an earlier save is still under way", async () =>
   await settle();
   expect(summary()).toBeNull();
 });
+it("clears only its own draft when the page belongs to another project, or is gone, once the save is through", async () => {
+  // The page reads its project from Council, which has moved on by the time that the save answers.
+  let at: Project | undefined = project, done!: (p: Plan) => void;
+  const other = { id: "q", name: "Other" } as Project;
+  const slow = () => new Promise<Plan>(r => { done = r; });
+  const open = async (p: Project) => {
+    if (shown) await unmount(shown);
+    at = p;
+    shown = mount(PlanView, { target, props: { studio: new Studio(p.id), get project() { return at!; } } });
+    await settle();
+  };
+  vi.spyOn(api, "designPlan").mockImplementation(async () => plan());
+  vi.spyOn(api, "visualsList").mockResolvedValue([]);
+  vi.spyOn(api, "designPlanDocSave").mockImplementation(slow);
+  vi.spyOn(api, "designPlanPartSave").mockImplementation(slow);
+  const field = (s: string) => target.querySelector<HTMLInputElement>(s)!;
+  const doc = async (title: string) => { await press("Design docs"); await press("New doc"); write(field(".edit input"), title); write(area()!, title + " text"); };
+  const part = async (title: string) => { await press("Design tree"); await press("Add a part"); write(field("aside form input"), title); };
+
+  await open(other);
+  await doc("Of the other");
+  await part("Other part");
+  await open(project);
+  await doc("Lanterns");
+  await press("Save as a new version");
+  await open(other);
+  done(plan());
+  await settle();
+  expect(button("Design docs").textContent).toContain("1 not saved");
+  await open(project);
+  expect(button("Design docs").textContent, "it was saved").not.toContain("not saved");
+  await part("The mill");
+  await press("Save");
+  await open(other);
+  done(plan());
+  await settle();
+  await press("Design tree");
+  await press("Go on with the new part");
+  expect(field("aside form input").value).toBe("Other part");
+  await press("Cancel");
+
+  // Gone altogether: another page of Council.
+  await open(project);
+  await doc("Lanterns");
+  await press("Save as a new version");
+  await unmount(shown!);
+  shown = undefined;
+  at = undefined;
+  done(plan());
+  await settle();
+  await open(project);
+  expect(button("Design docs").textContent).not.toContain("not saved");
+  await open(other);
+  await press("Design docs");
+  [...target.querySelectorAll("button")].find(b => b.textContent!.includes("Go on writing"))!.click();
+  await settle();
+  await press("Cancel");
+});
