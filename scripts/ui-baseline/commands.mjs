@@ -14,6 +14,7 @@ export const READ = words(`
   workers_list project_chat decisions_open project_group_chats visuals_list visual_get
   knowledge_list knowledge_search knowledge_get index_list parked_list
   voice_status runners_rule backup_status update_status selftest_mode repo_check
+  design_get design_files design_texts design_media
 `);
 
 /** Reads that start a program, use the network or re-index in the background. Nothing outside changes,
@@ -21,6 +22,7 @@ export const READ = words(`
 export const PROBE = words(`
   setup_status github_issues github_issue board_get github_boards thread_pr_state mcp_import_candidates
   knowledge_overview runners_overview device_check remote_status backup_list update_check
+  design_preview design_evidence
 `);
 
 /** Starts or stops a model, a worker or a turn. */
@@ -42,6 +44,7 @@ export const EXTERNAL = words(`
   github_issue_update github_issue_create board_set_status thread_open_pr thread_release
   open_github open_claude_cloud artifact_open_external file_open_external artifact_export pane_popout
   repo_clone device_clone backup_create_repo backup_now backup_restore update_install voice_download
+  design_export
   remote_pair remote_revoke remote_set runners_set runners_move
 `);
 
@@ -53,6 +56,7 @@ export const LOCAL = words(`
   knowledge_save knowledge_update knowledge_delete index_update index_delete
   parked_add parked_update parked_delete runners_patterns devices_set devices_default backup_configure
   orchestration_set orchestration_archive orchestration_restore
+  design_enable design_import design_cancel design_switch design_clear design_entry_save design_entry_delete
   selftest_artifact selftest_probe selftest_report
 `);
 

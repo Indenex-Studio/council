@@ -1,12 +1,12 @@
 {
- "commit": "ba598a503a51a367749fce841a606b9eff02e8be",
- "tree": "460f1b74b9206f5a4e3a8bc6f2917a0bb20f7ab4",
+ "commit": "acb237e5617a517bd93216c638f11dabe9605882",
+ "tree": "36bd100b5370ccaa0904dc342b88b966de0377dd",
  "dirty": false,
  "chromium": "159.0.8154.112",
  "node": "v22.24.0",
  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
  "cores": 4,
- "production": "ee86c707dadbd86967b41bf5553ef32d3aace2e1",
+ "production": "9bf8bd7fac1994ff44176caaca7a6bc0f7fce16d",
  "scenarios": {
   "every view on the desktop": {
    "checks": {
@@ -138,6 +138,7 @@
     "settings": {},
     "new project": {},
     "project chat": {
+     "design_get": 1,
      "project_chat": 1,
      "project_group_chats": 1
     },
@@ -313,6 +314,7 @@
     "settings": {},
     "new project": {},
     "project chat": {
+     "design_get": 1,
      "project_chat": 1,
      "project_group_chats": 1
     },
@@ -546,6 +548,7 @@
    },
    "reads": {
     "five switches before any answer": {
+     "design_get": 2,
      "project_chat": 5,
      "project_group_chats": 2
     }
@@ -619,6 +622,7 @@
    },
    "reads": {
     "five switches before any answer": {
+     "design_get": 2,
      "project_chat": 5,
      "project_group_chats": 2
     }
@@ -889,6 +893,7 @@
    },
    "reads": {
     "open a project with 300 workers": {
+     "design_get": 1,
      "project_chat": 1,
      "project_group_chats": 1,
      "thread_get": 6
@@ -954,6 +959,7 @@
    },
    "reads": {
     "open a project with 300 workers": {
+     "design_get": 1,
      "project_chat": 1,
      "project_group_chats": 1
     },
@@ -2245,6 +2251,7 @@
      "workers_list": 1
     },
     "cold project": {
+     "design_get": 1,
      "project_chat": 1,
      "project_group_chats": 1
     },
@@ -2252,6 +2259,7 @@
      "thread_get": 2
     },
     "cold other project": {
+     "design_get": 1,
      "project_chat": 1,
      "project_group_chats": 1
     },
@@ -2360,6 +2368,7 @@
      "workers_list": 1
     },
     "cold project": {
+     "design_get": 1,
      "project_chat": 1,
      "project_group_chats": 1
     },
@@ -2367,6 +2376,7 @@
      "thread_get": 2
     },
     "cold other project": {
+     "design_get": 1,
      "project_chat": 1,
      "project_group_chats": 1
     },

@@ -2,7 +2,7 @@
 
 What Council's interface does today, recorded so that each slice of the redesign (#131) can be held to it.
 `scripts/ui-baseline/` opens the production front end, as `vite build` makes it, in Chromium with generated
-data and drives the page like a person would. It does the same with production `ee86c707dadbd86967b41bf5553ef32d3aace2e1`,
+data and drives the page like a person would. It does the same with production `9bf8bd7fac1994ff44176caaca7a6bc0f7fce16d`,
 built from the repository and run beside it in the same browser, and compares the two. `baseline.json` is the published record of production.
 
 It changes nothing in the app and adds nothing to it. No real account, project or computer is involved.
@@ -111,7 +111,7 @@ Every count is in `baseline.json`. The ones a redesign is most likely to raise:
 | Step | Calls |
 |---|---|
 | Start | 18 on a desktop, 6 of them `parked_list`; 17 on a phone |
-| Open a project, cold | `project_chat`, `project_group_chats` |
+| Open a project, cold | `project_chat`, `project_group_chats`, `design_get` |
 | Open it again, warm | `project_chat` |
 | Open a worker, cold or warm | 2 × `thread_get` |
 | Five switches before any answer | 5 × `project_chat`, 2 × `project_group_chats` |

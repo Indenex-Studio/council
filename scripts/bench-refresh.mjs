@@ -88,7 +88,7 @@ function serve(dist, state) {
     app_info: () => ({ version: "bench" }), settings_get: () => settings, accounts_list: () => [{ id: "a1", kind: "claude", name: "Synthetic", folder: null }],
     setup_status: () => ({ clis: [], accounts: [] }), account_limits: () => [], chats_recent: () => [], artifacts_list: () => [],
     update_status: () => ({ current: "bench", supported: false, auto: false, available: null, ready: null, checked_at: null, error: null, installing: false }),
-    projects_list: () => state.projects, workers_list: () => state.workers, decisions_open: () => [], parked_list: () => [], project_group_chats: () => [],
+    projects_list: () => state.projects, workers_list: () => state.workers, decisions_open: () => [], parked_list: () => [], project_group_chats: () => [], design_get: () => ({ enabled: false }),
     backup_status: () => ({ state: { last_at: null, last_commit: null, last_error: null, skipped: [], files: 0, bytes: 0, restored_from: null }, running: false, repo: "", hours: 24, media: false, sync: false, device: "", device_name: "" }),
     project_chat: a => {
       const v = page(Number(a.projectId.slice(1)), a.limit);

@@ -188,6 +188,7 @@ export class Backend {
       case "projects_list": return d.projects;
       case "project_get": return d.projects.find(p => p.id === args.id);
       case "project_chat": return this.#projectChat(args);
+      case "design_get": return { enabled: false };
       case "project_group_chats": return d.chats.filter(c => c.project_id === project);
       case "decisions_open": return d.decisions.filter(x => !x.answer);
       case "threads_list": return d.threads.filter(t => t.project_id === project && t.kind === "worker");
