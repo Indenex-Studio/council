@@ -17,7 +17,7 @@
   onMount(() => {
     if (dialog.showModal) dialog.showModal();
     else dialog.open = true;
-    (danger ? no : yes).focus();
+    (danger ? no : yes).focus({ preventScroll: true });
   });
   function onKey(e: KeyboardEvent) {
     if (e.key === "Escape" && !e.isComposing) {
@@ -31,7 +31,7 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <dialog bind:this={dialog} class="ask" role="alertdialog" aria-labelledby="{uid}-q" aria-describedby={detail ? uid + "-d" : undefined}
-  oncancel={e => { e.preventDefault(); finish(false); }} onclose={() => finish(false)} onkeydown={onKey}>
+  oncancel={e => { e.preventDefault(); finish(false); }} onclose={() => { if (!done && !dialog.open) finish(false); /* else raiseQuestion() showed it again */ }} onkeydown={onKey}>
   <p class="question" id="{uid}-q">{question}</p>
   {#if detail}<p class="detail" id="{uid}-d">{detail}</p>{/if}
   <div class="buttons">

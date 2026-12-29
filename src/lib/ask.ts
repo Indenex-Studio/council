@@ -29,3 +29,11 @@ export function ask(question: string, options: AskOptions): Promise<boolean> {
     } } });
   });
 }
+
+/** Puts an open question back in front of a dialog that was just shown again. Returns whether there is one. */
+export function raiseQuestion(): boolean {
+  const dialog = document.querySelector<HTMLDialogElement>("dialog.ask[open]");
+  dialog?.close();
+  dialog?.showModal();
+  return !!dialog;
+}
