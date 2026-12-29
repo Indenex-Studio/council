@@ -252,7 +252,7 @@ fn cleanup_project_folder(dir: &Path) -> std::io::Result<()> {
     if root.canonicalize()? != dir {
         return Err(Error::new(ErrorKind::InvalidInput, "project folder resolves to another path"));
     }
-    for name in ["files", "artifacts", "visuals", "scratch", "cloud-launcher", cloud::LAUNCHERS_DIR] {
+    for name in ["files", "artifacts", "visuals", "design", "scratch", "cloud-launcher", cloud::LAUNCHERS_DIR] {
         let child = root.join(name);
         match fs::symlink_metadata(&child) {
             Ok(meta) if !meta.is_dir() => return Err(Error::new(ErrorKind::InvalidInput, "unexpected project content")),

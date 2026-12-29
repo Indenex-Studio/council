@@ -336,6 +336,36 @@ const MIGRATIONS: &[&str] = &[
     // 24: T186 used 23 for this column and T198 used it for consent.
     // Reconcile both layouts with T191's launch conversion in one transaction.
     "ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;",
+    // 25: the Design Studio. The imported files themselves are in the project's folder; what people
+    // write is here, so that it is backed up. IF NOT EXISTS: a reconciled 22 or 23 may come by again.
+    r#"
+    CREATE TABLE IF NOT EXISTS design_projects(
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        current TEXT
+    );
+    CREATE TABLE IF NOT EXISTS design_revisions(
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        imported_at INTEGER NOT NULL,
+        files INTEGER NOT NULL,
+        bytes INTEGER NOT NULL,
+        PRIMARY KEY(project_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS design_entries(
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK(kind IN ('note','decision','preset','stage')),
+        subject TEXT,
+        revision TEXT NOT NULL,
+        data TEXT NOT NULL,
+        by_name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS design_entries_project ON design_entries(project_id, created_at);
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -726,7 +756,7 @@ mod tests {
                 assert_eq!(t.cloud_monitor.and_then(|m| m.last_activity), monitor.then_some(1234));
                 {
                     let c = store.conn();
-                    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 24);
+                    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0)).unwrap(), super::MIGRATIONS.len());
                     c.prepare("SELECT signoff_sha, concept_workspace FROM decisions").unwrap();
                     let saved = c.query_row("SELECT cloud_monitor FROM threads WHERE id='t'
                         AND reserved_repo='org/demo' AND cloud_phase='sent'",
@@ -866,7 +896,7 @@ mod tests {
             assert!(store.items("published", None).unwrap().is_empty());
             assert!(store.cloud_head("published").unwrap().is_none());
             let c = store.conn();
-            assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 24);
+            assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0)).unwrap(), super::MIGRATIONS.len());
             assert!(c.query_row("SELECT
                 (SELECT count(*) FROM auto_merge_consent)=1
                 AND EXISTS(SELECT 1 FROM auto_merge_consent WHERE project='p' AND epoch='epoch')
@@ -932,6 +962,26 @@ mod tests {
                 assert_eq!(store.thread("ok").unwrap().status, "queued");
             }
         }
+    }
+
+    #[test]
+    fn v24_gains_the_design_tables_and_keeps_its_projects() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for sql in &super::MIGRATIONS[..24] { c.execute_batch(sql).unwrap(); }
+        c.execute_batch("INSERT INTO projects(id,name,created_at) VALUES('p','P',1); PRAGMA user_version=24;").unwrap();
+        super::migrate(&c).unwrap();
+        c.execute_batch("INSERT INTO design_projects(project_id) VALUES('p');
+            INSERT INTO design_revisions VALUES('p','r','R',1,1,1);
+            INSERT INTO design_entries VALUES('e','p','decision',NULL,'r','{}','U',1,1);").unwrap();
+        // A database put back to 24 with its tables in place, as the recovery paths above do.
+        c.pragma_update(None, "user_version", 24i64).unwrap();
+        super::migrate(&c).unwrap();
+        let count = || c.query_row("SELECT (SELECT count(*) FROM design_projects) + (SELECT count(*) FROM design_revisions)
+            + (SELECT count(*) FROM design_entries)", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count(), 3);
+        c.execute("DELETE FROM projects WHERE id='p'", []).unwrap();
+        assert_eq!(count(), 0);
     }
 
     #[test]
