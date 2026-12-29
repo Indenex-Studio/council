@@ -176,6 +176,9 @@ async fn a_lead_starts_only_when_allowed_and_only_as_a_reader() {
     assert!(r.st.store.threads(Some(&r.project.id)).unwrap().iter().all(|t| t.kind != "worker"), "nothing was started");
     assert!(!coordinator::prompt(&r.st, &r.project, "coordinator").contains("lead=true"));
     r.st.settings.write().unwrap().local_leads = true;
+    r.st.settings.write().unwrap().autonomous_handoffs = false;
+    assert!(!coordinator::prompt(&r.st, &r.project, "coordinator").contains("lead=true"), "a lead couldn't start");
+    r.st.settings.write().unwrap().autonomous_handoffs = true;
     assert!(coordinator::prompt(&r.st, &r.project, "coordinator").contains("lead=true"));
 
     // Everything (auto_approve = "all") approves a worker's requests, but never a lead's.

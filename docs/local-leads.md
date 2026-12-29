@@ -5,10 +5,10 @@ cloud worker, answers its questions, checks the result against the task and repo
 The cloud workers do the writing, building and testing, so your computer does very little. The rules are
 enforced in `projects/leads.rs` and `mcp/tools.rs`. Prompts only explain them.
 
-## Turning it on
+## The setting
 
-**Settings → Workers → Local leads**, off by default. It needs **One owner**, **Handoffs** and a project on GitHub.
-The coordinator then may start a lead for work that needs steering over several turns
+**Settings → Workers → Local leads**, on by default. It needs **One owner**, **Handoffs** and a project on GitHub.
+The coordinator may start a lead for work that needs steering over several turns
 (`spawn_worker` with `lead: true`). Ordinary work still goes straight to a worker.
 
 A lead's turns count toward the usage of its account, on top of its cloud workers'. While it waits it has

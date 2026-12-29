@@ -231,7 +231,7 @@ pub struct Settings {
     /// work already assigned finishes the way it began.
     pub single_owner: bool,
     /// Let the coordinator start leads: read-only sessions on this computer that run one deliverable
-    /// through cloud workers (projects::leads). Off by default: a lead costs its own usage.
+    /// through cloud workers (projects::leads). On by default, for work that needs steering over several turns.
     pub local_leads: bool,
     /// Cloud first: the coordinator's new work runs as a Codex cloud task unless it needs this
     /// computer (GPU, artwork, desktop-only software or hardware) or a Codex account has no room
@@ -313,7 +313,7 @@ impl Default for Settings {
             chunked_replies: true,
             autonomous_handoffs: true,
             single_owner: true,
-            local_leads: false,
+            local_leads: true,
             cloud_first: true,
             cloud_overflow: false,
             cloud_overflow_limit: crate::projects::overflow::DEFAULT_LIMIT,
@@ -705,6 +705,13 @@ mod tests {
         let mut s = Settings::default();
         s.mcp_servers = vec![ok.clone(), ok];
         assert!(s.validate().is_err(), "duplicate names");
+    }
+
+    #[test]
+    fn local_leads_are_on_until_turned_off() {
+        let read = |text: &str| toml::from_str::<Settings>(text).unwrap().migrate().local_leads;
+        assert!(Settings::default().local_leads && read("user_name = \"Me\"\n"), "also for a file from before it existed");
+        assert!(!read("local_leads = false\n"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Local leads (Settings → Workers, `local_leads`, off by default): a worker on this computer that
+//! Local leads (Settings → Workers, `local_leads`, on by default): a worker on this computer that
 //! runs one deliverable through cloud workers and writes nothing itself.
 //!
 //! The cloud worker that holds the branch stays its owner (`delivery`) and alone hands in commits.
