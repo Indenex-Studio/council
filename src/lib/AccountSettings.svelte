@@ -16,6 +16,7 @@
   autoClear(() => acctErr, () => (acctErr = null));
   let editing = $state<string | null>(null);
   let editName = $state("");
+  const signInButtons = $state<Record<string, HTMLButtonElement | null>>({});
   const renameButtons = $state<Record<string, HTMLButtonElement | null>>({});
   /** Escape cancels a rename in its turn: dictation started in the field ends first. */
   const renaming = (field: HTMLElement, id: string) => ({
@@ -92,7 +93,7 @@
           </div>
           {#if !isRemote}
             {@const out = !!s && !s.signed_in}
-            <button class:primary={out} class:ghost={!out} onclick={() => signIn.reconnect(a)} disabled={signIn.busy}>{out ? "Sign in" : "Sign in again"}</button>
+            <button bind:this={signInButtons[a.id]} class:primary={out} class:ghost={!out} onclick={() => signIn.reconnect(a)} disabled={signIn.busy}>{out ? "Sign in" : "Sign in again"}</button>
           {/if}
           <button class="ghost" onclick={() => app.runTest(a.id)} disabled={t === "running" || !s?.signed_in} title="Sends one tiny message and uses a little of this account's plan">
             {t === "running" ? "Waiting for reply…" : "Test"}
@@ -132,7 +133,7 @@
     <p class="muted">No accounts yet. Add one below.</p>
   {/each}
 </div>
-<AccountSignIn />
+<AccountSignIn back={id => signInButtons[id]?.focus()} />
 <details class="how" open={isRemote}>
   <summary class="small muted">Add a folder you already signed in to</summary>
   <div class="card add">

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../../lib/ask";
   import { saveText } from "../../lib/design/notes";
   import { onDestroy } from "svelte";
   import type { Project } from "../../lib/api.svelte";
@@ -55,6 +56,10 @@
   async function act(work: () => Promise<unknown>, done: string) {
     busy = true; message = ""; failed = "";
     try { await work(); message = done; } catch (e) { failed = String(e); } finally { busy = false; }
+  }
+  async function remove(s: Saved) {
+    const { id } = s.entry, name = title(s);
+    if (await ask(`Delete “${name}”?`, { ok: "Delete", detail: "This can't be undone.", danger: true })) await act(() => studio.remove(id), `Deleted “${name}”.`);
   }
   function save() {
     const n = name.trim() || active?.name || "My scenario";
@@ -182,7 +187,7 @@
       <ul class="saved">{#each saved as s (s.entry.id)}
         <li><span><b>{title(s)}</b><small class="muted">{s.value ? `${weekly({ weeks: s.value.assumptions.weeks } as Result, s.value.net, true)} a week, ${s.value.logins.toLocaleString("en-US")} logins` : "It was saved in a form that this version of Council can't read."} · {new Date(s.entry.created_at).toLocaleDateString()}{s.entry.revision !== studio.snapshot?.revision ? " · made with earlier files" : ""}</small></span>
           {#if s.value}<button onclick={() => rerun(s)} aria-label="Run {title(s)} again">Run again</button><button onclick={() => { left = "now"; right = s.entry.id; later(); comparison?.scrollIntoView({ block: "start" }); }} aria-label="Compare {title(s)} with what's entered now">Compare</button>{/if}
-          <button class="ghost danger" disabled={busy} onclick={() => act(() => studio.remove(s.entry.id), `Deleted “${title(s)}”.`)} aria-label="Delete {title(s)}">Delete</button></li>{/each}</ul>
+          <button class="ghost danger" disabled={busy} onclick={() => remove(s)} aria-label="Delete {title(s)}">Delete</button></li>{/each}</ul>
     {:else}<p class="muted">Nothing saved yet. Saving under the same name keeps the earlier version too.</p>{/if}
   </section>
 

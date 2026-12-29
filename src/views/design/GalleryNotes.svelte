@@ -1,5 +1,6 @@
 <script lang="ts">
   // Notes on a picture, or on a moment of a video.
+  import { ask } from "../../lib/ask";
   import { formatTime } from "../../lib/ui131/studio/time";
   import type { Studio } from "../../lib/design/studio.svelte";
   import type { Entry, Media } from "../../lib/design/types";
@@ -22,6 +23,9 @@
     text = "";
   }); };
   const change = (n: Entry<"note">) => run(async () => { if (changed.trim()) await studio.save("note", media.id, { ...n.data, text: changed.trim() }, n.id); editing = null; });
+  async function remove({ id }: Entry<"note">) {
+    if (await ask("Remove this note?", { ok: "Remove", detail: "This can't be undone.", danger: true })) await run(() => studio.remove(id));
+  }
 </script>
 
 <h3>Notes</h3>
@@ -35,7 +39,7 @@
       {:else}
         <p>{n.data.text}</p>
         <div class="foot muted"><span>{n.by}, {new Date(n.created_at).toLocaleDateString()}{n.revision !== studio.snapshot?.revision ? ", written on an earlier import" : ""}</span>
-          <button class="ghost" onclick={() => { editing = n.id; changed = n.data.text; }}>Change</button><button class="ghost" disabled={busy} onclick={() => run(() => studio.remove(n.id))}>Remove</button></div>
+          <button class="ghost" onclick={() => { editing = n.id; changed = n.data.text; }}>Change</button><button class="ghost" disabled={busy} onclick={() => remove(n)}>Remove</button></div>
       {/if}
     </li>
   {:else}<li class="muted none">No notes yet.</li>{/each}

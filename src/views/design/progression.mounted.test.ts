@@ -80,6 +80,16 @@ it("saves and applies a preset", async () => {
   const select = target.querySelector<HTMLSelectElement>("[aria-label='Saved presets']")!;
   select.value = "x"; select.dispatchEvent(new Event("change", { bubbles: true })); await settle();
   expect(target.textContent).toContain("1 recipe in Weaving");
+
+  const remove = vi.spyOn(studio, "remove").mockResolvedValue();
+  const answer = async (name: string) => { [...document.querySelectorAll<HTMLButtonElement>("dialog.ask button")].find(b => b.textContent === name)!.click(); await settle(); };
+  button("Delete preset").click(); await settle();
+  expect(document.querySelector("dialog.ask")!.textContent).toContain("Cloth");
+  await answer("Cancel");
+  expect(remove).not.toHaveBeenCalled();
+  button("Delete preset").click(); await settle();
+  await answer("Delete");
+  expect(remove).toHaveBeenCalledExactlyOnceWith("x");
 });
 
 it("says what is missing", async () => {

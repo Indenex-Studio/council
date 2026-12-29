@@ -7,12 +7,17 @@ import { api, type BackupStatus, type Project, type ThreadView as Snapshot } fro
 import { app } from "./state.svelte";
 import { chat } from "./chat.svelte";
 import { projects } from "./projects.svelte";
+import AccountSettings from "./AccountSettings.svelte";
 import BackupSettings from "./BackupSettings.svelte";
 import DeviceSettings from "./DeviceSettings.svelte";
 import Ask from "../views/Ask.svelte";
 import Files from "../views/Files.svelte";
 import Knowledge from "../views/Knowledge.svelte";
 import ProjectForm from "../views/ProjectForm.svelte";
+import IndexView from "../views/IndexView.svelte";
+import GalleryNotes from "../views/design/GalleryNotes.svelte";
+import RemoteSettings from "./RemoteSettings.svelte";
+import { Studio } from "./design/studio.svelte";
 import Settings from "../views/Settings.svelte";
 import Visuals from "../views/Visuals.svelte";
 import WorkerTimeline from "../views/WorkerTimeline.svelte";
@@ -86,6 +91,22 @@ const places: [string, string, string, () => Promise<MockInstance>][] = [
     show(Visuals, { project });
     return vi.spyOn(api, "visualDelete").mockResolvedValue();
   }],
+  ["a paired phone", "Remove", "Remove", async () => {
+    vi.spyOn(api, "remoteStatus").mockResolvedValue({ enabled: true, port: 1, listening: true, error: null, serve_command: "", url: null, public_host: "",
+      tailscale: { installed: true, running: true, state: "", dns_name: null, served: true }, cloudflared: { installed: false, running: false }, devices: [{ id: "d", name: "Pixel", last_seen: 1 }] } as never);
+    show(RemoteSettings, {});
+    return vi.spyOn(api, "remoteRevoke").mockResolvedValue();
+  }],
+  ["an Index topic", "×", "Remove", async () => {
+    show(IndexView, { q: "" });
+    return vi.spyOn(api, "indexDelete").mockResolvedValue();
+  }],
+  ["a note on a picture", "Remove", "Remove", async () => {
+    const studio = new Studio("p1");
+    studio.state = { ...studio.state, entries: [{ id: "n", kind: "note", subject: "m", revision: "", data: { text: "Too dark" }, by: "You", created_at: 1, updated_at: 1 }] as never };
+    show(GalleryNotes, { studio, media: { id: "m", kind: "image" } as never, time: 0, onseek: () => {} });
+    return vi.spyOn(studio, "remove").mockResolvedValue();
+  }],
   ["an account", "Remove", "Remove", async () => {
     show(Settings, {});
     [...root.querySelectorAll<HTMLElement>(".tab")].find(b => b.textContent.includes("Accounts"))!.click();
@@ -119,6 +140,21 @@ it("deletes the Knowledge entry that the question named", async () => {
   await press("Delete");
   await answer("Delete");
   expect(remove).toHaveBeenCalledExactlyOnceWith(entry.id);
+});
+
+it("gives the keyboard back after keeping the current sign-in", async () => {
+  show(AccountSettings, {});
+  await settle();
+  const again = () => [...root.querySelectorAll("button")].find(b => /^Sign in( again)?$/.test(b.textContent.trim()))!;
+  again().focus();
+  again().click();
+  await settle();
+  const keep = button("Keep the current one", root)!;
+  keep.focus();
+  keep.click();
+  await settle();
+  expect(button("Keep the current one", root)).toBeUndefined();
+  expect(document.activeElement).toBe(again());
 });
 
 it("takes a device off the list only after a yes", async () => {

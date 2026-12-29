@@ -103,6 +103,8 @@ it("saves versions, runs one again, compares and deletes", async () => {
   first.value = saved[0].id; first.dispatchEvent(new Event("change", { bubbles: true })); flushSync();
   expect(text()).toMatch(/Fee for one auction911/);
   click("Delete Sales displaced, version 2"); await settle();
+  expect(studio.entries("preset")).toHaveLength(2);
+  [...document.querySelectorAll<HTMLButtonElement>("dialog.ask button")].at(-1)!.click(); await settle();
   expect(studio.entries("preset")).toHaveLength(1);
 });
 

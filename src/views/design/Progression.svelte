@@ -1,5 +1,6 @@
 <script lang="ts">
   // Professions: which recipes a rank opens, what has to be made first, and what a rank changes.
+  import { ask } from "../../lib/ask";
   import { tick } from "svelte";
   import type { Project } from "../../lib/api.svelte";
   import type { Studio } from "../../lib/design/studio.svelte";
@@ -112,7 +113,9 @@
     } catch (error) { failed = String(error); }
   }
   async function removePreset() {
-    try { await studio.remove(preset); preset = ""; failed = null; } catch (error) { failed = String(error); }
+    const gone = presets.find(p => p.id === preset);
+    if (!gone || !await ask(`Delete the preset “${gone.data.name}”?`, { ok: "Delete", detail: "This can't be undone.", danger: true })) return;
+    try { await studio.remove(gone.id); if (preset === gone.id) preset = ""; failed = null; } catch (error) { failed = String(error); }
   }
   function usePreset(id: string) {
     preset = id;

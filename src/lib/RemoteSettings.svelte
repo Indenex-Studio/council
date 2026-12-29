@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "./ask";
   import { autoClear } from "./flash.svelte";
   import { onMount } from "svelte";
   import { api, onEvent, type RemoteStatus } from "./api.svelte";
@@ -76,7 +77,8 @@
     }
   }
 
-  async function revoke(id: string) {
+  async function revoke(id: string, name: string) {
+    if (!await ask(`Remove ${name}?`, { ok: "Remove", detail: "It can't open Council any more until you pair it again.", danger: true })) return;
     try {
       await api.remoteRevoke(id);
       await load();
@@ -162,7 +164,7 @@
       <span>Devices</span>
       <div>
         {#each st.devices as d (d.id)}
-          <div class="row small dev"><span class="grow">{d.name}</span><span class="muted">used {ago(d.last_seen)}</span><button class="ghost small" onclick={() => revoke(d.id)}>Remove</button></div>
+          <div class="row small dev"><span class="grow">{d.name}</span><span class="muted">used {ago(d.last_seen)}</span><button class="ghost small" onclick={() => revoke(d.id, d.name)}>Remove</button></div>
         {:else}
           <p class="small muted">No devices yet.</p>
         {/each}
