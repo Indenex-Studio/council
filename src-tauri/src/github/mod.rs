@@ -31,7 +31,7 @@ pub fn gh_program(st: &AppState) -> Result<PathBuf> {
 
 pub fn enabled(st: &AppState) -> Result<()> {
     if !st.settings().github_enabled {
-        bail!("GitHub features are off. Turn them on in Settings → Git and GitHub.");
+        bail!("GitHub features are off. Turn them on in Settings → GitHub and backup.");
     }
     Ok(())
 }

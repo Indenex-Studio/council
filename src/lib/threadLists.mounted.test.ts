@@ -63,6 +63,9 @@ it("puts what needs you first and finished work away, each with its number", () 
 it("tags workers and reviewers, and filters by them", async () => {
   shown = mount(WorkersPane, { target });
   flushSync();
+  expect(all(".wrow .tag").map(text)).toEqual(["Reviewer of T376", "Reviewer"]);
+  const details = target.querySelector<HTMLButtonElement>('[aria-label="Worker details"]')!;
+  flushSync(() => details.click());
   expect(all(".wrow .tag").map(text)).toEqual(["Worker", "Worker", "Reviewer of T376", "Worker", "Reviewer"]);
   press("Reviewers");
   expect(cards()).toEqual(["T450", "T451"]);
@@ -87,6 +90,9 @@ it("numbers the sidebar's threads and keeps lost reviews out of the active ones"
   const names = () => all(".thr").map((b) => text(b.querySelector(".num")) + " " + text(b.querySelector(".t")));
   expect(names()).toEqual(["T376 Prepaid land", "T323 CI migration · cloud check runner", "T450 Second look at the land fix"]);
   expect(text(all(".thr")[2].querySelector(".status"))).toBe("Review · Queued");
+  // Only what needs a look is written out. The dot and the tooltip tell the rest.
+  expect(all(".thr").map(b => !b.querySelector(".status.quiet"))).toEqual([true, false, false]);
+  expect(all(".thr")[2].title).toContain("T450 Second look at the land fix: Queued");
   press("▸Reviews");
   expect(names()).toContain("T413 Land claims");
 });

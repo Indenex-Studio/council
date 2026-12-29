@@ -1,10 +1,13 @@
 # Council shell handoff
 
-T616 owns the two header rows, project picker, thread rail, activity pane and navigation.
+T616 owns the header, project picker, thread rail, activity pane and navigation.
 The project picker opens project chat by default. Choosing a project-only destination from
-Ask first opens the picker and continues to that destination. The mark opens threads and
-settings on small screens. The ten workspace buttons stay in the scrolling header.
-Projects that turned the Design Studio on ([design-studio.md](design-studio.md)) get an eleventh, last.
+Ask first opens the picker and continues to that destination. The mark opens threads
+on small screens. The cog beside the picker opens Settings. The workspace tabs are Command, Focus, Work
+(Operations, Map, Review, Timeline, and Board for a project with one), Inbox and Library (Studio, Artifacts, Files,
+Knowledge, Parking lot). The Usage menu after them lists each account with its usage and state. A category shows the
+page that is open. Projects that turned the Design Studio on ([design-studio.md](design-studio.md)) get Design,
+last in Library. The tabs share the row with the picker, and get their own row at 1200 CSS pixels and below.
 At 950 CSS pixels and below, the two side panes collapse.
 
 ## Integration
@@ -17,7 +20,7 @@ At 950 CSS pixels and below, the two side panes collapse.
   Review opens src/views/ReviewDashboard.svelte. Timeline and Inbox are the two tabs of
   src/views/WorkspaceTimeline.svelte, over the shared data in src/lib/ui131/data.
   None of them answers a decision, authorizes a change or starts a job; they link to where that is done.
-- Appearance, palette and Aa open the Appearance tab in Settings. Preserve T617's
+- The palette and Aa open the Appearance tab in Settings. Preserve T617's
   applyCurrentAppearance effect.
   WorkspaceHeader consumes --nav-bar, --nav-tab, --nav-active and --nav-active-text.
   T619 owns WorkersPane inside the resizable activity rail.

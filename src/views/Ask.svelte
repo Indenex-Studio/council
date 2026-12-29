@@ -148,7 +148,7 @@
       <div class="seats row">
         {#each app.accounts as a (a.id)}
           {@const h = app.accountHealth(a.id)}
-          <label class="seat row" class:off={!isOn(a.id)} title={h === "signed_out" ? "Signed out: see Check setup" : h === "limited" ? "At its usage limit" : a.name}>
+          <label class="seat row" class:off={!isOn(a.id)} title={h === "signed_out" ? "Signed out: see Settings → Accounts" : h === "limited" ? "At its usage limit" : a.name}>
             <input type="checkbox" checked={isOn(a.id)} disabled={h === "signed_out"} onchange={(e) => (overrides[a.id] = e.currentTarget.checked)} />
             <BackendMark kind={a.kind} size={14} />
             {a.name}

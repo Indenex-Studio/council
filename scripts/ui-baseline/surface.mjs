@@ -11,9 +11,9 @@ export function surface({ page }) {
   const main = page.getByRole("main");
   const tabs = page.getByRole("navigation", { name: "Workspace" });
   const picker = page.locator("header details");
-  /** On a phone the rail with threads and settings is behind the Council button. */
+  /** On a phone the rail with threads is behind the Council button. */
   async function reach(button) {
-    const menu = page.getByRole("button", { name: "Threads and settings", exact: true });
+    const menu = page.getByRole("button", { name: /^Threads( and settings)?$/ });
     if (await menu.getAttribute("aria-expanded") !== "true") await menu.click();
     await button.click();
   }
@@ -22,7 +22,18 @@ export function surface({ page }) {
     if (await picker.getAttribute("open") === null) await picker.locator("summary").click();
     await button.click();
   }
-  const TABS = { Orchestration: "Operations", "Parking lot": "Parking lot", Visuals: "Studio" };
+  /** Pages under the header: the category whose menu has them, and their name there. */
+  const TABS = { Orchestration: ["Work", "Operations"], "Parking lot": ["Library", "Parking lot"], Visuals: ["Library", "Studio"], Artifacts: ["Library", "Artifacts"],
+    Board: ["Work", "Board"], Files: ["Library", "Files"], Knowledge: ["Library", "Knowledge"] };
+  /** Production has every page as a tab of its own, and the rest at the foot of the rail. */
+  const flat = async () => !await cog.count();
+  async function tabbed([category, label]) {
+    if (await flat()) return ["Artifacts", "Board", "Files", "Knowledge"].includes(label) ? reach(nav.locator(".shortcuts").getByRole("button", { name: label }))
+      : tabs.getByRole("button", { name: label }).click();
+    await tabs.getByRole("button", { name: new RegExp(`^${category}`) }).click();
+    await tabs.locator(".menu").getByRole("button", { name: label }).click();
+  }
+  const cog = page.getByRole("banner").getByRole("button", { name: "Settings", exact: true });
   return {
     nav, main,
     composer: main.getByLabel("Message", { exact: true }),
@@ -30,12 +41,24 @@ export function surface({ page }) {
     aside: page.getByRole("complementary"),
     project: id => pick(picker.getByRole("button", { name: named(id), exact: true })),
     /** Artifacts, Check setup, Settings. */
-    place: label => reach(nav.locator(".footer").getByRole("button", { name: label, exact: true })),
+    async place(label) {
+      if (await flat()) return reach(nav.locator(".footer").getByRole("button", { name: label, exact: true }));
+      if (label === "Settings") return cog.click();
+      // An account in the Usage menu opens its status in Settings.
+      if (label === "Check setup") {
+        await tabs.getByRole("button", { name: /^Usage/ }).click();
+        return tabs.locator(".acct").first().click();
+      }
+      await tabbed(TABS.Artifacts);
+      // With a project open this is the project's list first.
+      const all = main.getByRole("button", { name: "All artifacts", exact: true });
+      if (await all.count()) await all.click();
+    },
     ask: () => reach(nav.getByRole("button", { name: "Ask" })),
     index: () => reach(nav.getByRole("button", { name: "Index" })),
     /** A page of the open project: a tab under the header, or a shortcut in the rail. */
-    section: label => label in TABS ? tabs.getByRole("button", { name: TABS[label] }).click()
-      : reach(nav.locator(".shortcuts").getByRole("button", { name: label === "Settings" ? "Project settings" : label })),
+    section: label => label in TABS ? tabbed(TABS[label])
+      : reach(nav.getByRole("button", { name: label === "Settings" ? "Project settings" : label })),
     newThread: () => reach(nav.getByRole("button", { name: "New thread" })),
     newProject: () => pick(picker.getByRole("button", { name: "New project" })),
     async group() {
@@ -103,7 +126,7 @@ export async function workers(w) {
       return lists;
     }))) Object.assign(lists[name] ??= {}, rows);
   };
-  const menu = w.page.getByRole("button", { name: "Threads and settings", exact: true });
+  const menu = w.page.getByRole("button", { name: /^Threads( and settings)?$/ });
   const away = await menu.getAttribute("aria-expanded") !== "true";
   if (away) {
     await menu.click();

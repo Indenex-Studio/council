@@ -260,7 +260,7 @@ impl Place {
 /// The project's repository and board, or what is missing, in words for the person.
 fn place(st: &AppState, project: &str) -> Result<Place> {
     let project = st.store.project(project)?;
-    ensure!(st.settings().github_enabled, "GitHub is off in Council. Turn it on in Settings, under Git and GitHub.");
+    ensure!(st.settings().github_enabled, "GitHub is off in Council. Turn it on in Settings, under GitHub and backup.");
     let repo = project.github_repo.clone().filter(|r| !r.trim().is_empty()).context("This project has no GitHub repository yet. Choose it in the project's settings.")?;
     let board = project.board.clone().filter(|b| !b.trim().is_empty()).context("This project has no GitHub board yet. Choose it in the project's settings.")?;
     Ok(Place { project, repo, board, own: false })

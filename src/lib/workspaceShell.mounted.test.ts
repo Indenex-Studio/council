@@ -5,14 +5,18 @@ import App from "../App.svelte";
 import { api } from "./api.svelte";
 import { projects } from "./projects.svelte";
 import { app } from "./state.svelte";
+import { chat } from "./chat.svelte";
 import { layout } from "./remote.svelte";
 
 let shell: ReturnType<typeof mount>;
 const tabs = () => Array.from(document.querySelectorAll<HTMLButtonElement>('nav[aria-label="Workspace"] button'));
-const field = () => document.querySelector<HTMLTextAreaElement>("main .composer textarea")!;
-function click(i: number) {
-  flushSync(() => tabs()[i].click());
+/** Clicks a tab, inside its category's menu if it is in one. */
+function pick(name: string, category?: string) {
+  if (category) flushSync(() => tabs().find(t => t.firstChild!.textContent!.trim() === category)!.click());
+  flushSync(() => tabs().find(t => t.firstChild!.textContent!.trim() === name)!.click());
 }
+const current = () => tabs().find(t => t.hasAttribute("aria-current"))?.textContent?.trim().replace(/\s+/g, " ");
+const field = () => document.querySelector<HTMLTextAreaElement>("main .composer textarea")!;
 function key(k: string, ctrlKey = false) {
   flushSync(() => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: k, ctrlKey, bubbles: true, cancelable: true })));
 }
@@ -46,7 +50,7 @@ afterEach(async () => {
 
 it("keeps the same composer, scroll container and request through Focus and layered Escape", async () => {
   expect(tabs().map(t => t.firstChild?.textContent?.trim())).toEqual([
-    "Command", "Focus", "Studio", "Operations", "Review", "Map", "Timeline", "Inbox", "Parking lot", "Appearance",
+    "Command", "Focus", "Work", "Inbox", "Library", "Usage",
   ]);
   const editor = field();
   const history = document.querySelector<HTMLElement>("main .scroll")!;
@@ -55,7 +59,7 @@ it("keeps the same composer, scroll container and request through Focus and laye
   editor.value = "keep this";
   editor.dispatchEvent(new Event("input", { bubbles: true }));
   history.scrollTop = 87;
-  click(1);
+  pick("Focus");
   expect(document.querySelector(".shell.focused")).toBeTruthy();
   key("k", true);
   await tick();
@@ -79,14 +83,14 @@ it("keeps the same composer, scroll container and request through Focus and laye
 it("returns from project tabs to a worker deep link and keeps the inbox project scoped", () => {
   const thread = { kind: "thread", id: "t1", projectId: "p1" } as const;
   flushSync(() => app.view = thread);
-  for (const [index, section] of [[4,"review"], [5,"map"], [6,"timeline"], [7,"inbox"]] as const) {
-    click(index);
+  for (const [name, section] of [["Review","review"], ["Map","map"], ["Timeline","timeline"], ["Inbox","inbox"]] as const) {
+    pick(name, name === "Inbox" ? undefined : "Work");
     expect(app.view).toEqual({ kind: "project", id: "p1", section });
-    expect(tabs()[index].getAttribute("aria-current")).toBe("page");
+    expect(current()).toBe(name === "Inbox" ? "Inbox" : `Work · ${name}`);
   }
   flushSync(() => projects.openDecisions = [{ project_id: "other", question: "Other project" } as typeof projects.openDecisions[number]]);
   expect(document.querySelector("main")?.textContent).not.toContain("Other project");
-  click(0);
+  pick("Command");
   expect(app.view).toEqual(thread);
 });
 
@@ -94,7 +98,7 @@ it("carries a project tab through project selection and restores the desktop rai
   flushSync(() => { app.view = { kind: "ask" }; app.rightOpen = true; });
   flushSync(() => layout.narrow = true);
   expect(app.rightOpen).toBe(false);
-  click(6);
+  pick("Timeline", "Work");
   expect(document.querySelector("details[open]")).toBeTruthy();
   flushSync(() => document.querySelector<HTMLButtonElement>(".switcher .project")!.click());
   expect(app.view).toEqual({ kind: "project", section: "timeline", id: projects.list[0].id });
@@ -106,13 +110,75 @@ it("opens the worker map from the Map tab and scrolls a focused tab into view", 
   const seen: string[] = [];
   Element.prototype.scrollIntoView = function () { seen.push(this.textContent!.trim()); };
   try {
-    click(5);
+    pick("Map", "Work");
     expect(document.querySelector('main [aria-label="Task map"]')).toBeTruthy();
     expect(document.querySelector('main [aria-label="Worker views"] [aria-pressed="true"]')?.textContent?.trim()).toBe("Map");
     seen.length = 0;
-    tabs()[9].focus();
-    expect(seen).toEqual(["Appearance"]);
+    tabs()[4].focus();
+    expect(seen).toEqual(["Library"]);
   } finally {
     Reflect.deleteProperty(Element.prototype, "scrollIntoView");
   }
+});
+
+it("lists artifacts from the Library menu, for the open project or for all", () => {
+  pick("Artifacts", "Library");
+  expect(app.view).toEqual({ kind: "project", id: "p1", section: "artifacts" });
+  expect(current()).toBe("Library · Artifacts");
+  flushSync(() => [...document.querySelectorAll<HTMLButtonElement>("main button")].find(b => b.textContent === "All artifacts")!.click());
+  expect(app.view).toEqual({ kind: "artifacts" });
+  expect(current()).toBe("Library · Artifacts");
+  flushSync(() => app.view = { kind: "ask" });
+  pick("Artifacts", "Library");
+  expect(app.view).toEqual({ kind: "artifacts" });
+});
+
+it("closes an open category with Escape, a click elsewhere or a choice, and keeps the focus", async () => {
+  const menu = () => document.querySelector("header nav .menu");
+  const work = tabs()[2];
+  const open = () => { work.focus(); flushSync(() => work.click()); expect(menu()).toBeTruthy(); };
+  open();
+  key("Escape");
+  await tick();
+  expect([menu(), document.activeElement]).toEqual([null, work]);
+  open();
+  flushSync(() => document.querySelector("main")!.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+  expect(menu()).toBeNull();
+  pick("Map", "Work");
+  expect([menu(), document.activeElement]).toEqual([null, work]);
+});
+
+it("opens Settings from the cog beside the project picker, and lists usage beside Library", async () => {
+  app.settings = await api.settingsGet();
+  app.accounts = await api.accountsList();
+  await app.refreshStatus();
+  const cog = document.querySelector<HTMLButtonElement>('header button[aria-label="Settings"]')!;
+  expect(cog.previousElementSibling?.matches("details.sidebar")).toBe(true);
+  flushSync(() => cog.click());
+  expect(app.view).toEqual({ kind: "settings" });
+  expect(cog.getAttribute("aria-current")).toBe("page");
+  const { limits } = chat;
+  chat.limits = { [app.accounts[0].id]: { used_pct: 42 } } as typeof limits;
+  flushSync();
+  const usage = tabs().find(t => t.firstChild!.textContent!.trim() === "Usage")!;
+  expect(usage.querySelector(".dot.bad"), "one account is signed out").toBeTruthy();
+  flushSync(() => usage.click());
+  const rows = [...document.querySelectorAll<HTMLButtonElement>("header .acct")];
+  expect(rows.map(r => [r.querySelector(".used")!.textContent, r.querySelector(".dot")!.className.match(/ok|bad/)![0]]))
+    .toEqual([["42%", "ok"], ["Signed out", "bad"], ["Ready", "ok"]]);
+  flushSync(() => rows[0].click());
+  chat.limits = limits;
+  const page = document.querySelector("main .settings")!;
+  expect(page.querySelector("nav [aria-current]")?.textContent).toContain("Accounts");
+  expect(page.textContent).toContain("Signed in");
+  expect(page.textContent).toContain("Programs");
+});
+
+it("reaches the board, files, knowledge and project settings without the links at the foot of the rail", () => {
+  for (const [name, category, section] of [["Board", "Work", "board"], ["Files", "Library", "files"], ["Knowledge", "Library", "knowledge"]] as const) {
+    pick(name, category);
+    expect(app.view).toEqual({ kind: "project", id: "p1", section });
+  }
+  flushSync(() => document.querySelector<HTMLButtonElement>('nav.sidebar [aria-label="Project settings"]')!.click());
+  expect(app.view).toEqual({ kind: "project", id: "p1", section: "settings" });
 });
