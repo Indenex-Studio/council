@@ -11,12 +11,14 @@ import { features } from "./features.svelte";
 import { projects } from "./projects.svelte";
 import { app } from "./state.svelte";
 
+// One time for all: rows are sorted by it, so a millisecond between two of them would swap them.
+const now = Date.now();
 const row = (number: number, title: string, status: string, over: Partial<Thread> = {}): WorkerRow => ({
   project_name: "P", account_name: "A", running: false,
   thread: { id: "t" + number, number, title, status, project_id: "p", kind: "worker", backend: "claude", cloud: false, profile: "edit_in_worktree",
-    updated_at: Date.now(), started_at: null, last_activity: null, branch: null, worktree_path: null, cloud_monitor: null, issue: null, pr_url: null, ...over } as Thread });
+    updated_at: now, started_at: null, last_activity: null, branch: null, worktree_path: null, cloud_monitor: null, issue: null, pr_url: null, ...over } as Thread });
 const card = (number: number, title: string, part: string | null, lane: PlanCard["lane"] = "progress"): PlanCard => ({
-  id: "c" + number, number, title, url: "https://github.com/a/b/issues/" + number, kind: "issue", open: true, lane, column: null, reason: "", category: null, tags: [], assignees: [], workers: [], waiting: null, part, updated_at: Date.now() });
+  id: "c" + number, number, title, url: "https://github.com/a/b/issues/" + number, kind: "issue", open: true, lane, column: null, reason: "", category: null, tags: [], assignees: [], workers: [], waiting: null, part, updated_at: now });
 const part = (id: string, parent: string | null, title: string) => ({ id, parent, kind: "System" as const, title, summary: "", by: "You", updated_at: 1 });
 const plan: Plan = { auto: true, problem: null, board: { title: "B", url: "u", repo: "a/b" }, columns: [], lanes: {} as Plan["lanes"],
   cards: [card(1, "Hand line", "fish"), card(2, "Tidy the menus", null), card(3, "Night market", null, "planned")],
