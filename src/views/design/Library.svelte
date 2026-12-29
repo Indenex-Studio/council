@@ -87,7 +87,7 @@
   {#key page.id}<PageReader {studio} {page} onleave={() => leave(page.id)} />{/key}
 {:else}
   <div class="library" bind:this={list}>
-    <h2>Library</h2>
+    <h2>Pages</h2>
     {#if studio.place.subject}<p class="lost">“{studio.place.subject}” isn't among the pages of this version. It may have been renamed or removed.</p>{/if}
     {#if !pages.length}
       <p class="muted">This version has no design pages. Markdown files in the imported folder show up here.</p>
