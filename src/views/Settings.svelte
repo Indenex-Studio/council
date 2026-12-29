@@ -172,7 +172,7 @@
     [discarded, next, mark] = [true, null, marked()];
   }
 
-  type Toggle = "notifications" | "chunked_replies" | "resume_after_restart" | "autonomous_handoffs" | "single_owner" | "local_leads" | "cloud_first" | "cloud_overflow"
+  type Toggle = "notifications" | "chunked_replies" | "resume_after_restart" | "autonomous_handoffs" | "single_owner" | "local_leads" | "cloud_first" | "codex_reviews_here" | "cloud_overflow"
     | "coordinator_delegates" | "web_research" | "adaptive_routing" | "index_auto" | "parking_auto";
 
   // ---- shared tools (MCP servers) ----
@@ -330,6 +330,9 @@
     <h3>Cloud</h3>
     {@render toggle("cloud_first", "Cloud first", "Run the coordinator's new work as Codex cloud tasks unless it needs this computer.",
       "Work stays on this computer when it needs it: a GPU, artwork or graphical work, desktop-only apps or hardware (Blender, Gaea, Xcode, a USB device…), reviews, or when the coordinator asks for this computer, a model or a device. When every Codex account is at the limit below, work runs here.")}
+    {@render toggle("codex_reviews_here", "Codex reviews on this computer", "Claude tests finished work in the cloud. If that passes, Codex reviews it here with the results.",
+      "Codex only reads here: nothing is built or tested on this computer, and Codex doesn't start before the tests are in. It takes a worker slot while it reads. Critical work keeps its own two reviews. When Codex is almost out of usage, the first review counts alone. Off: one Codex cloud task does the whole review. Needs Cloud first, GitHub features and \"Hand off finished work by itself\".",
+      !draft.cloud_first || !draft.github_enabled || !draft.autonomous_handoffs)}
     {@render toggle("cloud_overflow", "Cloud overflow", "When every worker slot here is busy, move waiting work to a Codex cloud task.",
       "Only new, writable work in a project on GitHub moves (not reviews, graphical work, work with a chosen model or another computer). It keeps its branch and is reviewed and handed off like any cloud worker.")}
     <div class="grid limits">

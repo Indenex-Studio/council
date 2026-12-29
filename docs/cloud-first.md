@@ -98,6 +98,30 @@ what Council does with it: Council never reviews, publishes or merges anything f
 worker's branch, and a push to the reviewed branch makes the verdict stale. Claude Code on the web
 has no reliable end of turn, so read-only Claude cloud work stays unsupported, except reviews.
 
+### Codex reviews on this computer
+
+Long Codex cloud reviews often lose their connection, and their verdict with it. So with Settings →
+Workers → "Codex reviews on this computer" (`codex_reviews_here`, on by default), Council's own reviews
+have two steps ([projects/split_review.rs](../src-tauri/src/projects/split_review.rs)):
+
+1. A **Claude web session** reviews the commit. It runs every required check in the cloud, writes and
+   runs extra tests for what the change could break, and puts commands, tests and output in its report.
+   A failure goes back to the author at once, and Codex isn't started.
+2. Only after a pass, **Codex starts on this computer**, read-only, with that report in its task. It
+   builds and tests nothing here (`verify` refuses it).
+
+The commit needs both passes: until then it isn't finished or published. Each correction goes through
+both steps again, as a recheck. The decision is recorded once per commit (`codex-after-tests`).
+
+Codex never holds the work for good. When no permitted Codex account has enough usage, or Codex ends
+twice without a verdict, the first review counts alone and the worker's thread says why. When the
+tester ends without a verdict, the commit is reviewed the ordinary way.
+
+Reviews run in one step, as described above, when the setting, cloud first or handoffs are off, for critical
+work (two reviews of its own), when the policy requires another provider or keeps one of the two off
+reviews, when no Claude account can review on the web, for work on another computer, and for reviews
+that the coordinator starts.
+
 ### Reviews on Claude's web
 
 When the coordinator asks for a Claude reviewer, when every Codex account is out or nearly out of

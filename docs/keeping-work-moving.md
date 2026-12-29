@@ -162,6 +162,9 @@ In trials with codex-cli 0.178.0, 7 of 8 long Codex cloud turns lost their conne
 while the task went on. Writing messages meanwhile didn't prevent it, nor did splitting a long command into
 short ones. The cause is unknown.
 
+A review in two steps (tests by Claude in the cloud, then Codex on this computer) never waits for
+Codex for good: see [cloud-first.md](cloud-first.md#codex-reviews-on-this-computer).
+
 A reviewer is given what the worker was told after its task (`later_instructions` in
 `projects/autopilot.rs`), so that it doesn't fail work that a later message asked for.
 

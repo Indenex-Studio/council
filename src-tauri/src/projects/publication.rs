@@ -83,6 +83,9 @@ fn settled(st: &AppState, t: &Thread, head: &str, review: &Item) -> Result<()> {
     }
     let parts: Vec<String> = super::delivery::parts_of(&st.store, &t.id)?.into_iter().filter(super::delivery::Part::open).map(|p| p.output).collect();
     ensure!(parts.is_empty(), "Parts of this work aren't in its branch yet: {}. Take them in, or settle them with settle_part", parts.join("; "));
+    if let Some(why) = super::split_review::due(st, t, head) {
+        bail!("{why}");
+    }
     let open = super::delivery::open_ids(&st.store, &t.id)?;
     ensure!(open.is_empty(), "Review findings are still open: {}. A review has to confirm each one resolved", open.join(", "));
     Ok(())
