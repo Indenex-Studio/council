@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, isRemote } from "./api.svelte";
   import Markdown from "./Markdown.svelte";
+  import ZoomImage from "./ZoomImage.svelte";
   import CodeView from "./CodeView.svelte";
 
   let { projectId, name }: { projectId: string; name: string } = $props();
@@ -20,7 +21,7 @@
   {#if err}<div class="error-box small">{err}</div>{/if}
   {#if f}
     {#if f.kind === "image"}
-      <img src={f.content} alt={name} />
+      <ZoomImage src={f.content} alt={name} vector={/\.svg$/i.test(name)} />
     {:else if f.kind === "pdf"}
       <p class="small muted">PDF preview isn't shown inside Council. Use Open to view it in your PDF viewer.</p>
     {:else if f.kind === "markdown"}
@@ -36,5 +37,6 @@
 
 <style>
   .fp { display: flex; flex-direction: column; gap: 8px; }
-  img { max-width: 100%; border-radius: 6px; }
+  .fp :global(.zoomable) { align-self: flex-start; }
+  .fp :global(.zoomable img) { border-radius: 6px; }
 </style>

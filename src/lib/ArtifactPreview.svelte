@@ -8,6 +8,7 @@
   import { chat } from "./chat.svelte";
   import BackendMark from "./BackendMark.svelte";
   import Markdown from "./Markdown.svelte";
+  import ZoomImage from "./ZoomImage.svelte";
   import CodeView from "./CodeView.svelte";
   import CsvTable from "./CsvTable.svelte";
 
@@ -184,7 +185,7 @@
           <!-- Opaque origin: scripts run, but no same-origin, top navigation, popups or forms. -->
           <iframe title={a.title} src={url} sandbox="allow-scripts" referrerpolicy="no-referrer" class="frame"></iframe>
         {:else if a.kind === "svg" && url}
-          <div class="img"><img src={url} alt={a.title} /></div>
+          <div class="img"><ZoomImage src={url} alt={a.title} vector /></div>
         {:else if a.kind === "md"}
           <div class="doc"><Markdown text={content} /></div>
         {:else if a.kind === "csv"}
@@ -232,7 +233,7 @@
   .body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
   .frame { flex: 1; width: 100%; min-height: 360px; border: 1px solid var(--border); border-radius: 6px; background: #fff; }
   .img { background: repeating-conic-gradient(#ddd 0 25%, #fff 0 50%) 0 0 / 16px 16px; border-radius: 6px; padding: 12px; }
-  .img img { max-width: 100%; display: block; margin: auto; }
+  .img :global(.zoomable) { margin: auto; }
   .doc { padding: 4px 2px; }
   .editor { flex: 1; min-height: 300px; resize: vertical; font-size: 12.5px; }
   .diff { font-family: var(--mono); font-size: 12px; background: var(--code-bg); padding: 8px; border-radius: 6px; margin: 0; overflow: auto; }

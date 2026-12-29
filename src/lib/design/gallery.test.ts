@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { sample } from "./sample";
 import { decisions, history, pictureState } from "./decisions";
-import { beside, clampZoom, filterMedia, FIT, frameLength, mark, markText, stepFrame, usage, versions, zoomAt } from "./gallery";
+import { beside, filterMedia, frameLength, mark, markText, stepFrame, usage, versions } from "./gallery";
 import type { Media } from "./types";
 
 const used = usage(sample), h = history(decisions(sample, []));
@@ -31,12 +31,6 @@ it("orders versions and survives circles", () => {
   expect(versions(b, sample.media)).toEqual([a, b]);
   const circle = [{ ...a, compareWith: b.id }, b];
   expect(versions(circle[0], circle)).toHaveLength(2);
-});
-it("zooms around the pointer and keeps the picture on the stage", () => {
-  const z = zoomAt(FIT, 2, 100, 50, 800, 400);
-  expect(z).toEqual({ scale: 2, x: -100, y: -50 });
-  expect(zoomAt(z, 0.01, 0, 0, 800, 400)).toEqual(FIT);
-  expect(clampZoom({ scale: 2, x: 9999, y: -9999 }, 800, 400)).toEqual({ scale: 2, x: 400, y: -200 });
 });
 it("measures frames and steps by one", () => {
   expect(frameLength([0, 0.04])).toBeUndefined();

@@ -37,6 +37,15 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
   files and doesn't touch the work branch. `Council-Report: <thread id> <n> working: ...` proves that
   message `n` was read. `waiting:` carries a question, which goes to the coordinator. Council reads the
   branch with each read of the work branch and deletes it when the worker is done.
+- **Turn reports.** In a repository with Council's hook, Claude Code itself says when a turn ended: an
+  empty commit on `council-status-<hash>-turns`, `Council-Turn: <hash> <n> finished`, `background`
+  (something still runs) or `failed <why>`, for message `n`. The hash is the thread id's SHA-256, never
+  the id: a reviewer signs its verdict with that. Council then asks a session that stopped
+  without a finish line after a minute or two, once for each pushed commit, and a reviewer that stopped
+  without a verdict the same way. After that, silence counts as below. A report never counts as a finish
+  line or a verdict, and one about an older message or an older session says nothing. A usage limit isn't
+  asked about. An account, billing or model problem goes to the coordinator at once. See
+  [Adding the hook](#adding-the-hook).
 - **Silence.** A session owes an answer when it never pushed, or when its push failed review and it
   was sent something since. After 45 minutes without a push or check-in Council asks once. After 45
   more it starts a fresh session on the same thread and branch, from the last pushed commit and with
@@ -55,6 +64,19 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
   another session there was replaced in the last six hours. Critical work stays.
 
 The user is never sent to claude.ai to look for a session.
+
+### Adding the hook
+
+This repository has it. For another one, commit `.claude/hooks/turn_report.py` there and add the three
+entries of `.claude/settings.json` to its own. Council never does that by itself. Without it, or when a
+report can't be pushed, everything works by check-ins and silence alone.
+
+- It needs `python3` and does nothing on the user's computers or in sessions that Council didn't start.
+- Claude Code runs a repository's hooks only in cloud sessions that have exactly that one repository.
+  Council's sessions do.
+- A turn that the user interrupts reports nothing. Neither does one that ends with uncommitted or
+  unpushed work the first time, because Claude's cloud then sends the session back to it once.
+- The commit holds no files and nothing of the reply, because everyone who can see the repository can read it.
 
 ## Files of silent work
 

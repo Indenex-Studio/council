@@ -178,20 +178,21 @@ elif a[:2]==['api',f'repos/{canonical}/pulls']:
         print('[]')
 elif a[0]=='api':
     assert a[1].startswith((f'repos/{configured}/', f'repos/{canonical}/'))
-    # A worker's check-ins: "report" holds the message of the newest one, on a branch of its own.
-    if '/branches/council-status-' in a[1]:
-        import hashlib
-        if not (root/'report').exists(): sys.exit('Branch not found')
-        print(hashlib.sha1((root/'report').read_bytes()).hexdigest())
+    # A worker's check-ins and turn reports: "report" and "turns" hold the message of the newest one,
+    # each on a branch of its own.
+    import hashlib
+    def newest(f): return hashlib.sha1(f.name.encode()+f.read_bytes()).hexdigest()
+    if '/branches/council-status-' in a[1] or '/refs/heads/council-status-' in a[1]:
+        f=root/('turns' if a[1].endswith('-turns') else 'report')
+        if not f.exists(): sys.exit('Branch not found')
+        if '/branches/' in a[1]: print(newest(f))
+        else:
+            assert a[2:]==['--method','DELETE']
+            f.unlink()
         sys.exit(0)
-    if '/refs/heads/council-status-' in a[1]:
-        assert a[2:]==['--method','DELETE']
-        (root/'report').unlink()
-        sys.exit(0)
-    if '/commits/' in a[1] and (root/'report').exists():
-        import hashlib
-        if a[1].endswith(hashlib.sha1((root/'report').read_bytes()).hexdigest()):
-            print((root/'report').read_text())
+    for f in (root/'report', root/'turns'):
+        if '/commits/' in a[1] and f.exists() and a[1].endswith(newest(f)):
+            print(f.read_text())
             sys.exit(0)
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
     # The files a branch changed, one per line in "files".

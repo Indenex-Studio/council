@@ -165,6 +165,12 @@ fn follow_up_rule(t: &Thread, turn: i64) -> String {
     )
 }
 
+/// The rule as the session gets it, for the test of the hook that reads it.
+#[cfg(test)]
+pub(super) fn done_rule(t: &Thread, turn: i64) -> String {
+    if turn == 0 { finish_rule(t) } else { follow_up_rule(t, turn) }
+}
+
 /// The newest turn a commit message marks as finished for this worker, if it carries its trailer.
 pub fn finish_mark(message: &str, t: &Thread) -> Option<i64> {
     let bare = done_line(t, 0);
