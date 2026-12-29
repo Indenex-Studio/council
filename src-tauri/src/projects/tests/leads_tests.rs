@@ -651,3 +651,23 @@ async fn a_leads_worker_goes_where_the_rules_allow() {
     let row = r.call(Owner::Lead, &lead.id, "spawn_worker", args).await.unwrap();
     assert_eq!((&row["provider"], &row["cloud"]), (&json!("codex"), &json!(true)));
 }
+
+/// A lead runs on this computer, so it and a sign-in to its account exclude each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_waits_while_the_user_signs_in_to_its_account() {
+    let r = rig();
+    let seat = r.project.coordinator_account_id.clone().unwrap();
+    let closed = r.st.gate.close(&seat).unwrap();
+    let args = json!({"title": "Lead the export", "task": "Get the export button built.", "backend": "claude", "account": seat, "lead": true});
+    let row = r.call(Owner::Coordinator, "planner", "spawn_worker", args).await.unwrap();
+    let id = row["id"].as_str().unwrap();
+    coordinator::start_queued(&r.st, &r.sink).await;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let t = r.st.store.thread(id).unwrap();
+    assert_eq!((t.status.as_str(), t.account_id.as_deref()), ("queued", Some(seat.as_str())));
+    assert!(!r.d.path().join("lead-args").exists(), "nothing was started");
+    drop(closed);
+    coordinator::start_queued(&r.st, &r.sink).await;
+    r.idle(id).await;
+    assert_eq!(r.heard("Get the export button built."), 1);
+}
