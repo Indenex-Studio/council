@@ -878,6 +878,22 @@ async fn a_crash_that_waits_long_for_a_slot_is_still_resumed() {
 
 const MINUTE: i64 = 60_000;
 
+/// The supervisor as `start_supervisor` runs it, which also lists each status change (thread, new
+/// status) once it has been handled.
+fn watch_supervisor(st: &Arc<AppState>) -> Arc<Mutex<Vec<(String, String)>>> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StatusChange>();
+    *st.status_tx.lock().unwrap() = Some(tx);
+    let (st, handled) = (st.clone(), Arc::new(Mutex::new(vec![])));
+    let list = handled.clone();
+    tokio::spawn(async move {
+        while let Some(ch) = rx.recv().await {
+            coordinator::on_status(&st, &st.sink(), &ch).await;
+            list.lock().unwrap().push((ch.thread_id, ch.new));
+        }
+    });
+    handled
+}
+
 /// A finished worker whose head waits for a Codex cloud reviewer. The provider is only a stored
 /// monitor record: nothing here launches a cloud task. An earlier review of this head was replaced
 /// already, so this one is only reported (see [`CloudReview::first`]).
@@ -895,8 +911,12 @@ impl CloudReview {
         // A seat nobody has used yet: its notes stay in the store, where the test reads them.
         r.st().store.create_thread_kind(&r.project.id, "Coordinator", "Project chat", "claude", &r.author.id, None, "read_only", "user", "coordinator").unwrap();
         r.st().settings.write().unwrap().autonomous_handoffs = false;
+        let handled = watch_supervisor(r.st());
         let worker = r.spawn("Parser", "Implement the parser.", &[]).await;
-        until("the worker to finish", LIMIT, || (r.status(&worker) == "idle").then_some(())).await;
+        // Not only saved as idle: Council reads the setting when it handles that end. If handoffs were
+        // back on by then, it would start a reviewer of its own for this head.
+        let end = (worker.clone(), "idle".to_string());
+        until("Council to handle the worker's end", LIMIT, || handled.lock().unwrap().contains(&end).then_some(())).await;
         let head = current_head(r.st(), &r.st().store.thread(&worker).unwrap()).await.unwrap();
         let codex = r.st().store.add_account(BackendKind::Codex, "codex", Some(&r._root.path().join("acct-codex"))).unwrap();
         let review = r.st().store.insert_thread(&r.project.id, "Review: Parser", "Review it.", "codex", &codex.id, None, "read_only", autopilot::ORIGIN, "worker", true).unwrap();

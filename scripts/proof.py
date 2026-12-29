@@ -71,8 +71,7 @@ HEARTBEAT = 60
 
 # How each test runner reports (tests passed, tests skipped). A step fails unless some test really ran,
 # so a filter or a broken runner that runs nothing can't count as a pass.
-# Tests a filter left out make the whole line not count.
-CARGO = r"^test result: ok\. (?P<passed>\d+) passed; 0 failed; (?P<skipped>\d+) ignored; \d+ measured; 0 filtered out"
+CARGO = r"^test result: ok\. (?P<passed>\d+) passed; 0 failed; (?P<skipped>\d+) ignored; \d+ measured; (?P<left_out>\d+) filtered out"
 VITEST = r"^\s*Tests\s+(?P<passed>\d+) passed(?: \| (?P<skipped>\d+) skipped)?"
 UNITTEST = r"^Ran (?P<ran>\d+) tests? in .*\n\nOK(?: \((?:.*?skipped=(?P<skipped>\d+))?.*\))?$"
 
@@ -158,17 +157,71 @@ def build(name):
     return "app and front end built"
 
 
+def unsigned():
+    """The environment for the Rust tests. A cloud container may sign every commit through a helper; the tests make
+    thousands of throwaway commits in temporary folders, and signing those only takes time."""
+    n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    return {**os.environ, "GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "commit.gpgsign", f"GIT_CONFIG_VALUE_{n}": "false"}
+
+
+def libtest(name, command, passed_elsewhere=frozenset()):
+    """Run one Rust test program: every test compiled into it, except the ignored ones and those named in
+    `passed_elsewhere`. Its own counts must say that exactly those ran. Returns (names that passed, number ignored)."""
+    cwd, env = ROOT / "src-tauri", unsigned()
+    listed, ignored = (re.findall(r"^(\S+): test$", run(name, [*command, "--", "--list", "--format", "terse", *only], cwd, env), re.M)
+                       for only in ([], ["--ignored"]))
+    every = set(listed) - set(ignored)
+    if not every or len(set(listed)) != len(listed):
+        raise Failed(f"`{' '.join(command)}` lists no tests, or one name twice")
+    here = every - passed_elsewhere
+    if not here:
+        raise Failed(f"`{' '.join(command)}` has no test of its own")
+    # Without a filter unless something is left out: then the names, each in full.
+    chosen = ["--", "--exact", *sorted(here)] if here != every else []
+    said = [m.groupdict() for m in re.finditer(CARGO, run(name, [*command, *chosen], cwd, env), re.M)]
+    skipped = 0 if chosen else len(ignored)
+    # Libtest runs what it lists and the filter lets through, so these three counts leave no room for another set.
+    if said != [{"passed": str(len(here)), "skipped": str(skipped), "left_out": str(len(listed) - len(here) - skipped)}]:
+        raise Failed(f"`{' '.join(command)}` did not run exactly the {len(here)} tests it had to")
+    return here, len(ignored)
+
+
+# What the app's own library passed in this run, for the headless check. Each run is a process of its own.
+IN_APP = set()
+
+
 def rust(name):
+    IN_APP.clear()
+    programs = (["--lib"], ["--test", "integration"], ["--test", "devices"])
+    # Built together, so cargo compiles their parts side by side.
+    run(name, ["cargo", "test", "--locked", *(a for p in programs for a in p), "--no-run"], ROOT / "src-tauri")
+    passed = skipped = 0
     # The integration tests start the real `council mcp` helper with stand-in Claude and Codex programs.
-    return counted(name, CARGO,
-                   (["cargo", "test", "--locked", "--lib"], ROOT / "src-tauri"),
-                   (["cargo", "test", "--locked", "--test", "integration"], ROOT / "src-tauri"),
-                   (["cargo", "test", "--locked", "--test", "devices"], ROOT / "src-tauri"))
+    for program in programs:
+        ran, left_out = libtest(name, ["cargo", "test", "--locked", *program])
+        passed, skipped = passed + len(ran), skipped + left_out
+        if program == ["--lib"]:
+            IN_APP.update(ran)
+    return f"{passed} tests passed, {skipped} skipped"
+
+
+def headless_only():
+    """How many tests only the headless build has: the command handlers' own, and the ones that
+    scripts/orchestration-offline.py writes around them. Counted in the source, so one that is
+    written but not compiled or not run shows."""
+    sources = (ROOT / "src-tauri/src/orchestration/handler_tests.rs", ROOT / "scripts/orchestration-offline.py")
+    return sum(len(re.findall(r"#\[(?:tokio::)?test\b", path.read_text())) for path in sources)
 
 
 def offline(name):
+    """The app's library built again without Tauri. A test that just passed in the build that ships isn't run a second
+    time against stand-ins; when the Rust check didn't get that far, every test runs here. See docs/proof.md."""
     run(name, [sys.executable, "-B", "scripts/orchestration-offline.py"])
-    return counted(name, CARGO, (["cargo", "test", "--manifest-path", "target/core/Cargo.toml", "--lib"], ROOT / "src-tauri"))
+    ran, skipped = libtest(name, ["cargo", "test", "--manifest-path", "target/core/Cargo.toml", "--lib"], frozenset(IN_APP))
+    own, written = sum(t.startswith("orchestration_commands::") for t in ran), headless_only()
+    if not written or own != written:
+        raise Failed(f"the headless build ran {own} of the {written} tests that only it has (orchestration_commands::)")
+    return f"{len(ran)} tests passed, {skipped} skipped" + ("; the rest passed in the Rust check" if IN_APP else "")
 
 
 def desktop(home, **extra):
@@ -661,6 +714,8 @@ def main():
     args = parser.parse_args()
     # Where rustup puts cargo. A shell that started before --setup, or a new one after it, may not have it.
     os.environ["PATH"] += os.pathsep + str(Path.home() / ".cargo/bin")
+    # No debugger is used here, and debug info makes every build slower and far larger. Council's image has the same.
+    os.environ.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     if args.landed:
         return landed(args.base)
     if args.run:

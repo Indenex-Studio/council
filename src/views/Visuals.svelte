@@ -4,13 +4,13 @@
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
   import { api, onEvent, type Project, type Visual } from "../lib/api.svelte";
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { annotations } from "../lib/ui131/studio/annotations";
   import { revision, short, type Revision } from "../lib/ui131/studio/media";
   import Studio from "../lib/ui131/studio/Studio.svelte";
   import VisualThumb from "../lib/VisualThumb.svelte";
 
-  let { project }: { project: Project } = $props();
+  let { project, open = null }: { project: Project; open?: string | null } = $props();
   let list = $state.raw<Visual[]>([]);
   let studio = $state.raw<Revision | null>(null);
   let loading = $state(false);
@@ -52,6 +52,14 @@
     void projects.visualsTick;
     void refresh();
     return () => { request++; };
+  });
+  // Opened from a chat or card: show that media once the list has it.
+  let wanted = $state(untrack(() => open));
+  $effect(() => {
+    const v = wanted && list.find(x => x.id === wanted);
+    if (!v) return;
+    wanted = null;
+    studio = revision(v);
   });
   onMount(() => {
     const off = onEvent("remote-reconnected", () => void refresh());
@@ -142,6 +150,7 @@
       <div class="card tile" class:approved={v.status === "approved"} class:changes={v.status === "changes"}>
         <VisualThumb id={v.id} mime={v.mime} caption={v.caption} size={260} onopen={() => studio = revision(v)} />
         <div class="row small"><span class="chip">{label[v.kind]}</span>{#if statusText[v.status]}<span class="chip st">{statusText[v.status]}</span>{/if}<span class="grow"></span><span class="muted">{new Date(v.created_at).toLocaleString()}</span></div>
+        {#if v.before_id && list.some(x => x.id === v.before_id)}<div class="small muted">Before and after: open to compare</div>{/if}
         {#if v.caption}<div class="small cap">{v.caption}</div>{/if}
         {#if v.feedback}<div class="small muted">You said: {v.feedback}</div>{/if}
         <div class="row small">

@@ -1,7 +1,8 @@
 # Design Studio
 
 An optional part of a project for people who make a game. Turn it on in the project's settings (Show the Design tab),
-then import a folder. It shows the folder's design pages, recipes, art, studies and decisions, and links them.
+then import a folder. It shows the folder's design pages, recipes, art, studies and decisions, and links them. Its Plan tab works without
+an import: see [plan-board.md](plan-board.md).
 
 ## What an import does
 

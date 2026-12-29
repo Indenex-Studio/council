@@ -260,7 +260,7 @@ fn visual_recipe(references: Vec<&str>) -> Value {
         "references":references,
         "concept":"Share concept art with share_media and wait for user approval via request_visual_signoff before building.",
         "baseline":"Record references, scene, fixed cameras, lighting, resolution, seed, frame and engine version. Capture real before renders.",
-        "progress":"Share milestone images. Compare actual Blender or Godot after renders to the matched before views and approved references.",
+        "progress":"Share milestone images. Compare actual Blender or Godot after renders to the matched before views and approved references. Keep before and after as two separate files, never one joined image.",
         "interaction":"When supported, run the scene, replay real inputs and capture motion, transitions and collisions. Inspect clipping and intersections throughout movement.",
         "performance":"Compare measured frame times or render times under the same workload and hardware. Supply captures and measurements.",
         "finish":"Share final visuals, obtain current-commit review, then request user visual sign-off for the same branch and commit."

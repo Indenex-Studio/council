@@ -1,5 +1,6 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
 import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
+import type { Category, Lane, NewCard, PartChange, Plan } from "./design/plan";
 import type { DesignState, Entry as DesignEntry, EntryDataOf, EntryKind, Evidence, ImportPreview, StoredFile } from "./design/types";
 import { forgetHistory } from "./historyCache";
 import { readGroupList } from "./groupLists";
@@ -21,12 +22,14 @@ const DESKTOP_ONLY = "That only works in Council on your computer.";
 let sent = 0;
 let reached = 0;
 
-async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const request = ++sent;
   let r: Response;
   try {
-    r = await fetch(`/api/invoke/${cmd}`, { method: "POST", headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify(args ?? {}) });
+    r = await fetch(`/api/invoke/${cmd}`, { method: "POST", headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify(args ?? {}), signal });
   } catch {
+    // Given up here, which says nothing about the connection.
+    if (signal?.aborted) throw "Cancelled";
     if (request > reached && !remoteState.offline) {
       remoteState.offline = true;
       if (!lostAt) emit("remote-lost", { stream: false });
@@ -48,12 +51,13 @@ async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Pro
   return j.ok as T;
 }
 
-async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+/** `signal` ends a Remote request. The desktop app can't take back a call to Rust. */
+async function invoke<T>(cmd: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   if (import.meta.env.DEV && !inTauri) {
     const { mockInvoke } = await import("./devmock");
     return mockInvoke<T>(cmd, args);
   }
-  if (isRemote) return remoteInvoke<T>(cmd, args);
+  if (isRemote) return remoteInvoke<T>(cmd, args, signal);
   return tauriInvoke<T>(cmd, args);
 }
 
@@ -530,6 +534,8 @@ export interface Visual {
   status: "new" | "approved" | "changes";
   feedback: string | null;
   created_at: number;
+  /** The media this one is the "after" of. */
+  before_id?: string | null;
 }
 
 /** Where the window loads a shared image from (a placeholder drawing in the browser dev mock). */
@@ -1105,7 +1111,7 @@ export const api = {
   threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }).then(result => { forgetHistory({ kind: "thread", id }); return result; }),
   threadChanges: (id: string) => invoke<FileChange[]>("thread_changes", { id }),
   threadRunning: (id: string) => invoke<boolean>("thread_running", { id }),
-  workersList: () => invoke<WorkerRow[]>("workers_list"),
+  workersList: (signal?: AbortSignal) => invoke<WorkerRow[]>("workers_list", undefined, signal),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<UpdateStatus>("update_check"),
   updateInstall: () => invoke<void>("update_install"),
@@ -1183,6 +1189,30 @@ export const api = {
   designEntryDelete: (projectId: string, id: string) => invoke<void>("design_entry_delete", { projectId, id }),
   /** Writes an export (.md, .json or .csv) to a path the person chose in the Save dialog. */
   designExport: (path: string, text: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("design_export", { path, text }),
+  /** The Plan board: the project's GitHub board, with what Council knows about each card. `refresh` asks GitHub again. */
+  designPlan: (projectId: string, refresh = false) => invoke<Plan>("design_plan", { projectId, refresh }),
+  /** Turns Council's own upkeep of the board on or off, and says which column each lane uses. */
+  designPlanSet: (projectId: string, auto: boolean, lanes: Record<Lane, string | null>) => invoke<Plan>("design_plan_set", { projectId, auto, lanes }),
+  /** Makes a GitHub issue with its labels, in Planned. Without a number GitHub couldn't be reached, and Council tries again. */
+  designPlanAdd: (projectId: string, card: NewCard) => invoke<{ number: number | null; plan: Plan }>("design_plan_add", { projectId, card }),
+  /** Asks the coordinator to start on a card, in the project chat. */
+  designPlanStart: (projectId: string, number: number) => invoke<void>("design_plan_start", { projectId, number }),
+  designPlanMove: (projectId: string, id: string, lane: Lane) => invoke<Plan>("design_plan_move", { projectId, id, lane }),
+  /** Drops a card that never got onto GitHub's board. */
+  designPlanDrop: (projectId: string, id: string) => invoke<Plan>("design_plan_drop", { projectId, id }),
+  designPlanTag: (projectId: string, id: string, category: Category | null, tags: string[]) => invoke<Plan>("design_plan_tag", { projectId, id, category, tags }),
+  /** One version of a design doc, as Markdown. */
+  designPlanDoc: (projectId: string, id: string, version: number) => invoke<string>("design_plan_doc", { projectId, id, version }),
+  /** A new version, or a new doc without `id`. `number` links it to a card. */
+  designPlanDocSave: (projectId: string, doc: { id: string | null; title: string; text: string; number: number | null }) => invoke<Plan>("design_plan_doc_save", { projectId, ...doc }),
+  /** Adds a part to the design model, or changes one. */
+  designPlanPartSave: (projectId: string, part: PartChange) => invoke<Plan>("design_plan_part_save", { projectId, part }),
+  /** Takes a part out. What is in it moves up. */
+  designPlanPartRemove: (projectId: string, id: string) => invoke<Plan>("design_plan_part_remove", { projectId, id }),
+  /** Says which part a card (by issue number) or a doc (by ID) belongs to. */
+  designPlanFile: (projectId: string, what: { number: number } | { doc: string }, part: string | null) => invoke<Plan>("design_plan_file", { projectId, number: null, doc: null, ...what, part }),
+  /** Asks the coordinator to build or tidy the design model. */
+  designPlanArrange: (projectId: string) => invoke<void>("design_plan_arrange", { projectId }),
   /** What GitHub says about links in the project's own repository. Read-only. */
   designEvidence: (projectId: string, urls: string[], refresh = false) => invoke<Evidence[]>("design_evidence", { projectId, urls, refresh }),
   selftestMode: () => invoke<string | null>("selftest_mode"),

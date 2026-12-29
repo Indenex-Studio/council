@@ -366,6 +366,83 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS design_entries_project ON design_entries(project_id, created_at);
     "#,
+    // 26: the Design Studio's plan board (src/design/plan). GitHub's board holds the cards. These rows hold
+    // what Council did with them, cards that are still on their way to GitHub, and which docs go with which.
+    r#"
+    CREATE TABLE IF NOT EXISTS plan_projects(
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        auto INTEGER NOT NULL DEFAULT 0,
+        since INTEGER NOT NULL DEFAULT 0,
+        lanes TEXT NOT NULL DEFAULT '{}',
+        error TEXT,
+        retry_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS plan_parts(
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        parent TEXT REFERENCES plan_parts(id) ON DELETE SET NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        by_name TEXT NOT NULL,
+        place INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS plan_parts_project ON plan_parts(project_id);
+    CREATE TABLE IF NOT EXISTS plan_cards(
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        repo TEXT NOT NULL COLLATE NOCASE,
+        number INTEGER,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        labels TEXT NOT NULL DEFAULT '[]',
+        labelled INTEGER NOT NULL DEFAULT 1,
+        thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+        part_id TEXT REFERENCES plan_parts(id) ON DELETE SET NULL,
+        by_name TEXT NOT NULL DEFAULT '',
+        why TEXT NOT NULL DEFAULT '',
+        seen TEXT,
+        lane TEXT,
+        board TEXT,
+        board_column TEXT,
+        reason TEXT NOT NULL DEFAULT '',
+        tries INTEGER NOT NULL DEFAULT 0,
+        retry_at INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(project_id, repo, number)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS plan_cards_thread ON plan_cards(thread_id) WHERE thread_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS plan_pulls(
+        url TEXT PRIMARY KEY,
+        state TEXT NOT NULL,
+        checked_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS plan_docs(
+        artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        part_id TEXT REFERENCES plan_parts(id) ON DELETE SET NULL,
+        behind INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS plan_doc_cards(
+        artifact_id TEXT NOT NULL REFERENCES plan_docs(artifact_id) ON DELETE CASCADE,
+        number INTEGER NOT NULL,
+        PRIMARY KEY(artifact_id, number)
+    );
+    CREATE TABLE IF NOT EXISTS plan_log(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        number INTEGER,
+        title TEXT NOT NULL,
+        text TEXT NOT NULL,
+        why TEXT NOT NULL,
+        by_name TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS plan_log_project ON plan_log(project_id, id);
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -458,6 +535,9 @@ fn ensure_image_schema(conn: &Connection) -> Result<()> {
     }
     if !has_column(&tx, "messages", "prompt_id")? {
         tx.execute_batch("ALTER TABLE messages ADD COLUMN prompt_id TEXT;")?;
+    }
+    if !has_column(&tx, "visuals", "before_id")? {
+        tx.execute_batch("ALTER TABLE visuals ADD COLUMN before_id TEXT;")?;
     }
     tx.execute_batch("
         CREATE TABLE IF NOT EXISTS send_routes(id TEXT PRIMARY KEY, binding BLOB NOT NULL);
