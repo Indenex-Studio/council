@@ -64,7 +64,8 @@ didn't pass by the same name in this very run: today the nine `orchestration_com
 tests fail, or never ran, every headless test runs.
 
 Each Rust test program is asked for its list of tests, and its counts must be that list less the ignored and the
-left out ones. The headless-only tests are also counted in the source, so losing one fails the check.
+left out ones. The headless-only tests are also counted in the source, so one that is written there but not compiled
+or not run fails the check.
 
 What this gives up: a shared test that fails only against the stand-ins or against the features that crates have
 without Tauri (18 of them differ), neither of which ships, and a second try at catching a test that fails now and

@@ -207,7 +207,8 @@ def rust(name):
 
 def headless_only():
     """How many tests only the headless build has: the command handlers' own, and the ones that
-    scripts/orchestration-offline.py writes around them. Counted in the source, so a lost one shows."""
+    scripts/orchestration-offline.py writes around them. Counted in the source, so one that is
+    written but not compiled or not run shows."""
     sources = (ROOT / "src-tauri/src/orchestration/handler_tests.rs", ROOT / "scripts/orchestration-offline.py")
     return sum(len(re.findall(r"#\[(?:tokio::)?test\b", path.read_text())) for path in sources)
 
