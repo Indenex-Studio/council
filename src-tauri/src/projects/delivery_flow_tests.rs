@@ -558,7 +558,7 @@ async fn a_late_failure_of_critical_work_outlives_the_first_of_two_passes() {
     assert!(answer(&r, &at_new[1], json!({})).await.unwrap_err().to_string().contains("Empty input panics"));
     assert_ne!(r.status(&id), "done");
     answer(&r, &at_new[1], json!({"resolved": ["F1"]})).await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + LIMIT;
     while r.status(&id) != "done" {
         assert!(Instant::now() < deadline, "{:?} {:?} {:?}", r.summary(), autopilot::history(r.st(), &id), r.st().store.items(&id, None).unwrap().iter().map(|i| format!("{} {} {:?}", i.kind, i.text, i.data)).collect::<Vec<_>>());
         tokio::time::sleep(Duration::from_millis(50)).await;
