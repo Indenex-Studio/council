@@ -718,7 +718,17 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 for key in ["effort","speed","pinned","model"] {
                     if let Some(v) = args.get(key) { options[key] = v.clone(); }
                 }
+                let asked = options.clone();
                 let mut account = crate::orchestration::delegate_or_default(st,&project,args,&mut options)?;
+                // An account near its limit gives way to another, but not to a provider whose work the
+                // user keeps out of the cloud.
+                if g.owner == Owner::Lead && !projects::leads::cloud(st, &project, account.kind.as_str()) {
+                    options = asked;
+                    account = crate::orchestration::delegate(st, &project, args, &options)?;
+                    if !projects::leads::cloud(st, &project, account.kind.as_str()) {
+                        bail!("Your workers run in the cloud. The accounts that may do that are at their usage limit, and the user doesn't let {} work run there. End your turn with a line `{}` that says so", account.kind.as_str(), projects::leads::REPORT);
+                    }
+                }
                 let defaults = options["task"]["routing_fallback"] == true && task["routing_fallback"] != true;
                 let task = options["task"].clone();
                 let rerouted = crate::orchestration::rerouted_from(args, &account);

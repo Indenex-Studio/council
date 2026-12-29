@@ -396,8 +396,11 @@ it("saves a program path from Accounts", async () => {
   expect(await store()).toEqual({ ...opened, claude_path: "/opt/claude" });
 });
 
-it("allows local leads only with one owner and handoffs", async () => {
-  await reopen({ single_owner: true, autonomous_handoffs: true, local_leads: true });
+it("allows local leads only with one owner, handoffs and GitHub features", async () => {
+  await reopen({ single_owner: true, autonomous_handoffs: true, local_leads: true, github_enabled: false });
+  await tab("Workers");
+  expect($<HTMLInputElement>("#set-local_leads").disabled).toBe(true);
+  await reopen({ github_enabled: true });
   await tab("Workers");
   expect($<HTMLInputElement>("#set-local_leads").disabled).toBe(false);
   $("#set-single_owner").click();
