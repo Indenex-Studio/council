@@ -111,7 +111,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
                 return;
             }
         }
-        if !may_clear || at_work(st, &t) || auto_publish::held(st, &t.id).is_some()
+        if !may_clear || at_work(st, &t) || auto_publish::held(st, &t.id).is_some() || super::pause::is(st, &t.project_id)
             || !due(st, format!("clear:{}:{evidence}{}", t.id, player_reports::ok_key(st, &t)))
         {
             continue;
@@ -213,6 +213,7 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
         // Turned down meanwhile. If somebody else cleared it meanwhile, the label is right.
         ensure!(!autopilot::turned_down(st, &t.id, head), "it was turned down meanwhile");
         auto_publish::not_held(st, &t.id)?;
+        super::pause::going(st, &t.project_id)?;
         asked_for_more(st, &t)?;
         checkout_at(&t, head)?;
         approved.recheck(st, &t)
@@ -230,7 +231,7 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
             Ok(false)
         }
         Ok(clearance::Clearance::Unused) => Ok(false),
-        Err(e) if autopilot::may_pass(&e) => Err(e),
+        Err(e) if autopilot::may_pass(&e) || super::pause::caused(&e) => Err(e),
         Err(e) => {
             autopilot::report_once(st, sink, &t, head, "clear-failed", &format!("Couldn't clear {url} for merging: {e:#}."))?;
             Ok(false)

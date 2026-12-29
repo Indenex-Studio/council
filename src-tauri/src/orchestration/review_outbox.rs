@@ -275,6 +275,7 @@ pub fn claim(
     reviewer.session_id = None;
     reviewer.worktree_path = None;
     reviewer.branch = None;
+    ensure!(!crate::projects::pause::is(st, &s.project), "The project is paused");
     if let Some(mut input) = orchestration::dispatch::planner_input(st, &reviewer)? {
         let tasks = input["tasks"]
             .as_array_mut()

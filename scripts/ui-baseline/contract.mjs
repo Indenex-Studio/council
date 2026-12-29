@@ -21,7 +21,14 @@ export const SLICES = {
   workers: { covers: "Workers, queue, confirmed and unconfirmed activity", scenarios: ["300 workers", "switch workers", "left alone", "hidden window", "requests"], reads: {}, unread: {}, gone: {} },
   review: { covers: "Findings, checks and decisions tied to a revision", scenarios: ["requests and reviews", "switch workers", "media"], reads: {}, unread: {}, gone: {} },
   look: { covers: "Linen, Driftwood, type and spacing", scenarios: ["preferences", "layout", "keyboard"], reads: {}, unread: {}, gone: {} },
-  overview: { covers: "Operations, Map, Timeline and Monitor", scenarios: ["every view", "left alone", "hidden window", "300 workers"], reads: {}, unread: {}, gone: {} },
+  overview: { covers: "Operations, Map, Timeline and Monitor", scenarios: ["every view", "left alone", "hidden window", "300 workers"],
+    // Deliverables, which production doesn't have, read with the dashboard above them: once on opening, then every
+    // five seconds while Orchestration is on screen. They stop with it, also while the window is hidden.
+    reads: {
+      "every view on the desktop": { orchestration: { project_delivery: 1 } },
+      "hidden window": { "Orchestration open for 1 min": { project_delivery: 12 } },
+      "left alone": { Orchestration: { project_delivery: 1 } },
+    }, unread: {}, gone: {} },
   media: { covers: "Bookmarks, visual comparison and annotation", scenarios: ["media", "every view", "switch projects"], reads: {}, unread: {}, gone: {} },
 };
 

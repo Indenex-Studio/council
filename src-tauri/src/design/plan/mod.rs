@@ -236,9 +236,16 @@ struct Place {
     project: Project,
     repo: String,
     board: String,
+    /// Council's own upkeep, which a pause stops. What a person asks for right now goes on.
+    own: bool,
 }
 
 impl Place {
+    /// Asked right before each change on GitHub.
+    fn going(&self, st: &AppState) -> Result<()> {
+        if self.own { crate::projects::pause::going(st, &self.project.id) } else { Ok(()) }
+    }
+
     /// How a card remembers the board it was put on.
     fn key(&self) -> String {
         self.board.trim().to_lowercase()
@@ -251,7 +258,7 @@ fn place(st: &AppState, project: &str) -> Result<Place> {
     ensure!(st.settings().github_enabled, "GitHub is off in Council. Turn it on in Settings, under Git and GitHub.");
     let repo = project.github_repo.clone().filter(|r| !r.trim().is_empty()).context("This project has no GitHub repository yet. Choose it in the project's settings.")?;
     let board = project.board.clone().filter(|b| !b.trim().is_empty()).context("This project has no GitHub board yet. Choose it in the project's settings.")?;
-    Ok(Place { project, repo, board })
+    Ok(Place { project, repo, board, own: false })
 }
 
 /// The board as last read, or read now when that is too long ago.

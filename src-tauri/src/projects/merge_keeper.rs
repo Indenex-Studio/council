@@ -208,11 +208,14 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
     let book = Book { st, repo, configured: destination.configured(), now };
     let mut waiting = vec![];
     let mut stuck = false;
+    let mut paused = super::pause::is(st, &p.id);
     for (number, url, head) in robot::cleared(st, repo, &base).await? {
         // A pass merges whatever has the label, so what must not merge loses it first.
         let workers = book.workers(number, &url)?;
         let owner = workers.last().and_then(|t| st.store.project(&t.project_id).ok());
         let p = owner.as_ref().unwrap_or(p);
+        // One pass merges every cleared pull request, so none runs while one of them has to wait.
+        paused |= super::pause::is(st, &p.id);
         match unlabel(st, sink, p, &book, &workers, (number, &url, &head)).await {
             Ok(taken) => {
                 book.drop(number, "", "label-fails")?;
@@ -237,7 +240,7 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
             waiting.push(url);
         }
     }
-    if stuck || waiting.is_empty() {
+    if stuck || paused || waiting.is_empty() {
         return Ok(());
     }
     let robot = robot::find(st, repo).await?;
@@ -332,6 +335,8 @@ async fn look(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, bas
         Step::Pass => Ok(true),
         // Its worker is about to push, and a merge would get in the way of that.
         _ if busy(st, &workers)? => Ok(false),
+        // Paused since this pass began.
+        _ if super::pause::is(st, &p.id) => Ok(false),
         Step::Update => {
             if book.updates_since(book.now - PASS)? >= UPDATES {
                 return Ok(false);
@@ -436,6 +441,9 @@ async fn start(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, ro
     }
     if runs.len() >= 3 && runs.iter().take(3).all(|r| r.failed) {
         tell_daily(st, sink, p, book, "failing", format!("The last three passes of {}'s merge robot failed ({}). Cleared pull requests don't merge until that is fixed.", book.repo, runs[0].url)).await?;
+    }
+    if super::pause::is(st, &p.id) {
+        return Ok(());
     }
     book.write(0, "", "pass")?;
     match robot::start(st, book.repo, robot, base).await {

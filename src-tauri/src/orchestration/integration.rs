@@ -41,6 +41,8 @@ fn fixture() -> (Arc<AppState>, ProjectInput, String, Account, Account) {
     let settings = Settings {
         codex_path: fake.clone(),
         claude_path: fake,
+        // Many of these ask for the same worker twice on purpose.
+        single_owner: false,
         ..Default::default()
     };
     let state = Arc::new(AppState::new(

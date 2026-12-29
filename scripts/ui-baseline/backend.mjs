@@ -216,6 +216,7 @@ export class Backend {
       case "optimization_snapshot": return { generated_at: d.now, measured_from: null, projects: [], devices: [], accounts: [],
         computer: { supported: false, cpu_used_pct: null, memory_used_pct: null, memory_total_bytes: null, slots_used: 0, slots: 4, slot_use: null, idle_while_ready_ms: 0, builds: 0, builds_waiting: 0 } };
       case "orchestration_dashboard": return this.#dashboard(project);
+      case "project_delivery": return { enabled: true, paused: null, deliverables: [] };
       case "board_get": return { owner: "example-owner", number: 1, title: "Generated board", url: "https://github.com/example-owner", project_id: "x", status_field_id: "f",
         columns: [{ id: "1", name: "Todo" }, { id: "2", name: "Done" }], cards: [], fetched_at: d.now };
       // Actions the scenarios take on purpose. Anything else that acts is refused and stays on the record.

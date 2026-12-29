@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
-struct Rig {
-    _root: tempfile::TempDir,
-    h: Host,
-    project: crate::store::Project,
-    author: Account,
-    reviewers: Vec<Account>,
-    token: String,
+pub(super) struct Rig {
+    pub(super) _root: tempfile::TempDir,
+    pub(super) h: Host,
+    pub(super) project: crate::store::Project,
+    pub(super) author: Account,
+    pub(super) reviewers: Vec<Account>,
+    pub(super) token: String,
     /// Prerequisites of each spawned worker.
     deps: HashMap<String, Vec<String>>,
 }
@@ -37,11 +37,11 @@ enum Act {
     Crash,
 }
 
-fn rig(max_workers: u32, reviewer_accounts: usize) -> Rig {
+pub(super) fn rig(max_workers: u32, reviewer_accounts: usize) -> Rig {
     rig_with(max_workers, reviewer_accounts, true)
 }
 
-fn rig_with(max_workers: u32, reviewer_accounts: usize, github: bool) -> Rig {
+pub(super) fn rig_with(max_workers: u32, reviewer_accounts: usize, github: bool) -> Rig {
     let root = tempfile::tempdir().unwrap();
     let control = root.path().join("control");
     std::fs::create_dir_all(&control).unwrap();
@@ -93,11 +93,11 @@ fn rig_with(max_workers: u32, reviewer_accounts: usize, github: bool) -> Rig {
 }
 
 impl Rig {
-    fn st(&self) -> &Arc<AppState> {
+    pub(super) fn st(&self) -> &Arc<AppState> {
         &self.h.st
     }
 
-    fn control(&self) -> PathBuf {
+    pub(super) fn control(&self) -> PathBuf {
         self.h.control.clone()
     }
 
@@ -115,19 +115,19 @@ impl Rig {
         id
     }
 
-    fn status(&self, id: &str) -> String {
+    pub(super) fn status(&self, id: &str) -> String {
         self.st().store.thread(id).unwrap().status
     }
 
-    fn threads(&self) -> Vec<Thread> {
+    pub(super) fn threads(&self) -> Vec<Thread> {
         self.st().store.threads(Some(&self.project.id)).unwrap()
     }
 
-    fn reviewers_of(&self, id: &str) -> Vec<Thread> {
+    pub(super) fn reviewers_of(&self, id: &str) -> Vec<Thread> {
         self.threads().into_iter().filter(|t| autopilot::review_target(self.st(), t).as_deref() == Some(id)).collect()
     }
 
-    fn summary(&self) -> Vec<(String, String, String)> {
+    pub(super) fn summary(&self) -> Vec<(String, String, String)> {
         self.threads()
             .into_iter()
             .map(|t| {
@@ -141,7 +141,7 @@ impl Rig {
     }
 
     /// Launches the fake CLI recorded for a worktree (a relaunch after a crash adds one).
-    fn launches_in(&self, id: &str) -> usize {
+    pub(super) fn launches_in(&self, id: &str) -> usize {
         let wt = self.st().store.thread(id).unwrap().worktree_path.unwrap();
         let log = std::fs::read_to_string(self.control().join("launches.log")).unwrap_or_default();
         log.lines().filter(|l| l.split_once(' ').map(|(_, cwd)| cwd) == Some(wt.as_str())).count()
@@ -219,12 +219,12 @@ impl Rig {
         }
     }
 
-    fn actions(&self, id: &str) -> Vec<String> {
+    pub(super) fn actions(&self, id: &str) -> Vec<String> {
         autopilot::history(self.st(), id).unwrap().into_iter().map(|c| c.action).collect()
     }
 
     /// The owner's Everything setting, unchanged.
-    fn assert_everything_kept(&self) {
+    pub(super) fn assert_everything_kept(&self) {
         assert_eq!(self.st().settings().auto_approve, "all", "Everything stays exactly as configured");
     }
 }

@@ -5,6 +5,8 @@ pub mod autopilot;
 mod autopilot_tests;
 #[cfg(test)]
 mod autopilot_failure_tests;
+#[cfg(test)]
+mod delivery_flow_tests;
 pub mod cloud;
 pub(crate) mod cloud_capacity;
 mod cloud_rescue;
@@ -14,6 +16,7 @@ pub(crate) mod auto_publish;
 mod clear_sweep;
 mod codex_progress;
 pub mod coordinator;
+pub(crate) mod delivery;
 pub(crate) mod delivery_notices;
 pub mod files;
 pub mod git;
@@ -22,6 +25,8 @@ mod merge_keeper;
 pub(crate) mod overflow;
 pub mod overtaken;
 pub mod placement;
+pub(crate) mod parts;
+pub(crate) mod pause;
 pub(crate) mod player_reports;
 pub(crate) mod workspace;
 pub mod heartbeat;
@@ -99,6 +104,7 @@ pub fn request_opened(st: &AppState, request: coordinator::WaitingRequest) {
 /// Resume only interrupted workers when enabled (Settings → Workers). Codex gets a local,
 /// deadline-bound observer and a project timeline notice, never a prompt.
 pub async fn resume_interrupted(st: &Arc<AppState>) {
+    pause::finish_resumes(st).await;
     let ids = std::mem::take(&mut *st.interrupted.lock().unwrap_or_else(|p| p.into_inner()));
     if !st.settings().resume_after_restart {
         return;
@@ -114,6 +120,11 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
         // Historical reviews are observed on local reads only. Even a
         // coordinator note can wake a model, so skip the resume loop entirely.
         if t.kind != "worker" || t.codex_history_only() || crate::orchestration::review_host::assigned(&t) {
+            continue;
+        }
+        // Goes on when the user resumes the project. Codex's own recovery only looks on.
+        if pause::is(st, &t.project_id) && !t.cloud {
+            let _ = pause::remember(&st.store, &t.project_id, &t.id);
             continue;
         }
         if t.cloud && t.backend == "codex" {
@@ -147,6 +158,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
 /// Start the supervisor task. Call once (app start, or in tests).
 pub fn start_supervisor(st: Arc<AppState>) {
     autopilot::sync_enabled(&st);
+    delivery::restarted(&st.store);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StatusChange>();
     *st.status_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     tokio::spawn(async move {
@@ -348,15 +360,20 @@ pub fn house_rules(s: &crate::settings::Settings, thread: &Thread) -> String {
     format!("\nHouse rules (from the user, for every worker; follow them):\n{}\n", parts.join("\n\n"))
 }
 
+/// [`house_rules`], and for the owner of a deliverable what that means and where the work stands.
+pub(crate) fn worker_rules(st: &AppState, thread: &Thread) -> String {
+    house_rules(&st.settings(), thread) + &delivery::brief(st, thread)
+}
+
 /// Everything a worker is told before its task, as Council would send it now.
 pub fn effective_instructions(st: &AppState, thread: &Thread) -> Result<String> {
     let project = st.store.project(&thread.project_id)?;
     Ok(if thread.kind != "worker" {
         coordinator::prompt(st, &project, &thread.kind)
     } else if thread.cloud {
-        cloud::brief(&project, thread, &house_rules(&st.settings(), thread))?
+        cloud::brief(&project, thread, &worker_rules(&st, thread))?
     } else {
-        brief(&project, thread, profile_of(&thread.profile), &house_rules(&st.settings(), thread))
+        brief(&project, thread, profile_of(&thread.profile), &worker_rules(st, thread))
     })
 }
 
@@ -480,7 +497,7 @@ async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         e
     })?;
     spec.extra_allow = thread.extra_allow.clone();
-    spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
+    spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &worker_rules(st, thread)) });
     spec.repo_settings = project.worker_tools.repo_settings;
     if let Some(plan) = dispatch::snapshot(st, thread)? {
         if let Some(review) = plan["reviews"].as_array().into_iter().flatten().find(|r| r["id"] == thread.id) {
@@ -766,7 +783,14 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     crate::orchestration::review_host::prepare(&st, &mut n, &mut options)?;
     // Recorded before anything can go wrong with the launch, which may leave the thread behind.
     let hold = options.as_object_mut().and_then(|o| o.remove("hold_pr"));
+    let record = options.as_object_mut().and_then(|o| o.remove("delivery"));
     let thread=prepare_thread(&st,&n,options)?;
+    if let Some(record) = &record {
+        if let Err(e) = delivery::enrol(&st.store, &thread, record) {
+            st.store.delete_thread(&thread.id)?;
+            return Err(e);
+        }
+    }
     if let Some(why) = hold.as_ref().and_then(|w| w.as_str()) {
         if let Err(e) = auto_publish::set_aside(&st, &thread.id, why) {
             st.store.delete_thread(&thread.id)?;
@@ -1027,7 +1051,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
     dispatch::require_ready(&st,thread)?;
     let branch = thread.branch.as_deref().context("Missing cloud branch")?;
     let base = thread.base.as_deref().context("Missing cloud base")?;
-    let brief = cloud::brief(&project, thread, &house_rules(&st.settings(), thread))?;
+    let brief = cloud::brief(&project, thread, &worker_rules(&st, thread))?;
     let backend = account.kind.as_str();
     note(&st, &sink, &thread.id, &format!("Requesting a {backend} cloud task on {} (branch `{branch}` from `{base}`).", account.name));
     if claude {
@@ -1036,7 +1060,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
         crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
         let result = claude_cloud::create(&st, &project, thread, &account, &brief).await;
         // Nothing was asked of Claude yet and the cause can pass: `run_cloud_launch` decides.
-        if result.as_ref().is_err_and(autopilot::may_pass) && st.store.cloud_unsent(&thread.id)? {
+        if result.as_ref().is_err_and(|e| autopilot::may_pass(e) || pause::caused(e)) && st.store.cloud_unsent(&thread.id)? {
             result?;
             return Ok(());
         }
@@ -1709,6 +1733,7 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
     for d in st.store.decisions(&thread.project_id)?.iter().filter(|d| d.thread_id == thread.id && d.answer.is_some()).take(5) {
         s.push_str(&format!("- {:.180} → {:.220}\n", d.question, d.answer.as_deref().unwrap_or_default()));
     }
+    s.push_str(&delivery::standing(st, thread));
     s.push_str("\nTests (observed commands only, verify outcomes):\n");
     for it in items.iter().rev().filter(|i| i.kind == "tool" && ["test", "check", "build"].iter().any(|k| i.text.contains(*k))).take(5) {
         s.push_str(&format!("- {:.200} [{}]\n", it.text, it.status.as_deref().unwrap_or("unknown")));

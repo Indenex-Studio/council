@@ -65,7 +65,7 @@ pub fn start(st: Arc<AppState>) {
 /// coordinators that have notes waiting.
 pub async fn deliver_due(st: &Arc<AppState>, sink: &Sink, now: i64) {
     let Ok(projects) = st.store.projects() else { return };
-    for p in projects {
+    for p in projects.into_iter().filter(|p| !super::pause::is(st, &p.id)) {
         let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { continue };
         for f in st.store.pending_followups(Some(&p.id)).unwrap_or_default().into_iter().filter(|f| f.due_at <= now) {
             coordinator::hold_followup(st, &f);
@@ -166,6 +166,9 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
 
 /// One project's part of a tick.
 async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i64, full: bool) {
+    if super::pause::is(st, &p.id) {
+        return;
+    }
     let s = st.settings();
     {
         let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { return };

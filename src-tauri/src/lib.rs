@@ -149,7 +149,7 @@ pub fn run() {
             commands::settings_get,
             commands::optimization_snapshot,
             commands::orchestration_subscription, commands::orchestration_get, commands::orchestration_set, commands::orchestration_preview, commands::orchestration_migration_preview,
-            commands::orchestration_holds, commands::orchestration_hold_acknowledge, commands::orchestration_throughput, commands::orchestration_dashboard, commands::orchestration_stale, commands::orchestration_archive, commands::orchestration_restore,
+            commands::orchestration_holds, commands::orchestration_hold_acknowledge, commands::orchestration_throughput, commands::orchestration_dashboard, commands::project_delivery, commands::project_pause, commands::project_resume, commands::orchestration_stale, commands::orchestration_archive, commands::orchestration_restore,
             commands::settings_set,
             commands::preferences_patch,
             commands::accounts_list,

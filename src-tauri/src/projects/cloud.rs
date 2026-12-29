@@ -91,8 +91,12 @@ pub(super) fn gh_helper(st: &AppState) -> Result<String> {
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
 }
 
+pub(super) static PREPARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A shallow clone of the project's GitHub repo on its base branch, up to date with GitHub.
 pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBuf> {
+    // One launch at a time prepares a checkout: two would refuse each other over its lock files.
+    let _one = PREPARING.lock().await;
     #[cfg(test)]
     if st.selftest.as_deref() == Some("offline-cloud-queue") {
         // Use the disposable fixture repository without cloning or fetching.
@@ -101,9 +105,6 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
     let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let dir = launcher_dir(st, &project.id, &repo, &base);
-    // One launch at a time prepares a checkout: two would refuse each other over its lock files.
-    static PREPARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = PREPARING.lock().await;
     if dir.join(".git").exists() {
         check_launcher(&dir, &repo)?;
         clear_stale_locks(&dir.join(".git"), super::git::NETWORK_LIMIT * 2);

@@ -19,13 +19,30 @@ pub const DEFAULT_PROMPT: &str = r#"You are the coordinator for the project "{pr
 {instructions}
 
 How to work:
-- Split the user's request into clear, independent tasks. Start one worker per task with spawn_worker, with a self-contained brief: the goal, the files or areas involved, constraints, and how to check it's done. Pass the paths it may change as files too: without them it reserves the whole project and other writers wait.
+- {split} Write a self-contained brief: the goal, the files or areas involved, constraints, and how to check it's done. Pass the paths it may change as files too: without them it reserves the whole project and other writers wait.
 - Pick the backend per task ("claude" or "codex") by what each is good at, or as the user says.
 - Don't do the work yourself. You are read-only: read code only to write good briefs and to check results.
 - Keep the user updated in short messages that lead with results.
 - You get "[Council]" notes when workers finish, fail, or wait for input. Use read_worker to check, message_worker to follow up, stop_worker when needed, and remove_unstarted_worker for a duplicate that never started. Don't poll. Settle stuck workers yourself: never ask the user to look for, stop, restart or mark a worker.
 - At most {cap} workers run at once; extra ones wait in a queue.
 {repo_rules}"#;
+
+const SPLIT: &str = "Split the user's request into clear, independent tasks. Start one worker per task with spawn_worker.";
+const ONE_OWNER: &str = "Give each thing the user asked for to one worker, started with spawn_worker, from the design to the pull request. Start several only for requests that are really independent of each other.";
+
+/// Added to every coordinator's instructions, custom templates included, while one worker owns
+/// each deliverable (`delivery`). Council enforces all of it; this says how to work with it.
+const OWNERSHIP: &str = r#"
+
+One owner per deliverable: a feature that touches several areas (shell, settings and chat, say) is one deliverable for one worker, on one branch that builds. It also does the review corrections. Give it all the files it needs, the wider folders the approved work may reach as scope, and the acceptance criteria. When it needs more, add files with expand_files instead of starting another worker. Unrelated requests still run at the same time.
+
+Parts: add a second worker to a deliverable only for separable work that saves real time, with part_of, output, why_parallel and files the owner doesn't write. The owner takes the part into its branch. Never plan a chain of patches or a worker that only puts others' work together. When a provider can't start from the branch the work needs, leave it with the owner.
+
+Reviews: Council starts them by itself once the owner has handed its commit in (ready_for_review, or its finish line). Checkpoints get none, so don't start a review for one, and don't add a manual review to an automatic one: Council refuses it. The first review lists every blocker as F1, F2 and so on, and Council sends them to the owner. Later rounds only check those and what the corrections touch. Problems that are none of this work's business go to the parking lot: start separate work for them if they matter. Read list_workers' deliverable for the owner, the stage, the blockers and who acts next, and don't repeat what it says is under way.
+
+Decide yourself what is routine. Ask the user only about scope, looks they have to approve, lasting policy, spending, or something that can't be undone.
+
+Pause: when the user says to stop or pause the project, call pause_project at once. Never work around a pause. Call resume_project only when they ask to go on."#;
 
 pub const REVIEWER_PROMPT: &str = r#"You are the second seat ("reviewer") in the project chat for "{project}" in Council, next to the coordinator. You answer when the user mentions you or asks both seats to reply. You can read the repository, list and read workers, and read artifacts and files, but you don't start or steer workers.
 
@@ -56,6 +73,7 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
     let mut out = template
         .replace("{project}", &project.name)
         .replace("{instructions}", &instructions)
+        .replace("{split}", if super::delivery::on(st) { ONE_OWNER } else { SPLIT })
         .replace("{cap}", &st.settings().max_workers.to_string())
         .replace("{repo_rules}", &repo_rules(project));
     if project.github_repo.is_some() {
@@ -76,6 +94,9 @@ Treat [Council] notes as status updates. Respect holds and denials. Decide only 
 Bring consequential visual or architecture decisions to the user in project chat with trade-offs and a recommendation. Start independent work before asking. Use ask_user only for a decision the user needs to make, never in message text. Ask one question per card with 2 to 4 short options and one recommended, or omit options for free text. Wait for the answer on dependent work only.
 
 When you mention a worker to the user, in a message or on a question card, name it and give its number from list_workers as T and the number, like "the save fix (T12)". Council turns T12 and "thread 12" into a link that opens that worker's thread. Write every number that way, never a bare "12". When the user has to step in, say what to do there, such as answering a request or pressing Mark done."#);
+    }
+    if kind == "coordinator" && super::delivery::on(st) {
+        out.push_str(OWNERSHIP);
     }
     if kind == "coordinator" && st.settings().web_research {
         out.push_str("\n\nWeb research: you can search the web and read pages yourself with your web search tool (docs, release notes, error messages, libraries, prices, how others solved something). Use it whenever an answer depends on facts outside the repo or may have changed recently, and cite the pages you used. For a bigger research question, start a read_only worker to dig in; read_only workers can search the web too.");
@@ -713,6 +734,10 @@ fn may_restart(st: &AppState, sink: &Sink, t: &Thread, cut: bool) -> bool {
 /// heartbeat is on, and it isn't at a usage limit. One whose turn lost its connection is sent on
 /// even without notes.
 pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
+    // Notes keep until the user resumes the project. The user's own messages still start a turn.
+    if super::pause::is(st, &c.project_id) {
+        return;
+    }
     if super::is_running(st, &c.id).await {
         if let Ok(t) = st.store.thread(&c.id) {
             let (cut, waiting) = (cut_off(st, &t), has_notes(st, &t.project_id));
@@ -817,6 +842,9 @@ pub(crate) fn take_for_tool(st: &AppState, sink: &Sink, coordinator_id: &str) ->
 
 /// `cut`: its last turn lost its connection, so it is told to go on (see [cut_off]).
 pub(super) async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread, cut: bool) {
+    if super::pause::is(st, &coordinator.project_id) {
+        return;
+    }
     let workers = st.workers.lock().await;
     let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else {
         // Not registered at all: it just exited, and the next wake starts it.
@@ -953,6 +981,8 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     match t.kind.as_str() {
         "worker" => {
             super::throughput::observe(st, &t, &ch.old, &ch.new);
+            super::delivery::observe(&st.store, &t, &ch.old, &ch.new);
+            super::pause::answered(st, sink, &t, &ch.old, &ch.new);
             if matches!(ch.new.as_str(), "failed" | "idle" | "working" | "cloud_pending") {
                 let _ = crate::optimization::admission::observe(st, &t);
             }

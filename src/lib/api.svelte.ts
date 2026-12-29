@@ -196,6 +196,7 @@ export interface Settings {
   stall_minutes: number;
   resume_after_restart: boolean;
   autonomous_handoffs: boolean;
+  single_owner: boolean;
   cloud_first: boolean;
   cloud_overflow: boolean;
   cloud_overflow_limit: number;
@@ -780,8 +781,48 @@ export interface OrchestrationPolicy {
   provider_caps?: Partial<Record<Provider, number>>;
   role_defaults?: Partial<Record<"coordinator" | "reviewer" | "worker", { model?: string; effort?: string }>>;
   cross_provider_review?: "off" | "prefer" | "require";
+  review_providers?: Provider[];
   max_parallel?: number;
   max_retries?: number;
+}
+/** One deliverable (`project_delivery`). Its five states are separate on purpose. */
+export interface Deliverable {
+  id: string;
+  number: number;
+  title: string;
+  backend: Provider;
+  account: string | null;
+  cloud: boolean;
+  branch: string | null;
+  head: string | null;
+  pr_url: string | null;
+  acceptance: string | null;
+  assignment: "open" | "accepted" | "closed";
+  execution: "queued" | "sent" | "acknowledged" | "running" | "disconnected" | "uncertain" | "stopped" | "failed" | "completed";
+  files: { paths: string[]; held: boolean };
+  review: "not handed in" | "waiting for a reviewer" | "under review" | "partly reviewed" | "changes requested" | "failed" | "passed";
+  publication: string;
+  ready_sha: string | null;
+  milestone: { text: string; sha: string | null; at: number } | null;
+  blockers: string[];
+  next: { who: "you" | "owner" | "coordinator" | "council" | "reviewer" | "nobody"; action: string };
+  decisions: { id: string; question: string }[];
+  findings: { id: string; problem: string; origin: string }[];
+  parts: { id: string; number: number; output: string; state: "working" | "handed" | "integrated" | "dropped"; why: string }[];
+  part_of: number | null;
+  evidence: { kind: string; command: string; outcome: string; commit: string; tree: string | null; environment: string | null; skipped: string[]; failures: string[]; current: boolean; at: number }[];
+  metrics: Record<string, number | null>;
+}
+export interface ProjectDelivery {
+  enabled: boolean;
+  paused: {
+    since: number;
+    reason: string | null;
+    stopped: { id: string; number: number; title: string; confirmed: boolean }[];
+    remote: { id: string; number: number; title: string; execution: string }[];
+    reminders_cancelled: number;
+  } | null;
+  deliverables: Deliverable[];
 }
 export interface OrchestrationTask {
   task_kind?: string;
@@ -951,6 +992,9 @@ export const api = {
   orchestrationSubscription: (input: { account_id: string; provider: Provider; model: string; transport: "local" | "cloud" } &
     ({ action: "confirm"; subscription_only: true; expires_at_ms: number; current_generation?: boolean; capabilities?: string[]; efforts?: string[]; context_window?: number; evidence_ref?: string } | { action: "revoke" })) =>
     inTauri ? tauriInvoke<{ action: "confirm" | "revoke" }>("orchestration_subscription", { input }) : Promise.reject(DESKTOP_ONLY),
+  projectDelivery: (projectId: string) => invoke<ProjectDelivery>("project_delivery", { projectId }),
+  projectPause: (projectId: string, reason: string | null) => invoke<unknown>("project_pause", { projectId, reason }),
+  projectResume: (projectId: string) => invoke<unknown>("project_resume", { projectId }),
   orchestrationDashboard: (projectId: string) =>
     isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<OrchestrationDashboard>("orchestration_dashboard", { projectId }),
   orchestrationStale: (projectId: string) =>

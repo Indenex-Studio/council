@@ -44,7 +44,7 @@ pub fn stranded(t: &Thread) -> bool {
 pub const MAX_REFUSALS: usize = 12;
 
 fn refusals(items: &[crate::store::Item]) -> usize {
-    items.iter().filter(|i| i.kind == "error" && i.text.starts_with(super::cloud_capacity::REFUSED)).count()
+    items.iter().filter(|i| i.kind == "error" && i.text.starts_with(super::cloud_capacity::REFUSED) && !i.text.contains(super::cloud_capacity::PAUSED)).count()
 }
 
 /// Whether the queue will start this refused launch again by itself.
@@ -92,7 +92,11 @@ pub(super) async fn requeue_refused(st: &Arc<AppState>, sink: &Sink) {
         }
         // A fresh launch starts again at generation 0: let the app forget the dead run first.
         super::worker::emit(sink, &t.id, "process", json!({"generation":0,"running":false,"requeued":true}));
-        super::note(st, sink, &t.id, "Codex refused this cloud task, so it's back in the cloud queue as the same worker. It starts again when its Codex account has room.");
+        super::note(st, sink, &t.id, if t.error.as_deref().is_some_and(|e| e.contains(super::cloud_capacity::PAUSED)) {
+            "The project was paused before this cloud task was sent, so it's back in the cloud queue. It starts after the resume."
+        } else {
+            "Codex refused this cloud task, so it's back in the cloud queue as the same worker. It starts again when its Codex account has room."
+        });
         super::worker::emit(sink, &t.id, "status", json!({"status":"queued","project_id":t.project_id}));
         super::status_changed(st, &t.id, "failed", "queued");
     }

@@ -23,10 +23,22 @@ Failure modes, chosen by a marker in the implementer's first prompt (its task):
   connection, and the process lives on, as the real CLI does. Told to continue, it does that turn.
 * `[hang]`: the turn makes no progress until CONTROL_DIR/unhang exists (a stalled worker).
 
+A worker that owns a deliverable (its instructions say "Checkpoints are not reviewed") ends each
+turn with `COUNCIL_READY: <its commit>`, unless its task has one of these markers:
+
+* `[checkpoint]`: the first turn only commits a checkpoint. Asked whether it is finished, it
+  commits the rest and hands that in.
+* `[question]`: it never hands anything in.
+* `[steady]`: a correction commits nothing new.
+
+A worker's task can name files as `writes:a,b`; each turn then adds a line to every one of them.
+CONTROL_DIR/pace holds the seconds that the work on one file takes.
+
 Every process appends "PID CWD" to CONTROL_DIR/launches.log when it starts.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -48,11 +60,19 @@ def send(**fields):
     print(json.dumps(fields), flush=True)
 
 
-def commit(message):
-    with open("work.txt", "a") as f:
-        f.write(message + "\n")
+def commit(message, areas=1):
+    files = re.search(r"writes:(\S+)", task or "")
+    files = files.group(1).split(",") if files else ["work.txt"]
+    for name in files:
+        os.makedirs(os.path.dirname(name) or ".", exist_ok=True)
+        with open(name, "a") as f:
+            f.write(message + "\n")
+    pace = os.path.join(control, "pace")
+    if os.path.exists(pace):
+        with open(pace) as f:
+            time.sleep(float(f.read()) * areas)
     git = ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
-    subprocess.run(git + ["add", "work.txt"], check=True, capture_output=True)
+    subprocess.run(git + ["add", *files], check=True, capture_output=True)
     subprocess.run(git + ["commit", "-qm", message], check=True, capture_output=True)
 
 
@@ -86,6 +106,9 @@ def lose_connection():
 offline = os.path.join(control, "offline")
 cut_off = None
 turn = 0
+model = args[args.index("--model") + 1] if "--model" in args else "fake"
+owner = any("Checkpoints are not reviewed" in a for a in args)
+task = None
 while True:
     line = sys.stdin.readline()
     if not line:
@@ -100,10 +123,11 @@ while True:
     text = content if isinstance(content, str) else " ".join(
         c.get("text", "") for c in content if isinstance(c, dict))
     turn += 1
+    task = task or text
     if cut_off and "A lost connection cut off your last turn" in text:
         text = cut_off
     cut_off = None
-    send(type="system", subtype="init", session_id=f"lifecycle-{os.getpid()}", model="fake")
+    send(type="system", subtype="init", session_id=f"lifecycle-{os.getpid()}", model=model)
     crashed = os.path.join(control, "crashed." + os.getcwd().replace(os.sep, "_"))
     crashy = os.path.join(control, "crashy." + os.getcwd().replace(os.sep, "_"))
     if os.path.exists(offline):
@@ -138,6 +162,18 @@ while True:
         with open("work.txt", "a") as f:
             f.write(f"partial (turn {turn})\n")
         os._exit(3)
+    elif "without handing the work in" in text and "[question]" in task:
+        result = "Which colour should it be?"
+    elif "without handing the work in" in text:
+        commit(f"the rest (turn {turn})")
+        result = "Finished."
+    elif "Part of your deliverable is ready" in text:
+        sha = re.search(r"commit ([0-9a-f]{40})", text).group(1)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "merge", "-q", "--no-edit", sha], check=True, capture_output=True)
+        result = "Took the part in."
+    elif "An independent review of your commit" in text and "[steady]" in task:
+        result = "I see nothing to change."
     elif "An independent review of your commit" in text:
         commit(f"fix after review (turn {turn})")
         result = "Fixed the findings and committed."
@@ -180,7 +216,10 @@ while True:
         commit(f"implement after a long stall (turn {turn})")
         result = "Implemented and committed."
     else:
-        commit(f"implement (turn {turn})")
+        commit(f"implement (turn {turn})", len((re.search(r"writes:(\S+)", task) or [0, "one"])[1].split(",")))
         result = "Implemented and committed."
+    if owner and "[question]" not in task and not ("[checkpoint]" in task and turn == 1):
+        head = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        result += f"\nCOUNCIL_READY: {head}"
     send(type="assistant", parent_tool_use_id=None, message={"content": [{"type": "text", "text": result}]})
     send(type="result", subtype="success", is_error=False, result=result, permission_denials=[])

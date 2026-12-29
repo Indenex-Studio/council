@@ -89,6 +89,8 @@ impl Store {
             eprintln!("council: could not clear usage recorded by device workers: {e:#}");
         }
         crate::projects::throughput::init(&conn)?;
+        crate::projects::delivery::init(&conn)?;
+        crate::projects::pause::init(&conn)?;
         coordinator_notes::init(&conn)?;
         Ok(Self { conn: Mutex::new(conn), handoffs: Default::default(), files: None })
     }

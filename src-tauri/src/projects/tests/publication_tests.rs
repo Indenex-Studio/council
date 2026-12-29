@@ -2301,3 +2301,28 @@ async fn a_failed_recheck_is_nobodys_hold() {
     }
     assert!(taken_off > 0, "no case took the label off");
 }
+
+/// The pause returns while Council is still looking at GitHub before it opens a pull request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_during_publishing_opens_and_clears_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, sink, t, _) = unpublished(false).await;
+    let root = d.path();
+    let real = st.settings().gh_path.clone();
+    let wrap = root.join("gh-slow");
+    fs::write(&wrap, format!("#!/bin/sh\n[ -e {0}/began ] || {{ touch {0}/began; sleep 1; }}\nexec \"{real}\" \"$@\"\n", root.display())).unwrap();
+    fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+    let stop = async {
+        while !root.join("began").exists() { tokio::time::sleep(Duration::from_millis(10)).await }
+        pause::pause(&st, &sink, &t.project_id, Some("stop")).await.unwrap();
+        creates(root)
+    };
+    let (_, before) = tokio::join!(sweep(&st, &sink), stop);
+    assert!(pause::is(&st, &t.project_id));
+    assert_eq!((before, creates(root), cleared(root)), (0, 0, false), "pull requests when the pause returned, pull requests after it, cleared to merge");
+    // The review still counts, and nothing has to be asked again.
+    pause::resume(&st, &sink, &t.project_id).await.unwrap();
+    sweep(&st, &sink).await;
+    assert_eq!((creates(root), cleared(root)), (1, true), "after the resume");
+}

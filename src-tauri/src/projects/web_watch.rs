@@ -641,7 +641,7 @@ async fn restart(st: &Arc<AppState>, sink: &Sink, t: &Thread, account: &Account,
     let show = |t: &Thread| super::emit(sink, &t.id, "status", json!({"status": t.status, "generation": t.generation, "project_id": t.project_id, "account_id": t.account_id, "session_id": t.session_id}));
     show(&fresh);
     let launched = async {
-        let rules = super::house_rules(&st.settings(), &fresh);
+        let rules = super::worker_rules(st, &fresh);
         let brief = cloud::brief_from(&project, &fresh, &rules, Some(head))?;
         claude_cloud::launch(st, &project, &fresh, account, &format!("{brief}{missed}"), Some(turn)).await
     }.await;
@@ -652,6 +652,7 @@ async fn restart(st: &Arc<AppState>, sink: &Sink, t: &Thread, account: &Account,
     match (outcome, launched) {
         ("started", _) => {
             autopilot::web_session_messaged(&st.store, &t.id)?;
+            super::delivery::log(&st.store, &t.id, "restart", (!head.is_empty()).then_some(head), json!({"why": why}));
             let text = format!("{why}, so Council gave the work to a fresh session on {} ({from}, on the same branch). It has the task and everything the old session never answered.", account.name);
             note(st, sink, &t.id, &text);
             coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\": {text} No action needed.", t.number, t.title)).await;

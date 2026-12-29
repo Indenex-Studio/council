@@ -13,6 +13,7 @@ No telemetry, analytics or crash reports. All other traffic comes from `claude` 
 
 Status: milestone 7 of 8 (GitHub: claims, PRs, issues and the board). See [docs/PLAN.md](docs/PLAN.md).
 What the work so far taught is in [docs/project-notes.md](docs/project-notes.md), and what is still open in [docs/open-work.md](docs/open-work.md).
+How a request becomes a pull request, and how to pause, recover or go back, is in [docs/one-owner.md](docs/one-owner.md).
 
 ## Installing
 

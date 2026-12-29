@@ -8,7 +8,7 @@ const words = text => text.trim().split(/\s+/);
 export const READ = words(`
   app_info settings_get accounts_list chats_recent chat_info chat_get account_limits
   optimization_snapshot orchestration_get orchestration_preview orchestration_migration_preview orchestration_holds
-  orchestration_throughput orchestration_dashboard orchestration_stale
+  orchestration_throughput orchestration_dashboard orchestration_stale project_delivery
   artifacts_list artifact_get artifact_read artifact_diff artifact_preview_url
   projects_list project_get files_list file_read threads_list thread_get thread_changes thread_running thread_instructions
   workers_list project_chat decisions_open project_group_chats visuals_list visual_get
@@ -29,7 +29,7 @@ export const PROBE = words(`
 export const LAUNCH = words(`
   setup_test_prompt ask_send reply_stop reply_retry group_start group_post group_run group_stop group_summarize
   project_group_start project_group_to_coordinator project_chat_send seat_stop seat_interrupt
-  thread_create thread_send thread_cloud_recover thread_interrupt thread_stop thread_resume thread_switch thread_rerun_denied
+  thread_create thread_send thread_cloud_recover thread_interrupt thread_stop thread_resume thread_switch thread_rerun_denied project_pause project_resume
   from_issue knowledge_ask parked_scan index_backfill voice_arm voice_transcribe
   design_plan_start design_plan_arrange
 `);

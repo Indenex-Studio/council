@@ -73,6 +73,15 @@ pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value
     if t.codex_history_only() {
         return because("history only");
     }
+    if super::pause::is(st, &t.project_id) {
+        return super::pause::plan(t)["blocked"].as_array().and_then(|b| b.first().cloned());
+    }
+    // A review that waited here while its commit got its verdict has nothing left to do.
+    match super::autopilot::stale_review(st, t) {
+        Ok(None) => {}
+        Ok(Some(why)) => return because(why),
+        Err(_) => return because("Council couldn't check whether its review is still needed"),
+    }
     // Unreadable: don't start what may be a duplicate.
     if super::overtaken::held(st, &t.id).unwrap_or(true) {
         return Some(json!({"reason": "overtaken", "action": "Newer workers were started while this one was stuck. Remove it with remove_unstarted_worker, or start it with keep_queued_worker."}));

@@ -15,7 +15,7 @@ pub(crate) async fn run(st: &Arc<AppState>) {
             UNION SELECT project_id FROM plan_cards WHERE by_name<>'' AND thread_id IS NULL AND (number IS NULL OR labelled=0 OR lane IS NULL)").and_then(|mut q| q.query_map([], |r| r.get(0))?.collect());
         list.unwrap_or_default()
     };
-    for project in on {
+    for project in on.into_iter().filter(|p| !crate::projects::pause::is(st, p)) {
         let key = format!("plan:{project}");
         let now = now_ms();
         {
@@ -38,7 +38,7 @@ pub(super) async fn keep(st: &AppState, project: &str) -> Result<()> {
     let keep = kept(st, project)?;
     if !keep.auto {
         // What a person or the coordinator asked for still gets its issue. Nothing else is done.
-        let Ok(p) = place(st, project) else { return Ok(()) };
+        let Ok(p) = place(st, project).map(|p| Place { own: true, ..p }) else { return Ok(()) };
         if unfinished(st, &p, |r| r.thread_id.is_none() && !elsewhere(r)).await? {
             changed(st, project);
         }
@@ -48,6 +48,11 @@ pub(super) async fn keep(st: &AppState, project: &str) -> Result<()> {
         return Ok(());
     }
     let done = pass(st, project, &keep).await;
+    // Paused on the way: nothing is wrong, and the rest follows after the resume.
+    if done.as_ref().is_err_and(crate::projects::pause::caused) {
+        changed(st, project);
+        return Ok(());
+    }
     let (error, retry) = match &done {
         Ok(_) => (None, 0),
         Err(e) => (Some(format!("Council couldn't update the board. {}", explain(e))), now_ms() + 5 * MINUTE),
@@ -65,7 +70,7 @@ pub(super) async fn keep(st: &AppState, project: &str) -> Result<()> {
 }
 
 async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
-    let p = place(st, project)?;
+    let p = Place { own: true, ..place(st, project)? };
     let threads = st.store.threads(Some(project))?;
     let mut moved = adopt(st, &p, keep, &threads)?;
     moved |= unfinished(st, &p, |_| true).await?;
@@ -107,7 +112,7 @@ async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
         moved = true;
         if let Err(e) = put(st, &p, board.as_mut().unwrap(), &row, lane, &reason, "Council").await {
             // Something that stops every card is said for the whole board. Otherwise the others go on.
-            if stops_all(&e) {
+            if stops_all(&e) || crate::projects::pause::caused(&e) {
                 return Err(e);
             }
             st.store.conn().execute("UPDATE plan_cards SET tries=tries+1 WHERE id=?1", [&row.id])?;
@@ -142,6 +147,7 @@ async fn unfinished(st: &AppState, p: &Place, which: impl Fn(&Row) -> bool) -> R
     for r in rows(st, p)? {
         let new = !r.by.is_empty() && (r.number.is_none() || !r.labelled || r.lane.is_none());
         if (new || elsewhere(&r)) && r.retry_at <= now_ms() && which(&r) {
+            p.going(st)?;
             make(st, p, &r.id).await;
             any = true;
         }
@@ -152,9 +158,16 @@ async fn unfinished(st: &AppState, p: &Place, which: impl Fn(&Row) -> bool) -> R
 /// Cards for work that started without one. Only its title goes to GitHub.
 fn adopt(st: &AppState, p: &Place, keep: &Kept, threads: &[Thread]) -> Result<bool> {
     let tasks = dashboard::for_project(st, &p.project.id)?.tasks;
+    let mut own = vec![];
+    for t in threads.iter().filter(|t| t.kind == "worker" && t.issue.is_none() && t.profile != "read_only" && !is_review(t)) {
+        // A part of a deliverable belongs to its owner's card.
+        if crate::projects::delivery::part(&st.store, &t.id)?.is_none() {
+            own.push(t);
+        }
+    }
     let c = st.store.conn();
     let mut any = false;
-    for t in threads.iter().filter(|t| t.kind == "worker" && t.issue.is_none() && t.profile != "read_only" && !is_review(t)) {
+    for t in own {
         // Work from before is left alone, and so is what already ended when Council first saw it.
         let new = t.started_at.or(t.updated_at).unwrap_or(0) >= keep.since;
         if !new || !tasks.iter().any(|x| x.id == t.id && !x.archived && x.review_of.is_none() && x.stage != "done") {
@@ -175,7 +188,7 @@ fn mark(id: &str) -> String {
 /// Bring one planned card to GitHub: its issue, its labels, its place on the board. Each step that worked is
 /// kept, so that a later try goes on from there and never makes a second issue.
 pub(super) async fn make(st: &AppState, p: &Place, id: &str) {
-    if let Err(e) = steps(st, p, id).await {
+    if let Err(e) = steps(st, p, id).await.or_else(|e| if crate::projects::pause::caused(&e) { Ok(()) } else { Err(e) }) {
         failed(st, id, &e);
     }
 }
@@ -210,6 +223,7 @@ async fn steps(st: &AppState, p: &Place, id: &str) -> Result<()> {
             Some(n) => n,
             None => {
                 let body = if r.body.is_empty() { mark(id) } else { format!("{}\n\n{}", r.body, mark(id)) };
+                p.going(st)?;
                 let url = github::create_issue(st, &p.repo, &r.title, &body).await?;
                 url.rsplit('/').next().and_then(|n| n.parse().ok()).with_context(|| format!("GitHub answered {url:?} instead of the new issue's address"))?
             }
@@ -237,6 +251,7 @@ async fn steps(st: &AppState, p: &Place, id: &str) -> Result<()> {
         st.store.conn().execute("UPDATE plan_cards SET seen=?2 WHERE id=?1", params![id, r.seen])?;
     }
     if !r.labelled {
+        p.going(st)?;
         github::update_issue(st, &p.repo, number, &github::IssueChange { add_labels: r.labels.clone(), ..Default::default() }).await?;
         if let Some(c) = b.cards.iter_mut().find(|c| c.number == Some(number) && in_repo(c, &p.repo)) {
             for l in &r.labels {
@@ -262,6 +277,7 @@ async fn put(st: &AppState, p: &Place, b: &mut Board, r: &Row, lane: &'static st
         Some(i) => i,
         None => {
             let url = format!("https://github.com/{}/issues/{number}", p.repo);
+            p.going(st)?;
             let id = board::add(st, b, &url).await?;
             ensure!(!id.is_empty(), "GitHub didn't put the issue on the board");
             b.cards.push(Card { id, kind: "issue".into(), number: Some(number), title: r.title.clone(), state: "OPEN".into(), url: Some(url), repo: Some(p.repo.clone()), assignees: vec![], labels: vec![], status: None, updated_at: String::new() });
@@ -280,6 +296,7 @@ async fn put(st: &AppState, p: &Place, b: &mut Board, r: &Row, lane: &'static st
             let to = columns[lane].clone().or_else(|| columns[lanes::PROGRESS].clone().filter(|_| lane == lanes::TESTING))
                 .with_context(|| format!("The board on GitHub has no column for {}", lanes::name(lane)))?;
             if card.status.as_deref() != Some(to.as_str()) {
+                p.going(st)?;
                 board::set_status(st, b, &id, &to).await?;
                 b.cards[at].status = Some(to.clone());
                 remember(st, project, b, &b.cards[at])?;

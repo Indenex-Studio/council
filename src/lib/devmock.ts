@@ -1,6 +1,7 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
 import type { OrchestrationInput, OrchestrationPolicy, Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import { mockDelivery } from "./deliveryMock";
 import { mockDashboard } from "./dashboardMock";
 import { mockOverview } from "./optimization/mock";
 import { isDesign, mockDesign } from "./design/mock";
@@ -137,12 +138,13 @@ function runGroup(chatId: string, rounds: number) {
   next();
 }
 
+let mockPaused = false;
 let settings: Settings = {
   claude_path: "", codex_path: "", max_workers: 3,
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", theme_light: "paper", theme_dark: "navy", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: false, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, autonomous_handoffs: true, cloud_first: true, cloud_overflow: false, cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, ui_preferences: {}, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: false, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, autonomous_handoffs: true, single_owner: true, cloud_first: true, cloud_overflow: false, cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, ui_preferences: {}, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },
@@ -442,6 +444,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "seat_stop": case "seat_interrupt": return null;
       case "orchestration_dashboard": return mockDashboard(Date.now());
+      case "project_delivery": return mockDelivery(mockPaused, Date.now());
+      case "project_pause": mockPaused = true; return null;
+      case "project_resume": mockPaused = false; return null;
       case "orchestration_stale": return [
         { id: "w10", number: 10, title: "Scoped permission profiles", stage: "unreviewed", reason: "Finished 40 h ago; it started before automatic handoffs were on", idle_ms: 144e6, branch: "codex/t10", pr_url: null, dependents: [] },
         { id: "w11", number: 11, title: "Research: queue design", stage: "finished", reason: "Read-only task finished 30 h ago; read-only tasks are not reviewed", idle_ms: 108e6, branch: null, pr_url: null, dependents: [5] },

@@ -215,7 +215,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
             // A cloud worker's own push already updated its pull request.
             || (t.cloud && t.pr_url.is_some())
             || !st.store.project(&t.project_id).is_ok_and(|p| p.github_repo.is_some())
-            || clear_sweep::at_work(st, &t) || held(st, &t.id).is_some()
+            || clear_sweep::at_work(st, &t) || held(st, &t.id).is_some() || super::pause::is(st, &t.project_id)
             || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
         {
             continue;
@@ -240,7 +240,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
         if let Err(e) = publish(st, sink, &t, &sha).await {
             eprintln!("council: couldn't publish thread {}: {e:#}", t.number);
             // A failure that may pass is tried again. Any other one is told about, once.
-            if !autopilot::may_pass(&e) && !e.is::<publication::Underway>() && held(st, &t.id).is_none() {
+            if !autopilot::may_pass(&e) && !e.is::<publication::Underway>() && !super::pause::caused(&e) && held(st, &t.id).is_none() {
                 let text = format!(
                     "Council couldn't open or update the pull request of thread {} \"{}\" by itself, though {} passed review: {e:#}. Settle that yourself, with a new review if this one no longer counts, then call open_pr. Don't ask the user to approve that.",
                     t.number, t.title, &sha[..8.min(sha.len())],

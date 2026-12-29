@@ -225,6 +225,11 @@ pub struct Settings {
     /// starts (see projects::autopilot). Independent of `auto_approve`. On by default, also for
     /// installs from before it was (see `migrate`); turning it off is kept.
     pub autonomous_handoffs: bool,
+    /// One worker owns each deliverable the coordinator assigns, from the design to its pull
+    /// request: checkpoints aren't reviewed, findings are numbered and only corrections are
+    /// rechecked (see projects::delivery). On by default. Off, new work goes the classic way, and
+    /// work already assigned finishes the way it began.
+    pub single_owner: bool,
     /// Cloud first: the coordinator's new work runs as a Codex cloud task unless it needs this
     /// computer (GPU, artwork, desktop-only software or hardware) or a Codex account has no room
     /// (see projects::placement). On by default.
@@ -304,6 +309,7 @@ impl Default for Settings {
             ui_preferences: toml::Table::new(),
             chunked_replies: true,
             autonomous_handoffs: true,
+            single_owner: true,
             cloud_first: true,
             cloud_overflow: false,
             cloud_overflow_limit: crate::projects::overflow::DEFAULT_LIMIT,

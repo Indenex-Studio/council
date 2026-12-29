@@ -85,6 +85,17 @@ pub(crate) fn reservable(mut path: &str) -> Option<String> {
     }
 }
 
+/// Whether `path` is `scope` or lies in it. A path that can't be read lies in nothing.
+pub(crate) fn within(path: &str, scope: &str) -> bool {
+    let (Ok(path), Ok(scope)) = (canonical(path), canonical(scope)) else { return false };
+    scope == "." || path.strip_prefix(&scope).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether two reservations touch the same files.
+pub(crate) fn shares(a: &str, b: &str) -> bool {
+    within(a, b) || within(b, a)
+}
+
 fn overlaps(a: &str, b: &str) -> bool {
     fn under(a: &str, b: &str) -> bool {
         b == "."

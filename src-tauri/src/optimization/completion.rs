@@ -60,7 +60,14 @@ pub(crate) async fn verify(st: &AppState, t: &Thread) -> Option<Verified> {
             return None;
         }
     }
-    let reviewed = if t.visual
+    let owned = projects::delivery::enrolled(&st.store, &t.id).ok()?;
+    // A part completes when its owner has it, which only `projects::parts` can tell.
+    if owned && projects::delivery::part(&st.store, &t.id).ok()?.is_some_and(|p| p.state != "integrated") {
+        return None;
+    }
+    let part = owned && projects::delivery::part(&st.store, &t.id).ok()?.is_some();
+    let reviewed = if part { None } else if owned
+        || t.visual
         || state.1.is_some()
         || state.2.is_some()
         || state.3.is_some()

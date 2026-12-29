@@ -509,3 +509,38 @@ async fn a_worker_writes_only_design_docs_and_its_own() {
     docs::write(&f.st, &f.p, docs::Write { id: Some(&theirs), title: None, text: None, note: None, cards: vec![], part: None, backend: "claude", by: "C", thread: None }).unwrap();
     assert!(docs::open_to(&f.st, &f.p, &theirs, "t").unwrap(), "a design doc now");
 }
+
+/// Council's own upkeep stops with the project. What a person does on the board still works.
+#[tokio::test]
+async fn a_paused_project_keeps_its_board_as_it_is() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    let other = f.worker("Mend nets", None, "edit_in_worktree");
+    let part = f.worker("Hooks", None, "edit_in_worktree");
+    f.st.store.conn().execute("INSERT INTO delivery_parts(thread_id,owner_id,output,reason,updated_at) VALUES(?1,?2,'Hooks','x',1)", [&part, &w]).unwrap();
+    for id in [&w, &other, &part] { f.is(id, "working"); }
+    let Fix { dir, st, p } = f;
+    let f = Fix { dir, st: AppState::new(Paths::under(&std::env::temp_dir().join("unused")), Store::in_memory().unwrap(), Settings::default()), p };
+    let st = Arc::new(st);
+    let state = || f.gh();
+    let before = state();
+    let sink = st.sink();
+    crate::projects::pause::pause(&st, &sink, &f.p, None).await.unwrap();
+    // Also a pass that had begun when the pause came.
+    sync::keep(&st, &f.p).await.unwrap();
+    run(&st).await;
+    assert_eq!(state(), before);
+    let shown = get(&st, &f.p, false).await.unwrap();
+    assert!(shown.problem.is_none(), "{:?}", shown.problem);
+    let card = shown.cards.into_iter().find(|c| c.number == Some(n)).unwrap();
+    move_to(&st, &f.p, &card.id, "testing", "You").await.unwrap();
+    assert_eq!(state()["board"][n.to_string()], "Testing");
+
+    crate::projects::pause::resume(&st, &sink, &f.p).await.unwrap();
+    sync::keep(&st, &f.p).await.unwrap();
+    let after = state();
+    let titles: Vec<_> = after["issues"].as_object().unwrap().values().map(|i| i["title"].as_str().unwrap().to_string()).collect();
+    assert!(titles.contains(&"Mend nets".to_string()) && !titles.contains(&"Hooks".to_string()), "{titles:?}");
+}

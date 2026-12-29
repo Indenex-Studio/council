@@ -47,6 +47,11 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers (a Codex cloud reviewer for Codex cloud work, ending with a COUNCIL_VERDICT line); edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR. Leave cloud, model and effort out: it runs on Codex cloud, also when the project's Claude workers run on the web"},
+                "scope": {"type":"array","items":{"type":"string"},"description":"Paths this worker may add to `files` by itself while it works (expand_files), when nobody else writes them. Give the folders the approved work could reasonably reach, so it doesn't have to stop and ask."},
+                "part_of": {"type":"string","description":"Only for separable work that saves time done beside its owner: the ID of the worker that owns the deliverable and takes this part into its branch. Needs output, why_parallel and files the owner doesn't write. A part gets no review or pull request of its own. Work that one worker can do in sequence stays with that worker."},
+                "output": {"type":"string","description":"With part_of: what this part hands over, in one sentence"},
+                "why_parallel": {"type":"string","description":"With part_of: what doing it at the same time saves"},
+                "request_id": {"type":"string","description":"Optional ID of this request. Reuse it when you retry a spawn whose answer you never got: the same worker is returned instead of a second one."},
                 "hold_pr": {"type": "string", "description": "Only for work that must not get a pull request by itself, because the user wants to hold it or another branch takes it in: why, in one short sentence. Otherwise Council opens its PR once its review passes"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there. Only for work that needs a computer (a GPU, desktop art software or local hardware): under cloud first, naming a device doesn't keep other work off the cloud"},
@@ -231,7 +236,50 @@ pub fn list(owner: Owner) -> Vec<Value> {
         }), &[]));
         t.push(tool("board_set_status", "Move an issue's card to a Status column on the board (e.g. 'In Progress'). The user confirms first.", json!({"number": {"type": "integer"}, "status": {"type": "string"}}), &["number", "status"]));
     }
+    if owner == Owner::Coordinator {
+        t.push(tool(
+            "settle_part",
+            "Close a part (spawn_worker's part_of) that Council can't see in its owner's branch: `integrated` when the owner took it in some other way, `dropped` when it isn't needed. Council settles parts by itself once their commit is in.",
+            json!({"id": id, "state": {"type": "string", "enum": ["integrated", "dropped"]}, "reason": {"type": "string", "description": "Why, in one short sentence"}}),
+            &["id", "state", "reason"],
+        ));
+        t.push(tool(
+            "pause_project",
+            "Pause this project because the user asked to stop or pause. Nothing new starts, no message, review, retry or pull request goes out, and your pending reminders are cancelled. Local workers stop with their files kept. Cloud tasks can't be stopped: the reply lists those that may go on. Only the user resumes it.",
+            json!({"reason": {"type": "string", "description": "Why, in one short sentence"}}),
+            &["reason"],
+        ));
+        t.push(tool("resume_project", "Resume a paused project after the user said so. The user confirms on a card. Council first reads what happened meanwhile, then goes on.", json!({}), &[]));
+    }
     if owner != Owner::Reviewer {
+        t.push(tool(
+            "ready_for_review",
+            "Hand in finished work for its one full review: everything asked is done, committed and tested. Checkpoints are never reviewed. Council pins the branch's current commit; a later commit has to be handed in again. Workers hand in their own work (leave id out). The coordinator may do it for a worker that finished but forgot.",
+            json!({"id": id}),
+            &[],
+        ));
+        t.push(tool(
+            "expand_files",
+            "Reserve more files for a running worker, without restarting it. Nothing is added when another writer uses one of them. Workers may add what lies inside the scope their work was approved for; the coordinator may add any project path for a worker (give id).",
+            json!({"id": id, "files": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 100}}),
+            &["files"],
+        ));
+        t.push(tool(
+            "record_evidence",
+            "Keep the result of a check on this work's own commit: a build, tests, the full proof, or packaging. It survives restarts and goes to the reviewer. A run on the unchanged base or on another tree is not evidence. It never replaces a review.",
+            json!({
+                "id": id,
+                "kind": {"type": "string", "enum": ["build", "test", "proof", "packaging"]},
+                "command": {"type": "string"},
+                "outcome": {"type": "string", "enum": ["passed", "failed", "incomplete"], "description": "incomplete: the environment couldn't run it, or it was cut off"},
+                "commit": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+                "tree": {"type": "string", "pattern": "^[a-f0-9]{40}$", "description": "Required for a proof: git rev-parse <commit>^{tree}"},
+                "environment": {"type": "string", "description": "Where it ran, e.g. Claude web container, Ubuntu 24.04"},
+                "skipped": {"type": "array", "items": {"type": "string"}, "description": "What didn't run, and why"},
+                "failures": {"type": "array", "items": {"type": "string"}}
+            }),
+            &["kind", "command", "outcome", "commit"],
+        ));
         t.push(tool("tag_card", "Change a card on the plan board: its kind, its tags and the part of the design it belongs to. Leave out what stays. A worker can do this only for its own card.", json!({
             "number": {"type": "integer", "description": "The card's issue number"}, "kind": {"type": "string", "enum": crate::design::plan::CATEGORIES}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags to add"}, "remove": {"type": "array", "items": {"type": "string"}, "description": "Tags to take off"}, "part": {"type": "string", "description": "Title or ID of a part of the design model"}
         }), &["number"]));
@@ -242,10 +290,16 @@ pub fn list(owner: Owner) -> Vec<Value> {
         }), &[]));
     }
     if owner != Owner::Coordinator {
+        let ids = json!({"type": "array", "items": {"type": "string", "pattern": "^F[0-9]+$"}});
         t.push(tool(
             "record_review",
             "Record another worker's review. Capture the full branch SHA before reviewing, inspect that immutable commit against its base and supply the same SHA as expected_sha. If the branch moved, review again.",
-            json!({"id": id, "expected_sha": {"type":"string","pattern":"^[a-f0-9]{40}$","description":"Full SHA captured before review"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found. For a fail, what must change"}}),
+            json!({"id": id, "expected_sha": {"type":"string","pattern":"^[a-f0-9]{40}$","description":"Full SHA captured before review"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found. For a fail, what must change"},
+                "findings": {"type": "array", "description": "For a fail: every blocking problem, all at once. Later rounds only check these.", "items": {"type": "object", "properties": {
+                    "problem": {"type": "string"}, "steps": {"type": "string", "description": "How to reproduce it"}, "acceptance": {"type": "string", "description": "The test that shows it is fixed"}, "evidence": {"type": "string", "description": "File, line, output"},
+                    "kind": {"type": "string", "enum": ["review", "regression", "gate"], "description": "In a recheck: regression when a correction caused it, gate when it must not ship for security, permissions, data integrity or publication"}, "why": {"type": "string", "description": "For a gate: why it must not ship"}}, "required": ["problem", "steps", "acceptance"]}},
+                "resolved": ids, "still_open": ids,
+                "unrelated": {"type": "array", "description": "Problems this change neither causes nor needs. They become separate work and don't hold it up.", "items": {"type": "object", "properties": {"title": {"type": "string"}, "detail": {"type": "string"}}, "required": ["title"]}}}),
             &["id", "expected_sha", "passed", "summary"],
         ));
     }
@@ -375,11 +429,37 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
     (backend, label)
 }
 
+/// A failure that came after the branch had moved on. It says nothing about the new commit, but
+/// what it found may still be there: the next review has to answer it. Once the new commit has every
+/// pass it needs, the coordinator hears about it instead.
+#[allow(clippy::too_many_arguments)]
+async fn keep_late_findings(st: &Arc<AppState>, reviewer: &Thread, t: &Thread, summary: &str, expected: &str, backend: &str, by: &str, report: &projects::delivery::Report) -> Result<Option<String>> {
+    if !projects::delivery::enrolled(&st.store, &t.id)? || !projects::delivery::full_sha(expected) {
+        return Ok(None);
+    }
+    let Ok(head) = projects::current_head(st, t).await else { return Ok(None) };
+    if head == expected {
+        return Ok(None);
+    }
+    let settled = projects::autopilot::fully_passed(st, t, &head)?;
+    let text = if settled {
+        format!("[Council] {by} failed thread {} \"{}\" at {}, after a newer commit had already passed review: {summary} Check whether it still applies, and start separate work if it does.", t.number, t.title, &expected[..8])
+    } else {
+        let data = json!({"passed": false, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account": reviewer.account_id, "by_backend": backend, "branch": t.branch, "late": true});
+        let (id, open) = projects::delivery::record(&st.store, t, reviewer, by, false, summary, data, report)?;
+        emit(&st.sink(), &t.id, "item", json!({"item": st.store.item(&id)?}));
+        format!("[Council] {by} failed thread {} \"{}\" at {}, which it has left since. The next review has to answer {}: {summary}", t.number, t.title, &expected[..8], open.join(", "))
+    };
+    projects::coordinator::note(st, &st.sink(), &t.project_id, text).await;
+    Ok(Some(format!("The branch has moved on from {}, so this verdict doesn't count for its new commit. Your findings are kept.", &expected[..8])))
+}
+
 /// Record one reviewer's verdict on worker `t` at `expected`, with every check `record_review`
 /// makes on the reviewer and the worker's current head. Also used for a cloud reviewer's verdict,
 /// which Council reads from the end of its finished turn (projects::autopilot).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mut Thread, passed: bool, summary: &str, expected: &str, backend: &str, by: &str) -> Result<String> {
+pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mut Thread, passed: bool, summary: &str, expected: &str, backend: &str, by: &str, report: &projects::delivery::Report) -> Result<String> {
+    use projects::delivery;
     let sink = st.sink();
     if reviewer.id == t.id {
         bail!("A worker can't review its own branch");
@@ -396,6 +476,10 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         crate::orchestration::dispatch::review_mode(&st.store,reviewer)? == "require") {
         bail!("This review requires an independent provider");
     }
+    // A provider the user took off reviews can't unlock anything, but its failure still counts.
+    if passed {
+        crate::orchestration::dispatch::may_review(&st.store, Some(&t.project_id), &reviewer.backend)?;
+    }
     let current: Result<()> = async {
         crate::github::reservation::verify(st, t).await?;
         let head = projects::current_head(st, t).await?;
@@ -410,10 +494,22 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         // Too late to count for the worker's next commit, but its pull request may still be at this one.
         if !passed {
             projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
+            if let Some(kept) = keep_late_findings(st, reviewer, t, summary, expected, backend, by, report).await? {
+                return Ok(kept);
+            }
         }
         return Err(e);
     }
-    let it = st.store.add_item(&t.id, "review", by, summary, Some(&json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+    let data = json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch});
+    let mut open = vec![];
+    let it = if delivery::enrolled(&st.store, &t.id)? {
+        let (id, left) = delivery::record(&st.store, t, reviewer, by, passed, summary, data, report)?;
+        open = left;
+        crate::parking::changed(st, &t.project_id);
+        st.store.item(&id)?
+    } else {
+        st.store.add_item(&t.id, "review", by, summary, Some(&data), Some(if passed { "passed" } else { "failed" }), None)?
+    };
     emit(&sink, &t.id, "item", json!({"item": it}));
     if !passed {
         projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
@@ -424,7 +520,8 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         // The reviewer is still in its turn: hand the verdict on without waiting for it.
         projects::autopilot::spawn_advance(st.clone(), sink.clone(), t.id.clone());
     }
-    Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &expected[..8]))
+    let left = if open.is_empty() { String::new() } else { format!(" Open findings: {}.", open.join(", ")) };
+    Ok(format!("Recorded: {} at {}.{left}", if passed { "passed" } else { "failed" }, &expected[..8]))
 }
 
 // The thread lifecycle describes Council's local process. A running
@@ -488,8 +585,12 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         bail!("The tool {name:?} isn't available to this session");
     };
     let sink = st.sink();
+    if matches!(name, "spawn_worker" | "message_worker" | "restart_worker" | "schedule_followup" | "open_pr") && projects::pause::is(st, &g.project_id) {
+        bail!("This project is paused, so nothing was done. Only the user resumes it: in its Workspace, or on your resume_project card when they ask you to go on");
+    }
     match name {
         "spawn_worker" => {
+            let mut claimed = Claimed(None);
             {
                 // The line protocol doesn't apply JSON Schema. Never silently
                 // discard a misspelled override or choose between two providers.
@@ -507,6 +608,46 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 }.to_string();
                 let hold = args.get("hold_pr").map(|_| s(args, "hold_pr").map(|why| why.trim().chars().take(300).collect::<String>())).transpose()?;
                 let issue = args["issue"].as_i64();
+                let mut record = json!({});
+                if let Some(id) = args["part_of"].as_str() {
+                    let owner = worker_of(st, g, id)?;
+                    if profile == "read_only" || args["review_of"].is_string() || args["visual"] == true || !projects::delivery::on(st) {
+                        bail!("Only work that edits files can be a part, and not graphical work. Settings → Workers has to let one worker own each deliverable");
+                    }
+                    projects::parts::check(st, &g.project_id, args, &owner)?;
+                    record["part_of"] = json!(owner.id);
+                    record["output"] = args["output"].clone();
+                    record["why_parallel"] = args["why_parallel"].clone();
+                } else if args.get("output").or(args.get("why_parallel")).is_some() {
+                    bail!("output and why_parallel only go with part_of: the ID of the worker that takes the part in");
+                }
+                for id in args["dependencies"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if let Some(p) = worker_of(st, g, id).ok().and_then(|t| projects::delivery::part(&st.store, &t.id).ok().flatten()) {
+                        bail!("{id} is a part of thread {}'s deliverable and never lands by itself. Depend on that thread instead", st.store.thread(&p.owner_id)?.number);
+                    }
+                }
+                if projects::delivery::on(st) {
+                    let (key, named) = match args["request_id"].as_str().map(str::trim).filter(|k| !k.is_empty()) {
+                        Some(id) => (format!("id:{id}"), true),
+                        // A review asked for again after the branch moved is another review.
+                        None => match args["review_of"].as_str() {
+                            Some(id) => (format!("{}:{}", request_key(args), projects::current_head(st, &worker_of(st, g, id)?).await.unwrap_or_default()), false),
+                            None => (request_key(args), false),
+                        },
+                    };
+                    if let projects::delivery::Request::Existing(id) = projects::delivery::request(&st.store, &g.project_id, &key, named)? {
+                        let t = st.store.thread(&id)?;
+                        projects::delivery::log(&st.store, &t.id, "duplicate", None, json!({}));
+                        let note = format!("You already started this worker, so no second one was started.{}", existing_note(st, &t)?);
+                        return Ok(with_cloud_progress(&t, json!({"existing": true, "note": note, "id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "cloud": t.cloud})).to_string());
+                    }
+                    record["request"] = json!(key);
+                    claimed.0 = Some((st.clone(), g.project_id.clone(), key));
+                    if profile != "read_only" && args["visual"] != true {
+                        record["enrol"] = json!(true);
+                        record["scope"] = args["scope"].clone();
+                    }
+                }
                 let mut task = json!({});
                 for key in ["task_kind","risk","complexity","dependencies","files","acceptance","context_tokens","blocking","max_retries","review_of"] {
                     if let Some(v) = args.get(key) { task[key] = v.clone(); }
@@ -600,11 +741,32 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         local_review = Some((target.id, head));
                     }
                 }
+                // Only a commit that its owner handed in is reviewed, and only as often as it has to be.
+                let mut contract = String::new();
+                if let Some(id) = args["review_of"].as_str() {
+                    let target = worker_of(st, g, id)?;
+                    if projects::delivery::enrolled(&st.store, &target.id)? {
+                        let head = match review_head.clone().or(local_review.as_ref().map(|(_, h)| h.clone())) {
+                            Some(head) => head,
+                            None => projects::current_head(st, &target).await?,
+                        };
+                        if let Some(why) = projects::autopilot::needless_review(st, &target, &head)? {
+                            bail!("No review was started for thread {}: {why}", target.number);
+                        }
+                        let need = if crate::orchestration::dispatch::critical(&st.store, &target)? { 2 } else { 1 };
+                        let round = projects::delivery::plan_rounds(&st.store, &target, &head, need, &[&account.id])?.pop().unwrap_or_default();
+                        contract = projects::delivery::review_contract(&st.store, &target, &round, cloud)?;
+                        record["review"] = round;
+                        if !cloud && local_review.is_none() {
+                            contract.push_str(&format!("\nReview exactly commit {head}, then call record_review with id \"{}\" and expected_sha \"{head}\".", target.id));
+                        }
+                    }
+                }
                 let task_text = match (&review_head, &local_review) {
                     (Some(head), _) => format!("{}\n\nReview exactly commit {head} and name it in your COUNCIL_VERDICT line.", s(args, "task")?),
                     (_, Some((id, head))) => format!("{}\n\nYour folder is a checkout of the reviewed branch. Review exactly commit {head}, then call record_review with id \"{id}\" and expected_sha \"{head}\".", s(args, "task")?),
                     _ => s(args, "task")?.to_string(),
-                };
+                } + &contract;
                 let low = placement.strip_prefix("local: ").is_some_and(|why| why.starts_with(projects::placement::LOW_USAGE));
                 let task_text = if low { format!("{task_text}\n\n{}", projects::autopilot::NO_LOCAL_BUILDS) } else { task_text };
                 let before: Vec<String> = st.store.threads(Some(&g.project_id))?.into_iter().map(|t| t.id).collect();
@@ -612,6 +774,8 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     bail!("Claude cloud starts only from the configured base");
                 }
                 if let Some(why) = &hold { options["hold_pr"] = json!(why); }
+                if record["part_of"].is_string() { options["hold_pr"] = json!("another worker takes this part into its branch"); }
+                options["delivery"] = record;
                 let started = projects::start_configured(
                     st.clone(),
                     sink.clone(),
@@ -668,6 +832,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     let d = projects::delivery_of(&t);
                     let session = (projects::claude_cloud::applies(&t) && t.status == "cloud_pending").then(|| projects::web_watch::summary(&st.store, &t).ok()).flatten();
                     with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url, "web_session": session, "publication": projects::auto_publish::state(st, &t, &open),
+                        "deliverable": if projects::delivery::enrolled(&st.store, &t.id).unwrap_or(false) { projects::delivery::overview_of(st, &t, crate::store::now_ms()).unwrap_or_default() } else { Value::Null },
                         "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))}))
                 })
                 .collect();
@@ -878,6 +1043,13 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     Err(e) => format!(" {e:#}"),
                 }
             };
+            if let Some(p) = projects::delivery::part(&st.store, &t.id)?.filter(|p| p.open()) {
+                if !not_needed {
+                    bail!("Not marked done: thread {} is a part ({}) that its owner hasn't taken in. Council finishes it once it is in. If it was taken in some other way or isn't needed, call settle_part", t.number, p.output);
+                }
+                projects::delivery::set_part(&st.store, &t.id, "dropped", None)?;
+                projects::autopilot::spawn_advance(st.clone(), sink.clone(), p.owner_id.clone());
+            }
             if t.status == "done" {
                 return Ok(format!("Thread {} ({}) is already done.{}", t.number, t.title, aside().await));
             }
@@ -1092,7 +1264,77 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let summary = s(args, "summary")?;
             let expected = s(args, "expected_sha")?;
             let (backend, by) = author(st, g);
-            record_verdict(st, &reviewer, &mut t, passed, summary, expected, &backend, &by).await
+            let report = projects::delivery::Report::from_args(args);
+            record_verdict(st, &reviewer, &mut t, passed, summary, expected, &backend, &by, &report).await
+        }
+        "settle_part" => {
+            let t = worker_of(st, g, s(args, "id")?)?;
+            projects::parts::settle_by_hand(st, &sink, &t, s(args, "state")?, s(args, "reason")?).await
+        }
+        "pause_project" => {
+            let v = projects::pause::pause(st, &sink, &g.project_id, Some(s(args, "reason")?)).await?;
+            Ok(serde_json::to_string_pretty(&v)?)
+        }
+        "resume_project" => {
+            if !projects::pause::is(st, &g.project_id) {
+                return Ok("The project isn't paused.".into());
+            }
+            if !ask_allow(st, g, "Resume this project? Council first reads what happened in the meantime, then starts the workers it stopped and goes on with queued work, reviews and pull requests.").await? {
+                bail!("The user didn't resume it. It stays paused");
+            }
+            let v = projects::pause::resume(st, &sink, &g.project_id).await?;
+            Ok(serde_json::to_string_pretty(&v)?)
+        }
+        "ready_for_review" => {
+            let mut t = own_or_named(st, g, args)?;
+            if !projects::delivery::enrolled(&st.store, &t.id)? {
+                bail!("Thread {} isn't tracked as a deliverable: Council reviews it by itself when its turn ends", t.number);
+            }
+            if t.status == "done" { bail!("Thread {} is done", t.number); }
+            crate::github::reservation::verify(st, &mut t).await?;
+            let head = projects::current_head(st, &t).await?;
+            let d = projects::delivery_of(&t);
+            if d.as_ref().is_some_and(|d| d.uncommitted) {
+                bail!("There are uncommitted changes, and only commits are reviewed. Commit them (or remove them) and call ready_for_review again");
+            }
+            if d.as_ref().is_some_and(|d| d.commits == 0) {
+                bail!("There is no commit on this branch yet");
+            }
+            let out: Vec<String> = projects::delivery::parts_of(&st.store, &t.id)?.iter().filter(|p| p.state == "working").map(|p| p.output.clone()).collect();
+            projects::delivery::mark_ready(&st.store, &t, &head, if g.owner == Owner::Coordinator { "the coordinator" } else { "its author" })?;
+            projects::autopilot::spawn_advance(st.clone(), sink.clone(), t.id.clone());
+            let wait = if out.is_empty() { String::new() } else { format!(" The review waits for these parts: {}.", out.join("; ")) };
+            Ok(format!("Handed in {head}. It is reviewed once this turn has ended, so finish your message.{wait} Any later commit has to be handed in again."))
+        }
+        "expand_files" => {
+            let t = own_or_named(st, g, args)?;
+            let files: Vec<String> = serde_json::from_value(args["files"].clone()).context("`files` must be a list of paths")?;
+            let added = projects::delivery::expand(st, &t, &files, g.owner == Owner::Coordinator).await?;
+            Ok(if added.is_empty() { "This worker already reserves the whole project.".into() } else { format!("Reserved: {}.", added.join(", ")) })
+        }
+        "record_evidence" => {
+            let t = own_or_named(st, g, args)?;
+            if !projects::delivery::enrolled(&st.store, &t.id)? { bail!("Thread {} isn't tracked as a deliverable", t.number); }
+            let commit = s(args, "commit")?;
+            if !t.cloud {
+                let wt = t.worktree_path.as_deref().filter(|w| crate::devices::split(w).is_none());
+                if let Some(wt) = wt.map(std::path::Path::new) {
+                    let is_in = |a: &str, b: &str| projects::git::git(wt, &["merge-base", "--is-ancestor", a, b]).is_ok();
+                    if !projects::delivery::full_sha(commit) || !is_in(commit, "HEAD") {
+                        bail!("{commit} isn't a commit of this branch, so a check of it is no evidence for this work");
+                    }
+                    if t.base.as_deref().is_some_and(|b| is_in(commit, &format!("origin/{b}")) || is_in(commit, b)) {
+                        bail!("{commit} is the unchanged base, so a check of it is no evidence for this work");
+                    }
+                    if let Some(tree) = args["tree"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                        if projects::git::git(wt, &["rev-parse", &format!("{commit}^{{tree}}")])?.trim() != tree {
+                            bail!("{tree} isn't the tree of {commit}, so that check ran on something else");
+                        }
+                    }
+                }
+            }
+            projects::delivery::record_evidence(&st.store, &t, args)?;
+            Ok("Recorded.".into())
         }
         "open_pr" => {
             let mut t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
@@ -1411,6 +1653,47 @@ async fn board_of(st: &AppState, g: &Grant, refresh: bool) -> Result<crate::gith
     crate::github::board::fetch(st, &g.project_id, &bref).await
 }
 
+/// The worker a session may act on: its own, or for the coordinator the one it names.
+fn own_or_named(st: &AppState, g: &Grant, args: &Value) -> Result<Thread> {
+    let id = args["id"].as_str().filter(|x| !x.trim().is_empty());
+    match (g.owner, id) {
+        (Owner::Worker, Some(id)) if worker_of(st, g, id).map(|w| w.id != g.thread_id).unwrap_or(true) => bail!("Workers may only do this for their own work"),
+        (Owner::Worker, _) => st.store.thread(&g.thread_id),
+        (_, Some(id)) => worker_of(st, g, id),
+        (_, None) => bail!("`id` is required"),
+    }
+}
+
+/// What to do about a worker that was asked for again but doesn't run.
+fn existing_note(st: &AppState, t: &Thread) -> Result<String> {
+    let again = "To start over, call mark_worker_done for it first, then ask again, with a new request_id if you gave one.";
+    Ok(match t.status.as_str() {
+        "stopped" => format!(" It is stopped, with its work kept: continue it with restart_worker or message_worker. {again}"),
+        "failed" if projects::cloud_capacity::never_created(t.error.as_deref()) => format!(" Codex refused its cloud task, so nothing is running. Council tries it again by itself, and says so when it gives up. {again}"),
+        "failed" if projects::delivery::unconfirmed(&st.store, &t.id)? => format!(" Its cloud launch was never confirmed, so its task may be running: check the provider's site. If it isn't there: {again}"),
+        "done" => " It is done. For new work, use a new request_id.".into(),
+        _ => String::new(),
+    })
+}
+
+/// Two spawn requests are the same when every argument is, as when an answer was lost and the
+/// request is made again.
+fn request_key(args: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!("work:{:x}", Sha256::digest(args.to_string().as_bytes()))
+}
+
+/// A spawn request that is given back unless a worker came of it (`delivery::request`).
+struct Claimed(Option<(Arc<AppState>, String, String)>);
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        if let Some((st, project, key)) = &self.0 {
+            projects::delivery::forget_request(&st.store, project, key);
+        }
+    }
+}
+
 /// Authorize this specific decision only. Never infer consent from a
 /// human-readable response prefix, a different card, or a timeout.
 async fn ask_allow(st: &Arc<AppState>, g: &Grant, question: &str) -> Result<bool> {
@@ -1557,11 +1840,11 @@ mod tests {
     fn tool_sets_per_owner() {
         let names = |o| list(o).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let c = names(Owner::Coordinator);
-        for n in ["spawn_worker", "list_workers", "read_worker", "message_worker", "stop_worker", "restart_worker", "mark_worker_done", "hold_pr", "remove_unstarted_worker", "keep_queued_worker", "ask_user", "create_artifact", "update_artifact", "list_artifacts", "read_artifact", "list_files", "read_file"] {
+        for n in ["spawn_worker", "list_workers", "read_worker", "message_worker", "stop_worker", "restart_worker", "mark_worker_done", "hold_pr", "remove_unstarted_worker", "keep_queued_worker", "settle_part", "pause_project", "resume_project", "ready_for_review", "expand_files", "ask_user", "create_artifact", "update_artifact", "list_artifacts", "read_artifact", "list_files", "read_file"] {
             assert!(c.contains(&n.to_string()), "coordinator lacks {n}");
         }
         let w = names(Owner::Worker);
-        for n in ["spawn_worker", "message_worker", "stop_worker", "restart_worker", "mark_worker_done", "hold_pr", "remove_unstarted_worker", "keep_queued_worker", "list_workers", "read_worker", "github_issue_update", "board_set_status"] {
+        for n in ["spawn_worker", "message_worker", "stop_worker", "restart_worker", "mark_worker_done", "hold_pr", "remove_unstarted_worker", "keep_queued_worker", "settle_part", "pause_project", "resume_project", "list_workers", "read_worker", "github_issue_update", "board_set_status"] {
             assert!(!w.contains(&n.to_string()), "worker must not have {n}");
         }
         assert!(w.contains(&"ask_user".to_string()) && w.contains(&"create_artifact".to_string()));
@@ -1590,6 +1873,26 @@ mod spawn_failure_tests {
         assert!(text.starts_with("This worker didn't start: Set this project's repo folder on laptop first"));
         assert!(text.contains("Nothing was launched") && text.contains("Keep starting the other independent and required workers"));
         assert!(text.contains("cloud=true") && text.contains("only about work that can't run anywhere"));
+    }
+
+    #[test]
+    fn a_repeated_request_says_what_became_of_the_worker() {
+        let d = tempfile::tempdir().unwrap();
+        let _one = crate::github::fake_gh_tests::FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        let (st, _) = crate::github::fake_gh_tests::state_with_fake_gh(d.path());
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let t = st.store.create_thread(&p.id, "T", "x", "codex", "a", None, "edit_in_worktree", "coordinator").unwrap();
+        let note = |set: &str| {
+            st.store.conn().execute(&format!("UPDATE threads SET cloud=1,cloud_phase='sent',session_id=NULL,{set} WHERE id=?1"), [&t.id]).unwrap();
+            existing_note(&st, &st.store.thread(&t.id).unwrap()).unwrap()
+        };
+        assert_eq!(note("status='working',error=NULL"), "");
+        assert!(note("status='stopped'").contains("restart_worker"));
+        let refused = note("status='failed',error='Codex did not accept the cloud task: busy'");
+        assert!(refused.contains("nothing is running") && !refused.contains("may be running"), "{refused}");
+        let lost = note("status='failed',error='Cloud launch interrupted.'");
+        assert!(lost.contains("may be running") && lost.contains("new request_id"), "{lost}");
+        assert_eq!(note("status='failed',error='No prompt sent.'"), "");
     }
 
     #[test]

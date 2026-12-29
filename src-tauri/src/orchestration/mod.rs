@@ -30,6 +30,7 @@ pub(crate) mod track_record;
 
 pub fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS orchestration_policy (scope TEXT PRIMARY KEY, body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS review_choices(scope TEXT PRIMARY KEY, providers TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS orchestration_subscription(account TEXT REFERENCES accounts(id) ON DELETE CASCADE,provider TEXT,model TEXT,transport TEXT,confirmed INTEGER,expires INTEGER,current_generation INTEGER,PRIMARY KEY(account,provider,model,transport));
  CREATE TABLE IF NOT EXISTS orchestration_capabilities(
  account TEXT,provider TEXT,model TEXT,transport TEXT,body TEXT NOT NULL,
@@ -91,7 +92,21 @@ fn read(c: &rusqlite::Connection, k: &str) -> Result<Value> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(serde_json::from_str(body.as_deref().unwrap_or("{}"))?)
+    let mut v: Value = serde_json::from_str(body.as_deref().unwrap_or("{}"))?;
+    let reviewers: Option<String> = c.query_row("SELECT providers FROM review_choices WHERE scope=?", [k], |r| r.get(0)).optional()?;
+    if let (Some(list), Some(v)) = (reviewers, v.as_object_mut()) {
+        v.insert(REVIEWERS.into(), serde_json::from_str(&list)?);
+    }
+    Ok(v)
+}
+
+/// Kept in a table of its own (`review_choices`). An older Council refuses every launch over a policy
+/// field it doesn't know, and going back to one has to stay possible.
+const REVIEWERS: &str = "review_providers";
+
+/// Who may review is chosen for everything or for one project, whatever the author's provider is.
+fn chooses_reviewers(input: &Value) -> bool {
+    input["provider"].is_null() && matches!(input["scope"].as_str(), Some("global" | "project"))
 }
 
 pub fn model_id(m: &str) -> Result<()> {
@@ -296,6 +311,14 @@ fn validate(v: &Value, provider: Option<&str>) -> Result<()> {
                 "Parallel limit must be 0–64"
             ),
             "max_retries" => ensure!(x.is_u64(), "Expected nonnegative retry limit"),
+            // Who may review at all. Unlike the account preferences, nothing falls back past it.
+            "review_providers" => {
+                let list = x.as_array().context("Expected a list of review providers")?;
+                ensure!(!list.is_empty(), "Name at least one review provider");
+                for p in list {
+                    BackendKind::parse(p.as_str().context("Expected a provider")?)?;
+                }
+            }
             "cross_provider_review" => ensure!(
                 matches!(x.as_str(), Some("off" | "prefer" | "require")),
                 "Invalid review policy"
@@ -352,15 +375,22 @@ pub fn save(store: &Store, input: &Value) -> Result<Value> {
     let k = key(input)?;
     let v = &input["policy"];
     validate(v, input["provider"].as_str().or(v["provider"].as_str()))?;
+    ensure!(v[REVIEWERS].is_null() || chooses_reviewers(input), "Review providers are chosen for all projects or for one project");
     // Validate the proposed snapshot before writing. Even a rolled-back
     // SQLite write increments total_changes(), used by the sync watcher.
     let mut connection = store.conn();
     let tx = connection.transaction()?;
     let response = snapshot(&tx, input, Some(input))?;
+    let mut body = v.clone();
+    let reviewers = body.as_object_mut().and_then(|b| b.remove(REVIEWERS)).filter(|l| !l.is_null());
     tx.execute(
         "INSERT OR REPLACE INTO orchestration_policy VALUES (?,?)",
-        params![k, v.to_string()],
+        params![k, body.to_string()],
     )?;
+    match reviewers {
+        Some(list) => tx.execute("INSERT OR REPLACE INTO review_choices VALUES (?,?)", params![k, list.to_string()])?,
+        None => tx.execute("DELETE FROM review_choices WHERE scope=?", [&k])?,
+    };
     tx.commit()?;
     Ok(response)
 }
@@ -500,6 +530,15 @@ pub fn launch(
     explicit: Option<&str>,
     options: Option<&Value>,
 ) -> Result<Choice> {
+    // Every start, restart, retry and message asks here, so an excluded provider can't review by
+    // any route, also not a review that was already queued when the user excluded it.
+    let reviews = match options.map(|o| &o["task"]["review_of"]).filter(|r| r.is_string()) {
+        Some(_) => true,
+        None => agent.map(|id| dispatch::reviews(store, id)).transpose()?.unwrap_or(false),
+    };
+    if reviews {
+        dispatch::may_review(store, project, account.kind.as_str())?;
+    }
     routing::select(
         store,
         s,
@@ -710,8 +749,12 @@ fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>
         Some(p) => track_record::summary(c, p, crate::store::now_ms())?,
         None => json!([]),
     };
+    let mut fields = vec!["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"];
+    if chooses_reviewers(input) {
+        fields.push(REVIEWERS);
+    }
     Ok(
-        json!({"track_record":track_record,"cloud":input["cloud"]==true,"inherited_effort":inherited_effort,"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"constraints":constraints,"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
+        json!({"track_record":track_record,"cloud":input["cloud"]==true,"inherited_effort":inherited_effort,"supported_policy_fields":fields,"benchmark":baseline(),"constraints":constraints,"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
     )
 }
 
