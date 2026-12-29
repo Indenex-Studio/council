@@ -807,6 +807,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let mut contract = String::new();
                 if let Some(id) = args["review_of"].as_str() {
                     let target = worker_of(st, g, id)?;
+                    contract = projects::autopilot::later_instructions(&st.store, &target)?;
                     if projects::delivery::enrolled(&st.store, &target.id)? {
                         let head = match review_head.clone().or(local_review.as_ref().map(|(_, h)| h.clone())) {
                             Some(head) => head,
@@ -817,7 +818,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         }
                         let need = if crate::orchestration::dispatch::critical(&st.store, &target)? { 2 } else { 1 };
                         let round = projects::delivery::plan_rounds(&st.store, &target, &head, need, &[&account.id])?.pop().unwrap_or_default();
-                        contract = projects::delivery::review_contract(&st.store, &target, &round, cloud)?;
+                        contract.push_str(&projects::delivery::review_contract(&st.store, &target, &round, cloud)?);
                         record["review"] = round;
                         if !cloud && local_review.is_none() {
                             contract.push_str(&format!("\nReview exactly commit {head}, then call record_review with id \"{}\" and expected_sha \"{head}\".", target.id));

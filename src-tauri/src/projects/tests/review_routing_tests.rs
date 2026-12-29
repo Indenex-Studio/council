@@ -583,3 +583,29 @@ async fn a_stuck_check_is_reported_once() {
         assert_eq!(told(), expected);
     }
 }
+
+/// A reviewer once failed a line that the worker was asked for in a later message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_reads_what_the_worker_was_told_after_its_task() {
+    let (_d, st, t, head) = pushed().await;
+    let author = st.store.insert_thread(&t.project_id, "Local", "Write the note", "codex", t.account_id.as_deref().unwrap(), None, "edit_in_worktree", "user", "worker", false).unwrap();
+    let say = |label: &str, text: &str, status: Option<&str>| { st.store.add_item(&author.id, "user", label, text, None, status, None).unwrap(); };
+    say("Coordinator", "Write the note", None);
+    let none = autopilot::later_instructions(&st.store, &author).unwrap();
+    assert_eq!(none, "", "the task itself isn't repeated");
+    say("Council", "Push your branch", None);
+    say("Coordinator", "End it with `maple`.", None);
+    say("You", "Not here yet", Some("cloud_queued"));
+    say("Lead", "Make it short.", Some("sent"));
+
+    let project = st.store.project(&t.project_id).unwrap();
+    let r = autopilot::start_reviewer(&st, &st.sink(), &project, &author, &head, &account(&st, BackendKind::Claude), false, true, None).await.unwrap();
+    stop_and_wait(&st, &r.id).await;
+    assert!(r.task.contains("- Coordinator: End it with `maple`.\n- Lead: Make it short."), "{}", r.task);
+    assert!(!r.task.contains("Push your branch") && !r.task.contains("Not here yet"), "{}", r.task);
+
+    // What doesn't fit is left out from the oldest on, and the reviewer hears of it.
+    say("Coordinator", &"x".repeat(11_990), Some("sent"));
+    let much = autopilot::later_instructions(&st.store, &author).unwrap();
+    assert!(much.contains("are left out here") && !much.contains("maple") && !much.contains("Make it short"));
+}
