@@ -6,10 +6,10 @@
   import type { Evidence } from "../../lib/design/types";
   import { openWorker } from "../../lib/threadLinks";
 
-  let { card, plan, project, busy, now, change, move, begin, onclose, ondoc, onnewdoc }: {
+  let { card, plan, project, busy, now, change, move, begin, onclose, ondoc, onnewdoc, onboard }: {
     card: PlanCard; plan: Plan; project: Project; busy: boolean; now: number;
     change: (what: () => Promise<Plan>) => Promise<boolean>; move: (c: PlanCard, lane: Lane) => Promise<boolean>; begin: (number: number) => Promise<boolean>;
-    onclose: () => void; ondoc: (id: string) => void; onnewdoc: () => void;
+    onclose: () => void; ondoc: (id: string) => void; onnewdoc: () => void; onboard?: () => void;
   } = $props();
   let head = $state<HTMLElement>();
   onMount(() => head?.focus());
@@ -51,6 +51,7 @@
     <button class="ghost" onclick={onclose}>Close</button></div>
   <h2 bind:this={head} tabindex="-1">{card.title}</h2>
   <p class="where"><strong>{laneName(card.lane)}</strong>{#if card.column && card.column.toLowerCase() !== laneName(card.lane).toLowerCase()}<span class="muted">{` (“${card.column}” on GitHub)`}</span>{/if}{#if card.reason}<br />{card.reason}.{/if}</p>
+  {#if onboard}<button onclick={onboard}>Show on the board</button>{/if}
   {#if card.waiting}<p class="bad">{card.waiting}</p>{/if}
   {#if card.kind === "waiting"}<button disabled={busy} onclick={async () => { if (await change(() => api.designPlanDrop(project.id, card.id))) onclose(); }}>Don't add it</button>{#if card.number}<p class="muted small">Its issue #{card.number} stays on GitHub.</p>{/if}{/if}
 

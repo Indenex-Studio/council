@@ -108,14 +108,30 @@
     if (!c || !lane || !await move(c, lane)) return;
     if (part !== undefined && c.number && (c.part ?? null) !== part) await change(() => api.designPlanFile(project.id, { number: c.number! }, part));
   }
-  let from: HTMLElement | null = null;
+  let from: HTMLElement | null = null, root = $state<HTMLElement>();
   function show(c: PlanCard, el: HTMLElement | null) { from = el; open = c.id; }
-  function close() { open = null; void tick().then(() => from?.focus()); }
+  function close() {
+    const id = open;
+    open = null;
+    // A card that was filed meanwhile is drawn again somewhere else. A part that it covered comes back.
+    void tick().then(() => (from?.isConnected ? from : root?.querySelector<HTMLElement>(`[data-card="${CSS.escape(id ?? "")}"], aside`))?.focus());
+  }
+  /** On the board, whatever is filtered away or further down its lane. */
+  async function showOnBoard(c: PlanCard) {
+    q = "";
+    category = tag = null;
+    view = "board";
+    const lane = lanesOf(cards, { q: "", category: null, tag: null }).find(l => l.cards.some(x => x.id === c.id));
+    if (lane) more[lane.name] = Math.max(more[lane.name] ?? 0, Math.floor(lane.cards.findIndex(x => x.id === c.id) / PAGE));
+    from = null;
+    await tick();
+    root?.querySelector(".card.selected")?.scrollIntoView?.({ block: "center" });
+  }
   function readDoc(id: string) { open = null; doc = id; view = "docs"; }
-  function openCard(number: number) { const c = cards.find(x => x.number === number); if (c) { view = "board"; open = c.id; } }
+  function openCard(number: number) { const c = cards.find(x => x.number === number); if (c) { from = null; view = "board"; open = c.id; } }
 </script>
 
-<div class="plan">
+<div class="plan" bind:this={root}>
   {#if plan?.problem || (plan && !plan.board)}
     <PlanSetup {plan} {project} {busy} {change} onagain={() => load(true)} />
   {/if}
@@ -164,59 +180,63 @@
     </div>
     {#if setup && plan.board}<PlanSetup {plan} {project} {busy} {change} settings onclose={() => (setup = false)} />{/if}
 
-    {#if view === "board" && plan.board}
-      <div class="split" class:with={opened}>
-        {#if rows && plan.parts.length}
-          <div class="grid" class:five={lanes.length > 4}>
-            <span class="corner"></span>{#each lanes as l (l.id)}<h3 title={l.help}>{l.name}<span>{l.cards.length}</span></h3>{/each}
-            {#each byPart as r (r.node?.part.id ?? "none")}
-              <button class="side" disabled={!r.node} onclick={() => (view = "model")}>{#if r.node}<small>{r.node.part.kind}</small><strong>{r.node.part.title}</strong><small>{r.node.cards.filter(c => c.lane === "done").length} of {r.node.cards.length} completed</small>{:else}<strong>Not in a part yet</strong>{/if}</button>
-              {#each r.lanes as l (l.id)}
-                {@const key = (r.node?.part.id ?? "none") + " " + l.id}
-                <!-- svelte-ignore a11y_no_static_element_interactions -->
-                <div class="cell" class:over={over === key} aria-label="{r.node?.part.title ?? 'No part'}, {l.name}" role="group"
-                  ondragover={e => { if (dragged && l.id) { e.preventDefault(); over = key; } }} ondragleave={e => { if (over === key && !e.currentTarget.contains(e.relatedTarget as Node | null)) over = null; }} ondrop={e => drop(e, l.id, r.node?.part.id ?? null)}><span class="in">{l.name}</span>{#each l.cards as c (c.id)}{@render item(c)}{/each}</div>
+    <!-- A card opens beside what it was clicked in. The docs may hold unsaved text, so they have no room for one. -->
+    {@const beside = view === "docs" || (view === "board" && !plan.board) ? null : opened}
+    <div class="split" class:with={beside}>
+      <div class="main">
+        {#if view === "board" && plan.board}
+          {#if rows && plan.parts.length}
+            <div class="grid" class:five={lanes.length > 4}>
+              <span class="corner"></span>{#each lanes as l (l.id)}<h3 title={l.help}>{l.name}<span>{l.cards.length}</span></h3>{/each}
+              {#each byPart as r (r.node?.part.id ?? "none")}
+                <button class="side" disabled={!r.node} onclick={() => (view = "model")}>{#if r.node}<small>{r.node.part.kind}</small><strong>{r.node.part.title}</strong><small>{r.node.cards.filter(c => c.lane === "done").length} of {r.node.cards.length} completed</small>{:else}<strong>Not in a part yet</strong>{/if}</button>
+                {#each r.lanes as l (l.id)}
+                  {@const key = (r.node?.part.id ?? "none") + " " + l.id}
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div class="cell" class:over={over === key} aria-label="{r.node?.part.title ?? 'No part'}, {l.name}" role="group"
+                    ondragover={e => { if (dragged && l.id) { e.preventDefault(); over = key; } }} ondragleave={e => { if (over === key && !e.currentTarget.contains(e.relatedTarget as Node | null)) over = null; }} ondrop={e => drop(e, l.id, r.node?.part.id ?? null)}><span class="in">{l.name}</span>{#each l.cards as c (c.id)}{@render item(c)}{/each}</div>
+                {/each}
+              {:else}<p class="none wide-none">Nothing matches</p>{/each}
+            </div>
+          {:else}<div class="board" class:five={lanes.length > 4}>
+            {#each lanes as l (l.id)}
+              <section class="lane" class:over={over !== null && over === l.id} aria-labelledby="lane-{l.id}" role="group"
+                ondragover={e => { if (dragged && l.id) { e.preventDefault(); over = l.id; } }} ondragleave={e => { if (over === l.id && !e.currentTarget.contains(e.relatedTarget as Node)) over = null; }} ondrop={e => drop(e, l.id)}>
+                <h3 id="lane-{l.id}" title={l.help}>{l.name}<span>{l.cards.length}</span></h3>
+                <div class="cards">
+                  {#each l.cards.slice(0, PAGE * (1 + (more[l.name] ?? 0))) as c (c.id)}{@render item(c)}{:else}<p class="none">{filtered ? "Nothing matches" : l.help}</p>{/each}
+                </div>
+                {#if l.cards.length > PAGE * (1 + (more[l.name] ?? 0))}<button class="ghost" onclick={() => (more[l.name] = (more[l.name] ?? 0) + 1)}>Show more of {l.cards.length}</button>{/if}
+              </section>
+            {/each}
+          </div>{/if}
+        {:else if view === "model"}
+          <PlanModel {plan} {studio} {project} {busy} {change} card={open} oncard={show} onpart={() => (open = null)} ondoc={readDoc} onrows={() => { rows = true; view = "board"; }} />
+        {:else if view === "docs"}
+          <PlanDocs {plan} {project} {busy} {now} {change} bind:open={doc} oncard={openCard} />
+        {:else if view === "activity"}
+          {#if plan.log.length}
+            <ol class="log">
+              {#each plan.log as m (m.id)}
+                <li><span class="when">{ago(m.at, now)}</span>
+                  <div><strong>{#if m.number && cards.some(c => c.number === m.number)}<button class="link" onclick={e => show(cards.find(c => c.number === m.number)!, e.currentTarget)}>{m.title}</button>{:else}{m.title}{/if}</strong>
+                    <span>{m.text}</span>{#if m.why}<span class="muted">{m.why}</span>{/if}</div>
+                  <span class="muted by">{m.by}</span></li>
               {/each}
-            {:else}<p class="none wide-none">Nothing matches</p>{/each}
-          </div>
-        {:else}<div class="board" class:five={lanes.length > 4}>
-          {#each lanes as l (l.id)}
-            <section class="lane" class:over={over !== null && over === l.id} aria-labelledby="lane-{l.id}" role="group"
-              ondragover={e => { if (dragged && l.id) { e.preventDefault(); over = l.id; } }} ondragleave={e => { if (over === l.id && !e.currentTarget.contains(e.relatedTarget as Node)) over = null; }} ondrop={e => drop(e, l.id)}>
-              <h3 id="lane-{l.id}" title={l.help}>{l.name}<span>{l.cards.length}</span></h3>
-              <div class="cards">
-                {#each l.cards.slice(0, PAGE * (1 + (more[l.name] ?? 0))) as c (c.id)}{@render item(c)}{:else}<p class="none">{filtered ? "Nothing matches" : l.help}</p>{/each}
-              </div>
-              {#if l.cards.length > PAGE * (1 + (more[l.name] ?? 0))}<button class="ghost" onclick={() => (more[l.name] = (more[l.name] ?? 0) + 1)}>Show more of {l.cards.length}</button>{/if}
-            </section>
-          {/each}
-        </div>{/if}
-        {#if opened}
-          {#key opened.id}<PlanDetails card={opened} {plan} {project} {busy} {now} {change} {move} {begin} onclose={close} ondoc={readDoc} onnewdoc={() => { doc = "new:" + opened.number; view = "docs"; }} />{/key}
+            </ol>
+          {:else}<p class="none wide-none">Nothing has moved yet. Every change that Council makes will be listed here with its reason.</p>{/if}
         {/if}
       </div>
-    {:else if view === "model"}
-      <PlanModel {plan} {studio} {project} {busy} {change} oncard={c => { view = "board"; open = c.id; }} ondoc={readDoc} onrows={() => { rows = true; view = "board"; }} />
-    {:else if view === "docs"}
-      <PlanDocs {plan} {project} {busy} {now} {change} bind:open={doc} oncard={openCard} />
-    {:else if view === "activity"}
-      {#if plan.log.length}
-        <ol class="log">
-          {#each plan.log as m (m.id)}
-            <li><span class="when">{ago(m.at, now)}</span>
-              <div><strong>{#if m.number && cards.some(c => c.number === m.number)}<button class="link" onclick={() => openCard(m.number!)}>{m.title}</button>{:else}{m.title}{/if}</strong>
-                <span>{m.text}</span>{#if m.why}<span class="muted">{m.why}</span>{/if}</div>
-              <span class="muted by">{m.by}</span></li>
-          {/each}
-        </ol>
-      {:else}<p class="none wide-none">Nothing has moved yet. Every change that Council makes will be listed here with its reason.</p>{/if}
-    {/if}
+      {#if beside}
+        {#key beside.id}<PlanDetails card={beside} {plan} {project} {busy} {now} {change} {move} {begin} onclose={close} ondoc={readDoc} onnewdoc={() => { doc = "new:" + beside.number; view = "docs"; }} onboard={view !== "board" && plan.board ? () => showOnBoard(beside) : undefined} />{/key}
+      {/if}
+    </div>
   {:else if !plan && loading}<p class="muted">Opening the plan…</p>{/if}
 </div>
 
 {#snippet item(c: PlanCard)}
   {@const docs = plan!.docs.filter(d => c.number !== null && d.cards.includes(c.number))}
-  <button class="card" class:selected={open === c.id} class:dragged={dragged === c.id} data-kind={c.category} draggable={c.kind !== "waiting"}
+  <button class="card" class:selected={open === c.id} class:dragged={dragged === c.id} data-card={c.id} data-kind={c.category} draggable={c.kind !== "waiting"}
     ondragstart={e => { dragged = c.id; e.dataTransfer?.setData("text/plain", c.title); }} ondragend={() => (dragged = over = null)} onclick={e => show(c, e.currentTarget)}>
     <span class="top"><span class="kind">{c.category ?? (c.kind === "pull_request" ? "Pull request" : "No kind yet")}</span><span class="muted">{c.number ? "#" + c.number : ""}</span></span>
     <strong>{c.title}</strong>
@@ -261,6 +281,7 @@
   .on .light { background: var(--ok); border-color: var(--ok); }
 
   .split.with { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 16px; align-items: start; }
+  .main { min-width: 0; }
   .board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
   .board.five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .lane { min-width: 0; min-height: 240px; padding: 14px 10px 18px; border-radius: 16px; background: var(--sidebar); border: 1px solid transparent; }

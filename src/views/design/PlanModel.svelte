@@ -5,9 +5,10 @@
   import { PART_KINDS, fits, flat, found, laneName, treeOf, type Node, type PartChange, type PartKind, type Plan, type PlanCard } from "../../lib/design/plan";
   import type { Studio } from "../../lib/design/studio.svelte";
 
-  let { plan, studio, project, busy, change, oncard, ondoc, onrows }: {
+  let { plan, studio, project, busy, change, card, oncard, onpart, ondoc, onrows }: {
     plan: Plan; studio: Studio; project: Project; busy: boolean; change: (what: () => Promise<Plan>) => Promise<boolean>;
-    oncard: (c: PlanCard) => void; ondoc: (id: string) => void; onrows: () => void;
+    /** The card whose details are open beside the tree. They take the place of the part's until they are closed. */
+    card: string | null; oncard: (c: PlanCard, from: HTMLElement) => void; onpart: () => void; ondoc: (id: string) => void; onrows: () => void;
   } = $props();
   // svelte-ignore state_referenced_locally
   const saved = studio.recall<{ as: "list" | "map"; closed: string[]; zoom: number }>("planModel", { as: "map", closed: [], zoom: 1 });
@@ -27,8 +28,9 @@
   let open = $state<string | null>(null), form = $state<{ id?: string; title: string; kind: PartKind; summary: string; parent: string } | null>(null), removing = $state(false);
   const current = $derived(nodes.find(n => n.part.id === open) ?? null);
   let side = $state<HTMLElement>();
-  function look(id: string) { open = id; form = null; removing = false; void tick().then(() => side?.focus()); }
-  function add(parent: string | null) { removing = false; form = { title: "", kind: "System", summary: "", parent: parent ?? "" }; void tick().then(() => side?.querySelector("input")?.focus()); }
+  const aside = $derived(!plan.cards.some(c => c.id === card) && !!(form || current));
+  function look(id: string) { onpart(); open = id; form = null; removing = false; void tick().then(() => side?.focus()); }
+  function add(parent: string | null) { onpart(); removing = false; form = { title: "", kind: "System", summary: "", parent: parent ?? "" }; void tick().then(() => side?.querySelector("input")?.focus()); }
   function edit(n: Node) { form = { id: n.part.id, title: n.part.title, kind: n.part.kind, summary: n.part.summary, parent: n.part.parent ?? "" }; }
   function shutSide() { form = null; open = null; removing = false; }
   async function save(e: SubmitEvent) {
@@ -87,7 +89,7 @@
 </div>
 {#if failed}<p class="bad" role="alert">The coordinator couldn't be asked: {failed}</p>{/if}
 
-<div class="split" class:with={form || current}>
+<div class="split" class:with={aside}>
   <div class="main">
     {#if !nodes.length}
       <div class="empty"><h2>No parts yet</h2><p>The design tree shows the game as a tree: its systems, places, characters and chapters, with the cards and docs that belong to each. Council can build it from your docs and cards, and keeps filing new ones.</p></div>
@@ -103,7 +105,7 @@
         <div>{#each loose.cards as c (c.id)}{@render work(c)}{/each}{#each loose.docs as d (d.id)}{@render paper(d)}{/each}</div></section>
     {/if}
   </div>
-  {#if form || current}
+  {#if aside}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <aside bind:this={side} tabindex="-1" aria-label="Part" onkeydown={e => { if (e.key === "Escape") { e.stopPropagation(); shutSide(); } }}>
       {#if form}
@@ -122,7 +124,7 @@
         <p class:muted={!current.part.summary}>{current.part.summary || "Nobody has written what this is for yet."}</p>
         {@render progress(current)}
         {#if current.docs.length}<h3>Design docs</h3><ul>{#each current.docs as d (d.id)}<li><button class="ghost line" onclick={() => ondoc(d.id)}><span>{d.title}</span><small class:warn={d.behind !== null}>{d.behind !== null ? "To be checked" : "Up to date"}</small></button></li>{/each}</ul>{/if}
-        {#if current.cards.length}<h3>Cards</h3><ul>{#each current.cards as c (c.id)}<li><button class="ghost line" onclick={() => oncard(c)}><span>{c.title}</span><small>{laneName(c.lane)}</small></button></li>{/each}</ul>{/if}
+        {#if current.cards.length}<h3>Cards</h3><ul>{#each current.cards as c (c.id)}<li><button class="ghost line" onclick={e => oncard(c, e.currentTarget)}><span>{c.title}</span><small>{laneName(c.lane)}</small></button></li>{/each}</ul>{/if}
         {#if current.inner.length}<h3>Inside it</h3><ul>{#each current.inner as n (n.part.id)}<li><button class="ghost line" onclick={() => look(n.part.id)}><span>{n.part.title}</span><small>{n.part.kind}</small></button></li>{/each}</ul>{/if}
         <div class="row wrap end"><button onclick={() => add(current.part.id)}>Add a part inside</button>{#if current.cards.length}<button onclick={onrows}>Show on the board</button>{/if}</div>
         {#if removing}<p>Its cards, docs and inner parts move up. The cards on GitHub stay as they are.</p><div class="row"><button class="danger" disabled={busy} onclick={() => remove(current)}>Remove it</button><button onclick={() => (removing = false)}>Keep it</button></div>
@@ -154,7 +156,7 @@
   </ul>
 {/snippet}
 {#snippet work(c: PlanCard)}
-  <button class="leaf {c.lane ?? ''}" draggable={!!c.number} ondragstart={grab({ kind: "card", number: c.number ?? 0 }, c.title)} ondragend={let_go} onclick={() => oncard(c)}><i></i><span>{c.title}</span><small>{laneName(c.lane)}</small></button>
+  <button class="leaf {c.lane ?? ''}" class:selected={card === c.id} data-card={c.id} draggable={!!c.number} ondragstart={grab({ kind: "card", number: c.number ?? 0 }, c.title)} ondragend={let_go} onclick={e => oncard(c, e.currentTarget)}><i></i><span>{c.title}</span><small>{laneName(c.lane)}</small></button>
 {/snippet}
 {#snippet paper(d: Plan["docs"][number])}
   <button class="leaf doc" draggable="true" ondragstart={grab({ kind: "doc", id: d.id }, d.title)} ondragend={let_go} onclick={() => ondoc(d.id)}><i></i><span>{d.title}</span><small class:warn={d.behind !== null}>{d.behind !== null ? "Doc, to be checked" : "Doc"}</small></button>
@@ -208,6 +210,7 @@
   .track { height: 7px; border-radius: 4px; overflow: hidden; background: color-mix(in srgb, var(--muted) 25%, transparent); }
   .track span { display: block; height: 100%; background: var(--ok); }
   .leaf { display: flex; align-items: baseline; gap: 8px; width: 236px; min-height: 32px; padding: 5px 11px; text-align: left; font-size: 14px; line-height: 1.35; }
+  .leaf.selected { border-color: var(--accent); background: var(--selected); }
   .leaf span { flex: 1; overflow-wrap: anywhere; }
   .leaf small { color: var(--muted); font-size: 12.5px; text-align: right; }
   .leaf i { flex: none; width: 9px; height: 9px; border: 1.5px solid var(--muted); border-radius: 50%; }
