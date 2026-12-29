@@ -1878,6 +1878,7 @@ mod spawn_failure_tests {
     #[test]
     fn a_repeated_request_says_what_became_of_the_worker() {
         let d = tempfile::tempdir().unwrap();
+        let _one = crate::github::fake_gh_tests::FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
         let (st, _) = crate::github::fake_gh_tests::state_with_fake_gh(d.path());
         let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
         let t = st.store.create_thread(&p.id, "T", "x", "codex", "a", None, "edit_in_worktree", "coordinator").unwrap();
