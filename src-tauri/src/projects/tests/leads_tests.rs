@@ -683,6 +683,87 @@ async fn a_lead_needs_github_and_leave_to_use_the_cloud() {
     // Only the Codex workers of this project may run in the cloud, so a lead's Claude worker may not.
     let lead = r.lead(json!({})).await;
     r.refused(Owner::Lead, &lead.id, "spawn_worker", owner_args(), "doesn't let claude work run there").await;
-    project(true, false);
-    r.owner(&lead.id).await;
+    // Only its Claude workers may. With Claude nearly out, the work doesn't move to Codex; it runs on
+    // what Claude has left. With Cloud first on it moves.
+    if !r.st.store.accounts().unwrap().iter().any(|a| a.kind == BackendKind::Codex) {
+        r.st.store.add_account(BackendKind::Codex, "Codex", None).unwrap();
+    }
+    for (cloud_first, left, provider) in [(false, 1., "claude"), (false, 0., ""), (true, 1., "codex")] {
+        project(true, false);
+        set(true, false);
+        for a in r.st.store.accounts().unwrap().iter().filter(|a| a.kind == BackendKind::Claude) {
+            review_routing_tests::weekly_left(&r.st, a, 50.);
+        }
+        let lead = r.lead(json!({"title": format!("Lead {provider}")})).await;
+        for a in r.st.store.accounts().unwrap().iter().filter(|a| a.kind == BackendKind::Claude) {
+            review_routing_tests::weekly_left(&r.st, a, left);
+        }
+        set(true, cloud_first);
+        if provider.is_empty() {
+            r.refused(Owner::Lead, &lead.id, "spawn_worker", owner_args(), "doesn't let codex work run there").await;
+        } else {
+            assert_eq!(r.owner(&lead.id).await.backend, provider, "cloud first {cloud_first}");
+        }
+    }
+}
+
+/// Codex as the lead: a real process that speaks `codex app-server`, from its start to its report.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_lead_runs_a_deliverable() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig();
+    let cli = r.d.path().join("codex-cli");
+    let cloud = r.d.path().join("fake");
+    fs::write(&cli, format!("#!/bin/sh\ncase \" $* \" in *\" app-server \"*|*\" features \"*|*\" mcp \"*) exec python3 -B {} {} \"$@\";; esac\nexec {} \"$@\"\n",
+        fake("fake_codex_lead.py"), r.d.path().display(), cloud.display())).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    r.st.settings.write().unwrap().codex_path = cli.display().to_string();
+    if !r.st.store.accounts().unwrap().iter().any(|a| a.kind == BackendKind::Codex) {
+        r.st.store.add_account(BackendKind::Codex, "Codex", None).unwrap();
+    }
+
+    // It starts here, as a reader, without the user's own tools. Everything doesn't widen it.
+    fs::write(r.d.path().join("tries"), "git push origin main").unwrap();
+    let lead = r.lead(json!({"backend": "codex"})).await;
+    assert_eq!((lead.backend.as_str(), lead.profile.as_str(), lead.cloud), ("codex", "read_only", false));
+    assert_eq!(fs::read_to_string(r.d.path().join("answered")).unwrap().trim(), "\"decline\"");
+    let start: serde_json::Value = serde_json::from_str(fs::read_to_string(r.d.path().join("lead-args")).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(start["config"]["permissions"]["council"]["extends"], ":read-only");
+    assert_eq!(start["config"]["permissions"]["council"]["network"]["enabled"], false);
+    assert!(start["developerInstructions"].as_str().unwrap().contains(leads::REPORT), "it knows it is a lead");
+    let args = start["args"].to_string();
+    assert!(args.contains("mcp_servers.mine.enabled=false") && args.contains(r#""--disable","apps""#), "{args}");
+
+    // A worker's question reaches it, and what it needs reaches the coordinator.
+    let owner = r.owner(&lead.id).await;
+    fs::write(r.d.path().join("says"), "FOR_COORDINATOR: which format does the user want?").unwrap();
+    r.asks(&owner, 0, "CSV or JSON?").await;
+    eventually("the question", || r.heard("CSV or JSON?") == 1).await;
+    eventually("what it needs", || r.notes("which format does the user want?") == 1).await;
+    r.idle(&lead.id).await;
+    r.call(Owner::Lead, &lead.id, "message_worker", json!({"id": owner.id, "text": "CSV."})).await.unwrap();
+
+    // Its process is gone: the next question starts it again, in the same Codex session.
+    super::super::confirm_stopped(&r.st, &lead.id, std::time::Duration::from_secs(60)).await.unwrap();
+    wait_status(&r.st, &lead.id, &["stopped"]).await;
+    r.st.store.conn().execute("UPDATE threads SET status='idle' WHERE id=?1", [&lead.id]).unwrap();
+    fs::remove_file(r.d.path().join("says")).unwrap();
+    r.asks(&owner, 1, "With a header row?").await;
+    eventually("the second question", || r.heard("With a header row?") == 1).await;
+    let again: serde_json::Value = serde_json::from_str(fs::read_to_string(r.d.path().join("lead-args")).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!((&again["method"], &again["threadId"]), (&json!("thread/resume"), &json!("codex-lead-session")));
+    r.idle(&lead.id).await;
+    r.call(Owner::Lead, &lead.id, "message_worker", json!({"id": owner.id, "text": "Yes."})).await.unwrap();
+
+    // The work passes its review, the lead reports, and Council closes it.
+    fs::write(r.d.path().join("says"), "The export button writes CSV.").unwrap();
+    let head = "c".repeat(40);
+    fs::write(r.d.path().join("head"), &head).unwrap();
+    fs::write(r.d.path().join("message"), claude_cloud::done_line(&owner, 2)).unwrap();
+    minutes_pass(&r.st, &owner, 1);
+    autopilot::advance(&r.st, &r.sink, &owner.id).await;
+    let reviewer = reviewers(&r.st, &owner).remove(0);
+    cloud_verdict(&r.st, &r.sink, &reviewer, &head, true).await;
+    eventually("the lead to be done", || r.st.store.thread(&lead.id).unwrap().status == "done").await;
+    eventually("its report", || r.notes("Its report: The export button writes CSV.") == 1).await;
 }

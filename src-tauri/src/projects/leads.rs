@@ -113,7 +113,7 @@ pub(super) fn can_start(st: &AppState, project: &Project) -> Result<()> {
 }
 
 /// Whether the user lets Council put this provider's work in the cloud.
-fn cloud(st: &AppState, project: &Project, provider: &str) -> bool {
+pub(crate) fn cloud(st: &AppState, project: &Project, provider: &str) -> bool {
     st.settings().cloud_first || if provider == "claude" { project.worker_tools.claude_cloud_default } else { project.worker_tools.cloud_default }
 }
 
