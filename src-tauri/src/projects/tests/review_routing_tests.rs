@@ -207,6 +207,25 @@ async fn a_web_reviewer_without_a_verdict_is_asked_once_then_retired() {
     }
 }
 
+/// One whose turn ended without a verdict is asked, and then retired, without hours of silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_reviewer_that_stopped_is_asked_without_waiting() {
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    let asked = || fs::read_to_string(d.path().join("followups")).unwrap_or_default().matches("haven't given a verdict").count();
+    for (turn, status) in [(0, "cloud_pending"), (1, "done")] {
+        fs::write(d.path().join("turns"), format!("Council-Turn: {} {turn} finished", r.id)).unwrap();
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        assert_eq!((asked(), st.store.thread(&r.id).unwrap().status.as_str()), (turn, "cloud_pending"));
+        super::cloud_autopilot_tests::minutes_pass(&st, &r, 2);
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        assert_eq!((asked(), st.store.thread(&r.id).unwrap().status.as_str()), (1, status));
+    }
+    assert!(verdicts(&st, &t).is_empty());
+}
+
 /// Council's own review on the web, from start to a finished worker.
 #[tokio::test(flavor = "multi_thread")]
 async fn autopilot_reviews_on_claude_when_codex_is_nearly_out() {

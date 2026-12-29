@@ -31,6 +31,12 @@ fn check_in(f: &Fixture, turn: i64, text: &str) {
     fs::write(f.0.path().join("report"), format!("Council-Report: {} {turn} {text}", f.3.id)).unwrap();
 }
 
+fn turn_ended(f: &Fixture, turn: i64, how: &str) {
+    fs::write(f.0.path().join("turns"), format!("Council-Turn: {} {turn} {how}", f.3.id)).unwrap();
+}
+
+const ENDED: &str = "Your turn ended without Council's finish line";
+
 /// A Claude web worker in a project with a coordinator.
 async fn started() -> Fixture {
     let f = claude_fixture().await;
@@ -388,4 +394,95 @@ async fn a_session_whose_check_ins_are_never_read_frees_its_slot() {
         }
         assert_eq!(held, [Some("parallel_limit".to_string()), None], "{change}");
     }
+}
+
+/// The report ends the wait, once for each pushed commit. Then the session's silence counts as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_stopped_after_a_correction_is_asked_within_minutes() {
+    let (f, _) = corrected().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    // The end of an earlier turn says nothing about the correction, which was message 1.
+    turn_ended(&f, 0, "finished");
+    after(&f, 5).await;
+    after(&f, 5).await;
+    assert_eq!(said(st, t, ENDED), 0);
+    turn_ended(&f, 1, "background");
+    after(&f, 5).await;
+    after(&f, 5).await;
+    assert_eq!(said(st, t, ENDED), 0, "something still runs there");
+    turn_ended(&f, 1, "finished\n\nUncommitted: yes");
+    after(&f, 0).await;
+    assert_eq!(said(st, t, ENDED), 0, "its branch is read once more first");
+    let summary = web_watch::summary(&st.store, &st.store.thread(&t.id).unwrap()).unwrap();
+    assert_eq!((&summary["last_turn_ended"]["how"], &summary["last_turn_ended"]["uncommitted_changes"], &summary["finished"]), (&json!("finished"), &json!(true), &json!(false)));
+    after(&f, 2).await;
+    assert_eq!((said(st, t, ENDED), lines(root, "launches")), (1, 1));
+    // It stops again without a word: not asked a second time, and replaced when it stays silent.
+    turn_ended(&f, 2, "finished");
+    after(&f, 2).await;
+    after(&f, 30).await;
+    assert_eq!((said(st, t, ENDED), lines(root, "launches")), (1, 1));
+    after(&f, 20).await;
+    assert_eq!((said(st, t, "Council has seen no push"), lines(root, "launches")), (0, 2));
+    let brief = fs::read_to_string(root.join("briefs")).unwrap();
+    assert!(!brief.rsplit("Council requires").next().unwrap().contains(ENDED));
+    // The old session's report says nothing about the new one, which has message 3.
+    turn_ended(&f, 2, "failed server_error");
+    after(&f, 2).await;
+    assert_eq!(said(st, t, "server_error"), 0);
+}
+
+/// The end of a turn is no finish line: the push is asked about sooner, and not reviewed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_without_a_finish_line_is_asked_about_when_the_turn_ended() {
+    let f = started().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    fs::write(root.join("head"), "c".repeat(40)).unwrap();
+    turn_ended(&f, 0, "finished");
+    after(&f, 0).await;
+    after(&f, 2).await;
+    after(&f, 2).await;
+    assert_eq!((said(st, t, "no finish line"), said(st, t, ENDED), reviewers(st, t).len()), (1, 0, 0));
+    fs::write(root.join("head"), "d".repeat(40)).unwrap();
+    fs::write(root.join("message"), claude_cloud::done_line(t, 1)).unwrap();
+    turn_ended(&f, 1, "finished");
+    after(&f, 2).await;
+    assert_eq!(reviewers(st, t).len(), 1);
+}
+
+/// A question that was checked in before the turn ended stays the coordinator's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_session_with_an_open_question_is_not_asked() {
+    let (f, _) = corrected().await;
+    check_in(&f, 1, "waiting: Which format?");
+    turn_ended(&f, 1, "finished");
+    after(&f, 0).await;
+    after(&f, 5).await;
+    after(&f, 5).await;
+    assert_eq!((notes(&f.1, &f.3, "Which format?"), said(&f.1, &f.3, ENDED)), (1, 0));
+}
+
+/// Another message fixes neither a limit nor an account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_is_asked_to_go_on_only_when_that_can_help() {
+    for (kind, asked, told) in [("server_error", 1, 0), ("rate_limit", 0, 0), ("billing_error", 0, 1)] {
+        let (f, _) = corrected().await;
+        let (st, t) = (&f.1, &f.3);
+        turn_ended(&f, 1, &format!("failed {kind}"));
+        after(&f, 0).await;
+        after(&f, 5).await;
+        after(&f, 5).await;
+        assert_eq!((said(st, t, ENDED), notes(st, t, kind)), (asked, told), "{kind}");
+        assert_eq!(said(st, t, &format!("ended the session's turn with an error ({kind})")), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_status_branches_go_when_the_worker_is_done() {
+    let f = started().await;
+    check_in(&f, 0, "working: x");
+    turn_ended(&f, 0, "finished");
+    after(&f, 0).await;
+    web_watch::clean_up(&f.1, &f.3);
+    eventually("the clean-up", || !f.0.path().join("report").exists() && !f.0.path().join("turns").exists()).await;
 }
