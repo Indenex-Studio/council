@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "./ask";
   import { autoClear } from "./flash.svelte";
   // Settings → Backup to GitHub: where, how often, back up now, restore.
   import { onMount } from "svelte";
@@ -52,7 +53,10 @@
   const now = () => act(async () => { await api.backupNow(); await load(); });
   const browse = () => act(async () => { list = await api.backupList(); });
   async function restore(b: BackupEntry) {
-    if (!confirm(`Restore the backup from ${new Date(b.at).toLocaleString()}?\n\nCouncil restarts and replaces its chats, projects, Knowledge, settings and project files with that backup. Running workers stop. Your current data is kept in a before-restore folder next to Council's data, so nothing is lost.`)) return;
+    if (!await ask(`Restore the backup from ${new Date(b.at).toLocaleString()}?`, {
+      ok: "Restore", danger: true,
+      detail: "Council restarts and replaces its chats, projects, Knowledge, settings and project files with that backup. Running workers stop. Your current data is kept in a before-restore folder next to Council's data, so nothing is lost.",
+    })) return;
     await act(() => api.backupRestore(b.commit));
   }
 

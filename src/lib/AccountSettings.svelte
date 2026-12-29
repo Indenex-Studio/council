@@ -1,5 +1,6 @@
 <script lang="ts">
   // Settings → Accounts: the accounts, whether each is signed in, and the CLI programs Council runs.
+  import { ask } from "./ask";
   import { openLayer } from "./layers";
   import { autoClear } from "./flash.svelte";
   import { app } from "./state.svelte";
@@ -41,7 +42,7 @@
     }
   }
   async function remove(id: string, name: string) {
-    if (!confirm(`Remove the account "${name}" from Council? Nothing in its folder is touched.`)) return;
+    if (!await ask(`Remove the account "${name}" from Council?`, { ok: "Remove", detail: "Nothing in its folder is touched.", danger: true })) return;
     acctErr = null;
     try {
       await api.accountRemove(id);

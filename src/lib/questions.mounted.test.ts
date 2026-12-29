@@ -1,0 +1,176 @@
+// @vitest-environment jsdom
+// What deletes or replaces something waits for the answer. In the desktop app window.confirm returns a
+// Promise, which is always truthy, so here it does too.
+import { afterEach, beforeEach, expect, it, vi, type MockInstance } from "vitest";
+import { flushSync, mount, tick, unmount, type Component } from "svelte";
+import { api, type BackupStatus, type Project, type ThreadView as Snapshot } from "./api.svelte";
+import { app } from "./state.svelte";
+import { chat } from "./chat.svelte";
+import { projects } from "./projects.svelte";
+import BackupSettings from "./BackupSettings.svelte";
+import DeviceSettings from "./DeviceSettings.svelte";
+import Ask from "../views/Ask.svelte";
+import Files from "../views/Files.svelte";
+import Knowledge from "../views/Knowledge.svelte";
+import ProjectForm from "../views/ProjectForm.svelte";
+import Settings from "../views/Settings.svelte";
+import Visuals from "../views/Visuals.svelte";
+import WorkerTimeline from "../views/WorkerTimeline.svelte";
+
+const sources = import.meta.glob<string>("/src/**/*.{ts,svelte}", { query: "?raw", import: "default", eager: true });
+const root = document.createElement("main");
+let view: ReturnType<typeof mount> | undefined;
+let project: Project;
+const settle = async () => { await new Promise(done => setTimeout(done, 0)); flushSync(); await tick(); };
+const question = () => document.querySelector<HTMLDialogElement>("dialog.ask");
+const button = (name: string, within: Element) => [...within.querySelectorAll("button")].find(b => b.textContent.trim() === name);
+async function press(name: string, within: Element = root) {
+  await vi.waitFor(() => { flushSync(); expect(button(name, within)?.disabled, name).toBe(false); });
+  button(name, within)!.click();
+  await settle();
+}
+const answer = (name: string) => press(name, question()!);
+function show<P extends Record<string, unknown>>(component: Component<P>, props: P) {
+  view = mount(component, { target: root, props });
+}
+
+beforeEach(async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal("confirm", vi.fn(async () => false));
+  HTMLElement.prototype.scrollTo = HTMLElement.prototype.scrollIntoView = vi.fn();
+  document.body.append(root);
+  app.settings = await api.settingsGet();
+  app.accounts = await api.accountsList();
+  projects.list = await api.projectsList();
+  project = projects.list[0];
+});
+afterEach(async () => {
+  if (view) await unmount(view);
+  view = undefined;
+  root.remove();
+  app.view = { kind: "ask" };
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const status = { repo: "me/backup", hours: 24, media: true, sync: false, device_name: "", device: "desk", running: false,
+  state: { skipped: [], last_at: 1, files: 1, bytes: 1 } } as unknown as BackupStatus;
+
+const places: [string, string, string, () => Promise<MockInstance>][] = [
+  ["a project", "Delete project", "Delete project", async () => {
+    vi.spyOn(api, "projectGet").mockResolvedValue(project);
+    show(ProjectForm, { project });
+    return vi.spyOn(api, "projectDelete").mockResolvedValue(null as never);
+  }],
+  ["a chat", "Delete", "Delete", async () => {
+    const { chat_id } = await api.askSend(null, "Name the harbour", []);
+    await chat.open(chat_id);
+    vi.spyOn(chat, "loadRecent").mockResolvedValue();
+    show(Ask, {});
+    return vi.spyOn(api, "chatDelete").mockResolvedValue();
+  }],
+  ["everything, with a backup", "Restore this", "Restore", async () => {
+    vi.spyOn(api, "backupStatus").mockResolvedValue(status);
+    vi.spyOn(api, "backupList").mockResolvedValue([{ commit: "abcdef1234", at: 1 }] as never);
+    show(BackupSettings, {});
+    await press("Restore…");
+    return vi.spyOn(api, "backupRestore").mockResolvedValue();
+  }],
+  ["a project file", "Delete", "Delete", async () => {
+    vi.spyOn(api, "filesList").mockResolvedValue([{ name: "plan.md", size: 1, modified: 1 }] as never);
+    show(Files, { project });
+    return vi.spyOn(api, "fileDelete").mockResolvedValue();
+  }],
+  ["a picture", "Remove", "Remove", async () => {
+    show(Visuals, { project });
+    return vi.spyOn(api, "visualDelete").mockResolvedValue();
+  }],
+  ["an account", "Remove", "Remove", async () => {
+    show(Settings, {});
+    [...root.querySelectorAll<HTMLElement>(".tab")].find(b => b.textContent.includes("Accounts"))!.click();
+    return vi.spyOn(api, "accountRemove").mockResolvedValue();
+  }],
+];
+it.each(places)("deletes or replaces %s only after a yes", async (_, name, ok, open) => {
+  const action = await open();
+  await press(name);
+  expect(question()).toBeTruthy();
+  expect(action).not.toHaveBeenCalled();
+  await answer("Cancel");
+  expect(question()).toBeNull();
+  expect(action).not.toHaveBeenCalled();
+  await press(name);
+  await answer(ok);
+  expect(action).toHaveBeenCalledOnce();
+  expect(confirm).not.toHaveBeenCalled();
+});
+
+it("deletes the Knowledge entry that the question named", async () => {
+  const [entry] = await api.knowledgeList(project.id, null);
+  const remove = vi.spyOn(api, "knowledgeDelete").mockResolvedValue();
+  show(Knowledge, { project });
+  await vi.waitFor(() => { flushSync(); expect(root.textContent).toContain(entry.title); });
+  [...root.querySelectorAll("button")].find(b => b.textContent.includes(entry.title))!.click();
+  await press("Delete");
+  expect(question()!.textContent).toContain(entry.title);
+  await answer("Cancel");
+  expect(remove).not.toHaveBeenCalled();
+  await press("Delete");
+  await answer("Delete");
+  expect(remove).toHaveBeenCalledExactlyOnceWith(entry.id);
+});
+
+it("takes a device off the list only after a yes", async () => {
+  app.settings = { ...app.settings!, devices: [{ name: "laptop", host: "l", council: "", repos: {} }, { name: "tower", host: "t", council: "", repos: {} }] };
+  show(DeviceSettings, {});
+  await press("Remove");
+  expect(question()!.textContent).toContain("Remove laptop?");
+  await answer("Cancel");
+  expect(root.textContent).toContain("laptop");
+  await press("Remove");
+  await answer("Remove");
+  const left = [...root.querySelectorAll(".opt")].map(o => o.textContent.trim());
+  expect(left).not.toContain("laptop");
+  expect(left).toContain("tower");
+});
+
+it("removes a worker's folder and its uncommitted changes only when each is agreed to", async () => {
+  await projects.loadWorkers();
+  const id = "t1"; // the mock's worker with uncommitted changes
+  app.view = { kind: "thread", id, projectId: project.id } as never;
+  const snapshot: Snapshot = await api.threadGet(id);
+  expect(snapshot.dirty).toBe(true);
+  const remove = vi.spyOn(api, "threadRemove").mockResolvedValue();
+  show(WorkerTimeline, { id });
+
+  await press("Remove");
+  await answer("Delete the folder");
+  expect(question()!.textContent).toContain("uncommitted changes");
+  await answer("Cancel");
+  expect(question()).toBeNull();
+
+  await press("Remove");
+  await answer("Delete the folder");
+  await answer("Delete the changes");
+  expect(question()!.textContent).toContain("uncommitted changes in it are deleted");
+  await answer("Cancel");
+  expect(question()).toBeNull();
+  expect(remove).not.toHaveBeenCalled();
+
+  await press("Remove");
+  await answer("Keep the folder");
+  expect(question()!.textContent).toContain("folder is kept");
+  expect(remove).not.toHaveBeenCalled();
+  await answer("Remove");
+  expect(remove).toHaveBeenCalledExactlyOnceWith(id, false, false);
+});
+
+it("uses ask() instead of window.confirm and alert everywhere", () => {
+  const found = Object.entries(sources).filter(([name, text]) => {
+    const code = text.replace(/^\s*(\/\/|\*|\/\*).*$/gm, "");
+    // The parking lot changes in pull request 158, which takes this exception out.
+    return !/\.test\./.test(name) && name !== "/src/views/ParkingLot.svelte" && !/\bconst confirm = /.test(code) && /(?<![.\w$])(?:(?:window|globalThis)\.)?(?:confirm|alert)\(/.test(code);
+  }).map(([name]) => name);
+  expect(found).toEqual([]);
+});

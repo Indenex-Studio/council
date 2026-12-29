@@ -258,30 +258,34 @@ async function writeNote(text: string) {
 }
 
 it("asks before the quick switcher leaves an unfinished Studio note", async () => {
-  const confirm = vi.fn(() => false);
-  vi.stubGlobal("confirm", confirm);
+  const question = () => $<HTMLDialogElement>("dialog.ask");
+  const answer = (name: string) => click([...question()!.querySelectorAll("button")].find(b => b.textContent === name)!);
   const chatOpen = vi.spyOn(chat, "open");
   await openStudio();
   await writeNote("The railing is too low");
   const studio = app.view;
   for (const destination of ["Settings", "Ask"]) {
     await pickInSwitcher(destination);
+    // Nothing happens until the question is answered.
+    expect(question()!.textContent).toContain("Discard the unfinished note?");
+    expect(app.view).toBe(studio);
+    await answer("Keep writing");
+    expect(question()).toBeNull();
     expect(app.view).toBe(studio);
     expect(app.switcherOpen).toBe(false);
     expect($<HTMLDialogElement>("dialog")!.open).toBe(true);
     expect(note()!.value).toBe("The railing is too low");
   }
-  expect(confirm).toHaveBeenCalledTimes(2);
   expect(chatOpen).not.toHaveBeenCalled();
-  confirm.mockReturnValue(true);
   await pickInSwitcher("Settings");
+  await answer("Discard");
   expect(app.view.kind).toBe("settings");
   expect(app.mayLeave).toBeNull();
   // Without an unfinished note there is nothing to ask.
   await openStudio();
   await pickInSwitcher("Settings");
   expect(app.view.kind).toBe("settings");
-  expect(confirm).toHaveBeenCalledTimes(3);
+  expect(question()).toBeNull();
 });
 
 it("holds decision cards in the chat after a lost connection, and drops the ones it closed", async () => {

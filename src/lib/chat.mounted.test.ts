@@ -35,6 +35,14 @@ function deferred<T>() {
 const target = document.createElement("main");
 HTMLElement.prototype.scrollTo = vi.fn();
 vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+/** Presses this button of the open question. */
+async function agree(name: string) {
+  await tick();
+  const question = document.querySelector("dialog.ask")!;
+  [...question.querySelectorAll("button")].find(b => b.textContent === name)!.click();
+  await tick();
+}
+
 afterEach(() => {
   app.view = { kind: "ask" };
   forgetHistory(null);
@@ -141,7 +149,6 @@ it("keeps cached group actions unavailable until verification and passes the ver
   const save = vi.spyOn(api, "knowledgeSave").mockResolvedValue({} as Awaited<ReturnType<typeof api.knowledgeSave>>);
   const park = vi.spyOn(api, "parkedAdd").mockResolvedValue(null);
   const remove = vi.spyOn(api, "chatDelete").mockResolvedValue(undefined);
-  vi.spyOn(window, "confirm").mockReturnValue(true);
   const opening = chat.open("G", "A");
   const component = mount(Ask, { target });
   const button = (label: string) => [...target.querySelectorAll("button")].find(b => b.textContent.trim() === label);
@@ -161,6 +168,7 @@ it("keeps cached group actions unavailable until verification and passes the ver
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ source_kind: "chat", source_id: "G", project_id: "A" }), 2);
     expect(park).toHaveBeenCalledWith("A", "answer", "answer", { kind: "chat", id: "G", item: "m" }, true, 2);
     button("Delete")!.click();
+    await agree("Delete");
     expect(remove).toHaveBeenCalledExactlyOnceWith("G", "A", 2);
   } finally {
     await unmount(component);
@@ -423,7 +431,6 @@ it.each([false, true])("removes a deleted project group from the mounted sidebar
   projects.list = [{ id: projectId, name: "Active" } as Project];
   await projects.loadGroupChats(projectId);
   app.view = { kind: "project", id: projectId, section: "group", chat: id };
-  vi.spyOn(window, "confirm").mockReturnValue(true);
   const sidebar = mount(Sidebar, { target });
   const group = mount(ProjectGroup, { target, props: { chatId: id } });
   try {
@@ -431,6 +438,7 @@ it.each([false, true])("removes a deleted project group from the mounted sidebar
     openSidebarMenu("Group chats");
     expect(target.querySelector('button[title="Hearthwood: Plan the bridge level"]')).toBeTruthy();
     action("Delete").click();
+    await agree("Delete");
     if (switched) app.view = { kind: "artifacts" };
     await vi.waitFor(() => expect(projects.groupChats[projectId]).toEqual([]));
     // Navigation closes the dropdown; reopen it so the check sees the live list.
