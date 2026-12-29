@@ -59,7 +59,7 @@ fn new_lines(st: &AppState, kind: &str, source_id: &str, since: i64) -> Result<V
             .items(source_id, Some(since + 1))?
             .into_iter()
             .filter(|i| i.kind == "user" || i.kind == "assistant")
-            .map(|i| Line { id: i.id, person: i.kind == "user" && (i.label == me || i.label == "You"), who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
+            .map(|i| Line { id: i.id, person: i.kind == "user" && (i.label == me || i.label == "You" || i.label == "User"), who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
             .collect(),
         _ => st
             .store
@@ -69,6 +69,28 @@ fn new_lines(st: &AppState, kind: &str, source_id: &str, since: i64) -> Result<V
             .map(|m| Line { id: m.id, person: m.speaker == "user", user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
             .collect(),
     })
+}
+
+/// The conversation in order, cut to size. What the person wrote goes in first: it opens a turn, so in a
+/// long one it would be the first to go. Then the newest of the rest.
+fn excerpt(lines: &[Line]) -> String {
+    let block = |l: &Line| {
+        let t: String = l.text.chars().take(4000).collect();
+        format!("--- {}{}:\n{}\n", l.who, if l.user { " (the user)" } else { "" }, t.trim())
+    };
+    let mut blocks: Vec<Option<String>> = lines.iter().map(|_| None).collect();
+    let mut left = MAX_CHARS;
+    for person in [true, false] {
+        for (i, l) in lines.iter().enumerate().rev().filter(|(_, l)| l.person == person) {
+            let b = block(l);
+            if b.len() > left {
+                break;
+            }
+            left -= b.len();
+            blocks[i] = Some(b);
+        }
+    }
+    blocks.into_iter().flatten().collect()
 }
 
 /// Lowercase letters and digits, so a quote still matches when its spacing or punctuation differs.
@@ -91,11 +113,13 @@ fn key_words(s: &str) -> HashSet<String> {
 }
 
 /// The same idea in nearly the same words. Strict, because a wrong yes loses an idea without a trace:
-/// a short word or a number that only one of them has (2D and 3D, AI, act 2) makes it another idea.
+/// each has to say everything the other says, or nothing but one longer word more. "Music for the desert
+/// zone" isn't "Music for the forest zone", and a short word or a number that only one of them has (2D and
+/// 3D, AI, act 2) makes it another idea.
 fn same_idea(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     let shared = a.intersection(b).count();
     let telling = |w: &String| w.chars().count() < 3 || w.chars().any(|c| c.is_ascii_digit());
-    !a.symmetric_difference(b).any(telling) && shared >= 2 && shared * 5 >= a.len().max(b.len()) * 4
+    !a.symmetric_difference(b).any(telling) && shared >= 2 && shared == a.len().min(b.len()) && shared * 5 >= a.len().max(b.len()) * 4
 }
 
 /// The board's titles that have most to do with this conversation, then the newest. A board can hold
@@ -182,16 +206,7 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
         .or_else(|| st.store.accounts().ok().and_then(|a| a.first().map(|a| a.id.clone())));
     let Some(account_id) = account_id else { return Ok((0, 0)) };
 
-    // Newest text first when cutting to size.
-    let mut convo = String::new();
-    for l in lines.iter().rev() {
-        let t: String = l.text.chars().take(4000).collect();
-        let block = format!("--- {}{}:\n{}\n", l.who, if l.user { " (the user)" } else { "" }, t.trim());
-        if convo.len() + block.len() > MAX_CHARS {
-            break;
-        }
-        convo.insert_str(0, &block);
-    }
+    let convo = excerpt(&lines);
     let where_ = match kind {
         "thread" => st.store.thread(source_id).map(|t| if t.kind == "coordinator" { "the project chat with the coordinator".to_string() } else { format!("worker thread {} \"{}\"", t.number, t.title) }).unwrap_or_default(),
         _ => st.store.chat(source_id).map(|c| format!("the chat \"{}\"", c.title)).unwrap_or_else(|_| "a chat".into()),
@@ -432,6 +447,19 @@ mod tests {
         assert!(!same("Boss tactics", "AI boss tactics"));
         assert!(!same("Rework the shop prices in act 1", "Rework the shop prices in act 2"));
         assert!(same("Rework shop prices for boss drops", "Rework the shop prices of boss drop"));
+        assert!(!same("Ambient night music for the desert zone", "Ambient night music for the forest zone"));
+        assert!(!same("Let players sell fish at the harbour market", "Let players buy fish at the harbour market"));
+        assert!(same("Ambient night music for the desert zone", "Looping ambient night music for the desert zone"));
+    }
+
+    #[test]
+    fn a_long_turn_keeps_what_the_person_wrote() {
+        let mut lines = vec![line("said", true, "Maybe a day/night cycle later.")];
+        lines.extend((0..20).map(|n| line("work", false, &format!("step {n} {}", "x".repeat(3000)))));
+        let text = excerpt(&lines);
+        assert!(text.len() <= MAX_CHARS);
+        assert!(text.contains("day/night cycle later") && text.contains("step 19 ") && !text.contains("step 0 "));
+        assert!(text.find("day/night") < text.find("step 19 "), "still in order");
     }
 
     #[test]
@@ -445,13 +473,13 @@ mod tests {
     #[test]
     fn a_coordinators_brief_is_not_the_user() {
         let dir = tempfile::tempdir().unwrap();
-        let st = AppState::new(crate::paths::Paths::under(dir.path()), crate::store::Store::in_memory().unwrap(), Default::default());
+        let st = AppState::new(crate::paths::Paths::under(dir.path()), crate::store::Store::in_memory().unwrap(), crate::settings::Settings { user_name: "Dana".into(), ..Default::default() });
         let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
         let t = st.store.create_thread(&p.id, "Fix", "task", "claude", "a", None, "read_only", "user").unwrap();
-        for (kind, label) in [("user", "Coordinator"), ("user", "Council"), ("assistant", "Claude"), ("note", "Council"), ("user", st.settings().user_name.as_str())] {
+        for (kind, label) in [("user", "Coordinator"), ("user", "Council"), ("assistant", "Claude"), ("note", "Council"), ("user", "User"), ("user", "You"), ("user", st.settings().user_name.as_str())] {
             st.store.add_item(&t.id, kind, label, "text", None, None, None).unwrap();
         }
         let lines = new_lines(&st, "thread", &t.id, 0).unwrap();
-        assert_eq!(lines.iter().map(|l| l.person).collect::<Vec<_>>(), [false, false, false, true]);
+        assert_eq!(lines.iter().map(|l| l.person).collect::<Vec<_>>(), [false, false, false, true, true, true]);
     }
 }
