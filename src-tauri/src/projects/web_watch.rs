@@ -6,6 +6,10 @@
 //! * Check-ins. Every message asks the session to say on a small branch of its own
 //!   (`council-status-…`, empty commits, no files) that it read the message, what it is doing and
 //!   what it waits for. Council reads that branch with the worker's branch (`listen`).
+//! * Turn reports. Where the repository has Council's hook (`.claude/hooks/turn_report.py`), it says
+//!   on a second branch when a turn ended and which message that answered. A session that stopped
+//!   without a finish line is then asked within minutes (`stopped`). A report never proves that work
+//!   is finished, and without the hook everything here works as it did.
 //! * Replacement. A session that owes work and shows nothing (no push, no check-in) for `SILENT_MS`
 //!   is asked once. When that brings nothing for `SILENT_MS` either, Council starts a fresh session
 //!   on the same thread and branch, from the last pushed commit and with everything the old one
@@ -20,10 +24,19 @@ use crate::{backends::{Account, BackendKind}, github, state::AppState, store::{n
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 /// A session that owes an answer is silent after this long without a push or a check-in.
 pub(crate) const SILENT_MS: i64 = 45 * 60_000;
+/// A stopped session is asked this long after its report was read: by then its branch and check-ins
+/// were read again, with everything it pushed before it stopped.
+const STOPPED_MS: i64 = 60_000;
+/// When Council looks once more for the status branches of finished work.
+#[cfg(not(test))]
+const CLEAN_AGAIN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+#[cfg(test)]
+const CLEAN_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
 /// Fresh sessions for one pushed commit before the coordinator decides.
 const RESTARTS: usize = 2;
 /// Launches that never left this computer, tried again this often and this many times.
@@ -37,6 +50,10 @@ const TROUBLED_MS: i64 = 6 * 60 * 60_000;
 const BACKLOG: usize = 16_000;
 
 const REPORT: &str = "Council-Report";
+const TURN: &str = "Council-Turn";
+/// Ways a turn fails that no message to the same session can fix.
+const BLOCKED: [&str; 6] = ["authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error", "cloud_credential_error", "model_not_found"];
+const STOPPED: &str = "Your turn ended without Council's finish line for its last message, so Council takes the work as unfinished. If everything you were asked is done, push the finish line now. If you need an answer, check in with `waiting:` and your question. Otherwise go on with the work.";
 const NUDGE: &str = "Council has seen no push and no check-in from you since its last message. Check in now with the command below, even if you are in the middle of something, and then carry on. If Council hears nothing, it hands this work to a new session.";
 
 fn init(c: &rusqlite::Connection) -> Result<()> {
@@ -88,6 +105,100 @@ fn parse(message: &str, t: &Thread) -> Option<Report> {
     let more: String = message.lines().skip(1).map(|l| format!("\n{l}")).collect();
     let text: String = format!("{first}{more}").trim().chars().take(600).collect();
     Some(Report { turn: turn.parse().ok()?, waiting, text })
+}
+
+// ---- turn reports ----
+
+/// The branch on which the repository's hook reports the end of each turn.
+fn turns_branch(t: &Thread) -> String {
+    format!("council-status-{}-turns", &public_id(t)[..12])
+}
+
+/// The thread in a turn report. Anyone may read those, and a reviewer signs its verdict with its
+/// thread's id (`autopilot::read_web_report`), so the id itself is never in one.
+pub(super) fn public_id(t: &Thread) -> String {
+    format!("{:x}", Sha256::digest(t.id.as_bytes()))
+}
+
+/// How the turn that answered message `turn` ended: "finished", "background" (something still runs
+/// and wakes the session), or "failed" and why.
+#[derive(Debug, Clone, PartialEq)]
+struct TurnEnd {
+    turn: i64,
+    state: String,
+    uncommitted: bool,
+}
+
+fn parse_end(message: &str, t: &Thread) -> Option<TurnEnd> {
+    let line = message.lines().next()?.strip_prefix(TURN)?.strip_prefix(": ")?.strip_prefix(public_id(t).as_str())?;
+    let (turn, state) = line.strip_prefix(' ')?.split_once(' ')?;
+    let kind = |k: &str| (1..=40).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    let known = matches!(state, "finished" | "background") || state.strip_prefix("failed ").is_some_and(kind);
+    known.then_some(())?;
+    Some(TurnEnd { turn: turn.parse().ok()?, state: state.into(), uncommitted: message.lines().any(|l| l == "Uncommitted: yes") })
+}
+
+/// The end of the newest message's turn, and when Council first saw it. None while that turn runs,
+/// or when nothing reports it. An end from before the message says nothing.
+fn turn_end(store: &Store, thread: &str) -> Result<Option<(i64, TurnEnd)>> {
+    let row: Option<(i64, String)> = {
+        let c = store.conn();
+        autopilot::init(&c)?;
+        c.query_row(
+            "SELECT created_at,detail FROM autopilot_actions WHERE thread_id=?1 AND action='turn-end' AND completed=1 ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            [thread], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?
+    };
+    // A message that never arrived doesn't count.
+    let (_, newest) = web_turns::latest(store, thread)?;
+    Ok(row.and_then(|(at, d)| {
+        let v: Value = serde_json::from_str(&d).ok()?;
+        Some((at, TurnEnd { turn: v["turn"].as_i64()?, state: v["state"].as_str()?.into(), uncommitted: v["uncommitted"].as_bool()? }))
+    }).filter(|(_, e)| e.turn >= newest))
+}
+
+/// Whether the session ended its turn for the newest message and only another message makes it go
+/// on. A usage limit or an account problem isn't that: asking there changes nothing.
+pub(super) fn stopped(store: &Store, thread: &str) -> Result<bool> {
+    Ok(turn_end(store, thread)?.is_some_and(|(at, e)| {
+        let kind = e.state.strip_prefix("failed ").unwrap_or_default();
+        now_ms() - at >= STOPPED_MS && e.state != "background" && kind != "rate_limit" && !BLOCKED.contains(&kind)
+    }))
+}
+
+/// Read a new turn report from GitHub, if there is one.
+pub(super) async fn hear_turn(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+    let project = st.store.project(&t.project_id)?;
+    let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+    let Some(sha) = github::branch_head(st, repo, &turns_branch(t)).await? else { return Ok(()) };
+    let read = {
+        let c = st.store.conn();
+        autopilot::init(&c)?;
+        c.query_row("SELECT EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action IN ('turn-end','no-turn-end'))", params![t.id, sha], |r| r.get::<_, bool>(0))?
+    };
+    if read {
+        return Ok(());
+    }
+    let message = claude_cloud::commit_message(st, repo, &sha).await?;
+    let (given, newest) = web_turns::latest(&st.store, &t.id)?;
+    let first = first_turn(&st.store, &t.id)?;
+    let end = parse_end(&message, t).filter(|e| (first..=given).contains(&e.turn));
+    let (action, detail) = match &end {
+        Some(e) => ("turn-end", json!({"turn": e.turn, "state": e.state, "uncommitted": e.uncommitted}).to_string()),
+        None => ("no-turn-end", String::new()),
+    };
+    let new = st.store.conn().execute(
+        "INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,?3,?4,?5,1)",
+        params![t.id, sha, action, detail, now_ms()],
+    )? == 1;
+    let Some(kind) = end.filter(|e| new && e.turn >= newest).and_then(|e| e.state.strip_prefix("failed ").map(str::to_owned)) else { return Ok(()) };
+    let text = format!("Claude ended the session's turn with an error ({kind}).");
+    note(st, sink, &t.id, &text);
+    if BLOCKED.contains(&kind.as_str()) {
+        let text = format!("Thread {} \"{}\" can't go on: {text}", t.number, t.title);
+        tell(st, sink, t, &text, "Its Claude account or model has to be put right first, and only the user can do that. If this can't wait, give it to another account: a new review, or a worker whose title says that it continues this thread.").await?;
+    }
+    Ok(())
 }
 
 /// The newest check-in of the session that has the work now, and when Council first saw it.
@@ -163,6 +274,7 @@ pub(crate) fn summary(store: &Store, t: &Thread) -> Result<Value> {
         "last_message_read": if read { json!(true) } else { json!("not confirmed") },
         "last_push_seen_minutes_ago": ago(pushed_at(store, &t.id)?),
         "last_check_in": report.map(|(at, r)| json!({"minutes_ago": ago(Some(at)), "state": if r.waiting { "waiting for an answer" } else { "working" }, "text": r.text})),
+        "last_turn_ended": turn_end(store, &t.id)?.map(|(at, e)| json!({"minutes_ago": ago(Some(at)), "how": e.state, "uncommitted_changes": e.uncommitted})),
         "finished": web_turns::finished(store, t)?,
         "sessions_replaced": replaced(store, &t.id)?,
         "given_up": given_up(store, t)?,
@@ -318,6 +430,10 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
         eprintln!("council: couldn't read the check-ins of thread {}: {e:#}", t.number);
         return owes(st, t, head);
     }
+    // Only makes Council faster: without it the check-ins decide.
+    if let Err(e) = hear_turn(st, sink, t).await {
+        eprintln!("council: couldn't read the turn reports of thread {}: {e:#}", t.number);
+    }
     autopilot::web_session_event(&st.store, &t.id, "heard")?;
     let last = last_event(&st.store, t)?;
     // Its question waits for the coordinator, not for the session. What it pushed so far is no
@@ -333,7 +449,14 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
         return Ok(true);
     }
     let now = now_ms();
+    let spent = t.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a));
     if now - last < SILENT_MS {
+        // A branch that had work and is gone was most likely merged.
+        let gone = head.is_none() && pushed_at(&st.store, &t.id)?.is_some();
+        if owed && !gone && !spent && stopped(&st.store, &t.id)? && successor(&st.store, t)?.is_none() {
+            // Once per pushed commit. After that its silence counts, as without a report.
+            ask(st, t, autopilot::ask_once(st, sink, t, head.unwrap_or_default(), "ask-stopped", STOPPED).await)?;
+        }
         return Ok(owed);
     }
     let next = successor(&st.store, t)?;
@@ -347,7 +470,6 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
     }
     // Asked already, and nothing has happened since (the question itself is the last message).
     let asked = event_at(&st.store, &t.id, "nudged")?.is_some_and(|at| at >= last);
-    let spent = t.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a));
     let stale = !asked && now - last >= STALE_MS;
     if let Some(w) = next.filter(|_| asked || spent || stale) {
         give_up(st, sink, t, &format!("Thread {} \"{}\" continues its work, so Council starts no new session here", w.number, w.title)).await?;
@@ -359,15 +481,7 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
         return Ok(true);
     }
     if !asked && !spent {
-        let sent = autopilot::send_step(st, sink, &t.id, NUDGE, || {}).await;
-        // Held for a slot or files: it goes out later. Any other failure is no answer either.
-        if sent.as_ref().is_err_and(|e| e.chain().any(|c| c.is::<crate::orchestration::dispatch::Held>())) {
-            return Ok(true);
-        }
-        autopilot::web_session_event(&st.store, &t.id, "nudged")?;
-        if let Err(e) = sent {
-            eprintln!("council: couldn't ask thread {} for a sign: {e:#}", t.number);
-        }
+        ask(st, t, autopilot::send_step(st, sink, &t.id, NUDGE, || {}).await.map(|_| true))?;
         return Ok(true);
     }
     let sha = head.unwrap_or_default();
@@ -390,6 +504,19 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
         eprintln!("council: no new session for thread {} yet: {e:#}", t.number);
     }
     Ok(true)
+}
+
+/// Note that the session was asked for a sign, if `sent` says so. Held for a slot or files, the
+/// question goes out later. Any other failure is no answer either.
+fn ask(st: &AppState, t: &Thread, sent: Result<bool>) -> Result<()> {
+    if matches!(sent, Ok(false)) || sent.as_ref().is_err_and(autopilot::waits) {
+        return Ok(());
+    }
+    autopilot::web_session_event(&st.store, &t.id, "nudged")?;
+    if let Err(e) = sent {
+        eprintln!("council: couldn't ask thread {} for a sign: {e:#}", t.number);
+    }
+    Ok(())
 }
 
 /// The last time the session itself did something.
@@ -613,7 +740,7 @@ fn unanswered(st: &AppState, t: &Thread, head: &str) -> Result<String> {
     if !head.is_empty() && autopilot::completed_at(st, &t.id, head, "correct").is_none() {
         parts.extend(st.store.items(&t.id, None)?.iter().filter(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| format!("An independent review of commit {} failed:\n{}", &head[..8], i.text)));
     }
-    parts.extend(web_turns::unanswered(&st.store, t)?.into_iter().filter(|m| m != NUDGE && m != autopilot::ASK_FINISH));
+    parts.extend(web_turns::unanswered(&st.store, t)?.into_iter().filter(|m| ![NUDGE, STOPPED, autopilot::ASK_FINISH].contains(&m.as_str())));
     if parts.is_empty() {
         return Ok(String::new());
     }
@@ -657,24 +784,40 @@ pub(crate) async fn dismiss(st: &AppState, t: &Thread) {
     }
 }
 
-/// The worker is done: remove its check-in branch, which only Council and its sessions write.
+/// The worker is done: remove the branches of its check-ins and turn reports, which only Council
+/// and its sessions write. A session can still report after its last push was read, so look again.
 pub(super) fn clean_up(st: &Arc<AppState>, t: &Thread) {
-    if !claude_cloud::applies(t) || last_report(&st.store, &t.id).ok().flatten().is_none() {
+    if !claude_cloud::applies(t) {
         return;
     }
     let (st, t) = (st.clone(), t.clone());
     tokio::spawn(async move {
-        let removed = async {
-            github::enabled(&st)?;
-            let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
-            github::check_repo(&repo)?;
-            let path = format!("repos/{repo}/git/refs/heads/{}", status_branch(&t));
-            github::gh(&st, &["api", &path, "--method", "DELETE"].map(String::from)).await
-        }.await;
-        if let Err(e) = removed {
-            eprintln!("council: couldn't remove the check-in branch of thread {}: {e:#}", t.number);
+        for again in [false, true] {
+            if again {
+                tokio::time::sleep(CLEAN_AGAIN).await;
+                // Someone may have sent it on since.
+                if !st.store.thread(&t.id).is_ok_and(|t| t.status == "done") {
+                    return;
+                }
+            }
+            for b in [status_branch(&t), turns_branch(&t)] {
+                if let Err(e) = remove_branch(&st, &t, &b).await {
+                    eprintln!("council: couldn't remove branch {b} of thread {}: {e:#}", t.number);
+                }
+            }
         }
     });
+}
+
+async fn remove_branch(st: &AppState, t: &Thread, branch: &str) -> Result<()> {
+    github::enabled(st)?;
+    let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
+    github::check_repo(&repo)?;
+    if github::branch_head(st, &repo, branch).await?.is_some() {
+        let path = format!("repos/{repo}/git/refs/heads/{branch}");
+        github::gh(st, &["api", &path, "--method", "DELETE"].map(String::from)).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -724,6 +867,81 @@ mod tests {
         assert!(git::git(&origin, &["ls-tree", "-r", &b]).unwrap().is_empty());
         let message = git::git(&origin, &["log", "-1", "--format=%B", &b]).unwrap();
         assert_eq!(parse(&message, &t), Some(Report { turn: 4, waiting: false, text: "it's building".into() }));
+        assert_eq!(git::git(&work, &["status", "--porcelain"]).unwrap().trim(), "?? wip");
+    }
+
+    #[test]
+    fn a_turn_report_names_its_message_and_how_it_ended() {
+        let t = worker(&Store::in_memory().unwrap());
+        let line = |rest: &str| format!("{TURN}: {} {rest}", public_id(&t));
+        let end = |turn, state: &str, uncommitted| Some(TurnEnd { turn, state: state.into(), uncommitted });
+        assert_eq!(parse_end(&line("0 finished\n\nUncommitted: yes"), &t), end(0, "finished", true));
+        assert_eq!(parse_end(&line("3 failed rate_limit"), &t), end(3, "failed rate_limit", false));
+        for bad in [line("x finished"), line("1 done"), line("1 failed "), line("1 failed <b>"), format!("{TURN}: {} 1 finished", t.id), format!("a\n{}", line("1 finished"))] {
+            assert_eq!(parse_end(&bad, &t), None, "{bad}");
+        }
+    }
+
+    /// The repository's own hook, run as Claude Code runs it, with the messages Council sends.
+    #[test]
+    fn the_hook_reports_which_message_a_turn_answered() {
+        let t = worker(&Store::in_memory().unwrap());
+        let d = tempfile::tempdir().unwrap();
+        let (origin, work) = (d.path().join("origin"), d.path().join("work"));
+        git::git(d.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]).unwrap();
+        git::git(d.path(), &["init", "-q", work.to_str().unwrap()]).unwrap();
+        git::git(&work, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        let hook = d.path().join("turn_report.py");
+        std::fs::write(&hook, include_str!("../../../.claude/hooks/turn_report.py")).unwrap();
+        let run_in = |remote: &str, event: Value| {
+            use std::io::Write;
+            let mut c = std::process::Command::new("python3").arg("-B").arg(&hook).current_dir(&work)
+                .env("CLAUDE_PROJECT_DIR", &work).env("CLAUDE_CODE_REMOTE", remote)
+                .stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+            c.stdin.take().unwrap().write_all(event.to_string().as_bytes()).unwrap();
+            let out = c.wait_with_output().unwrap();
+            assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let run = |event| run_in("true", event);
+        let asked = |prompt: String| json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt});
+        let stop = json!({"hook_event_name": "Stop", "last_assistant_message": "SECRET", "background_tasks": []});
+        let b = turns_branch(&t);
+        let newest = || git::git(&origin, &["log", "-1", "--format=%B", &b]).ok().and_then(|m| parse_end(&m, &t)).map(|e| (e.turn, e.state, e.uncommitted));
+
+        let brief = format!("Council requires org/demo at main. {}", claude_cloud::done_rule(&t, 0));
+
+        // Not a session of Council's, or not one in the cloud.
+        run(asked("Hello".into()));
+        run(stop.clone());
+        run_in("false", asked(brief.clone()));
+        run(stop.clone());
+        run(asked(format!("Why did nobody see `{}`?", claude_cloud::done_line(&t, 0))));
+        run(stop.clone());
+        assert!(git::git(&origin, &["for-each-ref"]).unwrap().is_empty());
+
+        // A launch says its own line first. The brief may quote another worker's.
+        run(asked(format!("{brief}\nFix what wrote `Council-Done: 00000000-aaaa 9`.")));
+        run(stop.clone());
+        assert_eq!(newest(), Some((0, "finished".into(), false)));
+        std::fs::write(work.join("wip"), "unfinished").unwrap();
+        run(asked(format!("Look at `Council-Done: 00000000-aaaa 9`.\n\n{}", claude_cloud::done_rule(&t, 1))));
+        // Claude's cloud sends it back to work because of that file, and only once.
+        run(stop.clone());
+        assert_eq!(newest(), Some((0, "finished".into(), false)));
+        run(json!({"hook_event_name": "Stop", "background_tasks": [{"id": "x"}]}));
+        assert_eq!(newest(), Some((1, "background".into(), true)));
+        run(json!({"hook_event_name": "StopFailure", "error": "rate_limit"}));
+        assert_eq!(newest(), Some((1, "failed rate_limit".into(), true)));
+
+        // A fresh session in its own checkout adds to the same branch.
+        std::fs::remove_file(work.join(".git/council-turn")).unwrap();
+        run(asked(format!("Council requires org/demo at main. {}", claude_cloud::done_rule(&t, 2))));
+        run(json!({"hook_event_name": "Stop", "stop_hook_active": true}));
+        assert_eq!(newest(), Some((2, "finished".into(), true)));
+        assert_eq!(git::git(&origin, &["rev-list", "--count", &b]).unwrap().trim(), "4");
+        assert!(git::git(&origin, &["ls-tree", "-r", &b]).unwrap().is_empty());
+        let public = git::git(&origin, &["log", "--format=%D %B", &b]).unwrap();
+        assert!(!public.contains("SECRET") && !public.contains(&t.id[..8]), "{public}");
         assert_eq!(git::git(&work, &["status", "--porcelain"]).unwrap().trim(), "?? wip");
     }
 

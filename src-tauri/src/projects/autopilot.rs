@@ -800,19 +800,12 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
     let seen = completed_at(st, &t.id, &head, "seen").unwrap_or(now).max(messaged).max(checked_in);
     let quiet = if promised_finish_marker(st, &t.id) { CLAUDE_QUIET_MARKED_MS } else { CLAUDE_QUIET_MS };
     if !marked && !handled && now - seen < quiet {
-        if promised_finish_marker(st, &t.id) && now - seen >= CLAUDE_ASK_FINISH_MS
+        // Its turn report says that it stopped, so there is nothing to wait for.
+        if promised_finish_marker(st, &t.id) && (now - seen >= CLAUDE_ASK_FINISH_MS || super::web_watch::stopped(&st.store, &t.id)?)
             && !t.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a))
-            && claim(st, &t.id, &head, "ask-finish", None)?
         {
             // The answer has the full quiet time again: the message counts as the last sign.
-            let sent = send_step(st, sink, &t.id, ASK_FINISH, || release(st, &t.id, &head, "ask-finish")).await;
-            // Only a message that waits for a slot or files is tried again. Any other may have arrived.
-            let waits = sent.as_ref().is_err_and(|e| e.chain().any(|c| c.is::<crate::orchestration::dispatch::Held>()));
-            if !waits {
-                claim(st, &t.id, &head, "ask-finish", None)?;
-                complete(st, &t.id, &head, "ask-finish");
-            }
-            sent?;
+            ask_once(st, sink, t, &head, "ask-finish", ASK_FINISH).await?;
         }
         return wait();
     }
@@ -827,6 +820,25 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
     }
     // A push since the read above replaces this head; the next poll sees it.
     facts_at(st, t, true, head, true, false)
+}
+
+/// Whether this message only waits for a slot or files, and is tried again.
+pub(super) fn waits(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<crate::orchestration::dispatch::Held>())
+}
+
+/// Send a web session `text` once per pushed commit. False when that was done before.
+pub(super) async fn ask_once(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, action: &str, text: &str) -> Result<bool> {
+    if !claim(st, &t.id, head, action, None)? {
+        return Ok(false);
+    }
+    let sent = send_step(st, sink, &t.id, text, || release(st, &t.id, head, action)).await;
+    // Only a message that waits is tried again. Any other may have arrived.
+    if !sent.as_ref().is_err_and(waits) {
+        claim(st, &t.id, head, action, None)?;
+        complete(st, &t.id, head, action);
+    }
+    sent.map(|_| true)
 }
 
 /// A web session that went silent, or was handed to the user, without marking its finish no longer
@@ -2926,7 +2938,11 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         super::mark_done_if(st, sink, r).await?;
         return Ok(());
     }
-    if web_session_active(&st.store, r)? {
+    // Only makes Council faster: without it the reviewer's silence decides.
+    if let Err(e) = super::web_watch::hear_turn(st, sink, r).await {
+        eprintln!("council: couldn't read the turn reports of thread {}: {e:#}", r.number);
+    }
+    if web_session_active(&st.store, r)? && !super::web_watch::stopped(&st.store, &r.id)? {
         return Ok(());
     }
     if claim(st, &r.id, "", "remind", None)? {
