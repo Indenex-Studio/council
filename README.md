@@ -244,7 +244,7 @@ Each project has a **Knowledge** page: one place to look things up quickly.
 
 ## Voice to text
 
-Click the mic next to any message box (or press Ctrl+Shift+Space in any text box), talk, and click again. The text lands in the box for you to edit. Transcribed on this computer by Whisper large-v3 (whisper.cpp, on the GPU through Vulkan when there is one); audio never leaves it. The 3.1 GB model is downloaded once (Settings → Voice to text) and checked against its published checksum. On Council Remote, the phone records and the computer transcribes.
+Click the mic next to any message box (or press Ctrl+Shift+Space in any text box), talk, and click again. The text lands in the box for you to edit. Transcribed on this computer by Whisper large-v3 (whisper.cpp, on the GPU through Vulkan when there is one); audio never leaves it. The 3.1 GB model is downloaded once (Settings → General → Voice to text) and checked against its published checksum. On Council Remote, the phone records and the computer transcribes.
 
 ## Backup to GitHub
 

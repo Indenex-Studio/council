@@ -166,7 +166,8 @@
   .thr.inner, .inner { padding-left: 18px; }
   /* The title gets the full width and a second line, so long names stay tellable apart. The dot shows the state;
      only one that needs a look is also written out below. The others are there for screen readers and the tooltip. */
-  .thr { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 0 6px; padding-block: 5px; }
+  /* Positioned, so that its hidden state text scrolls with the list and adds no height to the rail. */
+  .thr { position: relative; display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 0 6px; padding-block: 5px; }
   .status.quiet { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .thr .dot { align-self: start; margin-top: 7px; }
   .thr .num { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }

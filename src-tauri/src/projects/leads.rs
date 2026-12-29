@@ -106,7 +106,7 @@ pub(super) fn can_start(st: &AppState, project: &Project) -> Result<()> {
     ensure!(s.local_leads, "Local leads are off. The user can turn them on in Settings → Workers. Start the worker itself instead");
     ensure!(delivery::on(st), "A lead needs \"One worker owns each deliverable\" (Settings → Workers), because the cloud worker it starts has to own the work");
     ensure!(super::autopilot::enabled(st), "A lead needs Handoffs (Settings → Workers), because Council does its waiting");
-    ensure!(s.github_enabled, "A lead works through cloud workers, and GitHub features are off (Settings → Git and GitHub). Start the worker itself instead");
+    ensure!(s.github_enabled, "A lead works through cloud workers, and GitHub features are off (Settings → GitHub and backup). Start the worker itself instead");
     ensure!(project.github_repo.is_some(), "A lead works through cloud workers, and this project isn't on GitHub");
     ensure!(cloud(st, project, "claude") || cloud(st, project, "codex"), "A lead works through cloud workers. Cloud first is off (Settings → Workers), and this project's workers don't run in the cloud either. Start the worker itself instead");
     Ok(())
