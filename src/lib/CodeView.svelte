@@ -53,12 +53,13 @@
   const lines = $derived(text.split("\n").length);
 </script>
 
-<svelte:window onpointerup={() => (selecting = false)} onpointercancel={() => (selecting = false)} onblur={() => (selecting = false)} />
+<!-- On the whole window: a drag that ends in the code can start beside it, and others may stop these events. -->
+<svelte:window onpointerdowncapture={() => (selecting = true)} onpointerupcapture={() => (selecting = false)}
+  onpointercancelcapture={() => (selecting = false)} onblur={() => (selecting = false)} />
 
 <div class="code">
   <pre class="nums" aria-hidden="true">{Array.from({ length: lines }, (_, i) => i + 1).join("\n")}</pre>
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <pre class="src" onpointerdown={() => (selecting = true)}><code class="hljs" bind:this={view}>{#if html === null}{text}{:else}{@html html}{/if}</code></pre>
+  <pre class="src"><code class="hljs" bind:this={view}>{#if html === null}{text}{:else}{@html html}{/if}</code></pre>
 </div>
 
 <style>

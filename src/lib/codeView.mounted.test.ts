@@ -136,9 +136,12 @@ it("leaves a selection elsewhere alone, and keeps one that only ends in the code
   expect(inside.toString()).toBe(CODE.slice(0, 7));
 });
 
-it("waits for the end of a drag before it colours", async () => {
+it.each(["in the code", "beside it"])("waits for the end of a drag that starts %s before it colours", async (where) => {
   const { view, arrive, settle } = await waiting();
-  view.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+  const beside = document.body.appendChild(document.createElement("p"));
+  // Whoever is beside it may keep the event to itself.
+  beside.addEventListener("pointerdown", (e) => e.stopPropagation());
+  (where === "in the code" ? view : beside).dispatchEvent(new Event("pointerdown", { bubbles: true }));
   await arrive();
   expect(view.querySelector("span")).toBeNull();
   window.dispatchEvent(new Event("pointerup"));
