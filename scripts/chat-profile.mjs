@@ -70,7 +70,7 @@ async function run(browser, b, viewName, chat, phase, measured) {
   const metrics = async () => Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics.map(m => [m.name, m.value]));
   const phone = viewName === "phone";
   const nav = async name => {
-    if (phone && !await page.evaluate(() => document.querySelector(".shell").classList.contains("nav-open"))) await page.getByRole("button", { name: "Menu", exact: true }).click();
+    if (phone && !await page.evaluate(() => document.querySelector(".shell").classList.contains("nav-open"))) await page.getByRole("button", { name: "Threads and settings", exact: true }).click();
     if (name === "worker") await page.locator(".sidebar .thr", { hasText: "Write save-system docs" }).click();
     else await page.locator(".sidebar button.chat").click();
   };
@@ -108,13 +108,11 @@ async function run(browser, b, viewName, chat, phase, measured) {
   await page.waitForTimeout(400); // Let the page finish starting.
   if (phase === "cold") {
     // The side pane opens a worker directly. Through the project, its chat would be loaded and drawn first.
-    const pane = () => page.evaluate(() => document.querySelector('.topbar [aria-label="Side pane"]').click());
-    const covered = chat === "worker" && phone;
-    if (covered) await pane();
+    const pane = () => page.evaluate(() => document.querySelector('header [aria-label="Activity"]').click());
+    if (chat === "worker" && phone) await pane(); // It closes by itself once the worker opens.
     if (chat === "worker") await page.waitForSelector(".wrow");
     await page.evaluate(() => bench.untouched());
     save("opening", { "first visit ms": await visit(chat === "worker" ? "pane" : "project") });
-    if (covered) await pane();
   } else {
     await visit("project");
     const later = [];

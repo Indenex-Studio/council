@@ -2,7 +2,8 @@
 // run means nothing, so `run.mjs --faults` fails when one gets through. Caught means that the comparison with
 // production calls it worse, in a line that has `caughtBy` in it.
 
-const onProject = body => `addEventListener("click", e => { if (e.target.closest?.('nav [title*="‹p"]')) setTimeout(() => { ${body} }, 50); }, true);`;
+/** When a project is picked: one of them, or any. */
+const onProject = (body, id = "‹p") => `addEventListener("click", e => { if (e.target.closest?.("header details button")?.textContent.includes("${id}")) setTimeout(() => { ${body} }, 50); }, true);`;
 
 const onClick = (selector, body) => `addEventListener("click", e => { if (e.target.closest?.(${JSON.stringify(selector)})) setTimeout(() => { ${body} }, 50); }, true);`;
 const call = (cmd, args) => `window.__TAURI_INTERNALS__.invoke("${cmd}", ${JSON.stringify(args)}).catch(() => {})`;
@@ -30,13 +31,13 @@ export const FAULTS = [
   { name: "a missing image is described like any other", scenario: "media on the desktop", caughtBy: "a missing image still has its description",
     inject: `addEventListener("error", e => { if (e.target.tagName === "IMG") e.target.alt = "Shared image"; }, true);` },
   { name: "Escape takes the video away and leaves its error open", scenario: "media on the desktop", caughtBy: "a missing video can be closed from the keyboard",
-    inject: `addEventListener("keydown", e => { if (e.key === "Escape") { e.stopImmediatePropagation(); document.querySelector("video")?.remove(); } }, true);` },
+    inject: `addEventListener("keydown", e => { if (e.key === "Escape") { e.stopImmediatePropagation(); e.preventDefault(); document.querySelector("video")?.remove(); } }, true);` },
   { name: "a phone's Close button takes the video away and leaves its error open", scenario: "media on a phone", caughtBy: "a missing video can be closed with its button",
-    inject: `addEventListener("click", e => { if (e.target.closest?.('[aria-label="Close"]')) { e.stopImmediatePropagation(); document.querySelector("video")?.remove(); } }, true);` },
+    inject: `addEventListener("click", e => { if (e.target.closest?.('[aria-label="Close Visual Studio"]')) { e.stopImmediatePropagation(); document.querySelector("video")?.remove(); } }, true);` },
   { name: "reading a review approves a request", scenario: "requests and reviews", caughtBy: "reading reviews: starts, approves and changes nothing",
-    inject: onClick('nav [title*="‹p1›"]', call("thread_answer", { id: "p4-w2", itemId: "p4-w2-ask", allow: true })) },
+    inject: onProject(call("thread_answer", { id: "p4-w2", itemId: "p4-w2-ask", allow: true }), "‹p1›") },
   { name: "reading a review comments on GitHub", scenario: "requests and reviews", caughtBy: "reading reviews: starts, approves and changes nothing",
-    inject: onClick('nav [title*="‹p1›"]', call("github_issue_create", { projectId: "p1", title: "x", body: "x" })) },
+    inject: onProject(call("github_issue_create", { projectId: "p1", title: "x", body: "x" }), "‹p1›") },
   { name: "Approve answers a second request a little later", scenario: "requests and reviews", caughtBy: "starts, approves and changes nothing",
     inject: `addEventListener("click", e => { if (e.target.closest?.("button")?.innerText.trim() === "Approve") setTimeout(() => ${call("thread_answer", { id: "p4-w2", itemId: "p4-w2-ask", allow: true, remember: false })}, 1500); }, true);` },
   { name: "opening media starts a worker", scenario: "media on the desktop", caughtBy: "opening media: starts, approves and changes nothing",
@@ -44,14 +45,14 @@ export const FAULTS = [
   { name: "closing media deletes it", scenario: "media on the desktop", caughtBy: "starts, approves and changes nothing",
     inject: `addEventListener("keydown", e => { if (e.key === "Escape") setTimeout(() => ${call("visual_delete", { id: "x" })}, 3000); }, true);` },
   { name: "the last thing a visit opens starts a turn seconds later", scenario: "every view on the desktop", caughtBy: "the whole visit: starts, approves and changes nothing",
-    inject: `let n = 0; addEventListener("click", e => { if (e.target.closest?.('nav [title*="‹p0›"]') && ++n === 2) setTimeout(() => ${call("project_chat_send", { projectId: "p0", text: "go" })}, 4000); }, true);` },
+    inject: `let n = 0; addEventListener("click", e => { if (e.target.closest?.("header details button")?.textContent.includes("‹p0›") && ++n === 2) setTimeout(() => ${call("project_chat_send", { projectId: "p0", text: "go" })}, 4000); }, true);` },
   { name: "worker updates are dropped", scenario: "300 workers", caughtBy: "100 changes at once all show", inject: deaf(`e.kind === "status"`) },
   { name: "one worker's updates are dropped", scenario: "300 workers", caughtBy: "a single change shows", inject: deaf(`e.kind === "status" && e.thread_id === "p4-w18"`) },
   { name: "the open worker's new messages are dropped", scenario: "switch workers midstream", caughtBy: "the open worker's new message shows once", inject: deaf(`e.kind === "item"`) },
-  { name: "one more hidden Tab stop, where production has some", scenario: "keyboard in a narrow window", caughtBy: "Tab only stops on things that can be seen: worse than it already was",
+  { name: "a hidden Tab stop", scenario: "keyboard in a narrow window", caughtBy: "Tab only stops on things that can be seen",
     inject: onReady(`const b = document.createElement("button"); b.textContent = "Extra"; b.style.cssText = "position: fixed; left: -500px"; document.body.prepend(b);`) },
-  { name: "less conversation, where production has too little", scenario: "layout, phone 390", caughtBy: "at least 120px of conversation is readable: worse than it already was", inject: style("main textarea { min-height: 160px !important }") },
-  { name: "a message box further off screen", scenario: "layout, desktop 900", caughtBy: "the message box is wholly on screen: worse than it already was", inject: style("main { padding-top: 80px !important }") },
+  { name: "less conversation, where production has too little", scenario: "layout, desktop 951", caughtBy: "at least 120px of conversation is readable: worse than it already was", inject: style("main textarea { min-height: 160px !important }") },
+  { name: "a message box off screen", scenario: "layout, desktop 900", caughtBy: "the message box is wholly on screen", inject: style("main [aria-label=\"Message\"] { position: relative; top: 300px }") },
   // Each of these is on its way out of a page that a reload then replaces.
   { name: "a window opens as the page reloads", scenario: "preferences", caughtBy: "reaches nothing outside Council", inject: `addEventListener("pagehide", () => window.open("https://example.com"));` },
   { name: "only the first page opens a window, before it is reloaded", scenario: "cold and warm on the desktop", caughtBy: "reaches nothing outside Council",
@@ -67,7 +68,7 @@ export const FAULTS = [
     inject: onReady(`if (!sessionStorage.seen) { sessionStorage.seen = "1"; document.body.append(Object.assign(new Image(), { src: "https://example.com/pixel.png" })); }`) },
   { name: "a warm start fetches a file again", scenario: "cold and warm on the desktop", caughtBy: "warm start: file .png", inject: onReady(`document.body.append(Object.assign(new Image(), { src: "/icon-256.png?" + Math.random(), hidden: true }))`) },
   { name: "opening a project again reads its group chats again", scenario: "cold and warm on the desktop", caughtBy: "warm project: project_group_chats 0",
-    inject: onClick('nav [title*="‹p0›"]', call("project_group_chats", { projectId: "p0" })) },
+    inject: onProject(call("project_group_chats", { projectId: "p0" }), "‹p0›") },
   { name: "opening a project approves a request", scenario: "requests and reviews", caughtBy: "starts, approves and changes nothing",
     inject: onProject(`window.__TAURI_INTERNALS__.invoke("thread_answer", { id: "p4-w2", itemId: "p4-w2-ask", allow: true })`) },
   { name: "opening a project starts a turn", scenario: "switch projects midstream", caughtBy: "starts, approves and changes nothing",

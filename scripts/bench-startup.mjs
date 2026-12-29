@@ -88,6 +88,10 @@ async function serve(dir) {
       res.writeHead(200, { "content-type": "application/json" });
       return void res.end(JSON.stringify(reply));
     }
+    if (path.startsWith("/api/visual/")) { // The stand-in's pictures: the smallest valid GIF.
+      res.writeHead(200, { "content-type": "image/gif", "cache-control": "no-store" });
+      return void res.end(Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64"));
+    }
     const file = path === "/" ? "/index.html" : path;
     if (file.includes("..") || !existsSync(join(dir, file))) return void res.writeHead(404).end();
     res.writeHead(200, { "content-type": MIME[extname(file)] ?? "application/octet-stream",

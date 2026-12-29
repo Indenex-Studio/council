@@ -1,12 +1,12 @@
 {
- "commit": "7b9952db6813f08867c317f63e631dd0f91abf1e",
- "tree": "72b08e67f0b7f4890d4a9cf993540f5131819a33",
+ "commit": "6446701744c77fedfcd248dee08e3640aaf386c6",
+ "tree": "0b26b3743ace985ab61a4f23f2b8fdcc5c987e64",
  "dirty": false,
  "chromium": "159.0.8154.112",
  "node": "v22.24.0",
- "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+ "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
  "cores": 4,
- "production": "afa015e47d5ddbfa2a7ae506106873cc41c8487a",
+ "production": "f868e631a2bf1ea6091fdd28500fe0b825e6d792",
  "scenarios": {
   "every view on the desktop": {
    "checks": {
@@ -152,7 +152,8 @@
      "orchestration_dashboard": 1
     },
     "parking lot": {
-     "parked_list": 1
+     "parked_list": 1,
+     "threads_list": 1
     },
     "knowledge": {
      "knowledge_overview": 1
@@ -319,9 +320,12 @@
     "board": {
      "board_get": 2
     },
-    "orchestration": {},
+    "orchestration": {
+     "workers_list": 1
+    },
     "parking lot": {
-     "parked_list": 1
+     "parked_list": 1,
+     "threads_list": 1
     },
     "knowledge": {
      "knowledge_overview": 1
@@ -688,12 +692,7 @@
      "ok": true
     },
     "a worker that changed during a short gap shows its new state": {
-     "ok": false,
-     "detail": {
-      "1": "T1 Section 1 ‹p0› Working",
-      "2": "T2 Section 2 ‹p0› Working",
-      "4": "T4 Section 4 ‹p0› Queued"
-     }
+     "ok": true
     },
     "a short gap keeps the page": {
      "ok": true
@@ -750,7 +749,9 @@
    },
    "reads": {
     "after a short gap": {
-     "thread_get": 1
+     "decisions_open": 1,
+     "thread_get": 1,
+     "workers_list": 1
     }
    }
   },
@@ -763,12 +764,7 @@
      "ok": true
     },
     "a worker that changed during a short gap shows its new state": {
-     "ok": false,
-     "detail": {
-      "1": "T1 Section 1 ‹p0› Working",
-      "2": "T2 Section 2 ‹p0› Working",
-      "4": "T4 Section 4 ‹p0› Queued"
-     }
+     "ok": true
     },
     "a short gap keeps the page": {
      "ok": true
@@ -825,7 +821,9 @@
    },
    "reads": {
     "after a short gap": {
-     "thread_get": 1
+     "decisions_open": 1,
+     "thread_get": 1,
+     "workers_list": 1
     }
    }
   },
@@ -1044,13 +1042,7 @@
      "ok": true
     },
     "Tab only stops on things that can be seen": {
-     "ok": false,
-     "detail": [
-      "button \"Copy the message\""
-     ],
-     "at": {
-      "button \"Copy the message\"": 13
-     }
+     "ok": true
     },
     "every Tab stop shows its focus": {
      "ok": true
@@ -1065,7 +1057,7 @@
      "ok": true
     },
     "Control+k and Escape return to the message box": {
-     "ok": false
+     "ok": true
     },
     "Meta+k opens search with the cursor in it": {
      "ok": true
@@ -1074,7 +1066,7 @@
      "ok": true
     },
     "Meta+k and Escape return to the message box": {
-     "ok": false
+     "ok": true
     },
     "Shift+Enter makes a new line": {
      "ok": true
@@ -1127,75 +1119,7 @@
      "ok": true
     },
     "Tab only stops on things that can be seen": {
-     "ok": false,
-     "detail": [
-      "button \"✦ Ask\"",
-      "button \"☰ Index\"",
-      "button \"Recent ▾\"",
-      "input \"Search the index\"",
-      "button \"New project\"",
-      "button \"A Atlas ‹p0› 4 ✓\"",
-      "button \"B Beacon ‹p1› 4\"",
-      "button \"G Generated shoreline atlas with every reef name r\"",
-      "button \"D Dune ‹p3› 4\"",
-      "button \"E Ember ‹p4› 300\"",
-      "button \"F Fjord ‹p5› 4\"",
-      "button \"◫ Project chat\"",
-      "button \"New thread\"",
-      "button \"T1 Section 1 ‹p0› Working\"",
-      "button \"T2 Section 2 ‹p0› Working\"",
-      "button \"T4 Section 4 ‹p0› Queued\"",
-      "button \"▸ Threads 1\"",
-      "button \"⁂ Group chats\"",
-      "button \"▦ Board\"",
-      "button \"⎇ Orchestration\"",
-      "button \"P Parking lot\"",
-      "button \"✦ Knowledge\"",
-      "button \"▧ Visuals\"",
-      "button \"▱ Files\"",
-      "button \"◫ Artifacts\"",
-      "button \"⚙ Settings\"",
-      "button \"Artifacts\"",
-      "button \"Check setup\"",
-      "button \"Settings\"",
-      "button \"C Test Claude\"",
-      "button \"G Test Codex\"",
-      "button \"Copy the message\""
-     ],
-     "at": {
-      "button \"✦ Ask\"": 1,
-      "button \"☰ Index\"": 1,
-      "button \"Recent ▾\"": 1,
-      "input \"Search the index\"": 1,
-      "button \"New project\"": 1,
-      "button \"A Atlas ‹p0› 4 ✓\"": 1,
-      "button \"B Beacon ‹p1› 4\"": 1,
-      "button \"G Generated shoreline atlas with every reef name r\"": 1,
-      "button \"D Dune ‹p3› 4\"": 1,
-      "button \"E Ember ‹p4› 300\"": 1,
-      "button \"F Fjord ‹p5› 4\"": 1,
-      "button \"◫ Project chat\"": 1,
-      "button \"New thread\"": 1,
-      "button \"T1 Section 1 ‹p0› Working\"": 1,
-      "button \"T2 Section 2 ‹p0› Working\"": 1,
-      "button \"T4 Section 4 ‹p0› Queued\"": 1,
-      "button \"▸ Threads 1\"": 1,
-      "button \"⁂ Group chats\"": 1,
-      "button \"▦ Board\"": 1,
-      "button \"⎇ Orchestration\"": 1,
-      "button \"P Parking lot\"": 1,
-      "button \"✦ Knowledge\"": 1,
-      "button \"▧ Visuals\"": 1,
-      "button \"▱ Files\"": 1,
-      "button \"◫ Artifacts\"": 1,
-      "button \"⚙ Settings\"": 1,
-      "button \"Artifacts\"": 1,
-      "button \"Check setup\"": 1,
-      "button \"Settings\"": 1,
-      "button \"C Test Claude\"": 1,
-      "button \"G Test Codex\"": 1,
-      "button \"Copy the message\"": 13
-     }
+     "ok": true
     },
     "every Tab stop shows its focus": {
      "ok": true
@@ -1210,7 +1134,7 @@
      "ok": true
     },
     "Control+k and Escape return to the message box": {
-     "ok": false
+     "ok": true
     },
     "Meta+k opens search with the cursor in it": {
      "ok": true
@@ -1219,7 +1143,7 @@
      "ok": true
     },
     "Meta+k and Escape return to the message box": {
-     "ok": false
+     "ok": true
     },
     "Shift+Enter makes a new line": {
      "ok": true
@@ -1373,20 +1297,10 @@
      "ok": true
     },
     "long titles: nothing in the middle is cut off at the side": {
-     "ok": false,
-     "detail": {
-      "button \"New thread\"": 40
-     },
-     "at": {
-      "button \"New thread\"": 40
-     }
+     "ok": true
     },
     "long titles: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 12,
-     "at": {
-      "pixels short": 108
-     }
+     "ok": true
     },
     "long titles, set-up tip dismissed: the page never scrolls sideways": {
      "ok": true
@@ -1395,20 +1309,10 @@
      "ok": true
     },
     "long titles, set-up tip dismissed: nothing in the middle is cut off at the side": {
-     "ok": false,
-     "detail": {
-      "button \"New thread\"": 40
-     },
-     "at": {
-      "button \"New thread\"": 40
-     }
+     "ok": true
     },
     "long titles, set-up tip dismissed: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 55,
-     "at": {
-      "pixels short": 65
-     }
+     "ok": true
     },
     "long worker title: the page never scrolls sideways": {
      "ok": true
@@ -1420,7 +1324,11 @@
      "ok": true
     },
     "long worker title: at least 120px of conversation is readable": {
-     "ok": true
+     "ok": false,
+     "detail": 119,
+     "at": {
+      "pixels short": 1
+     }
     },
     "unbroken worker title: the page never scrolls sideways": {
      "ok": true
@@ -1432,7 +1340,11 @@
      "ok": true
     },
     "unbroken worker title: at least 120px of conversation is readable": {
-     "ok": true
+     "ok": false,
+     "detail": 119,
+     "at": {
+      "pixels short": 1
+     }
     },
     "requests and a question: the page never scrolls sideways": {
      "ok": true
@@ -1441,20 +1353,10 @@
      "ok": true
     },
     "requests and a question: nothing in the middle is cut off at the side": {
-     "ok": false,
-     "detail": {
-      "button \"New thread\"": 40
-     },
-     "at": {
-      "button \"New thread\"": 40
-     }
+     "ok": true
     },
     "requests and a question: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 12,
-     "at": {
-      "pixels short": 108
-     }
+     "ok": true
     },
     "looking at each size: starts, approves and changes nothing": {
      "ok": true
@@ -1498,32 +1400,13 @@
      "ok": true
     },
     "long titles: the message box is wholly on screen": {
-     "ok": false,
-     "detail": {
-      "left": 275,
-      "right": 395,
-      "below": -152,
-      "width": 230
-     },
-     "at": {
-      "pixels off below": 152
-     }
+     "ok": true
     },
     "long titles: nothing in the middle is cut off at the side": {
-     "ok": false,
-     "detail": {
-      "button \"New thread\"": 91
-     },
-     "at": {
-      "button \"New thread\"": 91
-     }
+     "ok": true
     },
     "long titles: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": -44,
-     "at": {
-      "pixels short": 164
-     }
+     "ok": true
     },
     "long titles, set-up tip dismissed: the page never scrolls sideways": {
      "ok": true
@@ -1532,20 +1415,10 @@
      "ok": true
     },
     "long titles, set-up tip dismissed: nothing in the middle is cut off at the side": {
-     "ok": false,
-     "detail": {
-      "button \"New thread\"": 91
-     },
-     "at": {
-      "button \"New thread\"": 91
-     }
+     "ok": true
     },
     "long titles, set-up tip dismissed: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 12,
-     "at": {
-      "pixels short": 108
-     }
+     "ok": true
     },
     "long worker title: the page never scrolls sideways": {
      "ok": true
@@ -1557,11 +1430,7 @@
      "ok": true
     },
     "long worker title: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 8,
-     "at": {
-      "pixels short": 112
-     }
+     "ok": true
     },
     "unbroken worker title: the page never scrolls sideways": {
      "ok": true
@@ -1573,42 +1442,19 @@
      "ok": true
     },
     "unbroken worker title: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 8,
-     "at": {
-      "pixels short": 112
-     }
+     "ok": true
     },
     "requests and a question: the page never scrolls sideways": {
      "ok": true
     },
     "requests and a question: the message box is wholly on screen": {
-     "ok": false,
-     "detail": {
-      "left": 275,
-      "right": 395,
-      "below": -158,
-      "width": 230
-     },
-     "at": {
-      "pixels off below": 158
-     }
+     "ok": true
     },
     "requests and a question: nothing in the middle is cut off at the side": {
-     "ok": false,
-     "detail": {
-      "button \"New thread\"": 91
-     },
-     "at": {
-      "button \"New thread\"": 91
-     }
+     "ok": true
     },
     "requests and a question: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 12,
-     "at": {
-      "pixels short": 108
-     }
+     "ok": true
     },
     "looking at each size: starts, approves and changes nothing": {
      "ok": true
@@ -1652,26 +1498,13 @@
      "ok": true
     },
     "long titles: the message box is wholly on screen": {
-     "ok": false,
-     "detail": {
-      "left": 35,
-      "right": 35,
-      "below": -58,
-      "width": 630
-     },
-     "at": {
-      "pixels off below": 58
-     }
+     "ok": true
     },
     "long titles: nothing in the middle is cut off at the side": {
      "ok": true
     },
     "long titles: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 12,
-     "at": {
-      "pixels short": 108
-     }
+     "ok": true
     },
     "long titles, set-up tip dismissed: the page never scrolls sideways": {
      "ok": true
@@ -1683,11 +1516,7 @@
      "ok": true
     },
     "long titles, set-up tip dismissed: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 12,
-     "at": {
-      "pixels short": 108
-     }
+     "ok": true
     },
     "long worker title: the page never scrolls sideways": {
      "ok": true
@@ -1700,9 +1529,9 @@
     },
     "long worker title: at least 120px of conversation is readable": {
      "ok": false,
-     "detail": 57,
+     "detail": 8,
      "at": {
-      "pixels short": 63
+      "pixels short": 112
      }
     },
     "unbroken worker title: the page never scrolls sideways": {
@@ -1716,35 +1545,22 @@
     },
     "unbroken worker title: at least 120px of conversation is readable": {
      "ok": false,
-     "detail": 57,
+     "detail": 8,
      "at": {
-      "pixels short": 63
+      "pixels short": 112
      }
     },
     "requests and a question: the page never scrolls sideways": {
      "ok": true
     },
     "requests and a question: the message box is wholly on screen": {
-     "ok": false,
-     "detail": {
-      "left": 35,
-      "right": 35,
-      "below": -91,
-      "width": 630
-     },
-     "at": {
-      "pixels off below": 91
-     }
+     "ok": true
     },
     "requests and a question: nothing in the middle is cut off at the side": {
      "ok": true
     },
     "requests and a question: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 12,
-     "at": {
-      "pixels short": 108
-     }
+     "ok": true
     },
     "looking at each size: starts, approves and changes nothing": {
      "ok": true
@@ -1794,11 +1610,7 @@
      "ok": true
     },
     "long titles: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 88,
-     "at": {
-      "pixels short": 32
-     }
+     "ok": true
     },
     "long titles, set-up tip dismissed: the page never scrolls sideways": {
      "ok": true
@@ -1890,32 +1702,13 @@
      "ok": true
     },
     "long titles: the message box is wholly on screen": {
-     "ok": false,
-     "detail": {
-      "left": 35,
-      "right": 35,
-      "below": -95,
-      "width": 250
-     },
-     "at": {
-      "pixels off below": 95
-     }
+     "ok": true
     },
     "long titles: nothing in the middle is cut off at the side": {
-     "ok": false,
-     "detail": {
-      "button \"New thread\"": 71
-     },
-     "at": {
-      "button \"New thread\"": 71
-     }
+     "ok": true
     },
     "long titles: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 12,
-     "at": {
-      "pixels short": 108
-     }
+     "ok": true
     },
     "long titles, set-up tip dismissed: the page never scrolls sideways": {
      "ok": true
@@ -1924,20 +1717,10 @@
      "ok": true
     },
     "long titles, set-up tip dismissed: nothing in the middle is cut off at the side": {
-     "ok": false,
-     "detail": {
-      "button \"New thread\"": 71
-     },
-     "at": {
-      "button \"New thread\"": 71
-     }
+     "ok": true
     },
     "long titles, set-up tip dismissed: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 12,
-     "at": {
-      "pixels short": 108
-     }
+     "ok": true
     },
     "long worker title: the page never scrolls sideways": {
      "ok": true
@@ -1950,9 +1733,9 @@
     },
     "long worker title: at least 120px of conversation is readable": {
      "ok": false,
-     "detail": 30,
+     "detail": 8,
      "at": {
-      "pixels short": 90
+      "pixels short": 112
      }
     },
     "unbroken worker title: the page never scrolls sideways": {
@@ -1966,41 +1749,22 @@
     },
     "unbroken worker title: at least 120px of conversation is readable": {
      "ok": false,
-     "detail": 30,
+     "detail": 8,
      "at": {
-      "pixels short": 90
+      "pixels short": 112
      }
     },
     "requests and a question: the page never scrolls sideways": {
      "ok": true
     },
     "requests and a question: the message box is wholly on screen": {
-     "ok": false,
-     "detail": {
-      "left": 35,
-      "right": 35,
-      "below": -101,
-      "width": 250
-     },
-     "at": {
-      "pixels off below": 101
-     }
+     "ok": true
     },
     "requests and a question: nothing in the middle is cut off at the side": {
-     "ok": false,
-     "detail": {
-      "button \"New thread\"": 71
-     },
-     "at": {
-      "button \"New thread\"": 71
-     }
+     "ok": true
     },
     "requests and a question: at least 120px of conversation is readable": {
-     "ok": false,
-     "detail": 12,
-     "at": {
-      "pixels short": 108
-     }
+     "ok": true
     },
     "looking at each size: starts, approves and changes nothing": {
      "ok": true

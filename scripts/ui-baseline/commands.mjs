@@ -47,7 +47,7 @@ export const EXTERNAL = words(`
 
 /** Changes Council's own data. `clipboard_image` saves the picture it finds, whatever its name suggests. */
 export const LOCAL = words(`
-  settings_set account_add account_rename account_remove chat_rename chat_delete chat_set_project
+  settings_set preferences_patch account_add account_rename account_remove chat_rename chat_delete chat_set_project
   artifact_create artifact_save artifact_rename project_create project_update project_delete
   file_upload file_delete thread_remove chat_image_add clipboard_image visual_delete visual_upload
   knowledge_save knowledge_update knowledge_delete index_update index_delete

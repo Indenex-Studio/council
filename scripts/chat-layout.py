@@ -6,6 +6,8 @@ from playwright.async_api import async_playwright
 
 async def setup(browser, width):
     page = await browser.new_page(viewport={"width": width, "height": 900})
+    # The fixture finds the app's modules in this list, which Chromium stops filling at 250 entries.
+    await page.add_init_script("performance.setResourceTimingBufferSize(5000)")
 
     async def type_draft(text, caret):
         await page.keyboard.press("Control+a")

@@ -23,7 +23,7 @@ function timing() {
   const t = window.__timing = { long: [], painted, when };
   new PerformanceObserver(l => t.long.push(...l.getEntries().map(e => e.duration))).observe({ type: "longtask", buffered: true });
   // Navigation start is zero, so this is the time from asking for the page to a usable project list.
-  t.ready = when(() => document.querySelector('nav [title*="‹p0›"]'));
+  t.ready = when(() => document.querySelector("header details")?.textContent.includes("‹p0›"));
 }
 
 const median = list => {
@@ -68,7 +68,7 @@ async function startAndOpen(site, w, out, label) {
   const show = async id => {
     // Armed before the click, and started by it.
     await page.evaluate(m => {
-      const from = new Promise(done => addEventListener("click", e => e.target.closest('nav [title*="' + m + '"]') && done(e.timeStamp), true));
+      const from = new Promise(done => addEventListener("click", e => e.target.closest("header details button")?.textContent.includes(m) && done(e.timeStamp), true));
       window.__shown = from.then(async at => await window.__timing.when(() => [...document.querySelectorAll("main [data-item]")].some(e => e.textContent.includes(m))) - at);
     }, marker(id));
     await s.project(id);

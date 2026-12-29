@@ -312,7 +312,7 @@ export async function open(browser, site, backend, { remote = false, width = 140
     close: () => context.close(),
   };
   await page.goto(site.origin + "/");
-  await page.getByRole("navigation", { name: "Main" }).waitFor({ state: "attached" });
+  await page.locator('nav[aria-label="Main"]').waitFor({ state: "attached" });
   if (clock) await w.advance(1000);
   return w;
 }

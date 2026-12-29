@@ -28,12 +28,6 @@ The proof uses stand-ins for GitHub, Claude and Codex. Check the first real case
 - **A "passed" check on GitHub for cloud proofs.** Not started, and not decided. It needs a GitHub App with write access to
   checks and commit statuses, plus key storage, sign-in, posting and proof intake in Council. Local workers run as the user, so they
   must not reach the key. Each merge makes a commit that needs its own proof.
-- **A Rust test of lost connections fails now and then**, seen on December 28 on the Rust code of `afa015e`.
-  `projects::autopilot_failure_tests::a_worker_that_is_about_to_go_on_gets_no_second_message` stops at
-  `autopilot_failure_tests.rs:746`, because a dropped connection was also recorded as a `crash:`. The proof runs it in
-  two checks, "Rust, coordinator and worker, and device tests" and "Orchestration without the desktop". It failed in
-  both in one proof and passed in both in the next, on the same commit. Alone it passed 5 of 5 times; 8 copies at a
-  time failed 20 of 240. The cause isn't known yet, nor whether Council itself can do this outside the test.
 - **Combined recovery tests.** Nine extra tests of lost connections, restarts and reviewers passed on PR 92 with two
   updated expectations. They were left out of `main` to avoid another proof run.
 
@@ -69,8 +63,6 @@ again in the code of v0.1.69. The others are as reported.
   only 502, 503, 504 and wording about time limits, connections and rate limits.
 - `orphan_reviewer` could adopt a reviewer that another pass is still starting. The window is tiny. Ignoring threads
   newer than a live claim would close it.
-- A pass that looks while another saves its "go on" message takes a lost connection for a crash. The cause, a fix and a test are in
-  [reconnect-race.md](reconnect-race.md). Until then a proof can fail for it now and then.
 - If retiring a silent reviewer keeps failing, the work it reviewed waits without a word.
 - A Codex worker (not a reviewer) whose stream was lost isn't reviewed by itself, because its task may still run.
 - When GitHub was away while the label had to come off, the closing note is missing if the pull request had moved on, closed or merged by then.

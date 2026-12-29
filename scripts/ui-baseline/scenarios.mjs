@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Backend, plain, SEND_ID } from "./backend.mjs";
 import { generate, marker } from "./data.mjs";
 import { open } from "./window.mjs";
-import { reading, shown, surface, wheel, workers } from "./surface.mjs";
+import { listed, reading, says, shown, surface, wheel, workers } from "./surface.mjs";
 
 const PHONE = { remote: true, width: 390, height: 844, touch: true };
 const chatOf = id => (cmd, args) => cmd === "project_chat" && args.projectId === id;
@@ -202,7 +202,7 @@ async function switchWorkers(t) {
   const live = await w.text(), rows = await workers(w);
   t.check("the open worker's new message shows once", times(live, "of the turn.") === 1 && !live.includes("Elsewhere"), live.slice(-200));
   t.check("the open worker's new state shows", /\bIdle\b/.test(live.slice(0, 400)), live.slice(0, 400));
-  t.check("both workers' new states show in every list", Object.keys(rows).length === 2 && Object.values(rows).every(r => r[1]?.includes("Idle") && r[2]?.includes("Waiting for you")), rows);
+  t.check("both workers' new states show in every list", Object.keys(rows).length === 2 && Object.entries(rows).every(([list, r]) => says(list, r[1], "idle") && says(list, r[2], "waiting_for_you")), rows);
   await w.worker(2);
   await w.advance(1000);
   t.check("a message that arrived elsewhere is there when its worker is opened", times(await w.text(), "Elsewhere") === 1, (await w.text()).slice(-200));
@@ -269,16 +269,13 @@ async function reconnect(t, options) {
 
 // ---- many workers --------------------------------------------------------------------------------
 
-const SAYS = { queued: "Queued", working: "Working", idle: "Idle", done: "Done", failed: "Failed", stopped: "Stopped", waiting_for_you: "Waiting for you", usage_limit: "Usage limit" };
-
 async function queue(t, options) {
   const w = await start(t, options);
   const b = w.backend;
   await w.step("open a project with 300 workers", () => w.project("p4"));
   if (!options) {
-    const last = w.aside.getByText("T300", { exact: true });
     const mark = b.mark();
-    await w.aside.getByRole("button", { name: /Finished/ }).click();
+    const last = await listed(w, 300);
     await last.scrollIntoViewIfNeeded();
     await w.advance(1000);
     t.check("the last of 300 workers can be reached", await last.isVisible());
@@ -290,14 +287,14 @@ async function queue(t, options) {
   t.reads["100 workers change at once"] = b.counts(mark);
   t.check("100 changes at once share their list reads", (b.counts(mark).workers_list ?? 0) <= 3, b.counts(mark));
   // Each change on its own, whatever was read to learn of it.
-  const right = async (name, listed) => {
+  const right = async (name, needed) => {
     const wrong = [], lists = Object.entries(await workers(w));
     if (lists.length !== (options ? 1 : 2)) wrong.push("a list is gone");
     // Idle and finished ones may be folded away. The others may not.
-    for (const [where, rows] of lists) for (const n of listed) if (!rows[n]) wrong.push(`${where} T${n} isn't listed`);
+    for (const [where, rows] of lists) for (const n of needed) if (!rows[n]) wrong.push(`${where} T${n} isn't listed`);
     for (const [where, rows] of lists) for (const [n, row] of Object.entries(rows)) {
       const { status } = b.thread("p4-w" + n);
-      if (!row.includes(SAYS[status])) wrong.push(`${where} T${n}: "${row.slice(0, 80)}" but it is ${status}`);
+      if (!says(where, row, status)) wrong.push(`${where} T${n}: "${row.slice(0, 80)}" but it is ${status}`);
     }
     t.check(name, !wrong.length, wrong.slice(0, 20));
   };
@@ -367,6 +364,8 @@ async function keyboard(t, options) {
   const { page } = w;
   await w.project("p0");
   await w.advance(1000);
+  // Each stop is looked at with and without the focus, and a colour that fades in between would look the same.
+  await page.addStyleTag({ content: "*, *::before, *::after { transition: none !important }" });
   // From the very top of the page, or Tab would go on from the last thing clicked and leave out what is above it.
   await page.evaluate(() => {
     const top = document.createElement("span");
@@ -383,7 +382,9 @@ async function keyboard(t, options) {
       if (!el || el === document.body) return null;
       if (el.dataset.stop) return { again: true };
       el.dataset.stop = "1";
-      const look = () => { const s = getComputedStyle(el); return [s.outlineStyle === "none" ? "" : s.outlineWidth + s.outlineColor, s.boxShadow, s.borderColor, s.backgroundColor, s.opacity].join(); };
+      // A message box shows its focus on the frame around it.
+      const framed = el.tagName === "TEXTAREA" ? [el, el.parentElement] : [el];
+      const look = () => framed.map(el => { const s = getComputedStyle(el); return [s.outlineStyle === "none" ? "" : s.outlineWidth + s.outlineColor, s.boxShadow, s.borderColor, s.backgroundColor, s.opacity].join(); }).join();
       const r = el.getBoundingClientRect();
       const x = r.left + r.width / 2, y = r.top + r.height / 2;
       const seen = r.width > 0 && r.height > 0 && x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight && el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
@@ -570,7 +571,7 @@ async function media(t, options) {
   if (await closed()) await open();
   await w.settle();
   const again = await says();
-  if (again) await w.opened.getByRole("button", { name: "Close", exact: true }).click();
+  if (again) await w.shut.click();
   await w.settle();
   t.check("a missing video can be closed with its button", again && await closed());
   await w.advance(1000);

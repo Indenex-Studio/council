@@ -29,8 +29,9 @@ const LINKS = {
   fast: null,
   slow: { offline: false, latency: 40, downloadThroughput: 20e6 / 8, uploadThroughput: 10e6 / 8 },
 };
-const PROJECTS = 12, ACTIVE = 30, FINISHED = 370, HISTORY = 400;
-const EVENTS_PER_SECOND = 30, STATUS_EVERY = 25; // each worker is active once a second; 1 in 25 changes status
+// The worker list shows 12 at a time, so 12 active workers fit on its first page and every row can be checked.
+const PROJECTS = 12, ACTIVE = 12, FINISHED = 388, HISTORY = 400;
+const EVENTS_PER_SECOND = 30, STATUS_EVERY = 25; // each worker is active 2.5 times a second; 1 in 25 events changes a status
 // Projects opened: six for the first time, then A/B/A among them. The clicks are this far apart, however long a visit takes.
 const VISITS = [0, 1, 2, 3, 4, 5, 0, 1, 0, 2, 0, 3], VISIT_MS = 1000, FIRST_VISIT_MS = 1500;
 
@@ -282,11 +283,11 @@ async function trial(browser, dist, link) {
       if (performance.now() - began > at + 100) throw new Error("the update before took too long for the schedule");
       await until(at);
       Object.assign(t, { status: "failed", error: "synthetic", last_activity: null, updated_at: state.at(at) });
-      const truth = state.workers.slice(FINISHED).map(({ thread: t }) => [`T${t.number}`, { failed: "Failed", working: "Working", idle: "Idle" }[t.status], t.last_activity ?? ""]);
+      const truth = state.workers.slice(FINISHED).map(({ thread: t }) => [`T${t.number}`, { failed: "Failed", working: "Running", idle: "Turn finished" }[t.status], t.last_activity ?? ""]);
       const shown = page.evaluate(([sel, truth, changed]) => window.__until(() => {
         const rows = [...document.querySelectorAll(sel)];
-        return JSON.stringify(rows.map(r => [r.querySelector(".num").textContent, r.querySelector(".meta span:last-child").textContent.split(" · ")[0],
-          r.querySelector(".act")?.textContent ?? ""]).sort()) === truth && window.__visible(rows.find(r => r.querySelector(".num").textContent === changed));
+        return JSON.stringify(rows.map(r => [r.querySelector(".num").textContent, r.querySelector(".status strong").textContent,
+          r.querySelector(".activity")?.textContent ?? ""]).sort()) === truth && window.__visible(rows.find(r => r.querySelector(".num").textContent === changed));
       }, 60_000), [PANE, JSON.stringify(truth.sort()), `T${t.number}`]);
       send(t, at, { kind: "status", status: "failed", error: "synthetic", turn_id: "end" });
       const ms = await shown;
