@@ -7,7 +7,11 @@ enforced in `projects/leads.rs` and `mcp/tools.rs`. Prompts only explain them.
 
 ## The setting
 
-**Settings → Workers → Local leads**, on by default. It needs **One owner**, **Handoffs** and a project on GitHub.
+**Settings → Workers → Local leads**, on by default. It needs **One owner**, **Handoffs**, **GitHub features** and
+a project on GitHub. A lead's workers run in the cloud, so it also needs **Cloud first**, or a project
+whose own Claude or Codex workers run in the cloud. Without all of these the coordinator isn't told about
+leads and can't start one.
+
 The coordinator may start a lead for work that needs steering over several turns
 (`spawn_worker` with `lead: true`). Ordinary work still goes straight to a worker.
 
