@@ -568,3 +568,27 @@ it("says when a before can't be loaded or was removed, instead of showing the af
   expect(row.querySelectorAll("img")).toHaveLength(1);
   expect(button("Compare before and after")).toBeUndefined();
 });
+
+it("gives a before and after their room before their details arrive, so an opened chat stays at its end", async () => {
+  const after: Item = { ...question, id: "after", kind: "image", label: "Coordinator", text: "Railing", data: { visual: "after", kind: "progress", mime: "image/png", before: "old" } };
+  vi.spyOn(api, "projectChat").mockResolvedValue({ ...snapshot(), items: [question, after] });
+  let arrive = () => {};
+  const details = new Promise<void>(r => (arrive = r));
+  vi.spyOn(api, "visualGet").mockImplementation(async id => {
+    await details;
+    return { id, project_id: project.id, mime: "image/png", before_id: id === "after" ? "old" : null } as Awaited<ReturnType<typeof api.visualGet>>;
+  });
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const row = target.querySelector('[data-item="after"]')!;
+  const parts = () => [...row.querySelectorAll("figure, img, .compare")];
+  const waiting = parts();
+  expect(waiting).toHaveLength(5);
+  expect(button("Compare before and after")!.disabled).toBe(true);
+  arrive();
+  await settle();
+  expect(button("Compare before and after")!.disabled).toBe(false);
+  // The same elements, not new ones that could change the row's height.
+  expect(parts()).toEqual(waiting);
+  expect(parts().every((e, i) => e === waiting[i])).toBe(true);
+});

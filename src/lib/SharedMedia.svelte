@@ -31,15 +31,17 @@
     })().catch(() => { if (active && recorded) problem = "failed"; });
     return () => { active = false; };
   });
-  const pair = $derived(media?.id === id && media.before_id ? { before: media.before_id, project: media.project_id } : null);
+  // A recorded pair takes its room at once. Growing after a chat has opened would leave the chat above its end.
+  const known = $derived(media?.id === id ? media : null);
+  const old = $derived(known ? known.before_id : problem ? null : before);
 </script>
 
-{#if pair}
+{#if old}
   <div class="pair">
-    <figure><figcaption class="small muted">Before</figcaption><VisualThumb id={pair.before} mime={media!.mime} caption={"Before: " + caption} size={size * .75} /></figure>
-    <figure><figcaption class="small muted">After</figcaption><VisualThumb {id} mime={media!.mime} {caption} size={size * .75} /></figure>
+    <figure><figcaption class="small muted">Before</figcaption><VisualThumb id={old} mime={known?.mime ?? mime} caption={"Before: " + caption} size={size * .75} /></figure>
+    <figure><figcaption class="small muted">After</figcaption><VisualThumb {id} mime={known?.mime ?? mime} {caption} size={size * .75} /></figure>
   </div>
-  <button class="compare" onclick={() => (app.view = { kind: "project", id: pair.project, section: "visuals", visual: id })}>Compare before and after</button>
+  <button class="compare" disabled={!known} onclick={() => known && (app.view = { kind: "project", id: known.project_id, section: "visuals", visual: id })}>Compare before and after</button>
 {:else}
   <VisualThumb {id} mime={mime ?? media?.mime ?? null} {caption} {size} />
   {#if problem}
