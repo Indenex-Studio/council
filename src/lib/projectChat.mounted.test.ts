@@ -4,6 +4,7 @@ import { mount, tick, unmount } from "svelte";
 import { invoke } from "@tauri-apps/api/core";
 import ProjectChat from "../views/ProjectChat.svelte";
 import { api, type Item, type Project, type ProjectChat as Snapshot, type Thread, type ThreadEvent } from "./api.svelte";
+import { closeTopLayer } from "./layers";
 import { forgetHistory, historyCache, PAGE } from "./historyCache";
 import { projectDraft } from "./projectDrafts.svelte";
 import { projects } from "./projects.svelte";
@@ -495,13 +496,23 @@ it("replies to one message, shows what a sent reply answers, and keeps the reply
   await tick();
   expect(quote()?.textContent?.replace(/\s+/g, " ").trim()).toBe("Coordinator Two options: Offset Riso");
   expect(document.activeElement).toBe(field());
-  // Escape drops the reply and nothing else.
+  // Escape closes what opened last: the Index first, then the reply. The words stay.
   field().value = "Riso";
   field().dispatchEvent(new Event("input", { bubbles: true }));
-  const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
-  field().dispatchEvent(escape);
-  await tick();
-  expect([escape.defaultPrevented, quote(), field().value]).toEqual([true, null, "Riso"]);
+  vi.spyOn(api, "indexList").mockResolvedValue({ items: [], categories: [], tags: [], unindexed: 0 });
+  toggle("Index").click();
+  await settle();
+  field().focus();
+  const escape = async () => {
+    const key = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    window.addEventListener("keydown", closeTopLayer, { once: true });
+    field().dispatchEvent(key);
+    await settle();
+    return [key.defaultPrevented, toggle("Index").getAttribute("aria-expanded"), !!quote(), field().value];
+  };
+  expect(await escape()).toEqual([true, "false", true, "Riso"]);
+  expect(await escape()).toEqual([true, "false", false, "Riso"]);
+  expect(await escape()).toEqual([false, "false", false, "Riso"]);
 
   replyOn("answer").click();
   await tick();
