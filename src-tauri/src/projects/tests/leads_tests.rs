@@ -627,6 +627,24 @@ async fn a_leads_worker_needs_no_provider() {
         let lead = r.lead(json!({"title": "Another"})).await;
         let mut args = owner_args();
         args["risk"] = json!("critical");
-        r.call(Owner::Lead, &lead.id, "spawn_worker", args).await.unwrap_err();
+        r.refused(Owner::Lead, &lead.id, "spawn_worker", args, "Don't ask again with a lower risk").await;
     }
+}
+
+/// The project's Claude web setting is no reason to break a routing rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leads_worker_goes_where_the_rules_allow() {
+    let r = rig();
+    if !r.st.store.accounts().unwrap().iter().any(|a| a.kind == BackendKind::Codex) {
+        r.st.store.add_account(BackendKind::Codex, "Codex", None).unwrap();
+    }
+    let mut config = project_input(&r.project);
+    config.worker_tools.claude_cloud_default = true;
+    update_project(&r.st, &r.project.id, config).unwrap();
+    let lead = r.lead(json!({})).await;
+    crate::orchestration::ipc::set_state(&r.st, json!({"scope": "project", "project_id": r.project.id, "policy": {"provider": "codex"}})).unwrap();
+    let mut args = owner_args();
+    args.as_object_mut().unwrap().remove("backend");
+    let row = r.call(Owner::Lead, &lead.id, "spawn_worker", args).await.unwrap();
+    assert_eq!((&row["provider"], &row["cloud"]), (&json!("codex"), &json!(true)));
 }

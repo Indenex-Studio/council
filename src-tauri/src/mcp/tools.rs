@@ -708,7 +708,10 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 }
                 // Claude's web can't act on a task hint, so a lead's work there runs on the account's
                 // defaults. Critical work never loses its routing.
-                if g.owner == Owner::Lead && args["backend"] == "claude" && !crate::orchestration::dispatch::critical_facts(&task, false)? {
+                if g.owner == Owner::Lead && args["backend"] == "claude" {
+                    if crate::orchestration::dispatch::critical_facts(&task, false)? {
+                        bail!("Critical work runs only on a model with confirmed coverage, and Claude's web can't promise one. Don't ask again with a lower risk: that would also drop its second review. End your turn with a line `{} this work is critical and can't run on Claude's web`", projects::leads::REPORT);
+                    }
                     task["routing_fallback"] = json!(true);
                 }
                 let mut options = json!({"task":task});

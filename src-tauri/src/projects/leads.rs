@@ -124,10 +124,16 @@ pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value
 /// One start at a time, so that two calls at once can't both become the owner.
 pub(crate) static STARTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Whether a lead's workers run on Claude's web unless its task says otherwise: the project asks for
-/// it, or there is no Codex account.
+/// Whether a lead's workers run on Claude's web unless its task says otherwise: there is no Codex
+/// account, or the project asks for it and the user's routing rules allow it.
 fn claude_web(st: &AppState, project: &str) -> Result<bool> {
-    Ok(st.store.project(project)?.worker_tools.claude_cloud_default || !st.store.accounts()?.iter().any(|a| a.kind.as_str() == "codex"))
+    let accounts = st.store.accounts()?;
+    if !accounts.iter().any(|a| a.kind.as_str() == "codex") {
+        return Ok(true);
+    }
+    let plain = json!({"cloud": true, "task": {"routing_fallback": true}});
+    Ok(st.store.project(project)?.worker_tools.claude_cloud_default
+        && accounts.iter().any(|a| a.kind.as_str() == "claude" && crate::orchestration::launch(&st.store, &st.settings(), a, Some(project), None, None, Some(&plain)).is_ok()))
 }
 
 /// Turn a lead's `spawn_worker` into the full request: a cloud worker that owns the deliverable, or
