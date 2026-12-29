@@ -325,11 +325,48 @@ async fn spawn_local(st: Arc<AppState>, sink: Sink, thread_id: String, expected_
     }
     super::status_changed(&st, &thread_id, &thread.status, "starting");
     tokio::spawn(async move {
-        let r = run(st.clone(), sink.clone(), thread, spec, rx, has_first).await;
+        let r = if wait_for_sign_in(&st, &sink, &thread, &spec.account).await {
+            run(st.clone(), sink.clone(), thread, spec, rx, has_first).await
+        } else {
+            stopped_early(&st, &sink, &thread)
+        };
         finish(&st, &sink, &thread_id, generation, r, true).await;
         // An instruction this process never read goes back for another attempt.
         super::instructions::after_exit(st.clone());
     });
+    Ok(())
+}
+
+/// Waits while the user signs in to this worker's account. It is registered already, so a sign-in that
+/// starts after this returns is refused. False when the worker was stopped, or Council closes, first.
+async fn wait_for_sign_in(st: &AppState, sink: &Sink, t: &Thread, account: &crate::backends::Account) -> bool {
+    if !st.gate.is_closed(&account.id) {
+        return true;
+    }
+    super::note(st, sink, &t.id, &format!("Waiting for the sign-in to {} to end.", account.name));
+    while st.gate.is_closed(&account.id) {
+        let stopped = match st.workers.lock().await.get(&t.id) {
+            Some(entry) => entry.generation != t.generation || *entry.stopped.lock().unwrap_or_else(|e| e.into_inner()),
+            None => true,
+        };
+        if stopped || super::lifecycle::exiting() {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    true
+}
+
+/// A worker that was stopped before its program started.
+fn stopped_early(st: &AppState, sink: &Sink, t: &Thread) -> Result<()> {
+    if super::lifecycle::exiting() {
+        return Ok(());
+    }
+    let old = st.store.thread(&t.id)?.status;
+    if st.store.set_run_status(&t.id, t.generation, "stopped", None)? {
+        emit(sink, &t.id, "status", json!({"status": "stopped"}));
+        super::status_changed(st, &t.id, &old, "stopped");
+    }
     Ok(())
 }
 
@@ -1378,6 +1415,8 @@ pub(super) async fn spawn_bound_cloud(st: Arc<AppState>, sink: Sink, thread: &Th
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     tokio::spawn(async move {
+        // When it was stopped meanwhile, run_cloud sees that before it asks Codex for anything.
+        wait_for_sign_in(&st, &sink, &thread, &launch.account).await;
         let r = if let CloudStart::Recovery(report) = start {
             let running = run_cloud(st.clone(), sink.clone(), thread.clone(), launch, rx, first);
             tokio::pin!(running);

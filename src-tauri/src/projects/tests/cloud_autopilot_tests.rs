@@ -1488,3 +1488,48 @@ async fn a_replacement_that_cannot_start_is_told_about_once() {
     let items = l.st.store.items(&l.t.id, None).unwrap();
     assert_eq!(items.iter().filter(|i| i.text.contains("Council stopped handing off")).count(), 1, "{items:?}");
 }
+
+/// A message to a web session waits while the user signs in to its account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_waits_for_a_sign_in_but_not_past_done() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let sent = || fs::read_to_string(d.path().join("followups")).unwrap_or_default();
+    let texts = || st.store.items(&t.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();
+    let account = t.account_id.clone().unwrap();
+    let start = |text: &'static str| {
+        let (s, k, id) = (st.clone(), sink.clone(), t.id.clone());
+        tokio::spawn(async move { send(s, k, &id, text, "User").await })
+    };
+    // Two that wait arrive in order.
+    let closed = st.gate.close(&account).unwrap();
+    let first = start("The first");
+    eventually("the note", || texts().iter().any(|t| t.contains("waits for the sign-in"))).await;
+    let second = start("The second");
+    eventually("the second to be recorded", || texts().iter().any(|t| t == "The second")).await;
+    assert!(!sent().contains("The first"));
+    drop(closed);
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert!(sent().find("The first").unwrap() < sent().find("The second").unwrap());
+
+    // It gives up before a tool call would, and says that nothing was sent.
+    let closed = st.gate.close(&account).unwrap();
+    // One that waits behind another gets no longer, and Council's own questions count as still to be asked.
+    let began = std::time::Instant::now();
+    for late in [start("Too late"), start("Too late as well")] {
+        let e = late.await.unwrap().unwrap_err();
+        assert!(format!("{e:#}").contains("wasn't sent"), "{e:#}");
+        assert!(crate::account_gate::caused(&e) && e.is::<crate::orchestration::dispatch::Held>());
+    }
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+
+    let waiting = start("After done");
+    eventually("the message to be recorded", || texts().iter().any(|t| t == "After done")).await;
+    // Nothing holds up marking it done, not even the lock for messages.
+    drop(tokio::time::timeout(std::time::Duration::from_secs(1), claude_cloud::hold_sends(&st, &t.id)).await.expect("free"));
+    crate::projects::mark_done(&st, &sink, &t.id).await.unwrap();
+    drop(closed);
+    let e = waiting.await.unwrap().unwrap_err();
+    assert!(format!("{e:#}").contains("marked done"), "{e:#}");
+    assert!(!sent().contains("Too late") && !sent().contains("After done"));
+}

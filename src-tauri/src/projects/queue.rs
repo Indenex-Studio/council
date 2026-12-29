@@ -92,6 +92,9 @@ pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value
     let Some(account) = t.account_id.as_deref() else {
         return because("It has no account");
     };
+    if st.gate.is_closed(account) {
+        return crate::account_gate::plan(t)["blocked"].as_array().and_then(|b| b.first().cloned());
+    }
     if let Some(until) = super::cloud_capacity::waits_until(st, t) {
         return because(&format!("Its last launch failed before anything was sent; it tries again in {} min", (until - crate::store::now_ms() + 59_999) / 60_000));
     }

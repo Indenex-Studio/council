@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
   import Attachments from "../lib/Attachments.svelte";
   import AttachButton from "../lib/AttachButton.svelte";
   import DeliveryStatus from "../lib/DeliveryStatus.svelte";
@@ -171,14 +172,19 @@
   async function remove() {
     if (!timeline.canAct || !timeline.gitReady || !t) return;
     const hasWt = !!t.branch && !t.cloud;
-    const delWt = hasWt && confirm(`Also delete this worker's worktree folder? The branch ${t.branch} is kept either way.\n\nOK = delete the folder, Cancel = keep it.`);
+    const { title, project_id: projectId } = t;
+    const delWt = hasWt && await ask("Also delete this worker's worktree folder?", {
+      ok: "Delete the folder", cancel: "Keep the folder", danger: true,
+      detail: `The branch ${t.branch} is kept either way. Council asks once more before it removes the thread.`,
+    });
     let force = false;
     if (delWt && v?.dirty) {
-      force = confirm("The worktree has uncommitted changes. Delete them anyway? This can't be undone.");
+      force = await ask("The worktree has uncommitted changes. Delete them anyway?", { ok: "Delete the changes", detail: "This can't be undone.", danger: true });
       if (!force) return;
     }
-    if (!confirm(`Remove the thread “${t.title}” from Council?`)) return;
-    const projectId = t.project_id;
+    const folder = !hasWt ? undefined : force ? "Its worktree folder and the uncommitted changes in it are deleted."
+      : delWt ? "Its worktree folder is deleted." : "Its worktree folder is kept.";
+    if (!await ask(`Remove the thread “${title}” from Council?`, { ok: "Remove", detail: folder, danger: true })) return;
     const ok = await timeline.mutate(() => api.threadRemove(id, delWt, force));
     if (ok !== undefined) {
       await projects.loadWorkers();

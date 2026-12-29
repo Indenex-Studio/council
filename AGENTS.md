@@ -12,3 +12,5 @@
 - Never run the proof, builds or tests on the user's computers.
 - Never change the user's Everything setting (`auto_approve = "all"`), and never release or restart
   Council unless the user asks.
+- Before anything that can't be undone, `await ask(…)` from `src/lib/ask.ts`. Never use `window.confirm` or `alert`:
+  in the desktop app they return a Promise at once, so nothing waits for the answer.
