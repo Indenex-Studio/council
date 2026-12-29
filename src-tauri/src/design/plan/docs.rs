@@ -46,6 +46,12 @@ pub struct Write<'a> {
     pub thread: Option<&'a str>,
 }
 
+/// Whether a worker may write to it: a design doc already, or something that the worker made itself.
+pub fn open_to(st: &AppState, project: &str, id: &str, thread: &str) -> Result<bool> {
+    let a = owned(st, project, id)?;
+    Ok((a.source_kind == "thread" && a.source_id.as_deref() == Some(thread)) || st.store.conn().query_row("SELECT 1 FROM plan_docs WHERE artifact_id=?1", [id], |_| Ok(())).optional()?.is_some())
+}
+
 /// The project's own Markdown artifact.
 fn owned(st: &AppState, project: &str, id: &str) -> Result<crate::artifacts::Artifact> {
     let a = st.artifacts().get(id)?;
@@ -107,7 +113,7 @@ pub(super) fn completed(st: &AppState, project: &str, number: i64) -> Result<()>
         let v = q.query_map(params![project, number], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         v
     };
-    if ids.is_empty() || st.store.seat_thread(project, "coordinator")?.is_none() {
+    if ids.is_empty() || !auto(st, project) || st.store.seat_thread(project, "coordinator")?.is_none() {
         return Ok(());
     }
     crate::projects::coordinator::hold_plain(st, project, format!(

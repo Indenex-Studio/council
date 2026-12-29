@@ -127,3 +127,12 @@ it("explains what is missing when there is no board", async () => {
   expect(target.textContent).toContain("GitHub isn't connected");
   expect(target.querySelector("#plan-ask")).toBeNull();
 });
+it("gives up a card that never reached GitHub", async () => {
+  await show(plan({ cards: [{ ...card(1, "planned", "Rain sounds", null), id: "w", number: null, kind: "waiting", waiting: "Not on GitHub yet: refused" }] }));
+  target.querySelector<HTMLElement>(".card")!.click();
+  await settle();
+  const drop = vi.spyOn(api, "designPlanDrop").mockResolvedValue(plan({ cards: [] }));
+  await press("Don't add it");
+  expect(drop).toHaveBeenCalledWith("p", "w");
+  expect(target.querySelector(".details")).toBeNull();
+});

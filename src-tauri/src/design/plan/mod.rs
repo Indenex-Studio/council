@@ -36,6 +36,8 @@ pub struct Worker {
     pub title: String,
     pub stage: String,
     pub pr_url: Option<String>,
+    #[serde(skip)]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +148,7 @@ struct Row {
     /// The lane that the evidence last spoke for. Only a different one moves the card.
     seen: Option<String>,
     /// Where it was put, and in which column. While the board still says that column, `lane` and `reason` hold.
+    /// Without a column it was put on a board that the project doesn't use any more.
     lane: Option<String>,
     column: Option<String>,
     reason: String,
@@ -155,11 +158,11 @@ struct Row {
     updated_at: i64,
 }
 
-fn rows(st: &AppState, project: &str, repo: &str) -> Result<Vec<Row>> {
+fn rows(st: &AppState, p: &Place) -> Result<Vec<Row>> {
     let c = st.store.conn();
-    let mut q = c.prepare("SELECT id, number, title, body, labels, labelled, thread_id, by_name, why, seen, lane, board_column, reason, tries, retry_at, error, updated_at, part_id
+    let mut q = c.prepare("SELECT id, number, title, body, labels, labelled, thread_id, by_name, why, seen, lane, CASE WHEN board=?3 THEN board_column END, reason, tries, retry_at, error, updated_at, part_id
         FROM plan_cards WHERE project_id=?1 AND repo=?2 ORDER BY created_at, rowid")?;
-    let v = q.query_map(params![project, repo], |r| Ok(Row {
+    let v = q.query_map(params![p.project.id, p.repo, p.key()], |r| Ok(Row {
         id: r.get(0)?, number: r.get(1)?, title: r.get(2)?, body: r.get(3)?, labels: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
         labelled: r.get(5)?, thread_id: r.get(6)?, by: r.get(7)?, why: r.get(8)?, seen: r.get(9)?, lane: r.get(10)?, column: r.get(11)?,
         reason: r.get(12)?, tries: r.get(13)?, retry_at: r.get(14)?, error: r.get(15)?, updated_at: r.get(16)?, part: r.get(17)?,
@@ -168,11 +171,11 @@ fn rows(st: &AppState, project: &str, repo: &str) -> Result<Vec<Row>> {
 }
 
 /// The row of an issue, made when there is none.
-fn row_of(st: &AppState, project: &str, repo: &str, number: i64, title: &str) -> Result<Row> {
+fn row_of(st: &AppState, p: &Place, number: i64, title: &str) -> Result<Row> {
     let now = now_ms();
     st.store.conn().execute("INSERT OR IGNORE INTO plan_cards(id,project_id,repo,number,title,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
-        params![uuid::Uuid::new_v4().to_string(), project, repo, number, title, now])?;
-    rows(st, project, repo)?.into_iter().find(|r| r.number == Some(number)).context("The card is gone")
+        params![uuid::Uuid::new_v4().to_string(), p.project.id, p.repo, number, title, now])?;
+    rows(st, p)?.into_iter().find(|r| r.number == Some(number)).context("The card is gone")
 }
 
 fn log(st: &AppState, project: &str, number: Option<i64>, title: &str, text: &str, why: &str, by: &str) -> Result<()> {
@@ -235,6 +238,13 @@ struct Place {
     board: String,
 }
 
+impl Place {
+    /// How a card remembers the board it was put on.
+    fn key(&self) -> String {
+        self.board.trim().to_lowercase()
+    }
+}
+
 /// The project's repository and board, or what is missing, in words for the person.
 fn place(st: &AppState, project: &str) -> Result<Place> {
     let project = st.store.project(project)?;
@@ -260,9 +270,19 @@ fn known(st: &AppState, p: &Place) -> Result<Option<Board>> {
     Ok(board::cached(st, &p.project.id)?.filter(|b| b.owner.eq_ignore_ascii_case(&owner) && b.number == number))
 }
 
-/// Remember a change that GitHub just accepted, without making the rest look newer than it is.
-fn remember(st: &AppState, project: &str, b: &Board) -> Result<()> {
-    st.store.conn().execute("UPDATE board_cache SET data=?2 WHERE project_id=?1", params![project, serde_json::to_string(b)?])?;
+/// Remember a change to one card that GitHub just accepted, without making the rest look newer than it is. The
+/// board may have been read again since `b`, so only that card is put into what is kept now.
+fn remember(st: &AppState, project: &str, b: &Board, card: &Card) -> Result<()> {
+    let mut c = st.store.conn();
+    let tx = c.transaction()?;
+    let kept: Option<String> = tx.query_row("SELECT data FROM board_cache WHERE project_id=?1", [project], |r| r.get(0)).optional()?;
+    let Some(mut now) = kept.and_then(|d| serde_json::from_str::<Board>(&d).ok()).filter(|n| n.project_id == b.project_id) else { return Ok(()) };
+    match now.cards.iter_mut().find(|x| x.id == card.id) {
+        Some(x) => *x = card.clone(),
+        None => now.cards.push(card.clone()),
+    }
+    tx.execute("UPDATE board_cache SET data=?2 WHERE project_id=?1", params![project, serde_json::to_string(&now)?])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -283,7 +303,7 @@ fn workers(st: &AppState, project: &str, rows: &[Row]) -> Result<HashMap<i64, Ve
     for t in tasks.into_iter().filter(|t| !t.archived && t.review_of.is_none()) {
         let Some(thread) = threads.iter().find(|x| x.id == t.id && !is_review(x)) else { continue };
         if let Some(n) = thread.issue.or_else(|| cards.get(t.id.as_str()).copied()) {
-            out.entry(n).or_default().push(Worker { id: t.id, number: t.number, title: t.title, stage: t.stage.into(), pr_url: t.pr_url });
+            out.entry(n).or_default().push(Worker { id: t.id, number: t.number, title: t.title, stage: t.stage.into(), pr_url: t.pr_url, read_only: thread.profile == "read_only" });
         }
     }
     Ok(out)
@@ -335,7 +355,7 @@ pub async fn get(st: &AppState, project: &str, refresh: bool) -> Result<Plan> {
     if plan.problem.is_none() {
         plan.problem = if b.status_field_id.is_none() { Some("This GitHub board has no Status field, so it has no columns to use.".into()) } else { keep.error };
     }
-    let rows = rows(st, project, &p.repo)?;
+    let rows = rows(st, &p)?;
     let mut workers = workers(st, project, &rows)?;
     let columns = lanes::columns(&keep.lanes, &names(&b));
     let own: HashSet<&str> = b.cards.iter().filter(|c| c.kind == "issue" && in_repo(c, &p.repo)).filter_map(|c| workers.get(&c.number?)).flatten().filter_map(|w| w.pr_url.as_deref()).collect();
@@ -439,7 +459,7 @@ pub async fn add(st: &AppState, project: &str, card: NewCard, by: &str, why: &st
         params![id, project, p.repo, title, card.body.trim(), serde_json::to_string(&labels)?, labels.is_empty(), by, why, now, part])?;
     sync::make(st, &p, &id).await;
     changed(st, project);
-    Ok(rows(st, project, &p.repo)?.into_iter().find(|r| r.id == id).and_then(|r| r.number))
+    Ok(rows(st, &p)?.into_iter().find(|r| r.id == id).and_then(|r| r.number))
 }
 
 /// A person's move. It stands until something new happens to the work.
@@ -453,7 +473,7 @@ pub async fn move_to(st: &AppState, project: &str, id: &str, lane: &str, by: &st
         let i = b.cards.iter().position(|c| c.id == id).context("This card isn't on the board any more. Refresh the board.")?;
         let columns = lanes::columns(&kept(st, project)?.lanes, &names(&b));
         let number = b.cards[i].number.filter(|_| in_repo(&b.cards[i], &p.repo));
-        let row = match number { Some(n) => Some(row_of(st, project, &p.repo, n, &b.cards[i].title)?), None => None };
+        let row = match number { Some(n) => Some(row_of(st, &p, n, &b.cards[i].title)?), None => None };
         let from = stands(row.as_ref(), &b.cards[i], &columns).0;
         // Without a column of its own, Testing shows only in Council, and only for this repository's issues.
         let column = columns[lane].clone().or_else(|| columns[lanes::PROGRESS].clone().filter(|_| lane == lanes::TESTING && row.is_some()))
@@ -461,13 +481,16 @@ pub async fn move_to(st: &AppState, project: &str, id: &str, lane: &str, by: &st
         if b.cards[i].status.as_deref() != Some(column.as_str()) {
             board::set_status(st, &b, id, &column).await.map_err(|e| anyhow::anyhow!("{}", explain(&e)))?;
             b.cards[i].status = Some(column.clone());
-            remember(st, project, &b)?;
+            remember(st, project, &b, &b.cards[i])?;
         }
         if let Some(r) = &row {
-            st.store.conn().execute("UPDATE plan_cards SET lane=?2, board_column=?3, reason='', updated_at=?4 WHERE id=?1", params![r.id, lane, column, now_ms()])?;
+            st.store.conn().execute("UPDATE plan_cards SET lane=?2, board=?5, board_column=?3, reason='', updated_at=?4 WHERE id=?1", params![r.id, lane, column, now_ms(), p.key()])?;
         }
         if from != Some(lane) {
             log(st, project, number, &b.cards[i].title, &format!("{} → {}", lanes::name(from.unwrap_or("")), lanes::name(lane)), "", by)?;
+            if let Some(n) = number.filter(|_| lane == lanes::DONE) {
+                docs::completed(st, project, n)?;
+            }
         }
     }
     changed(st, project);
@@ -496,18 +519,34 @@ pub async fn tag(st: &AppState, project: &str, pick: impl Fn(&Card) -> bool, cat
     github::update_issue(st, &p.repo, number, &change).await?;
     c.labels.retain(|l| !has(&change.remove_labels, l));
     c.labels.extend(change.add_labels.iter().cloned());
-    let title = c.title.clone();
-    remember(st, project, &b)?;
+    let (title, card) = (c.title.clone(), c.clone());
+    remember(st, project, &b, &card)?;
     let said = [("Tagged", &change.add_labels), ("Took off", &change.remove_labels)].iter().filter(|(_, l)| !l.is_empty()).map(|(w, l)| format!("{w} {}", l.join(", "))).collect::<Vec<_>>().join(". ");
     log(st, project, Some(number), &title, &said, "", by)?;
     changed(st, project);
     Ok(())
 }
 
+/// Drop a card that never got onto GitHub's board. An issue that was already made for it stays on GitHub.
+pub async fn drop_waiting(st: &AppState, project: &str, id: &str, by: &str) -> Result<Plan> {
+    {
+        let p = place(st, project)?;
+        let one = lock(project);
+        let _one = one.lock().await;
+        let r = rows(st, &p)?.into_iter().find(|r| r.id == id && !r.by.is_empty() && r.lane.is_none()).context("This card is on GitHub's board now. Close or delete its issue there")?;
+        // A worker's card is only let go, so that the next pass doesn't make it again.
+        let sql = if r.thread_id.is_some() { "UPDATE plan_cards SET by_name='', error=NULL, retry_at=0 WHERE id=?1" } else { "DELETE FROM plan_cards WHERE id=?1" };
+        st.store.conn().execute(sql, [id])?;
+        log(st, project, r.number, &r.title, "Removed before it was on the board", "", by)?;
+    }
+    changed(st, project);
+    get(st, project, false).await
+}
+
 /// The words that ask the coordinator to begin.
 pub fn start_message(st: &AppState, project: &str, number: i64) -> Result<String> {
     let p = place(st, project)?;
-    let row = rows(st, project, &p.repo)?.into_iter().find(|r| r.number == Some(number) && !r.by.is_empty());
+    let row = rows(st, &p)?.into_iter().find(|r| r.number == Some(number) && !r.by.is_empty());
     let known = known(st, &p)?.and_then(|b| b.cards.into_iter().find(|c| c.number == Some(number) && in_repo(c, &p.repo)));
     let title = row.as_ref().map(|r| r.title.clone()).or(known.map(|c| c.title)).context("No such card")?;
     let body = row.map(|r| r.body).filter(|b| !b.is_empty()).map(|b| format!("\n\n{b}")).unwrap_or_default();

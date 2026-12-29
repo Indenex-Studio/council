@@ -1193,6 +1193,8 @@ export const api = {
   /** Asks the coordinator to start on a card, in the project chat. */
   designPlanStart: (projectId: string, number: number) => invoke<void>("design_plan_start", { projectId, number }),
   designPlanMove: (projectId: string, id: string, lane: Lane) => invoke<Plan>("design_plan_move", { projectId, id, lane }),
+  /** Drops a card that never got onto GitHub's board. */
+  designPlanDrop: (projectId: string, id: string) => invoke<Plan>("design_plan_drop", { projectId, id }),
   designPlanTag: (projectId: string, id: string, category: Category | null, tags: string[]) => invoke<Plan>("design_plan_tag", { projectId, id, category, tags }),
   /** One version of a design doc, as Markdown. */
   designPlanDoc: (projectId: string, id: string, version: number) => invoke<string>("design_plan_doc", { projectId, id, version }),

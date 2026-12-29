@@ -1907,7 +1907,13 @@ pub async fn design_plan_part_save(st: State<'_, Shared>, project_id: String, pa
     crate::design::plan::get(&st, &project_id, false).await.map_err(err)
 }
 
-/// Take a part out. Its cards, docs and inner parts move up.
+/// Drop a card that never got onto GitHub's board.
+#[tauri::command]
+pub async fn design_plan_drop(st: State<'_, Shared>, project_id: String, id: String) -> R<crate::design::plan::Plan> {
+    crate::design::plan::drop_waiting(&st, &project_id, &id, "You").await.map_err(err)
+}
+
+/// Take a part out of the design tree. What was in it moves up.
 #[tauri::command]
 pub async fn design_plan_part_remove(st: State<'_, Shared>, project_id: String, id: String) -> R<crate::design::plan::Plan> {
     let project = project_id.clone();

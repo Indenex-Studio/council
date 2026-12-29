@@ -125,6 +125,7 @@ export async function mockPlan(cmd: string, a: Record<string, unknown>, changed:
       plan = { ...plan, docs: [doc, ...plan.docs.filter(d => d.id !== id)] };
       return plan;
     }
+    case "design_plan_drop": plan = { ...plan, cards: plan.cards.filter(c => c.id !== a.id) }; return plan;
     case "design_plan_part_save": {
       const p = a.part as PartChange, old = plan.parts.find(x => x.id === p.id);
       const next = { ...(old ?? part("p" + Date.now(), null, "System", "", "")), ...p, id: old?.id ?? "p" + Date.now(), parent: p.parent === undefined ? old?.parent ?? null : p.parent || null, by: "You", updated_at: Date.now() };

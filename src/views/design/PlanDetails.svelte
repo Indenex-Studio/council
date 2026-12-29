@@ -52,6 +52,7 @@
   <h2 bind:this={head} tabindex="-1">{card.title}</h2>
   <p class="where"><strong>{laneName(card.lane)}</strong>{#if card.column && card.column.toLowerCase() !== laneName(card.lane).toLowerCase()}<span class="muted">{` (“${card.column}” on GitHub)`}</span>{/if}{#if card.reason}<br />{card.reason}.{/if}</p>
   {#if card.waiting}<p class="bad">{card.waiting}</p>{/if}
+  {#if card.kind === "waiting"}<button disabled={busy} onclick={async () => { if (await change(() => api.designPlanDrop(project.id, card.id))) onclose(); }}>Don't add it</button>{#if card.number}<p class="muted small">Its issue #{card.number} stays on GitHub.</p>{/if}{/if}
 
   {#if card.kind !== "waiting"}
     <label class="move">Move to<select value={card.lane} disabled={busy} onchange={e => { const el = e.currentTarget; void move(card, el.value as Lane).then(ok => { if (!ok) el.value = card.lane ?? ""; }); }}>

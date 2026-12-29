@@ -311,8 +311,13 @@ async fn docs_are_checked_when_their_card_is_completed() {
     let w = |id: Option<&str>, text: Option<&str>| docs::write(&f.st, &f.p, docs::Write { id, title: Some("Fishing"), text, note: None, cards: vec![n], part: None, backend: "claude", by: "Coordinator", thread: None });
     let (id, v) = w(None, Some("# Fishing")).unwrap();
     assert_eq!(v, 1);
+    // Looking into it builds nothing. A pull request, or a design's own text, completes a card.
     let t = f.worker("Fishing", Some(n), "read_only");
     f.is(&t, "idle");
+    f.pass().await;
+    let c = f.card(n).await;
+    assert_eq!((c.lane, c.reason.as_str(), f.plan().await.docs[0].behind), (Some("planned"), "T1 looked into it. Nothing has been built yet", None));
+    tag(&f.st, &f.p, |c| c.number == Some(n), Some("Design"), &[], Some(&[]), "You").await.unwrap();
     f.pass().await;
     let d = f.plan().await.docs.remove(0);
     assert_eq!((f.card(n).await.lane, d.behind, d.cards.clone(), d.version), (Some("done"), Some(n), vec![n], 1));
@@ -361,4 +366,146 @@ async fn the_design_model_is_a_tree() {
     assert_eq!(f.card(n).await.part.as_deref(), Some(marsh.as_str()));
     let other = f.st.store.create_project(&ProjectInput { name: "O".into(), short: "o".into(), ..Default::default() }).unwrap().id;
     assert!(remove(&f.st, &other, &marsh).is_err() && file_doc(&f.st, &other, &doc, "").is_err());
+}
+
+#[tokio::test]
+async fn one_card_that_fails_holds_up_no_other() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let gh = std::fs::read_to_string(f.path().join("gh")).unwrap().replace("n = flag('--url').split('/')[-1]; s['board']", "n = flag('--url').split('/')[-1]\n    if n == '99': sys.exit('not found')\n    s['board']");
+    std::fs::write(f.path().join("gh.new"), gh).unwrap();
+    std::fs::set_permissions(f.path().join("gh.new"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::rename(f.path().join("gh.new"), f.path().join("gh")).unwrap();
+    let bad = f.worker("Gone", Some(99), "edit_in_worktree");
+    f.is(&bad, "working");
+    let mut cards = vec![];
+    for _ in 0..4 {
+        let n = f.feature().await;
+        let w = f.worker("W", Some(n), "edit_in_worktree");
+        f.is(&w, "working");
+        cards.push(n);
+    }
+    f.pass().await;
+    f.pass().await;
+    let gh = f.gh();
+    assert!(cards.iter().all(|n| gh["board"][n.to_string()] == "In Progress"));
+    let p = f.plan().await;
+    assert_eq!(p.problem, None);
+    let said: Vec<&Move> = p.log.iter().filter(|m| m.number == Some(99)).collect();
+    assert!(said.len() == 1 && said[0].why.contains("not found"), "said once");
+}
+
+#[tokio::test]
+async fn cards_follow_the_project_to_another_board() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let (n, by_hand) = (f.feature().await, f.feature().await);
+    for n in [n, by_hand] {
+        let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+        f.is(&w, "working");
+    }
+    f.pass().await;
+    let id = f.card(by_hand).await.id;
+    move_to(&f.st, &f.p, &id, "planned", "You").await.unwrap();
+    f.st.store.conn().execute("UPDATE projects SET board='X/2'", []).unwrap();
+    f.change(|v| v["board"] = json!({}));
+    f.pass().await;
+    f.pass().await;
+    get(&f.st, &f.p, true).await.unwrap();
+    assert_eq!(f.gh()["board"], json!({"41": "In Progress", "42": "Todo"}), "a person's move goes with it");
+    assert_eq!(f.plan().await.cards.len(), 2);
+}
+
+#[tokio::test]
+async fn an_issue_that_was_moved_before_its_number_was_known() {
+    let f = fix(&FOUR);
+    f.on().await;
+    std::fs::write(f.path().join("lose-issue-create"), "").unwrap();
+    add(&f.st, &f.p, NewCard { title: "Bees".into(), body: String::new(), category: Some("Art".into()), tags: vec![], part: None }, "You", "").await.unwrap();
+    std::fs::remove_file(f.path().join("lose-issue-create")).unwrap();
+    f.change(|v| v["board"]["41"] = json!("Todo"));
+    get(&f.st, &f.p, true).await.unwrap();
+    move_to(&f.st, &f.p, "PVTI_41", "progress", "You").await.unwrap();
+    f.pass().await;
+    let p = f.plan().await;
+    assert_eq!((p.cards.iter().filter(|c| c.waiting.is_some()).count(), p.cards.iter().filter(|c| c.title == "Bees").count()), (0, 1));
+    assert_eq!((f.card(41).await.lane, f.gh()["issues"]["41"]["labels"].clone()), (Some("progress"), json!(["art"])));
+}
+
+#[tokio::test]
+async fn a_worker_given_more_after_the_merge_is_at_work_again() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/X/H/pull/52' WHERE id=?1", [&w]).unwrap();
+    f.change(|v| v["pulls"]["52"] = json!("MERGED"));
+    for (status, lane) in [("done", "done"), ("working", "progress"), ("done", "done")] {
+        f.is(&w, status);
+        f.pass().await;
+        assert_eq!(f.card(n).await.lane, Some(lane));
+    }
+}
+
+#[tokio::test]
+async fn unread_pull_requests_leave_room_for_others() {
+    let f = fix(&FOUR);
+    f.on().await;
+    for i in 0..13 {
+        let n = f.feature().await;
+        let w = f.worker("W", Some(n), "edit_in_worktree");
+        f.st.store.conn().execute("UPDATE threads SET pr_url=?2 WHERE id=?1", params![w, format!("https://github.com/X/H/pull/{}", 100 + i)]).unwrap();
+        f.is(&w, "done");
+    }
+    // Only the last one can be read.
+    f.change(|v| v["pulls"]["112"] = json!("MERGED"));
+    sync::keep(&f.st, &f.p).await.unwrap();
+    sync::keep(&f.st, &f.p).await.unwrap();
+    assert_eq!(f.card(53).await.lane, Some("done"));
+}
+
+#[tokio::test]
+async fn a_change_doesnt_undo_what_was_read_meanwhile() {
+    let f = fix(&FOUR);
+    f.plan().await;
+    let p = place(&f.st, &f.p).unwrap();
+    let mut old = known(&f.st, &p).unwrap().unwrap();
+    f.change(|v| { v["board"]["7"] = json!("Done"); v["issues"]["8"] = json!({"title": "New", "body": "", "labels": []}); v["board"]["8"] = json!("Todo"); });
+    get(&f.st, &f.p, true).await.unwrap();
+    let mut mine = old.cards.remove(0);
+    (mine.id, mine.number) = ("PVTI_9".into(), Some(9));
+    remember(&f.st, &f.p, &old, &mine).unwrap();
+    assert_eq!((f.card(7).await.lane, f.card(8).await.lane, f.plan().await.cards.len()), (Some("done"), Some("planned"), 3));
+}
+
+#[tokio::test]
+async fn a_card_that_github_refuses_can_be_dropped() {
+    let f = fix(&FOUR);
+    f.on().await;
+    std::fs::write(f.path().join("fail-issue-create"), "issues are disabled").unwrap();
+    let w = f.worker("Mend nets", None, "edit_in_worktree");
+    f.is(&w, "working");
+    add(&f.st, &f.p, NewCard { title: "Bees".into(), body: String::new(), category: None, tags: vec![], part: None }, "You", "").await.unwrap();
+    f.pass().await;
+    let waiting: Vec<String> = f.plan().await.cards.into_iter().filter(|c| c.kind == "waiting").map(|c| c.id).collect();
+    assert_eq!(waiting.len(), 2);
+    for id in &waiting {
+        drop_waiting(&f.st, &f.p, id, "You").await.unwrap();
+    }
+    std::fs::remove_file(f.path().join("fail-issue-create")).unwrap();
+    f.pass().await;
+    assert_eq!((f.gh()["issues"].as_object().unwrap().len(), f.plan().await.cards.len()), (1, 1));
+    let n = f.feature().await;
+    let id: String = f.st.store.conn().query_row("SELECT id FROM plan_cards WHERE number=?1", [n], |r| r.get(0)).unwrap();
+    assert!(drop_waiting(&f.st, &f.p, &id, "You").await.is_err(), "on the board");
+}
+
+#[tokio::test]
+async fn a_worker_writes_only_design_docs_and_its_own() {
+    let f = fix(&FOUR);
+    let make = |source_kind, source_id| f.st.artifacts().create(crate::artifacts::NewArtifact { project_id: Some(&f.p), title: "Notes", kind: "md", lang: None, source_kind, source_id, chat_id: None, author_backend: Some("user"), author_label: "You" }, "mine").unwrap().id;
+    let (theirs, own) = (make("user", None), make("thread", Some("t")));
+    assert!(!docs::open_to(&f.st, &f.p, &theirs, "t").unwrap() && docs::open_to(&f.st, &f.p, &own, "t").unwrap());
+    docs::write(&f.st, &f.p, docs::Write { id: Some(&theirs), title: None, text: None, note: None, cards: vec![], part: None, backend: "claude", by: "C", thread: None }).unwrap();
+    assert!(docs::open_to(&f.st, &f.p, &theirs, "t").unwrap(), "a design doc now");
 }

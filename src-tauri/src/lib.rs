@@ -299,6 +299,7 @@ pub fn run() {
             commands::design_plan_doc,
             commands::design_plan_doc_save,
             commands::design_plan_part_save,
+            commands::design_plan_drop,
             commands::design_plan_part_remove,
             commands::design_plan_file,
             commands::design_plan_arrange,

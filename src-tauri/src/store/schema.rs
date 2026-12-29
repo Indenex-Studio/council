@@ -404,6 +404,7 @@ const MIGRATIONS: &[&str] = &[
         why TEXT NOT NULL DEFAULT '',
         seen TEXT,
         lane TEXT,
+        board TEXT,
         board_column TEXT,
         reason TEXT NOT NULL DEFAULT '',
         tries INTEGER NOT NULL DEFAULT 0,

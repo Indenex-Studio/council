@@ -328,6 +328,8 @@
     .grid h3, .corner, .cell:not(:has(.card)) { display: none; }
     .in { display: block; font-size: 13px; color: var(--muted); }
     .wide { grid-template-columns: minmax(0, 1fr); }
+    .views { flex-wrap: wrap; }
+    .views button { flex: 1 1 auto; }
     .log li { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   }
 </style>

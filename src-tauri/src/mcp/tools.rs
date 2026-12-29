@@ -1230,6 +1230,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             anyhow::ensure!(text.is_some() != (args["unchanged"] == true), "Give either `content`, or `id` with unchanged=true");
             let mut cards: Vec<i64> = args["cards"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
             if g.owner == Owner::Worker {
+                if let Some(id) = id {
+                    anyhow::ensure!(crate::design::plan::docs::open_to(st, &g.project_id, id, &g.thread_id)?, "That is not a design doc. Leave out id to write a new one");
+                }
                 cards.extend(crate::design::plan::card_of(st, &g.project_id, &g.thread_id)?);
             }
             let (id, version) = crate::design::plan::docs::write(st, &g.project_id, crate::design::plan::docs::Write { id, title: args["title"].as_str(), text, note: args["note"].as_str(), cards, part: args["part"].as_str(), backend: &backend, by: &by, thread: Some(&g.thread_id) })?;

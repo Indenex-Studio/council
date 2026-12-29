@@ -23,12 +23,15 @@ coordinator asked for is tried again when GitHub couldn't be reached. Once it is
 
 - Work that starts without a card gets one. Only the title of the work goes to GitHub.
 - A card moves when what is known about its workers changes: **In progress** when one starts, **Testing** when it waits
-  for review or is in it, **Completed** when its pull request is merged, or when work without code is finished.
+  for review or is in it, **Completed** when its pull request is merged, or when a Design or Writing card's
+  worker is finished. A worker that only looked into something else leaves its card in Planned.
   A pull request that was closed without a merge completes nothing. A merge isn't a release.
 - A move by a person stands until something new happens to the work.
 - Work that ended before it was turned on stays as it is.
 - When GitHub can't be reached, the card waits in Council and is tried again. A hidden mark in the issue's text prevents
-  a second issue when only the answer got lost.
+  a second issue when only the answer got lost. **Don't add it** on the card gives it up.
+- When GitHub refuses one card, the others go on. Activity says which one and why.
+- When the project gets another GitHub board, the cards that aren't completed go there as they stand.
 
 A board without a column for Testing keeps those cards in its column for work in progress. Council then shows them in Testing.
 
@@ -43,3 +46,5 @@ Labels that steer Council or the repository's merging (`claimed`, `cleared`, `ho
   in everything inside it. Removing a part moves what is in it up. It removes no card and no doc.
 - Drag parts, cards and docs on the map or in the list, or use **Change**. The board can show a row for each part.
 - When a card is completed, its design docs are marked as to be checked, until someone saves them or says they are still right.
+  While Council keeps the board up to date, the coordinator is asked to check them.
+- A worker can change only design docs and what it wrote itself, not other artifacts.

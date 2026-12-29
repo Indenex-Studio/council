@@ -59,6 +59,13 @@ pub struct Work {
     /// From `orchestration::dashboard`, the one place that knows where a worker stands.
     pub stage: String,
     pub pr_url: Option<String>,
+    /// It can look and answer, but not change any files.
+    pub read_only: bool,
+}
+
+/// Work that goes on, or would if something were given to it.
+fn active(stage: &str) -> bool {
+    matches!(stage, "running" | "correcting" | "needs_you" | "limited")
 }
 
 fn pull_number(url: &str) -> &str {
@@ -71,8 +78,9 @@ fn part(w: &Work, pulls: &HashMap<String, String>) -> Option<(&'static str, Stri
     if let Some(url) = &w.pr_url {
         let pr = format!("Pull request {}", pull_number(url));
         match pulls.get(url).map(String::as_str) {
-            Some("MERGED") => return Some((DONE, format!("{pr} was merged"))),
-            Some("CLOSED") if !matches!(w.stage.as_str(), "running" | "correcting" | "needs_you" | "limited" | "ready" | "blocked") =>
+            // Given more to do after the merge, it is at work again.
+            Some("MERGED") if !active(&w.stage) => return Some((DONE, format!("{pr} was merged"))),
+            Some("CLOSED") if !active(&w.stage) && !matches!(w.stage.as_str(), "ready" | "blocked") =>
                 return Some((PROGRESS, format!("{pr} was closed without being merged"))),
             Some(_) => {}
             None => return None,
@@ -102,8 +110,14 @@ fn part(w: &Work, pulls: &HashMap<String, String>) -> Option<(&'static str, Stri
     })
 }
 
-/// Where a card stands, from all of its workers. None: no workers, or not known yet.
-pub fn place(work: &[Work], pulls: &HashMap<String, String>) -> Option<(&'static str, String)> {
+/// Where a card stands, from all of its workers. None: no workers, or not known yet. `words` is whether the card
+/// asks only for words, such as a design. Otherwise a worker that only looked into it has built nothing.
+pub fn place(work: &[Work], pulls: &HashMap<String, String>, words: bool) -> Option<(&'static str, String)> {
+    let (looked, work): (Vec<&Work>, Vec<&Work>) = work.iter().partition(|w| w.read_only && w.pr_url.is_none() && (w.stage == "done" || (w.stage == "finished" && !words)));
+    if work.is_empty() {
+        let w = looked.iter().filter(|w| w.stage == "finished").max_by_key(|w| w.number)?;
+        return Some((PLANNED, format!("T{} looked into it. Nothing has been built yet", w.number)));
+    }
     let last = work.iter().map(|w| w.number).max()?;
     let mut parts = vec![];
     for w in work {
@@ -132,10 +146,10 @@ mod tests {
     use super::*;
 
     fn w(number: i64, stage: &str, pr: Option<i64>) -> Work {
-        Work { number, stage: stage.into(), pr_url: pr.map(|n| format!("https://github.com/X/H/pull/{n}")) }
+        Work { read_only: false, number, stage: stage.into(), pr_url: pr.map(|n| format!("https://github.com/X/H/pull/{n}")) }
     }
     fn at(work: &[Work], states: &[(i64, &str)]) -> Option<(&'static str, String)> {
-        place(work, &states.iter().map(|(n, s)| (format!("https://github.com/X/H/pull/{n}"), s.to_string())).collect())
+        place(work, &states.iter().map(|(n, s)| (format!("https://github.com/X/H/pull/{n}"), s.to_string())).collect(), true)
     }
     fn lane(work: &[Work], states: &[(i64, &str)]) -> Option<&'static str> {
         at(work, states).map(|p| p.0)
@@ -181,6 +195,26 @@ mod tests {
         assert_eq!(lane(&[w(1, "done", Some(5))], &[(5, "CLOSED")]), Some(PROGRESS));
         assert_eq!(lane(&[w(1, "running", Some(5))], &[(5, "CLOSED")]), Some(PROGRESS));
         assert_eq!(at(&[w(1, "verified", Some(5))], &[(5, "MERGED")]), Some((DONE, "Pull request 5 was merged".into())));
+    }
+
+    #[test]
+    fn more_work_after_the_merge() {
+        assert_eq!(lane(&[w(1, "running", Some(5))], &[(5, "MERGED")]), Some(PROGRESS));
+        assert_eq!(lane(&[w(1, "unreviewed", Some(5))], &[(5, "MERGED")]), Some(DONE));
+    }
+
+    #[test]
+    fn looking_into_it_builds_nothing() {
+        let r = |number, stage: &str| Work { read_only: true, ..w(number, stage, None) };
+        let code = |work: &[Work]| place(work, &HashMap::from([("https://github.com/X/H/pull/5".to_string(), "MERGED".to_string())]), false).map(|p| p.0);
+        assert_eq!(code(&[r(1, "running")]), Some(PROGRESS));
+        assert_eq!(code(&[r(1, "finished")]), Some(PLANNED));
+        assert_eq!(code(&[r(1, "done")]), None, "it stays where it is");
+        assert_eq!(code(&[r(1, "finished"), w(2, "done", Some(5))]), Some(DONE));
+        assert_eq!(code(&[w(1, "failed", None), r(2, "finished")]), Some(PROGRESS), "it took nothing over");
+        // A design is finished when its worker is, and closing the worker afterwards changes nothing.
+        assert_eq!(lane(&[r(1, "finished")], &[]), Some(DONE));
+        assert_eq!(lane(&[r(1, "done")], &[]), None);
     }
 
     #[test]

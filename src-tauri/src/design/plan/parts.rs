@@ -116,10 +116,10 @@ pub fn file_card(st: &AppState, project: &str, number: i64, part: &str) -> Resul
     let part = Some(part).filter(|p| !p.trim().is_empty()).map(|p| find(&all(st, project)?, p)).transpose()?;
     let p = place(st, project)?;
     let title = known(st, &p)?.and_then(|b| b.cards.into_iter().find(|c| c.number == Some(number) && in_repo(c, &p.repo))).map(|c| c.title);
-    if title.is_none() && !rows(st, project, &p.repo)?.iter().any(|r| r.number == Some(number)) {
+    if title.is_none() && !rows(st, &p)?.iter().any(|r| r.number == Some(number)) {
         bail!("#{number} isn't on the board");
     }
-    let row = row_of(st, project, &p.repo, number, title.as_deref().unwrap_or(""))?;
+    let row = row_of(st, &p, number, title.as_deref().unwrap_or(""))?;
     st.store.conn().execute("UPDATE plan_cards SET part_id=?2 WHERE id=?1", params![row.id, part])?;
     changed(st, project);
     Ok(())
