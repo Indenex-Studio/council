@@ -400,6 +400,7 @@ it("allows local leads only with one owner, handoffs and GitHub features", async
   await reopen({ single_owner: true, autonomous_handoffs: true, local_leads: true, github_enabled: false });
   await tab("Workers");
   expect($<HTMLInputElement>("#set-local_leads").disabled).toBe(true);
+  vi.restoreAllMocks(); // reopen records saves again, which must not wrap itself
   await reopen({ github_enabled: true });
   await tab("Workers");
   expect($<HTMLInputElement>("#set-local_leads").disabled).toBe(false);
