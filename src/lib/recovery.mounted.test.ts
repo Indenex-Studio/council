@@ -129,6 +129,10 @@ beforeAll(async () => {
   await projects.loadWorkers();
   lists.push(mount(Sidebar, { target: root }), mount(WorkersPane, { target: root }));
   flushSync();
+  // How long a cloud task has been silent is part of the details.
+  buttons('[aria-label="Worker details"]')[0].click();
+  flushSync();
+  flushSync();
   // Saved reviews fold away in both lists until they're asked for.
   expect(buttons(".wrow")).toHaveLength(8);
   buttons(".fin")[0].click();

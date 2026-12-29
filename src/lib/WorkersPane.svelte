@@ -106,6 +106,7 @@
   <!-- A local CLI message such as a busy response isn't provider activity. -->
   {@const activity = codexCloud ? event && t.cloud_monitor?.last_activity === item.eventAt && t.cloud_monitor?.activity : item.activity}
   <button class="ghost wrow" class:on={selected(r)} aria-current={selected(r) ? "true" : undefined}
+    title={event ? `Last confirmed event ${event.full}` : updated ? `Updated ${updated.full}` : undefined}
     style:--tone={item.tone} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: t.project_id })}>
     <span class="symbol"><WorkerIcon name={item.icon} size={15} /></span>
     <span class="row headline">
@@ -115,18 +116,20 @@
     <span class="status">
       <strong>{item.label}</strong>{#if item.detail && item.detail !== item.label}{` · ${item.detail}`}{/if}
     </span>
-    {#if activity && activity !== item.detail}
-      <span class="muted activity">{activity}</span>
+    {#if details}
+      {#if activity && activity !== item.detail}<span class="muted activity">{activity}</span>{/if}
+      {#if event}
+        <span class="muted small">Last confirmed event <time title={event.full} datetime={event.iso}>{event.short}</time></span>
+      {/if}
+      {#if codexCloud}<span class="muted small">{cloudListDetail(t, chat.now)}</span>{/if}
     {/if}
-    {#if event}
-      <span class="muted small">Last confirmed event <time title={event.full} datetime={event.iso}>{event.short}</time></span>
+    {#if details || item.role === "Reviewer" || openProject !== t.project_id}
+      <span class="muted small">
+        {#if details || item.role === "Reviewer"}<span class="tag">{item.role}{of != null ? ` of T${of}` : ""}</span>{/if}
+        {#if openProject !== t.project_id}{details || item.role === "Reviewer" ? " · " : ""}{w.project_name}{/if}
+        {#if updated && details} · <time title={updated.full} datetime={updated.iso}>{updated.short}</time>{/if}
+      </span>
     {/if}
-    {#if codexCloud}<span class="muted small">{cloudListDetail(t, chat.now)}</span>{/if}
-    <span class="muted small">
-      <span class="tag">{item.role}{of != null ? ` of T${of}` : ""}</span>
-      {#if openProject !== t.project_id} · {w.project_name}{/if}
-      {#if updated && (details || !event)} · <time title={updated.full} datetime={updated.iso}>{updated.short}</time>{/if}
-    </span>
     {#if details}
       <span class="row small meta">
         <BackendMark kind={t.backend} size={14} />{item.account} · {item.device}
@@ -155,10 +158,7 @@
     {#each KINDS as [k, label] (k)}
       <button class="ghost small kind" class:on={kind === k} aria-pressed={kind === k} onclick={() => show(k)}>{label} <span>{count(k)}</span></button>
     {/each}
-  </div>
-  <div class="row latest">
-    <h2 class="grow muted">Latest updates</h2>
-    <button class="ghost toggle" title="Show account, device, branch and elapsed time" aria-label="Worker details" aria-pressed={details} onclick={() => (details = !details)}>
+    <button class="ghost toggle" title="Show activity, account, device, branch and elapsed time" aria-label="Worker details" aria-pressed={details} onclick={() => (details = !details)}>
       <WorkerIcon name="monitor" />
     </button>
   </div>
@@ -181,18 +181,16 @@
 
 <style>
   button:focus-visible, select:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-  .kinds { display: flex; flex-wrap: wrap; gap: 2px; padding: 2px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--hover); }
-  .kind { flex: auto; padding: 5px 2px; color: var(--muted); font-weight: 550; }
-  .kind.on { background: var(--bg); color: var(--accent); }
-  .latest { margin: 14px 0 2px; }
-  .latest h2 { margin: 0; font-size: 11.5px; text-transform: uppercase; letter-spacing: .13em; }
+  .kinds { display: flex; align-items: center; gap: 2px; margin-bottom: 4px; }
+  .kind { padding: 5px 7px; color: var(--muted); font-weight: 550; }
+  .kind.on { color: var(--accent); }
+  .kinds .toggle { margin-left: auto; }
   .pager button, .toggle { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; color: var(--accent); }
   .toggle[aria-pressed="true"] { background: var(--selected); }
   .wrow { position: relative; width: 100%; display: flex; flex-direction: column; gap: 2px; text-align: left; overflow-wrap: anywhere; line-height: 1.5; padding: 8px 4px 8px 34px; border: 0; }
   .wrow.on { background: var(--selected); }
-  .wrow:not(:last-child)::before { content: ""; position: absolute; top: 32px; bottom: -8px; left: 11px; border-left: 1px solid var(--border); }
   .symbol { position: absolute; top: 8px; left: 0; width: 24px; height: 24px; display: grid; place-items: center; border-radius: 50%; color: var(--tone); background: color-mix(in srgb, var(--tone) 13%, var(--bg)); }
-  .headline { gap: 6px; min-height: 24px; }
+  .headline { gap: 6px; min-height: 24px; align-items: baseline; }
   .num { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   .name, .activity, .status { min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
   .name { font-weight: 600; }

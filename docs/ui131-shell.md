@@ -4,7 +4,8 @@ T616 owns the header, project picker, thread rail, activity pane and navigation.
 The project picker opens project chat by default. Choosing a project-only destination from
 Ask first opens the picker and continues to that destination. The mark opens threads
 on small screens. The cog beside the picker opens Settings. The workspace tabs are Command, Focus, Work
-(Operations, Map, Review, Timeline), Inbox and Library (Studio, Artifacts, Parking lot). A category shows the
+(Operations, Map, Review, Timeline, and Board for a project with one), Inbox and Library (Studio, Artifacts, Files,
+Knowledge, Parking lot). The Usage menu after them lists each account with its usage and state. A category shows the
 page that is open. Projects that turned the Design Studio on ([design-studio.md](design-studio.md)) get Design,
 last in Library. The tabs share the row with the picker, and get their own row at 1200 CSS pixels and below.
 At 950 CSS pixels and below, the two side panes collapse.
