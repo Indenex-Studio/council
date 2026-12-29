@@ -97,6 +97,9 @@ When you mention a worker to the user, in a message or on a question card, name 
     }
     if kind == "coordinator" && super::delivery::on(st) {
         out.push_str(OWNERSHIP);
+        if st.settings().local_leads {
+            out.push_str(super::leads::COORDINATOR);
+        }
     }
     if kind == "coordinator" && st.settings().web_research {
         out.push_str("\n\nWeb research: you can search the web and read pages yourself with your web search tool (docs, release notes, error messages, libraries, prices, how others solved something). Use it whenever an answer depends on facts outside the repo or may have changed recently, and cite the pages you used. For a bigger research question, start a read_only worker to dig in; read_only workers can search the web too.");
@@ -1015,6 +1018,11 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
                 tokio::spawn(async move { super::autopilot::advance(&st, &sink, &id).await });
             }
+            let quiet = was_running && ch.new == "idle" && super::leads::quiet(&st.store.conn(), &t.id).unwrap_or(false);
+            if was_running && ch.new == "idle" && !t.cloud {
+                let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
+                tokio::spawn(async move { super::leads::close(&st, &sink, &id).await });
+            }
             let codex_cloud = t.cloud && t.backend == "codex";
             let what = match ch.new.as_str() {
                 // Codex refused the launch and created nothing: it goes back to the cloud queue by
@@ -1031,7 +1039,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                     let full = st.store.items(&t.id, None).unwrap_or_default().into_iter().rev().find(|i| i.kind == "assistant").map(|i| i.text).unwrap_or_default();
                     crate::knowledge::work_finished(st, &t, &full);
                     let outcome = if codex_cloud { "reported a completed Codex turn" } else { "finished" };
-                    Some(format!("{outcome}: {}", last_said(st, &t.id)))
+                    (!quiet).then(|| format!("{outcome}: {}", last_said(st, &t.id)))
                 }
                 "failed" if super::autopilot::continues_after_drop(st, &t) && cut_off(st, &t) => Some("lost its connection. Council continues it as soon as the connection is back. No action needed.".to_string()),
                 "failed" => Some(format!("failed: {}", t.error.clone().unwrap_or_else(|| last_said(st, &t.id)))),

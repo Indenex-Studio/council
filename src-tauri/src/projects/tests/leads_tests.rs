@@ -1,0 +1,321 @@
+//! Local leads (projects::leads): what a lead can and can't do, and a whole deliverable from the
+//! coordinator's request to the lead's report. The lead is a real process with a scripted CLI, and
+//! the cloud is the stand-in for Claude and GitHub.
+use super::cloud_autopilot_tests::*;
+use super::*;
+use crate::mcp::{tools, Grant, Owner};
+use crate::projects::{autopilot, claude_cloud, delivery, leads, web_watch};
+use std::fs;
+
+struct Rig {
+    d: tempfile::TempDir,
+    st: Arc<AppState>,
+    sink: Sink,
+    project: Project,
+}
+
+fn rig() -> Rig {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, mut st, sink, p) = web_fixture();
+    Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
+    let mut config = project_input(&p);
+    config.worker_tools.codex_cloud_env = "frozen".into();
+    let seat = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap().id;
+    config.coordinator_backend = Some("claude".into());
+    config.coordinator_account_id = Some(seat.clone());
+    let project = update_project(&st, &p.id, config).unwrap();
+    let cloud = d.path().join("fake");
+    let cli = d.path().join("cli");
+    fs::write(&cli, format!("#!/bin/sh\ncase \" $* \" in *\" --input-format \"*) exec python3 -B {} {} \"$@\";; esac\nexec {} \"$@\"\n",
+        fake("fake_lead.py"), d.path().display(), cloud.display())).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(d.path().join("comparison"), "ahead").unwrap();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.claude_path = cli.display().to_string();
+        s.codex_path = cloud.display().to_string();
+        s.notifications = false;
+        s.local_leads = true;
+        s.cloud_first = true;
+        s.autonomous_handoffs = true;
+        // As the user runs Council. A lead stays read-only all the same.
+        s.auto_approve = "all".into();
+    }
+    st.store.create_thread_kind(&project.id, "Coordinator", "-", "claude", &seat, None, "read_only", "user", "coordinator").unwrap();
+    autopilot::sync_enabled(&st);
+    super::super::start_supervisor(st.clone());
+    Rig { d, st, sink, project }
+}
+
+impl Rig {
+    fn grant(&self, owner: Owner, thread: &str) -> Grant {
+        Grant { owner, project_id: self.project.id.clone(), thread_id: thread.into() }
+    }
+
+    async fn call(&self, owner: Owner, thread: &str, tool: &str, args: serde_json::Value) -> Result<serde_json::Value> {
+        let said = tools::call(&self.st, &self.grant(owner, thread), tool, &args).await?;
+        Ok(serde_json::from_str(&said).unwrap_or(serde_json::Value::String(said)))
+    }
+
+    async fn refused(&self, owner: Owner, thread: &str, tool: &str, args: serde_json::Value, why: &str) {
+        let e = format!("{:#}", self.call(owner, thread, tool, args).await.unwrap_err());
+        assert!(e.contains(why), "{tool}: {e}");
+    }
+
+    async fn lead(&self, extra: serde_json::Value) -> Thread {
+        let mut args = json!({"title": "Lead the export", "task": "Get the export button built.", "backend": "claude", "lead": true});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let row = self.call(Owner::Coordinator, "planner", "spawn_worker", args).await.unwrap();
+        assert_eq!(row["placement"], "local: requested", "cloud first doesn't move a lead");
+        self.idle(row["id"].as_str().unwrap()).await
+    }
+
+    async fn idle(&self, id: &str) -> Thread {
+        wait_status(&self.st, id, &["idle"]).await;
+        self.st.store.thread(id).unwrap()
+    }
+
+    /// The cloud worker that owns the lead's deliverable.
+    async fn owner(&self, lead: &str) -> Thread {
+        let row = self.call(Owner::Lead, lead, "spawn_worker", owner_args()).await.unwrap();
+        self.st.store.thread(row["id"].as_str().unwrap()).unwrap()
+    }
+
+    fn heard(&self, text: &str) -> usize {
+        fs::read_to_string(self.d.path().join("heard")).unwrap_or_default().lines().filter(|l| l.contains(text)).count()
+    }
+
+    fn notes(&self, text: &str) -> usize {
+        self.st.store.conn().query_row("SELECT count(*) FROM coordinator_notes WHERE project_id=?1 AND instr(text,?2)>0", [&self.project.id, text], |r| r.get(0)).unwrap()
+    }
+
+    /// Ends of turns that the coordinator still has to hear of.
+    fn news(&self, t: &Thread) -> usize {
+        self.st.store.conn().query_row("SELECT count(*) FROM optimization_notice WHERE worker=?1 AND current=1 AND status='idle'", [&t.id], |r| r.get(0)).unwrap()
+    }
+
+    async fn asks(&self, t: &Thread, turn: i64, question: &str) {
+        fs::write(self.d.path().join("report"), format!("Council-Report: {} {turn} waiting: {question}", t.id)).unwrap();
+        minutes_pass(&self.st, t, 3);
+        autopilot::advance(&self.st, &self.sink, &t.id).await;
+    }
+}
+
+fn owner_args() -> serde_json::Value {
+    json!({"title": "Export button", "task": "Do the thing: add the export button.", "request_id": "owner", "backend": "claude", "files": ["src/export"]})
+}
+
+#[test]
+fn a_lead_has_only_the_tools_it_needs() {
+    let names = |o: Owner| tools::list(o).iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+    let lead = names(Owner::Lead);
+    let want = ["github_actions_logs", "github_actions_runs", "github_branch_head", "github_compare", "github_file_at_commit", "github_pr_checks", "github_pr_view",
+        "list_files", "list_workers", "message_worker", "read_file", "read_knowledge", "read_worker", "search_knowledge", "spawn_worker"];
+    assert_eq!(lead.iter().map(String::as_str).collect::<Vec<_>>(), want);
+    let spawn = tools::list(Owner::Lead).into_iter().find(|t| t["name"] == "spawn_worker").unwrap();
+    for never in ["cloud", "device", "permission_profile", "hold_pr", "review_of", "part_of", "account", "model", "issue", "lead", "visual", "start_from_branch"] {
+        assert!(spawn["inputSchema"]["properties"].get(never).is_none(), "{never}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_is_refused_everything_else() {
+    let r = rig();
+    let lead = r.lead(json!({})).await;
+    let owner = r.owner(&lead.id).await;
+    let mut other = vec![];
+    for o in [Owner::Coordinator, Owner::Reviewer, Owner::Worker] {
+        other.extend(tools::list(o).iter().map(|t| t["name"].as_str().unwrap().to_string()));
+    }
+    let mine: Vec<String> = tools::list(Owner::Lead).iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    other.retain(|n| !mine.contains(n));
+    for must in ["ready_for_review", "record_review", "settle_part", "open_pr", "hold_pr", "mark_worker_done", "verify", "expand_files", "record_evidence", "restart_worker", "stop_worker"] {
+        assert!(other.iter().any(|n| n == must), "{must}");
+    }
+    for name in other {
+        r.refused(Owner::Lead, &lead.id, &name, json!({"id": owner.id}), "isn't available to this session").await;
+    }
+    let mut args = owner_args();
+    args["cloud"] = json!(false);
+    r.refused(Owner::Lead, &lead.id, "spawn_worker", args, "Unknown spawn_worker field cloud").await;
+    // A worker that isn't its own can't be read or messaged, and it doesn't see it.
+    let foreign = r.st.store.create_thread(&r.project.id, "Other", "-", "claude", "a", None, "edit_in_worktree", "coordinator").unwrap();
+    for tool in ["read_worker", "message_worker"] {
+        r.refused(Owner::Lead, &lead.id, tool, json!({"id": foreign.number.to_string(), "text": "x"}), "isn't one of your workers").await;
+        r.refused(Owner::Lead, &lead.id, tool, json!({"id": lead.id, "text": "x"}), "isn't one of your workers").await;
+    }
+    let seen = r.call(Owner::Lead, &lead.id, "list_workers", json!({})).await.unwrap();
+    assert_eq!(seen.as_array().unwrap().iter().map(|w| &w["id"]).collect::<Vec<_>>(), [&json!(owner.id)]);
+    // The grant alone isn't enough: the thread has to be a lead.
+    r.refused(Owner::Lead, &foreign.id, "spawn_worker", owner_args(), "Only a lead can do this").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_starts_only_when_allowed_and_only_as_a_reader() {
+    let r = rig();
+    let args = json!({"title": "Lead", "task": "Lead it", "backend": "claude", "lead": true});
+    for (key, value) in [("cloud", json!(true)), ("files", json!(["src"])), ("permission_profile", json!("edit_and_push")), ("visual", json!(true)), ("review_of", json!("x")), ("part_of", json!("x"))] {
+        let mut bad = args.clone();
+        bad[key] = value;
+        r.refused(Owner::Coordinator, "planner", "spawn_worker", bad, &format!("Leave out {key} for a lead")).await;
+    }
+    r.st.settings.write().unwrap().single_owner = false;
+    r.refused(Owner::Coordinator, "planner", "spawn_worker", args.clone(), "One worker owns each deliverable").await;
+    {
+        let mut s = r.st.settings.write().unwrap();
+        s.single_owner = true;
+        s.autonomous_handoffs = false;
+    }
+    r.refused(Owner::Coordinator, "planner", "spawn_worker", args.clone(), "A lead needs Handoffs").await;
+    {
+        let mut s = r.st.settings.write().unwrap();
+        s.autonomous_handoffs = true;
+        s.local_leads = false;
+    }
+    r.refused(Owner::Coordinator, "planner", "spawn_worker", args, "Local leads are off").await;
+    assert!(r.st.store.threads(Some(&r.project.id)).unwrap().iter().all(|t| t.kind != "worker"), "nothing was started");
+    assert!(!coordinator::prompt(&r.st, &r.project, "coordinator").contains("lead=true"));
+    r.st.settings.write().unwrap().local_leads = true;
+    assert!(coordinator::prompt(&r.st, &r.project, "coordinator").contains("lead=true"));
+
+    // Everything (auto_approve = "all") approves a worker's requests, but never a lead's.
+    fs::write(r.d.path().join("tries"), "git push origin main").unwrap();
+    let lead = r.lead(json!({})).await;
+    assert_eq!(fs::read_to_string(r.d.path().join("answered")).unwrap().trim(), "\"deny\"");
+    assert_eq!((lead.profile.as_str(), lead.cloud), ("read_only", false));
+    assert!(!delivery::enrolled(&r.st.store, &lead.id).unwrap(), "a lead owns nothing");
+    let cli: Vec<String> = serde_json::from_str(fs::read_to_string(r.d.path().join("lead-args")).unwrap().lines().next().unwrap()).unwrap();
+    let after = |flag: &str| cli[cli.iter().position(|a| a == flag).unwrap() + 1].clone();
+    assert!(after("--disallowedTools").contains("Edit,Write"));
+    assert!(after("--append-system-prompt").contains("You are a lead in Council") && !after("--append-system-prompt").contains("record_review"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn its_first_cloud_worker_owns_the_work_and_further_ones_are_parts() {
+    let r = rig();
+    let lead = r.lead(json!({"issue": 7})).await;
+    assert_eq!(lead.issue, None, "the owner gets the issue");
+    r.refused(Owner::Lead, &lead.id, "spawn_worker", json!({"title": "A", "task": "Do the thing"}), "`request_id` is required").await;
+    let mut early = owner_args();
+    early["output"] = json!("A part");
+    r.refused(Owner::Lead, &lead.id, "spawn_worker", early, "owns the whole deliverable").await;
+
+    // Two starts at once: one owner, and the other has to be a part.
+    let mut second = owner_args();
+    second["request_id"] = json!("docs");
+    let (a, b) = tokio::join!(r.call(Owner::Lead, &lead.id, "spawn_worker", owner_args()), r.call(Owner::Lead, &lead.id, "spawn_worker", second));
+    assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+    let (row, e) = if let Ok(row) = a { (row, b.unwrap_err()) } else { (b.unwrap(), a.unwrap_err()) };
+    assert!(format!("{e:#}").contains("A part needs `output`"), "{e:#}");
+    let owner = r.st.store.thread(row["id"].as_str().unwrap()).unwrap();
+    assert_eq!((owner.cloud, owner.profile.as_str(), owner.issue), (true, "edit_in_worktree", Some(7)));
+    assert!(delivery::enrolled(&r.st.store, &owner.id).unwrap());
+    assert_eq!(delivery::overview_of(&r.st, &owner, crate::store::now_ms()).unwrap()["led_by"], lead.number);
+
+    let part = json!({"title": "Docs", "task": "Do the thing: write the docs.", "request_id": "guide", "backend": "claude", "files": ["docs/export.md"], "output": "The export docs", "why_parallel": "They don't wait for the code"});
+    let one = r.call(Owner::Lead, &lead.id, "spawn_worker", part.clone()).await.unwrap();
+    let again = r.call(Owner::Lead, &lead.id, "spawn_worker", part).await.unwrap();
+    assert_eq!((&again["id"], &again["existing"]), (&one["id"], &json!(true)), "a repeated request finds the same worker");
+    let p = delivery::part(&r.st.store, one["id"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(p.owner_id, owner.id);
+    assert_eq!(leads::led(&r.st.store, &lead.id).unwrap().len(), 2);
+
+    // Its message is marked as its own, and nobody takes it for the user's.
+    r.call(Owner::Lead, &lead.id, "message_worker", json!({"id": owner.id, "text": "Use CSV."})).await.unwrap();
+    assert!(fs::read_to_string(r.d.path().join("followups")).unwrap().contains("[Lead]: Use CSV."));
+    assert_eq!(r.notes("The user wrote to"), 0);
+
+    // A paused project starts and sends nothing, for a lead either.
+    super::super::pause::pause(&r.st, &r.sink, &r.project.id, None).await.unwrap();
+    r.refused(Owner::Lead, &lead.id, "message_worker", json!({"id": owner.id, "text": "x"}), "paused").await;
+    r.refused(Owner::Lead, &lead.id, "spawn_worker", owner_args(), "paused").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn council_waits_for_the_lead_and_brings_it_questions_and_the_result() {
+    let r = rig();
+    let lead = r.lead(json!({})).await;
+    let owner = r.owner(&lead.id).await;
+    let wake = |text: &'static str| super::super::send(r.st.clone(), r.sink.clone(), &lead.id, text, "Council");
+
+    // A turn that ends only to wait is no news. One that says it needs something is.
+    wake("Go on").await.unwrap();
+    eventually("the turn", || r.heard("Go on") == 1).await;
+    r.idle(&lead.id).await;
+    assert_eq!(r.news(&lead), 0);
+    fs::write(r.d.path().join("says"), "Started.\nFOR_COORDINATOR: which format does the user want?").unwrap();
+    wake("Go on again").await.unwrap();
+    eventually("the news", || r.news(&lead) == 1).await;
+    fs::remove_file(r.d.path().join("says")).unwrap();
+
+    // The question goes to the lead alone. Unanswered, the end of its turn is news.
+    r.asks(&owner, 0, "CSV or JSON?").await;
+    eventually("the question", || r.heard("CSV or JSON?") == 1).await;
+    assert_eq!(r.notes("CSV or JSON?"), 0);
+    eventually("the unanswered question to count", || r.news(&lead) == 1 && r.st.store.thread(&lead.id).unwrap().status == "idle").await;
+    r.call(Owner::Lead, &lead.id, "message_worker", json!({"id": owner.id, "text": "CSV."})).await.unwrap();
+    wake("Go on once more").await.unwrap();
+    eventually("the quiet end", || r.heard("once more") == 1 && r.news(&lead) == 0 && r.st.store.thread(&lead.id).unwrap().status == "idle").await;
+
+    // The owner alone hands in. Its review passes, the lead reports, and Council closes the lead.
+    fs::write(r.d.path().join("says"), "The export button writes CSV. Nothing is missing.").unwrap();
+    let head = "c".repeat(40);
+    fs::write(r.d.path().join("head"), &head).unwrap();
+    fs::write(r.d.path().join("message"), claude_cloud::done_line(&owner, 1)).unwrap();
+    minutes_pass(&r.st, &owner, 1);
+    autopilot::advance(&r.st, &r.sink, &owner.id).await;
+    let reviewer = reviewers(&r.st, &owner).remove(0);
+    assert_ne!(reviewer.id, lead.id);
+    cloud_verdict(&r.st, &r.sink, &reviewer, &head, true).await;
+    eventually("the owner to be done", || r.st.store.thread(&owner.id).unwrap().status == "done").await;
+    eventually("the result", || r.heard("passed its review and is done") == 1).await;
+    eventually("the lead to be done", || r.st.store.thread(&lead.id).unwrap().status == "done").await;
+    eventually("its report", || r.notes("Its report: The export button writes CSV. Nothing is missing.") == 1).await;
+    assert_eq!(r.notes("passed independent review"), 1, "the coordinator hears of the review as always");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_running_lead_the_coordinator_hears_everything() {
+    let r = rig();
+    let lead = r.lead(json!({})).await;
+    let owner = r.owner(&lead.id).await;
+    super::super::stop(&r.st, &lead.id).await.unwrap();
+    wait_status(&r.st, &lead.id, &["stopped"]).await;
+    r.asks(&owner, 0, "CSV or JSON?").await;
+    assert_eq!((r.notes("CSV or JSON?"), r.heard("CSV or JSON?")), (1, 0));
+    assert_eq!(r.st.store.thread(&lead.id).unwrap().status, "stopped", "Council never starts one again that somebody stopped");
+}
+
+/// Its process is gone after Council restarted, but it had ended its turn: it only waited.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_lead_without_a_process_is_started_again_for_a_question() {
+    let r = rig();
+    let lead = r.lead(json!({})).await;
+    let owner = r.owner(&lead.id).await;
+    stop_and_wait(&r.st, &lead.id).await;
+    wait_status(&r.st, &lead.id, &["stopped"]).await;
+    r.st.store.conn().execute("UPDATE threads SET status='idle' WHERE id=?1", [&lead.id]).unwrap();
+    // Every slot is taken for now, so it waits its turn.
+    r.st.settings.write().unwrap().max_workers = 1;
+    let busy = r.st.store.create_thread(&r.project.id, "Busy", "-", "claude", "a", None, "read_only", "user").unwrap();
+    r.st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&busy.id]).unwrap();
+    r.asks(&owner, 0, "CSV or JSON?").await;
+    assert_eq!(r.heard("CSV or JSON?"), 0);
+    r.st.store.conn().execute("UPDATE threads SET status='stopped' WHERE id=?1", [&busy.id]).unwrap();
+    r.st.store.conn().execute("UPDATE worker_instructions SET next_at=0", []).unwrap();
+    crate::projects::instructions::reconcile(&r.st, &r.sink).await;
+    eventually("the question", || r.heard("CSV or JSON?") == 1).await;
+    let starts = fs::read_to_string(r.d.path().join("lead-args")).unwrap();
+    assert!(starts.lines().last().unwrap().contains(&format!("Thread {} \\\\\"Export button\\\\\" (owner)", owner.number)) || starts.lines().last().unwrap().contains("(owner), cloud_pending"), "it is told where its workers stand");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_its_work_closes_the_lead() {
+    let r = rig();
+    let lead = r.lead(json!({})).await;
+    let owner = r.owner(&lead.id).await;
+    let _ = web_watch::summary(&r.st.store, &owner).unwrap();
+    r.call(Owner::Coordinator, "planner", "mark_worker_done", json!({"id": owner.id, "reason": "not wanted", "not_needed": true, "force": true})).await.unwrap();
+    eventually("the lead to be done", || r.st.store.thread(&lead.id).unwrap().status == "done").await;
+    assert_eq!((r.heard("passed its review"), r.notes("Its report")), (0, 0));
+}

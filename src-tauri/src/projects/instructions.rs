@@ -292,7 +292,13 @@ async fn deliverable(st: &AppState, t: &Thread, i: &Instruction, start: bool) ->
     }
     // In the background Council never restarts a worker someone stopped. After a crash it does,
     // within the local worker limit.
-    Ok(i.attempts > 0 && t.status == "failed"
+    // A lead ends its turns to wait for these, so an idle one is started again too.
+    let again = match t.status.as_str() {
+        "failed" => i.attempts > 0,
+        "idle" => super::leads::is_lead(&st.store, &t.id).unwrap_or(false),
+        _ => false,
+    };
+    Ok(again
         && super::coordinator::running_workers(st, Some(&t.id)) < st.settings().max_workers as usize)
 }
 
@@ -408,6 +414,13 @@ fn due_page(st: &AppState, now: i64, after: &str) -> Vec<String> {
     let Ok(mut q) = c.prepare("SELECT DISTINCT thread_id FROM worker_instructions WHERE phase='pending' AND next_at<=?1
                                AND thread_id>?2 ORDER BY thread_id LIMIT ?3") else { return vec![] };
     q.query_map(params![now, after, PAGE], |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
+}
+
+/// Whether something for this worker still has to be read.
+pub(crate) fn underway(store: &crate::store::Store, thread_id: &str) -> Result<bool> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM worker_instructions WHERE thread_id=?1 AND phase IN ('pending','handed'))", [thread_id], |r| r.get(0))?)
 }
 
 /// Called when a local worker process has ended and been unregistered.

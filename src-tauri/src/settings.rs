@@ -230,6 +230,9 @@ pub struct Settings {
     /// rechecked (see projects::delivery). On by default. Off, new work goes the classic way, and
     /// work already assigned finishes the way it began.
     pub single_owner: bool,
+    /// Let the coordinator start leads: read-only sessions on this computer that run one deliverable
+    /// through cloud workers (projects::leads). Off by default: a lead costs its own usage.
+    pub local_leads: bool,
     /// Cloud first: the coordinator's new work runs as a Codex cloud task unless it needs this
     /// computer (GPU, artwork, desktop-only software or hardware) or a Codex account has no room
     /// (see projects::placement). On by default.
@@ -310,6 +313,7 @@ impl Default for Settings {
             chunked_replies: true,
             autonomous_handoffs: true,
             single_owner: true,
+            local_leads: false,
             cloud_first: true,
             cloud_overflow: false,
             cloud_overflow_limit: crate::projects::overflow::DEFAULT_LIMIT,

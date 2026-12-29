@@ -1368,7 +1368,18 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                 complete(st, &t.id, &head, "ask-ready");
             } else if asked >= READY_ASKS || answered_without_change(st, t, &head, "ask-ready") {
                 let text = format!("Thread {} \"{}\" ended its turn at {} without saying that it is ready, so it isn't being reviewed. Read its last message: answer it with message_worker if it waits for something, or call ready_for_review with its id if the work is finished.", t.number, t.title, &head[..8]);
-                report_once(st, sink, t, &head, "not-ready", &text)?;
+                // Its lead reads it first, once. The coordinator does when there is none to hear it.
+                if super::leads::listening(st, t).is_some() {
+                    if claim(st, &t.id, &head, "not-ready", None)? {
+                        complete(st, &t.id, &head, "not-ready");
+                        let ask = format!("Thread {} \"{}\" ended its turn at {} without saying that it is ready, so it isn't being reviewed. Read its last message with read_worker. If the work is finished, tell it to hand that commit in.", t.number, t.title, &head[..8]);
+                        if !super::leads::question(st, sink, t, &ask).await {
+                            coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
+                        }
+                    }
+                } else {
+                    report_once(st, sink, t, &head, "not-ready", &text)?;
+                }
             }
         }
         Step::Correct { findings } => {

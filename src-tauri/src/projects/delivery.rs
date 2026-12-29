@@ -72,6 +72,7 @@ pub(crate) fn enrol(store: &Store, t: &Thread, v: &Value) -> Result<()> {
             tx.execute("INSERT OR IGNORE INTO delivery_scope VALUES(?1,?2,'allowed')", params![t.id, path])?;
         }
     }
+    super::leads::enrol(&tx, t, v)?;
     if let Some(owner) = v["part_of"].as_str() {
         tx.execute(
             "INSERT INTO delivery_parts(thread_id,owner_id,output,reason,updated_at) VALUES(?1,?2,?3,?4,?5)",
@@ -362,6 +363,11 @@ pub(crate) fn request(store: &Store, project: &str, key: &str, named: bool) -> R
     }
     tx.commit()?;
     Ok(answer)
+}
+
+/// Whether a worker came of this request already.
+pub(crate) fn requested(store: &Store, project: &str, key: &str) -> Result<bool> {
+    Ok(store.conn().query_row("SELECT EXISTS(SELECT 1 FROM spawn_requests r JOIN threads t ON t.id=r.thread_id WHERE r.project_id=?1 AND r.key=?2)", [project, key], |r| r.get(0))?)
 }
 
 /// The start failed before there was a worker, so it may be asked for again.
@@ -997,6 +1003,7 @@ pub(crate) fn overview_of(st: &AppState, t: &Thread, now: i64) -> Result<Value> 
         "decisions": decisions, "findings": open.iter().map(|f| json!({"id": f.id(), "problem": f.problem, "origin": f.origin})).collect::<Vec<_>>(),
         "parts": parts.iter().map(|p| json!({"number": numbered(&p.thread_id), "id": p.thread_id, "output": p.output, "state": p.state, "why": p.reason})).collect::<Vec<_>>(),
         "part_of": own_part.map(|p| numbered(&p.owner_id)),
+        "led_by": super::leads::lead_of(store, &t.id)?.map(|l| l.number),
         "evidence": evidence, "metrics": metrics(store, t, now)?,
     }))
 }
