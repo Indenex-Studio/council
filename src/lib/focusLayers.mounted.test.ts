@@ -195,7 +195,7 @@ it("closes the full-size image before Focus", async () => {
 it("closes the Recent list before the thread rail", async () => {
   layout.narrow = true;
   await settle();
-  await click($('button[aria-label="Threads and settings"]')!);
+  await click($('button[aria-label="Threads"]')!);
   const recent = byText(".sidebar button", "Recent");
   await click(recent);
   expect($(".sidebar .menu")).toBeTruthy();

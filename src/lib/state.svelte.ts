@@ -8,8 +8,7 @@ import { applyThemeChoice } from "./themes";
 
 export type View =
   | { kind: "ask" }
-  | { kind: "settings"; appearance?: "theme" | "type" }
-  | { kind: "setup" }
+  | { kind: "settings"; appearance?: "theme" | "type"; section?: "accounts" }
   | { kind: "artifacts" }
   | { kind: "index"; q?: string }
   | { kind: "project"; id: string; section: "chat" | "files" | "artifacts" | "settings" | "new_thread" | "board" | "group" | "visuals" | "knowledge" | "parking" | "orchestration" | "review" | "map" | "timeline" | "inbox" | "design"; issue?: number; chat?: string; visual?: string }

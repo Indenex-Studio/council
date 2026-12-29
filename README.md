@@ -7,7 +7,7 @@ with your own subscriptions. No API keys, no API credits.
 **Council makes one network call of its own: the update check.** The installed app asks GitHub Releases
 for a newer Council when it opens and every 6 hours, and installs signed updates by itself (a download
 whose signature doesn't match is refused). At launch it restarts into the new version straight away
-unless a worker is running; otherwise the new version starts next time. Turn it off in Settings → Updates.
+unless a worker is running; otherwise the new version starts next time. Turn it off in Settings → General → Updates.
 No telemetry, analytics or crash reports. All other traffic comes from `claude` and `codex`, plus
 `git` and `gh` when you turn on GitHub features.
 
@@ -128,7 +128,7 @@ Anything outside the profile stops the worker with an **Approve / Allow for this
 Codex keeps `.git` read-only in its sandbox, so a Codex worker asks before each commit unless you choose
 "Allow for this thread".
 
-**Worker tools.** Settings → **Shared tools** holds your MCP servers (Blender, Gaea, Cascadeur, REA,
+**Worker tools.** Settings → Rules and tools → **Shared tools** holds your MCP servers (Blender, Gaea, Cascadeur, REA,
 Claude-in-Firefox…); **Import from Codex** fills it from `codex mcp list --json`. Every worker gets them,
 on any account and either CLI, so a Claude worker on an account that never had Blender set up still
 gets it. Claude workers may use these tools without asking. Each project can switch servers off, and has
@@ -151,7 +151,7 @@ over a private Unix socket (mode 0600) with a per-session token. No network port
 
 ## GitHub and the board
 
-Turn on Settings → Git and GitHub → GitHub features (it uses your signed-in `gh`; boards need
+Turn on Settings → GitHub and backup → GitHub features (it uses your signed-in `gh`; boards need
 `gh auth refresh -s project` once). Then set the project's GitHub repo and board (Project → Settings →
 Find boards).
 
@@ -247,7 +247,7 @@ Click the mic next to any message box (or press Ctrl+Shift+Space in any text box
 
 ## Backup to GitHub
 
-Settings → Backup to GitHub copies Council's data (database, settings, project files, visuals, artifacts) to a **private** repository with your `gh` sign-in, daily by default. Council refuses public repos, leaves shared tools' secret environment values out, skips files over 95 MB, and never touches the CLIs' sign-ins. Restore any backup from the same place: Council restarts, and keeps your previous data in a `before-restore-…` folder.
+Settings → GitHub and backup copies Council's data (database, settings, project files, visuals, artifacts) to a **private** repository with your `gh` sign-in, daily by default. Council refuses public repos, leaves shared tools' secret environment values out, skips files over 95 MB, and never touches the CLIs' sign-ins. Restore any backup from the same place: Council restarts, and keeps your previous data in a `before-restore-…` folder.
 
 **Sync between computers** (same section, on each computer with the same repository): Council saves about a minute after anything changes and when it closes, and when it opens it brings in newer data from your other computer. If both computers changed, it asks which to keep; the other version stays in the backup history. Program paths, Council Remote and each computer's name stay per computer.
 
@@ -255,7 +255,7 @@ Settings → Backup to GitHub copies Council's data (database, settings, project
 
 ## Council Remote (phone and laptop)
 
-Use Council from your phone or another computer through your own [Tailscale](https://tailscale.com) network. It's off until you turn it on in Settings → Council Remote.
+Use Council from your phone or another computer through your own [Tailscale](https://tailscale.com) network. It's off until you turn it on in Settings → Devices → Council Remote.
 
 1. On this computer, start Tailscale and sign in (`sudo systemctl enable --now tailscaled`, then `sudo tailscale up`). Install Tailscale on your phone/laptop and sign in with the same account.
 2. Turn Council Remote on. Council listens on `127.0.0.1` only (port 47613 by default).
@@ -264,7 +264,7 @@ Use Council from your phone or another computer through your own [Tailscale](htt
 
 On a phone, add the page to the Home Screen to use it like an app, and turn notifications on in Settings on the device (they arrive while Council is open in the background; true push notifications would need Council to contact Apple's or Google's servers, which it doesn't). Everything else works as on the desktop, except things that belong to this computer: adding or removing accounts, Council Remote itself, updates, and opening files in local apps.
 
-**Without a VPN (e.g. a phone whose management profile blocks Tailscale):** use a Cloudflare tunnel behind Cloudflare Access instead. In your Cloudflare dashboard, first add an Access application (self-hosted) for a hostname such as `council.example.com` that allows only your email, then create a tunnel, install `cloudflared` on this computer with the command the dashboard shows, and point the hostname at `http://localhost:47613`. Enter the hostname in Settings → Council Remote and pair via Cloudflare. Council refuses requests that come through Cloudflare without passing Access, and the device must still be paired.
+**Without a VPN (e.g. a phone whose management profile blocks Tailscale):** use a Cloudflare tunnel behind Cloudflare Access instead. In your Cloudflare dashboard, first add an Access application (self-hosted) for a hostname such as `council.example.com` that allows only your email, then create a tunnel, install `cloudflared` on this computer with the command the dashboard shows, and point the hostname at `http://localhost:47613`. Enter the hostname in Settings → Devices → Council Remote and pair via Cloudflare. Council refuses requests that come through Cloudflare without passing Access, and the device must still be paired.
 
 Council never changes Tailscale's or Cloudflare's settings or signs in for you; it only reads `tailscale status` and whether the `cloudflared` service is active.
 

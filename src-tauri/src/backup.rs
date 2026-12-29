@@ -1,4 +1,4 @@
-//! Backups of Council's own data to a private GitHub repo the user picks (Settings → Backup).
+//! Backups of Council's own data to a private GitHub repo the user picks (Settings → GitHub and backup).
 //!
 //! What goes in: a consistent snapshot of the database (`VACUUM INTO`: chats, projects, threads,
 //! decisions, Knowledge…), settings.toml with the shared tools' environment values blanked (they can
@@ -247,7 +247,7 @@ fn prune(root: &Path, d: &Path, kept: &HashSet<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-const README: &str = "# Council backup\n\nMade by Council (Settings → Backup). Restore from Council: Settings → Backup → Restore.\n\n* `council.db`: the database (chats, projects, threads, decisions, Knowledge).\n* `settings.toml`: settings, with shared tools' environment values left blank and approval choices left at the defaults.\n* `data/`: each project's files, visuals and artifacts.\n\nKeep this repository private.\n";
+const README: &str = "# Council backup\n\nMade by Council (Settings → GitHub and backup). Restore from Council: Settings → GitHub and backup → Restore.\n\n* `council.db`: the database (chats, projects, threads, decisions, Knowledge).\n* `settings.toml`: settings, with shared tools' environment values left blank and approval choices left at the defaults.\n* `data/`: each project's files, visuals and artifacts.\n\nKeep this repository private.\n";
 
 /// Write the data into the clone. Returns (files, bytes, skipped).
 fn export(st: &AppState, d: &Path) -> Result<(usize, u64, Vec<String>)> {
@@ -332,7 +332,7 @@ async fn run_backup(st: &AppState) -> Result<(Option<String>, usize, u64, Vec<St
                 let mut s = s;
                 s.conflict = Some(SyncConflict { commit: r.clone(), message, first: s.base.is_none() });
                 save_state(&st.paths, &s);
-                bail!("Your other computer saved newer data. Choose which to keep (Settings → Backup).");
+                bail!("Your other computer saved newer data. Choose which to keep (Settings → GitHub and backup).");
             }
         }
     }
@@ -670,7 +670,7 @@ pub async fn resolve(st: &AppState, keep_mine: bool) -> Result<bool> {
     }
 }
 
-/// Watch for changes and sync shortly after they settle (Settings → Backup → Sync between my computers).
+/// Watch for changes and sync shortly after they settle (Settings → GitHub and backup → Sync between my computers).
 pub fn watch_changes(st: std::sync::Arc<AppState>) {
     tokio::spawn(async move {
         // Start-up writes (marking interrupted work, seeding accounts) aren't the user's changes.
@@ -720,7 +720,7 @@ pub fn sync_on_exit(st: &std::sync::Arc<AppState>) {
     let _ = tauri::async_runtime::block_on(async move { tokio::time::timeout(Duration::from_secs(25), backup_now(&st)).await });
 }
 
-/// Back up on the schedule in Settings → Backup.
+/// Back up on the schedule in Settings → GitHub and backup.
 pub fn start(st: std::sync::Arc<AppState>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;

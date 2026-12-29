@@ -13,8 +13,16 @@ const ROW = 100, HEIGHT = 300;
 const $ = <T extends HTMLElement = HTMLElement>(css: string) => document.querySelector<T>(css);
 const scroller = () => $("main .chat .scroll, main .thread .scroll")!;
 const composer = () => $<HTMLTextAreaElement>("main .composer textarea")!;
-const tab = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('nav[aria-label="Workspace"] button')]
-  .find(b => b.textContent!.includes(name))!;
+/** A tab under the header. One inside a category is found by opening its menu. */
+const tab = (name: string) => {
+  const all = () => [...document.querySelectorAll<HTMLButtonElement>('nav[aria-label="Workspace"] button')];
+  const find = () => all().find(b => b.firstChild!.textContent!.trim() === name);
+  for (const c of all().filter(b => b.hasAttribute("aria-expanded"))) {
+    if (find()) break;
+    flushSync(() => c.click());
+  }
+  return find()!;
+};
 
 // jsdom has no layout. Every row of a chat is 100px, in a 300px window.
 let layouts: Set<() => void>;

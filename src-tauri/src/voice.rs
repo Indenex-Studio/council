@@ -3,7 +3,7 @@
 //! the samples here; the text comes back for the user to edit before sending.
 //!
 //! The model (3.1 GB) is fetched once from the official whisper.cpp model repository on Hugging Face
-//! when the user asks (Settings → Voice), checked against its published SHA-256, and kept in
+//! when the user asks (Settings → General), checked against its published SHA-256, and kept in
 //! data/models. That download is the only network call; audio never leaves the computer.
 //!
 //! The microphone: WebKitGTK denies it unless the app allows it. Council allows an audio-only request
@@ -139,7 +139,7 @@ fn context(st: &AppState) -> Result<Arc<WhisperContext>> {
     let p = model_path(st);
     // (Not status(): it takes this same lock.)
     if std::fs::metadata(&p).map(|m| m.len() != MODEL_BYTES).unwrap_or(true) {
-        bail!("The voice model isn't downloaded yet (Settings → Voice to text)");
+        bail!("The voice model isn't downloaded yet (Settings → General → Voice to text)");
     }
     let mut params = WhisperContextParameters::default();
     params.use_gpu(true).flash_attn(true);

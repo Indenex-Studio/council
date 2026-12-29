@@ -380,3 +380,18 @@ it.each(["during", "after"])("refuses to undo a change made elsewhere to what wa
   await click("Discard");
   expect([value("#mw"), value("#al")]).toEqual(["1", "cargo test"]);
 });
+
+it.each([["voice", "General"], ["updates", "General"], ["tools", "Rules and tools"], ["backup", "GitHub and backup"], ["remote", "Devices"]])("opens the section that %s moved to", async (old, now) => {
+  await unmount(view);
+  localStorage.setItem("council.settingsTab", old);
+  view = mount(Settings, { target: document.body });
+  await tick();
+  expect($(".tabs [aria-current]").textContent).toContain(now);
+});
+
+it("saves a program path from Accounts", async () => {
+  await tab("Accounts");
+  await type("#cp", "/opt/claude");
+  await save();
+  expect(await store()).toEqual({ ...opened, claude_path: "/opt/claude" });
+});

@@ -16,8 +16,16 @@ let shell: ReturnType<typeof mount>;
 const $ = <T extends HTMLElement = HTMLElement>(css: string) => document.querySelector<T>(css);
 const focused = () => !!$(".shell.focused");
 const named = (label: string, within = "main") => $<HTMLButtonElement>(`${within} [aria-label="${label}"]`)!;
-const tab = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('nav[aria-label="Workspace"] button')]
-  .find(b => b.textContent!.trim().startsWith(name))!;
+/** A tab under the header. One inside a category is found by opening its menu. */
+const tab = (name: string) => {
+  const all = () => [...document.querySelectorAll<HTMLButtonElement>('nav[aria-label="Workspace"] button')];
+  const find = () => all().find(b => b.firstChild!.textContent!.trim() === name);
+  for (const c of all().filter(b => b.hasAttribute("aria-expanded"))) {
+    if (find()) break;
+    flushSync(() => c.click());
+  }
+  return find()!;
+};
 
 async function settle() {
   flushSync();
@@ -180,7 +188,7 @@ it("opens the review dashboard, Studio's real notes and the appearance editor fr
   await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("Reading font"));
   await click(named("Theme", "header"));
   await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("Theme mode"));
-  expect(tab("Appearance").getAttribute("aria-current")).toBe("page");
+  expect(named("Settings", "header").getAttribute("aria-current")).toBe("page");
 });
 
 it("closes focused worker updates before the Seats panel, then Seats, then Focus", async () => {
