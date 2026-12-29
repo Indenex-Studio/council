@@ -2820,9 +2820,9 @@ done
         let (id, path) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
         let ids = std::slice::from_ref(&id);
         let stale = Some(("previous".to_string(), project.reviewer_account_id.clone(), true));
-        assert!(coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "", ids, stale, None).await.is_err());
+        assert!(coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "", ids, stale, None, None).await.is_err());
         let expected = Some((accounts[0].id.clone(), project.reviewer_account_id.clone(), true));
-        coordinator::chat_send_with(st.clone(), sink, &project.id, "", ids, expected, None).await.unwrap();
+        coordinator::chat_send_with(st.clone(), sink, &project.id, "", ids, expected, None, None).await.unwrap();
         for (seat, mut rx) in queues {
             let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("missing message") };
             assert_eq!(prompt.images, std::slice::from_ref(&path));
@@ -2832,6 +2832,74 @@ done
             assert_eq!(items[0].data.as_ref().unwrap()["images"][0], id);
             assert!(items[0].text.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_reply_quotes_its_message_and_goes_to_the_seat_that_wrote_it() {
+        let (_dir, st, sink, _, project) = setup(false);
+        let mut input = project_input(&project);
+        let accounts = st.store.accounts().unwrap();
+        input.coordinator_account_id = Some(accounts[0].id.clone());
+        input.reviewer_account_id = Some(accounts[1].id.clone());
+        let project = update_project(&st, &project.id, input.clone()).unwrap();
+        let mut seats = Vec::new();
+        for kind in ["coordinator", "reviewer"] {
+            let seat = coordinator::seat(&st, &project, kind).unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(seat.id.clone(), worker::Registration::fixture(seat.generation, tx));
+            seats.push((seat, rx));
+        }
+        let (second, mut to_second) = seats.pop().unwrap();
+        let (lead, mut to_lead) = seats.pop().unwrap();
+        let say = |t: &Thread, kind: &str, text: &str| st.store.add_item(&t.id, kind, "Justin", text, None, None, None).unwrap().id;
+        let plan = say(&lead, "assistant", "Plan A\nPlan B");
+        let doubt = say(&second, "assistant", "Plan B is risky");
+        let long = say(&lead, "user", &"é".repeat(5000));
+        let token = uuid::Uuid::new_v4().to_string();
+        let send = |text: &'static str, id: String, token: Option<String>| {
+            let (st, sink, project) = (st.clone(), sink.clone(), project.id.clone());
+            async move { coordinator::chat_send_with(st, sink, &project, text, &[], None, token.as_deref(), Some(&id)).await }
+        };
+        fn text(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>) -> String {
+            let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("missing message") };
+            assert!(rx.try_recv().is_err());
+            prompt.text
+        }
+
+        send("the first one", plan.clone(), Some(token.clone())).await.unwrap();
+        let got = text(&mut to_lead);
+        assert!(got.starts_with("[Council] The user is replying to your earlier message of "), "{got}");
+        assert!(got.ends_with(" UTC:\n> Plan A\n> Plan B\n\nTheir reply:\nthe first one"), "{got}");
+        assert!(to_second.try_recv().is_err());
+        // The timeline keeps the user's own words, and what they answered beside them.
+        let row = st.store.items(&lead.id, None).unwrap().pop().unwrap();
+        assert_eq!(row.text, "the first one");
+        assert_eq!(row.data.unwrap()["reply_to"], json!({"id": plan, "from": "Coordinator", "text": "Plan A\nPlan B"}));
+        // The same send can't be repeated as a reply to something else.
+        assert!(send("the first one", doubt.clone(), Some(token)).await.is_err());
+
+        send("why?", doubt.clone(), None).await.unwrap();
+        let got = text(&mut to_second);
+        assert!(got.contains("replying to your earlier message of ") && got.contains("\n> Plan B is risky\n"), "{got}");
+        assert!(to_lead.try_recv().is_err(), "a reply to the second seat doesn't go to the coordinator");
+
+        send("shorter", long, None).await.unwrap();
+        let got = text(&mut to_lead);
+        assert!(got.contains("replying to their own earlier message of ") && got.contains("\n> [cut off here]\n"));
+        assert_eq!(got.matches('é').count(), 4000);
+
+        // Without a second seat its messages stay in the chat. The coordinator gets the reply.
+        input.reviewer_account_id = None;
+        update_project(&st, &project.id, input).unwrap();
+        send("do that", doubt, None).await.unwrap();
+        assert!(text(&mut to_lead).contains("replying to the second seat's earlier message of "));
+
+        // Only messages of this chat: no worker's, no tool calls, nothing deleted.
+        let t = st.store.create_thread(&project.id, "worker", "task", "claude", &accounts[0].id, None, "read_only", "user").unwrap();
+        for id in [say(&t, "assistant", "done"), say(&lead, "tool", "ls"), "gone".to_string()] {
+            assert!(send("x", id, None).await.unwrap_err().to_string().contains("isn't in this chat"));
+        }
+        assert!(to_lead.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -2854,7 +2922,7 @@ done
         let (one, path) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
         let (two, _) = crate::visuals::add_chat_image(&st, b"GIF89a2").unwrap();
         let ids = [one.clone(), two.clone()];
-        let send = |images| coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "caption", images, None, Some(&token));
+        let send = |images| coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "caption", images, None, Some(&token), None);
         let reversed = [two, one];
         assert!(send(&ids).await.is_err());
         let view = coordinator::chat_view(&st, &project.id, Some(40), None).await.unwrap();

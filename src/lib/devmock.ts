@@ -174,6 +174,13 @@ const indexMock: IndexTopic[] = [
   { id: "ix3", project_id: null, source_kind: "chat", source_id: "c1", item_id: null, title: "Can Council transcribe meetings from another computer?", category: "Council", tags: ["voice"], created_at: Date.now() - 90_000_000, updated_at: 0, source_label: "Meeting ideas", project_name: null, open_as: "ask" },
   { id: "ix4", project_id: "p1", source_kind: "chat", source_id: "c2", item_id: null, title: "Boss-only legendary drops: good or frustrating?", category: "Gameplay", tags: ["loot"], created_at: Date.now() - 200_000_000, updated_at: 0, source_label: "Hearthwood: loot debate", project_name: "Hearthwood", open_as: "group" },
 ];
+const chatItems = () => [
+  { ...item("c0", "user", "You", "Fix the login bug and document the save system.", { created_at: Date.now() - 26 * 3_600_000 }), thread_id: "c1" },
+  { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok", created_at: Date.now() - 26 * 3_600_000 + 40_000 }), thread_id: "c1" },
+  { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish.", { created_at: Date.now() - 26 * 3_600_000 + 60_000 }), thread_id: "c1" },
+  { ...item("c3a", "assistant", "Claude", "**The login fix (T1) needs you:** open it and answer its request. The docs (T2) carry on, and threads 2 and 3 don't wait for it.", { created_at: Date.now() - 26 * 3_600_000 + 80_000 }), thread_id: "c1" },
+  { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
+];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 type Values = Record<string, unknown>;
@@ -413,11 +420,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
         coordinator_running: true, reviewer_running: false,
         ...timeline([
-          { ...item("c0", "user", "You", "Fix the login bug and document the save system.", { created_at: Date.now() - 26 * 3_600_000 }), thread_id: "c1" },
-          { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok", created_at: Date.now() - 26 * 3_600_000 + 40_000 }), thread_id: "c1" },
-          { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish.", { created_at: Date.now() - 26 * 3_600_000 + 60_000 }), thread_id: "c1" },
-          { ...item("c3a", "assistant", "Claude", "**The login fix (T1) needs you:** open it and answer its request. The docs (T2) carry on, and threads 2 and 3 don't wait for it.", { created_at: Date.now() - 26 * 3_600_000 + 80_000 }), thread_id: "c1" },
-          { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
+          ...chatItems(),
           ...mockItems.filter(i => i.thread_id === "c1"),
           { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
         ]),
@@ -427,7 +430,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "project_chat_send":
       case "thread_send": {
         const thread_id = cmd === "project_chat_send" ? "c1" : String(args.id);
-        const message = item(crypto.randomUUID(), "user", settings.user_name, String(args.text), { thread_id, data: { images: args.images } });
+        const message = item(crypto.randomUUID(), "user", settings.user_name, String(args.text), { thread_id, data: { images: args.images,
+          reply_to: args.replyTo && (reply => reply && { id: reply.id, from: reply.kind === "user" ? reply.label : "Coordinator", text: reply.text })([...chatItems(), ...mockItems].find(i => i.id === args.replyTo)) } });
         mockItems.push(message);
         fire("thread-event", { thread_id, kind: "item", item: message });
         return null;
