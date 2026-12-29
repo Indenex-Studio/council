@@ -93,10 +93,11 @@ pub(super) fn waiting(store: &crate::store::Store, thread_id: &str) -> Result<bo
 /// Whether a message to a worker on this computer reached it. One that was never kept here
 /// (the user's own) did, as far as anybody knows.
 pub(super) fn arrived(store: &crate::store::Store, thread_id: &str, text: &str) -> Result<bool> {
+    let text = if text.starts_with(REDELIVERED) { text.split_once("\n\n").map_or(text, |(_, own)| own) } else { text };
     let c = store.conn();
     init(&c)?;
     Ok(c.query_row(
-        "SELECT count(*)=0 OR max(phase='consumed') FROM worker_instructions WHERE thread_id=?1 AND instr(?2,text)>0",
+        "SELECT count(*)=0 OR max(phase='consumed') FROM worker_instructions WHERE thread_id=?1 AND text=?2",
         [thread_id, text],
         |r| r.get(0),
     )?)
@@ -207,13 +208,15 @@ pub fn issue_in(c: &mut Connection, thread: &Thread, req: &Request, now: i64) ->
     Ok(Issued { instruction, replay: false, superseded })
 }
 
+const REDELIVERED: &str = "[Council] Redelivered after an interruption";
+
 /// The text shown and sent for one attempt. The worker also receives [marker], which lets Council
 /// recognize the CLI's echo of it; the timeline doesn't show it.
 pub fn delivered_text(i: &Instruction, attempt: i64) -> String {
     if attempt <= 1 {
         i.text.clone()
     } else {
-        format!("[Council] Redelivered after an interruption (attempt {attempt} of {}). If you already acted on this instruction, don't repeat the work.\n\n{}", i.max_attempts, i.text)
+        format!("{REDELIVERED} (attempt {attempt} of {}). If you already acted on this instruction, don't repeat the work.\n\n{}", i.max_attempts, i.text)
     }
 }
 
@@ -712,6 +715,23 @@ mod tests {
         st.store.set_thread_status(&t.id, "done", None).unwrap();
         pump(&st, &sink, &t.id, false).await;
         assert_eq!(phase_of(&st, &late.id), "cancelled");
+    }
+
+    /// A message is judged by its own instruction, not by an older one with some of the same words.
+    #[test]
+    fn only_the_same_instruction_shows_that_a_message_arrived() {
+        let (store, t) = setup();
+        let ask = |text: &str, phase: &str| {
+            let i = issue_in(&mut store.conn(), &t, &Request { sender: "Coordinator", text, ..Default::default() }, 1).unwrap().instruction;
+            store.conn().execute("UPDATE worker_instructions SET phase=?2 WHERE id=?1", [i.id.as_str(), phase]).unwrap();
+            i
+        };
+        let short = ask("Make it short.", "consumed");
+        ask("Drop the header.\n\nMake it short.", "handed");
+        let arrived = |text: &str| arrived(&store, &t.id, text).unwrap();
+        assert!(arrived("Make it short.") && arrived(&delivered_text(&short, 2)));
+        assert!(!arrived("Drop the header.\n\nMake it short."));
+        assert!(arrived("The user's own words"));
     }
 
     /// Codex: only the response to the request that carried the instruction counts. A turn that
