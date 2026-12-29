@@ -287,7 +287,7 @@ Concurrency cap (default 3): counted over threads in `starting|working|waiting_f
   prompt is the project's editable template (default in `projects/coordinator.rs`; placeholders
   `{project}`, `{instructions}`, `{cap}`, `{repo_rules}` — the repo's COORDINATION/AGENTS/CLAUDE.md).
 * **Second seat**: optional account (usually the other backend). Gets a message when `@reviewer` (or
-  `@<account name>`) is mentioned or "both reply" is on, prefixed with what the coordinator said since the
+  `@<account name>`) is mentioned, one of its messages is replied to or "both reply" is on, prefixed with what the coordinator said since the
   reviewer last spoke. Tools: list/read workers, artifacts, files, ask_user — no spawn/message/stop.
 * **MCP**: `council mcp` (same binary) relays stdio JSON-RPC to the app over
   `$XDG_RUNTIME_DIR/council/mcp.sock` (0600), one connection per request, never a port. Each session gets
