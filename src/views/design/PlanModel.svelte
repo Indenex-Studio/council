@@ -65,13 +65,14 @@
   function shutSide() { onpart(); writing = null; open = null; removing = false; }
   async function save(e: SubmitEvent) {
     e.preventDefault();
-    const f = form!, before = new Set(plan.parts.map(p => p.id));
+    const f = { ...form! }, was = f.id ?? "new", before = new Set(plan.parts.map(p => p.id));
     if (!await change(() => api.designPlanPartSave(project.id, { ...f } satisfies PartChange))) return;
-    drafts.drop(keyOf(f.id ?? "new"));
+    const made = f.id ?? plan.parts.find(p => !before.has(p.id))?.id ?? null;
+    drafts.saved(keyOf(was), f, keyOf(made ?? was), made ? { id: made } : {});
     // Something else may have been opened while it was saved.
-    if (writing !== (f.id ?? "new")) return;
-    writing = null;
-    open = f.id ?? plan.parts.find(p => !before.has(p.id))?.id ?? null;
+    if (writing !== was) return;
+    open = made;
+    if (made) back(made); else writing = null;
   }
   async function remove(n: Node) { if (await change(() => api.designPlanPartRemove(project.id, n.part.id))) shutSide(); }
 
