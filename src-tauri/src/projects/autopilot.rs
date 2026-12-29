@@ -2908,6 +2908,11 @@ pub(crate) fn later_instructions(store: &Store, t: &Thread) -> Result<String> {
     for i in told.rev() {
         match i.status.as_deref() {
             Some("failed" | "cloud_pending" | "cloud_queued" | "cloud_retry" | "cloud_rejected") => continue,
+            // Handed to its CLI, which never took it in, or taken back since.
+            Some("sent") if !super::instructions::arrived(store, &t.id, &i.text)? => {
+                cut = true;
+                continue;
+            }
             // Nobody knows whether the worker got it.
             Some("sending" | "cloud_sending" | "cloud_uncertain") => {
                 cut = true;
@@ -2982,9 +2987,14 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
     }
 }
 
-/// The worker's last word is a question and hands nothing in.
+/// The worker's last word is a question that nobody answered yet, and hands nothing in.
 fn waits_for_answer(items: &[Item]) -> bool {
-    let Some(last) = items.iter().rev().find(|i| i.kind == "assistant") else { return false };
+    let Some(at) = items.iter().rposition(|i| i.kind == "assistant") else { return false };
+    let last = &items[at];
+    let answer = |i: &Item| i.kind == "user" && !matches!(i.status.as_deref(), Some("failed" | "cloud_pending" | "cloud_queued" | "cloud_retry" | "cloud_rejected"));
+    if items[at + 1..].iter().any(answer) {
+        return false;
+    }
     let mut end = last.text.lines().rev().map(|l| l.trim().trim_end_matches(['*', '_', '`', '"', ')'])).filter(|l| !l.is_empty()).take(3);
     !delivery::said_ready(items) && end.any(|l| l.ends_with('?'))
 }
@@ -3675,6 +3685,22 @@ mod tests {
     fn state() -> AppState {
         let dir = std::env::temp_dir().join(format!("council-autopilot-{}", uuid::Uuid::new_v4()));
         AppState::new(crate::paths::Paths::under(&dir), crate::store::Store::in_memory().unwrap(), Default::default())
+    }
+
+    #[test]
+    fn a_question_waits_only_until_it_is_answered() {
+        let st = state();
+        let account = st.store.add_account(BackendKind::Codex, "C", None).unwrap().id;
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap().id;
+        let t = st.store.create_thread(&p, "T", "do", "codex", &account, None, "edit_in_worktree", "user").unwrap().id;
+        let say = |kind: &str, text: &str, status: Option<&str>| { st.store.add_item(&t, kind, "Lead", text, None, status, None).unwrap(); };
+        let waits = || waits_for_answer(&st.store.items(&t, None).unwrap());
+        say("assistant", "Two ways are possible. Which one?", None);
+        assert!(waits());
+        say("user", "The first", Some("cloud_queued"));
+        assert!(waits(), "it hasn't got that yet");
+        say("user", "The first", Some("cloud_sent"));
+        assert!(!waits(), "the next turn said nothing, but it isn't waiting any more");
     }
 
     #[test]

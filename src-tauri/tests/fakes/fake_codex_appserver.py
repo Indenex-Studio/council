@@ -3,7 +3,7 @@
 
 Each turn: says a few words, runs `echo hi` (completed), asks for approval to `touch /x`, waits for
 the answer, reports it, and completes. `thread/resume` keeps the same thread id. A message containing
-"steer-me" makes the turn wait for a turn/steer before finishing. `features list` and `mcp list`
+"lose-me" makes the turn fail on a lost stream, "steer-me" makes it wait for a turn/steer before finishing. `features list` and `mcp list`
 print fixed answers. Like Codex, it refuses `permissions` without the experimental API, and a turn must
 run with Council's own profile although the chat rests on a built-in one (`thread/settings/update`).
 """
@@ -57,6 +57,9 @@ while True:
         text = m["params"]["input"][0]["text"]
         send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": tid}}})
         note("turn/started", {"turn": {"id": tid}})
+        if "lose-me" in text:
+            note("turn/completed", {"turn": {"id": tid, "status": "failed", "items": [], "error": {"message": "stream disconnected before completion"}}})
+            continue
         note("item/agentMessage/delta", {"delta": "Working on it. "})
         note("item/started", {"item": {"type": "commandExecution", "id": "c1", "command": "echo hi"}})
         note("item/completed", {"item": {"type": "commandExecution", "id": "c1", "command": "echo hi", "status": "completed", "aggregatedOutput": "hi\n", "exitCode": 0}})

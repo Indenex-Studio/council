@@ -147,7 +147,7 @@ left alone for five minutes, so no other step sends it a second one.
 ## Watching Codex's connection
 
 Settings → Optimization → **Codex connection** counts the Codex sessions that lost their connection, by
-role (lead, worker, reviewer) and by the versions of Council and Codex, so a change in either shows
+role (coordinator, lead, worker, reviewer) and by the versions of Council and Codex, so a change in either shows
 whether it helped. "Answered later" counts the lost ones whose answer reached Council after all. The list
 below the table has the latest losses, with their cause, how long the turn had run and how long nothing
 had come. It is on this computer only, not on Council Remote.

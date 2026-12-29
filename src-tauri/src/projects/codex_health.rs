@@ -43,8 +43,11 @@ fn keep(what: &str, r: Result<()>) {
 
 fn role(c: &Connection, thread: &str) -> Result<&'static str> {
     let lead: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM leads WHERE thread_id=?1)", [thread], |r| r.get(0))?;
-    let profile: String = c.query_row("SELECT profile FROM threads WHERE id=?1", [thread], |r| r.get(0))?;
-    Ok(if lead { "lead" } else if profile == "read_only" { "reviewer" } else { "worker" })
+    // Read-only alone is no review: the coordinator and research run that way too.
+    let (kind, origin): (String, String) = c.query_row("SELECT kind,created_by FROM threads WHERE id=?1", [thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let reviews = matches!(origin.as_str(), super::autopilot::ORIGIN | crate::orchestration::review_host::OWNER_REVIEW)
+        || c.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_tasks WHERE id=?1 AND json_valid(body) AND json_type(body,'$.review_of')='text')", [thread], |r| r.get(0))?;
+    Ok(if lead { "lead" } else if kind == "coordinator" { "coordinator" } else if reviews { "reviewer" } else { "worker" })
 }
 
 pub(super) fn began(store: &Store, thread: &str, turn: &str, cloud: bool, codex: Option<&str>) {
@@ -110,22 +113,22 @@ pub(super) fn lost_here(store: &Store, turn: &str) {
 }
 
 /// Codex's own version, for telling whether an update helped. Asked at most every ten minutes.
-pub(super) async fn codex_version(launch: &super::worker::CloudLaunch) -> Option<String> {
+pub(super) async fn codex_version(program: &std::path::Path) -> Option<String> {
     use std::sync::Mutex;
     static SEEN: Mutex<Option<(std::path::PathBuf, i64, Option<String>)>> = Mutex::new(None);
     if cfg!(test) {
         return None; // The stand-ins count their calls.
     }
     let now = now_ms();
-    if let Some((_, _, v)) = SEEN.lock().ok()?.as_ref().filter(|(p, at, _)| *p == launch.program && now - at < 10 * 60_000) {
+    if let Some((_, _, v)) = SEEN.lock().ok()?.as_ref().filter(|(p, at, _)| p == program && now - at < 10 * 60_000) {
         return v.clone();
     }
-    let mut c = tokio::process::Command::new(&launch.program);
+    let mut c = tokio::process::Command::new(program);
     c.arg("--version").stdin(std::process::Stdio::null()).kill_on_drop(true);
     // One that doesn't answer isn't asked again for a while either.
     let out = tokio::time::timeout(std::time::Duration::from_secs(2), c.output()).await.ok().and_then(Result::ok);
     let v = out.and_then(|out| version_in(&String::from_utf8_lossy(&out.stdout)));
-    *SEEN.lock().ok()? = Some((launch.program.clone(), now, v.clone()));
+    *SEEN.lock().ok()? = Some((program.to_owned(), now, v.clone()));
     v
 }
 
@@ -151,7 +154,7 @@ pub struct Health {
 pub struct Group {
     pub version: Option<String>,
     pub codex: Option<String>,
-    /// lead, worker or reviewer.
+    /// coordinator, lead, worker or reviewer.
     pub role: String,
     pub cloud: bool,
     pub sessions: usize,
@@ -231,16 +234,16 @@ pub(crate) fn read(store: &Store) -> Result<Health> {
         }
     }
     let mut q = c.prepare(
-        "SELECT t.id,t.project_id,t.number,t.profile FROM threads t
+        "SELECT t.id,t.project_id,t.number FROM threads t
          WHERE t.kind='worker' AND t.backend='codex' AND t.cloud=1 AND t.session_id IS NOT NULL")?;
-    let old = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let old = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut later = c.prepare("SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND rowid>?2 AND kind='assistant')")?;
     let mut before = c.prepare("SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='assistant' AND created_at<?2)")?;
-    for (id, project_id, number, profile) in old {
+    for (id, project_id, number) in old {
         if let Some(first) = kept.get(&id).filter(|_| !losses.contains_key(&id)) {
             if !before.query_row(params![id, first], |r| r.get::<_, bool>(0))? { continue; }
         }
-        let role = if profile == "read_only" { "reviewer" } else { "worker" };
+        let role = role(&c, &id)?;
         let g = groups.entry((None, None, role.into(), true)).or_insert_with(|| Group { role: role.into(), cloud: true, ..Default::default() });
         g.sessions += 1;
         let Some(lost) = losses.get(&id) else { continue };

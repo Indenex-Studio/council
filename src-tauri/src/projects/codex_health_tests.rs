@@ -13,6 +13,9 @@ fn thread(s: &Store, profile: &str) -> String {
     };
     let id = s.create_thread(&project, "T", "do", "codex", &account, None, profile, "user").unwrap().id;
     s.conn().execute("UPDATE threads SET cloud=1,session_id=?1 WHERE id=?1", [&id]).unwrap();
+    if profile == "read_only" {
+        s.conn().execute("INSERT INTO orchestration_tasks(id,body) VALUES(?1,'{\"review_of\":\"w\"}')", [&id]).unwrap();
+    }
     id
 }
 
@@ -154,4 +157,31 @@ async fn only_a_completed_turn_answers_an_earlier_loss() {
     let ends: Vec<Option<String>> = st.store.conn().prepare("SELECT end FROM codex_turns ORDER BY rowid").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
     assert_eq!(ends, [Some("lost".into()), Some("stopped".into())]);
     stop(&st, &t.id).await.unwrap();
+}
+
+/// Through the real turn, not by hand: Codex reports the lost stream as a failed turn.
+#[tokio::test]
+async fn a_stream_lost_on_this_computer_is_counted_as_lost() {
+    use crate::projects::{start_thread, stop, tests::{new, setup, wait_status}};
+    let (_dir, st, sink, _, project) = setup(true);
+    let mut n = new(&project, &st, BackendKind::Codex, "Fix");
+    n.task = "lose-me".into();
+    let t = start_thread(st.clone(), sink.clone(), n).await.unwrap();
+    wait_status(&st, &t.id, &["failed"]).await;
+    let h = read(&st.store).unwrap();
+    assert_eq!(h.groups.iter().map(|g| (g.role.as_str(), g.cloud, g.sessions, g.lost, g.answered)).collect::<Vec<_>>(), [("worker", false, 1, 1, 0)]);
+    assert_eq!(h.recent[0].why, "The connection was lost");
+    stop(&st, &t.id).await.unwrap();
+}
+
+/// Read-only work is a review only when it reviews something.
+#[test]
+fn only_a_review_counts_as_a_reviewer() {
+    let s = Store::in_memory().unwrap();
+    let (review, research, coordinator) = (thread(&s, "read_only"), thread(&s, "read_only"), thread(&s, "read_only"));
+    s.conn().execute("UPDATE orchestration_tasks SET body='{\"task_kind\":\"research\"}' WHERE id=?1", [&research]).unwrap();
+    s.conn().execute("DELETE FROM orchestration_tasks WHERE id=?1", [&coordinator]).unwrap();
+    s.conn().execute("UPDATE threads SET kind='coordinator' WHERE id=?1", [&coordinator]).unwrap();
+    let c = s.conn();
+    assert_eq!([&review, &research, &coordinator].map(|t| role(&c, t).unwrap()), ["reviewer", "worker", "coordinator"]);
 }

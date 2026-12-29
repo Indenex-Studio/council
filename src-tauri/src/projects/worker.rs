@@ -450,6 +450,10 @@ struct Ctx {
     retired: bool,
     /// This process ended a turn normally.
     finished_turn: bool,
+    /// The installed Codex, for the count of lost connections.
+    codex_version: Option<String>,
+    /// This cloud turn's launcher was started, so Codex may have got it.
+    dispatched: bool,
     starts_pending: std::collections::HashSet<u64>,
     profile: SavedProfile,
     spec: LaunchSpec,
@@ -542,6 +546,8 @@ impl Ctx {
             retired: false,
             finished_turn: false,
             turns_due: 0,
+            codex_version: None,
+            dispatched: false,
             spec: spec.clone(),
         }
     }
@@ -585,7 +591,7 @@ impl Ctx {
         }
         // Not at "starting": a process can start without a turn.
         if counted && s == "working" && matches!(old.as_str(), "starting" | "idle" | "failed" | "stopped" | "usage_limit" | "queued") {
-            codex_health::began(&self.st.store, &self.thread_id, &self.stream_turn, false, None);
+            codex_health::began(&self.st.store, &self.thread_id, &self.stream_turn, false, self.codex_version.as_deref());
         }
         if s == "idle" && self.turns_due > 0 {
             // The temp folder may already hold the next turn's files. A later idle or the exit cleans it.
@@ -646,6 +652,12 @@ impl Ctx {
             // An approval answer, not a later event, moves us out of "waiting for you".
             if !(self.status == "waiting_for_you" && s == "working") {
                 let completed = matches!(e, BackendEvent::TurnDone { ok: true, .. }) && !self.interrupting && !self.stopping;
+                // The failure's own words go to the timeline and not with the status, so the loss is kept here.
+                if let BackendEvent::TurnDone { ok: false, message: Some(m), .. } = &e {
+                    if s == "failed" && self.kind == BackendKind::Codex && !self.cloud && crate::backends::connection_lost(m) {
+                        codex_health::lost_here(&self.st.store, &self.stream_turn);
+                    }
+                }
                 self.transition(s, None, completed);
             }
         }
@@ -859,6 +871,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, spec: LaunchSpec, mu
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     {
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
+        if ctx.kind == BackendKind::Codex && spec.remote.is_none() {
+            ctx.codex_version = codex_health::codex_version(&spec.program).await;
+        }
         // Reservation and process creation run in different tasks. Recheck
         // policy and time-limited evidence before creating the process.
         let mut current = st.store.thread(&thread_id)?;
@@ -1513,6 +1528,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         retired: false,
             finished_turn: false,
         turns_due: 0,
+        codex_version: None,
+        dispatched: false,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     let mut initial = first;
@@ -1627,15 +1644,20 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         monitor.state = "connecting".into();
         publish(&ctx, &monitor)?;
         let creating = ctx.codex_thread.is_none();
-        let version = codex_health::codex_version(&launch).await;
+        let version = codex_health::codex_version(&launch.program).await;
         let turn = ctx.stream_turn.clone();
         codex_health::began(&st.store, &thread_id, &turn, true, version.as_deref());
+        ctx.dispatched = false;
         let result = match cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await {
             Ok(Some(result)) => result,
             // Stopped before anything was sent, or after its result was in, which `publish_terminal` kept.
             Ok(None) => {
                 codex_health::never_began(&st.store, &turn);
                 break;
+            }
+            Err(e) if !ctx.dispatched => {
+                codex_health::never_began(&st.store, &turn);
+                return Err(e);
             }
             Err(e) => {
                 codex_health::ended(&st.store, &thread_id, &turn, codex_health::End::Failed);
@@ -2143,6 +2165,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             return Err(error);
         }
     };
+    ctx.dispatched = true;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
     let mut group = CloudGroup(pid);

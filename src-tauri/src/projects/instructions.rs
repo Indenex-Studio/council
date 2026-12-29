@@ -90,6 +90,18 @@ pub(super) fn waiting(store: &crate::store::Store, thread_id: &str) -> Result<bo
     )?)
 }
 
+/// Whether a message to a worker on this computer reached it. One that was never kept here
+/// (the user's own) did, as far as anybody knows.
+pub(super) fn arrived(store: &crate::store::Store, thread_id: &str, text: &str) -> Result<bool> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row(
+        "SELECT count(*)=0 OR max(phase='consumed') FROM worker_instructions WHERE thread_id=?1 AND instr(?2,text)>0",
+        [thread_id, text],
+        |r| r.get(0),
+    )?)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
     pub id: String,
@@ -723,10 +735,14 @@ mod tests {
         super::super::answer(&st, &t.id, &approval.id, true, false).await.unwrap();
         wait_until("the turn ends", || st.store.thread(&t.id).unwrap().status == "idle").await;
         assert_eq!(phase_of(&st, &steered.id), "handed", "the earlier turn's end is no proof");
+        // Its reviewer isn't told that the worker had it, only that something may be missing.
+        let told = super::super::autopilot::later_instructions(&st.store, &t).unwrap();
+        assert!(!told.contains("ignored steer") && told.contains("may not have reached the worker"), "{told}");
         // Idle: a new turn/start whose response accepts it.
         let (_, started) = issue(&st, &sink, &t, &ask("start a new turn")).await.unwrap();
         wait_until("accepted", || phase_of(&st, &started.id) == "consumed").await;
         assert_eq!(phase_of(&st, &steered.id), "handed");
+        assert!(super::super::autopilot::later_instructions(&st.store, &t).unwrap().contains("start a new turn"));
         // When the process ends the unaccepted one goes back for another attempt.
         super::super::stop_and_wait(&st, &t.id).await;
         wait_until("requeued", || phase_of(&st, &steered.id) == "pending").await;

@@ -1490,3 +1490,21 @@ async fn a_worker_started_on_hold_is_held_even_if_its_launch_fails() {
         assert_eq!(crate::projects::auto_publish::held(&st, &left[0].id).as_deref(), Some("wait for the event"));
     }
 }
+
+/// A turn whose prompt never went out is no session with Codex, lost or not.
+#[tokio::test]
+async fn a_cloud_turn_that_was_never_sent_is_not_counted() {
+    let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let launch = worker::CloudLaunch {
+        program: "/bin/true".into(), account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+        cwd: dir.path().to_owned(), env: None, model: None,
+    };
+    worker::spawn_cloud(st.clone(), sink, t.id.clone(), t.generation, launch, Some("Go on".into()), false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while st.store.thread(&t.id).unwrap().cloud_monitor.is_none_or(|m| m.state != "unsupported") || is_running(&st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the launcher isn't supported");
+    let turns: i64 = st.store.conn().query_row("SELECT count(*) FROM codex_turns", [], |r| r.get(0)).unwrap();
+    assert_eq!(turns, 0);
+}

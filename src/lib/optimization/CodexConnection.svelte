@@ -4,8 +4,8 @@
   import { ago } from "../dashboardLayout";
   let { codex, now, open }: { codex: CodexHealth; now: number; open: (projectId: string, id: string) => void } = $props();
 
-  const names = { lead: "Leads", worker: "Workers", reviewer: "Reviewers" };
-  const one = { lead: "Lead", worker: "Worker", reviewer: "Reviewer" };
+  const names = { coordinator: "Coordinators", lead: "Leads", worker: "Workers", reviewer: "Reviewers" };
+  const one = { coordinator: "Coordinator", lead: "Lead", worker: "Worker", reviewer: "Reviewer" };
   const share = (g: CodexHealth["groups"][number]) => {
     const pct = (g.lost / g.sessions) * 100;
     return `${pct > 0 && pct < 1 ? "under 1" : Math.round(pct)}%`;
