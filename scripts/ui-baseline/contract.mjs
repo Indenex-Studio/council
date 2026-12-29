@@ -14,6 +14,17 @@
 //
 // Nothing can excuse a check about starting, approving, sending, leaking or reaching outside.
 
+const BOTH = { design_plan: 1, project_delivery: 1 }, FIVE = { design_plan: 5, project_delivery: 5 };
+const OPENS = { "cold project": BOTH, "cold other project": BOTH, "warm project": BOTH, "warm other project": BOTH };
+const MANY = { "open a project with 300 workers": BOTH, "100 workers change at once": BOTH };
+const FEATURE_READS = {
+  "every view on a phone": { "project chat": BOTH },
+  "switch projects midstream": { "five switches before any answer": FIVE }, "switch projects midstream on a phone": { "five switches before any answer": FIVE },
+  "reconnect": { "after a short gap": BOTH }, "reconnect on a phone": { "after a short gap": BOTH },
+  "300 workers": MANY, "300 workers on a phone": MANY,
+  "cold and warm on the desktop": OPENS, "cold and warm on a phone": OPENS,
+};
+
 /** Run these by hand while working on a slice. The whole set still has to pass before review. */
 export const SLICES = {
   command: { covers: "Three-column project chat", scenarios: ["every view", "switch projects", "sending", "keyboard", "layout", "300 workers"], reads: {}, unread: {}, gone: {} },
@@ -26,6 +37,15 @@ export const SLICES = {
     // five seconds while Orchestration is on screen. They stop with it, also while the window is hidden.
     reads: {
       "every view on the desktop": { orchestration: { project_delivery: 1 } },
+      "hidden window": { "Orchestration open for 1 min": { project_delivery: 12 } },
+      "left alone": { Orchestration: { project_delivery: 1 } },
+    }, unread: {}, gone: {} },
+  features: { covers: "The feature list in the rail, and only running work on the right", scenarios: ["every view", "switch projects", "reconnect", "300 workers", "cold and warm"],
+    // The rail lists features, so it reads the plan board (Council's own copy; GitHub is asked only when there is none yet) and the deliverables: once when a project
+    // opens, and once for any number of worker changes together. Nothing asks for them on a timer.
+    reads: { ...FEATURE_READS,
+      // As in `overview`, which has landed since the baseline was recorded.
+      "every view on the desktop": { "project chat": BOTH, orchestration: { project_delivery: 1 } },
       "hidden window": { "Orchestration open for 1 min": { project_delivery: 12 } },
       "left alone": { Orchestration: { project_delivery: 1 } },
     }, unread: {}, gone: {} },

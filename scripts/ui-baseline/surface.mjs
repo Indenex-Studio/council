@@ -66,7 +66,15 @@ export function surface({ page }) {
       await nav.getByTitle(/: Compare$/).click();
     },
     /** A worker of the open project, by number. */
-    worker: n => reach(nav.getByTitle(new RegExp(`^T${n} `))),
+    async worker(n) {
+      const row = nav.getByTitle(new RegExp(`^T${n} `));
+      // Its section of the feature list may be folded away.
+      for (const name of ["Recently done", "Not on the board", "Older"]) {
+        const fold = nav.locator('button.grp[aria-expanded="false"]').filter({ hasText: name });
+        if (!await row.count() && await fold.count()) await reach(fold);
+      }
+      await reach(row);
+    },
     tab: label => main.getByRole("button", { name: label, exact: true }),
     approve: main.getByRole("button", { name: "Approve", exact: true }),
     /** Pictures that go with the next message. */
@@ -134,17 +142,22 @@ export async function workers(w) {
     await w.nav.getByRole("button").first().waitFor();
     await w.settle();
   }
-  const page = to => w.aside.getByRole("button", { name: `${to} active page` });
-  const turn = async to => {
-    if (!await page(to).count() || !await page(to).isEnabled()) return false;
-    await page(to).click();
+  // What isn't running is folded away on the right, and has pages of its own.
+  const fold = w.aside.getByRole("button", { name: /Not running/, expanded: false });
+  if (await fold.count()) { await fold.click(); await w.settle(); }
+  const turn = async (to, part) => {
+    const page = w.aside.getByRole("button", { name: `${to} ${part} page` });
+    if (!await page.count() || !await page.isEnabled()) return false;
+    await page.click();
     await w.settle();
     return true;
   };
-  while (await turn("Previous"));
-  await read();
-  while (await turn("Next")) await read();
-  while (await turn("Previous"));
+  for (const part of ["active", "waiting"]) {
+    while (await turn("Previous", part));
+    await read();
+    while (await turn("Next", part)) await read();
+    while (await turn("Previous", part));
+  }
   // The rail covers the button that opened it. Beside it, anywhere closes it.
   if (away) await w.page.getByRole("button", { name: "Close threads" }).click({ position: { x: w.page.viewportSize().width - 10, y: 300 } });
   await w.settle();
@@ -154,8 +167,11 @@ export async function workers(w) {
 /** Turn the pages of the worker list, with the finished ones unfolded, until this one is there. */
 export async function listed(w, n) {
   const row = w.aside.getByText(`T${n}`, { exact: true });
-  await w.aside.getByRole("button", { name: /Finished/ }).click();
-  for (const part of ["active", "finished"]) {
+  for (const name of [/Not running/, /Finished/]) {
+    const fold = w.aside.getByRole("button", { name, expanded: false });
+    if (await fold.count()) await fold.click();
+  }
+  for (const part of ["active", "waiting", "finished"]) {
     const next = w.aside.getByRole("button", { name: `Next ${part} page` });
     while (!await row.count() && await next.count() && await next.isEnabled()) {
       await next.click();

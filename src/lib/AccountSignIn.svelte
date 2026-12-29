@@ -9,6 +9,8 @@
   import BackendMark from "./BackendMark.svelte";
   import CopyButton from "./CopyButton.svelte";
 
+  /** Gives the keyboard back to where signing in to this account again started. */
+  let { back }: { back?: (accountId: string) => void } = $props();
   const s = $derived(signIn.state);
   let name = $state("");
   let panel = $state<HTMLElement | null>(null);
@@ -30,12 +32,24 @@
   }
   // Each step replaces the last one, so the keyboard follows it.
   let shown = "choosing";
+  let account: string | null = null;
   $effect(() => {
     const step = s.phase === "choosing" && s.target?.mode === "reconnect" ? `confirm ${s.target.accountId}` : s.phase;
     if (step === shown) return;
     const from = shown;
     shown = step;
     if (s.phase === "review" && from !== "saving") name = suggest(s.attempt.target.kind);
+    const target = s.phase === "choosing" ? s.target : s.attempt.target;
+    if (step === "choosing") {
+      // The button that was pressed is gone. Leave the keyboard alone if it is elsewhere by now.
+      const last = account;
+      void tick().then(() => {
+        if (document.activeElement !== document.body) return;
+        if (last) back?.(last);
+        if (document.activeElement === document.body) panel?.focus({ preventScroll: true });
+      });
+    }
+    account = target?.mode === "reconnect" ? target.accountId : null;
     if (step !== "choosing") void tick().then(() => { panel?.focus(); panel?.scrollIntoView?.({ block: "nearest" }); });
   });
 

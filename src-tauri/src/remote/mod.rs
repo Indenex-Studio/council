@@ -503,6 +503,9 @@ mod tests {
     #[test]
     fn generated_dispatch_is_current() {
         assert!(!REMOTE_COMMANDS.iter().any(|name| name.starts_with("orchestration_")));
+        // The feature list shows review results on a paired device. Pausing stays on the desktop.
+        assert!(REMOTE_COMMANDS.contains(&"project_delivery"));
+        assert!(!REMOTE_COMMANDS.contains(&"project_pause") && !REMOTE_COMMANDS.contains(&"project_resume"));
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/gen-remote-dispatch.py");
         let ok = std::process::Command::new("python3").arg(script).arg("--check").status().map(|s| s.success()).unwrap_or(true);
         assert!(ok, "remote/dispatch.rs is out of date: run python3 scripts/gen-remote-dispatch.py");

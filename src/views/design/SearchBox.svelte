@@ -89,7 +89,7 @@
 </div>
 
 <style>
-  .search { position: relative; flex: 0 1 360px; min-width: 200px; }
+  .search { position: relative; flex: 0 1 300px; min-width: 160px; }
   input { width: 100%; min-height: 38px; padding: 0 38px 0 14px; border-radius: 12px; font-size: 15px; background: var(--surface); border: 1px solid var(--border); }
   input::placeholder { color: var(--muted); opacity: 1; }
   kbd { position: absolute; right: 11px; top: 9px; font-size: 12px; line-height: 18px; padding: 0 6px; border: 1px solid var(--border); border-radius: 5px; color: var(--muted); pointer-events: none; }
@@ -107,8 +107,8 @@
   p { margin: 14px 12px; color: var(--muted); }
   .live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   @media (forced-colors: active) { .hit[aria-selected="true"] { outline: 2px solid Highlight; } }
-  @container (max-width: 860px) {
-    .search { order: 1; flex: 1 0 100%; }
+  @container (max-width: 1020px) {
+    .search { flex: 1 1 110px; min-width: 110px; margin-bottom: 10px; }
     .results { left: 0; right: 0; width: auto; }
     input { font-size: 16px; }
   }

@@ -99,8 +99,14 @@
     }
   }
   async function remove(t: IndexTopic) {
-    await api.indexDelete(t.id);
-    await load();
+    const { id } = t;
+    if (!await ask(`Remove “${t.title}” from the index?`, { ok: "Remove", detail: "The conversation itself stays.", danger: true })) return;
+    try {
+      await api.indexDelete(id);
+      await load();
+    } catch (e) {
+      err = String(e);
+    }
   }
   async function backfill() {
     const n = Math.min(data?.unindexed ?? 0, 30);

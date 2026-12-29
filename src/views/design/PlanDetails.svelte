@@ -6,14 +6,15 @@
   import type { Evidence } from "../../lib/design/types";
   import { openWorker } from "../../lib/threadLinks";
 
-  let { card, plan, project, busy, now, change, move, begin, onclose, ondoc, onnewdoc }: {
+  let { card, plan, project, busy, now, change, move, begin, onclose, ondoc, onnewdoc, onboard }: {
     card: PlanCard; plan: Plan; project: Project; busy: boolean; now: number;
     change: (what: () => Promise<Plan>) => Promise<boolean>; move: (c: PlanCard, lane: Lane) => Promise<boolean>; begin: (number: number) => Promise<boolean>;
-    onclose: () => void; ondoc: (id: string) => void; onnewdoc: () => void;
+    onclose: () => void; ondoc: (id: string) => void; onnewdoc: () => void; onboard?: () => void;
   } = $props();
   let head = $state<HTMLElement>();
   onMount(() => head?.focus());
 
+  const busyWorker = $derived(card.workers.filter(w => w.stage !== "done" && w.stage !== "finished").at(-1));
   const docs = $derived(plan.docs.filter(d => card.number !== null && d.cards.includes(card.number)));
   const moves = $derived(plan.log.filter(m => card.number !== null && m.number === card.number));
   const pulls = $derived([...new Set(card.workers.flatMap(w => w.pr_url ?? []))]);
@@ -51,6 +52,7 @@
     <button class="ghost" onclick={onclose}>Close</button></div>
   <h2 bind:this={head} tabindex="-1">{card.title}</h2>
   <p class="where"><strong>{laneName(card.lane)}</strong>{#if card.column && card.column.toLowerCase() !== laneName(card.lane).toLowerCase()}<span class="muted">{` (“${card.column}” on GitHub)`}</span>{/if}{#if card.reason}<br />{card.reason}.{/if}</p>
+  {#if onboard}<button onclick={onboard}>Show on the board</button>{/if}
   {#if card.waiting}<p class="bad">{card.waiting}</p>{/if}
   {#if card.kind === "waiting"}<button disabled={busy} onclick={async () => { if (await change(() => api.designPlanDrop(project.id, card.id))) onclose(); }}>Don't add it</button>{#if card.number}<p class="muted small">Its issue #{card.number} stays on GitHub.</p>{/if}{/if}
 
@@ -60,6 +62,7 @@
     {#if plan.auto}<p class="muted small">It stays where you put it until something new happens to the work.</p>{/if}
   {/if}
 
+  {#if card.workers.length}<button class="primary" onclick={() => openWorker((busyWorker ?? card.workers.at(-1)!).id, project.id)}>Open its chat</button>{/if}
   {#if card.lane === "planned" && card.number && !card.workers.length}
     {#if asking === "done"}<p role="status">The coordinator was asked to start on it.</p>{:else}<button class="primary" disabled={!!asking} onclick={start}>Start work on it</button>{/if}
   {/if}

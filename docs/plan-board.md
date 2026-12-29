@@ -40,11 +40,18 @@ keep the tree in order and to write the design docs. Its tools are `plan_board`,
 and `write_design_doc`. A worker has only `tag_card`, for its own card, and `write_design_doc`.
 Labels that steer Council or the repository's merging (`claimed`, `cleared`, `hold`, `lane:…`) can't be set as tags.
 
+## Links from the rest of Council
+
+The rail beside every conversation lists the cards that are worked on under their part of the design tree. A part opens
+here on the design tree, "#n on the board" above a conversation opens its card, and a card's **Open its chat** goes back.
+Code links in with `openPlan` in `src/lib/design/openPlan.svelte.ts`. With the Design tab off, a card opens on GitHub.
+
 ## Design tree and docs
 
 - Each part has a kind, a sentence on what it is for, and a place in the tree. Its bar counts the completed cards in it and
   in everything inside it. Removing a part moves what is in it up. It removes no card and no doc.
 - Drag parts, cards and docs on the map or in the list, or use **Change**. The board can show a row for each part.
+- Click a card to open its details beside the tree or the activity list. **Part of** files it there. **Show on the board** goes to its lane.
 - When a card is completed, its design docs are marked as to be checked, until someone saves them or says they are still right.
   While Council keeps the board up to date, the coordinator is asked to check them.
 - A worker can change only design docs and what it wrote itself, not other artifacts.

@@ -39,7 +39,7 @@ afterEach(async () => {
   app.view = { kind: "ask" };
   remoteState.offline = false;
   chat.now = now;
-  localStorage.removeItem("council.workerKind");
+  localStorage.removeItem("council.notRunning");
   vi.restoreAllMocks();
 });
 
@@ -59,8 +59,11 @@ it("bounds each list and follows the open project and selected thread across pag
   flushSync(() => button("Previous finished page").click());
   expect(cards()).toHaveLength(24);
   flushSync(() => { app.view = { kind: "project", id: "b", section: "chat" }; });
-  expect(numbers()[0]).toBe("T801");
+  // Nothing runs in b, so the page starts again with what runs elsewhere. What failed is folded away.
+  expect(numbers()[0]).toBe("T1");
   expect(cards()).toHaveLength(12);
+  flushSync(() => [...target.querySelectorAll("button")].find(b => b.textContent!.includes("Not running"))!.click());
+  expect(numbers().at(-1)).toBe("T801");
 });
 
 it("keeps thread routes and review details scoped to each worker's project without polling", () => {

@@ -157,6 +157,7 @@ it("shares the active dashboard's hold evidence with Activity and releases it on
   projects.workers = [{ project_name: "Test", account_name: "Test", running: false,
     thread: { id: task.id, number: task.number, title: task.title, status: task.status,
       backend: task.backend, cloud: false, updated_at: task.updated_at, kind: "worker", project_id: "p1" } as Thread }];
+  localStorage.setItem("council.notRunning", "open");
   const pane = mount(WorkersPane, { target: root });
   const status = () => root.querySelector(".wrow .status")!.textContent;
   try {
@@ -174,5 +175,6 @@ it("shares the active dashboard's hold evidence with Activity and releases it on
     expect(api.orchestrationDashboard).toHaveBeenCalledTimes(2);
   } finally {
     await unmount(pane);
+    localStorage.removeItem("council.notRunning");
   }
 });

@@ -9,8 +9,15 @@ export type Tab = "home" | "plan" | "library" | "encyclopedia" | "progression" |
 export interface Place { tab: Tab; subject?: string | null; anchor?: string }
 
 export const TABS: readonly (readonly [Tab, string])[] = [
-  ["home", "Overview"], ["plan", "Plan"], ["library", "Library"], ["encyclopedia", "Encyclopedia"], ["progression", "Progression"], ["economy", "Economy"],
+  ["home", "Overview"], ["plan", "Plan"], ["library", "Pages"], ["encyclopedia", "Encyclopedia"], ["progression", "Progression"], ["economy", "Economy"],
   ["visuals", "Visuals"], ["quests", "Quests"], ["decisions", "Decisions"], ["delivery", "Delivery"],
+];
+/** How the header shows them: some directly, the others in a short menu. */
+export const GROUPS: readonly { name?: string; tabs: readonly Tab[] }[] = [
+  { tabs: ["home"] }, { tabs: ["plan"] },
+  { name: "Game", tabs: ["library", "encyclopedia", "progression", "economy", "quests"] },
+  { tabs: ["visuals"] },
+  { name: "History", tabs: ["decisions", "delivery"] },
 ];
 /** These need no imported files. */
 export const FREE: readonly Tab[] = ["home", "plan"];

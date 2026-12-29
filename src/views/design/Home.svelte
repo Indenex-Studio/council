@@ -56,7 +56,7 @@
       {#if holds.length}<p class="muted">{holds.length > 1 ? holds.slice(0, -1).join(", ") + " and " + holds.at(-1) : holds[0]}.</p>
       {:else}<p class="muted">These files hold no pages, items or pictures that Council can read.</p>{/if}
       {#if s.pages.length || s.records.length}<div class="doors">
-        {#if s.pages.length}<button class="primary" onclick={() => studio.go({ tab: "library" })}>Read the library</button>{/if}
+        {#if s.pages.length}<button class="primary" onclick={() => studio.go({ tab: "library" })}>Read the pages</button>{/if}
         {#if s.records.length}<button onclick={() => studio.go({ tab: "encyclopedia" })}>Browse the encyclopedia</button>{/if}
       </div>{/if}
     </div>

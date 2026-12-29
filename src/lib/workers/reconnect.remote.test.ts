@@ -95,6 +95,8 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   document.body.append(target);
+  // What waits is folded away until it is asked for.
+  localStorage.setItem("council.notRunning", "open");
   net.workers = () => list();
   await projects.loadWorkers();
   app.view = { kind: "project", id: "p1", section: "chat" };

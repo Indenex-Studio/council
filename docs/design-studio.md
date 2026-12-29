@@ -4,6 +4,9 @@ An optional part of a project for people who make a game. Turn it on in the proj
 then import a folder. It shows the folder's design pages, recipes, art, studies and decisions, and links them. Its Plan tab works without
 an import: see [plan-board.md](plan-board.md).
 
+The studio's own row has Overview, Plan and Visuals, and two menus. **Game** holds Pages, Encyclopedia, Progression, Economy and
+Quests. **History** holds Decisions and Delivery.
+
 ## What an import does
 
 - Council checks the folder, shows what would change, and copies the files only after you agree. It never writes to the
