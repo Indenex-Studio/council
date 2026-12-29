@@ -110,12 +110,15 @@ have two steps ([projects/split_review.rs](../src-tauri/src/projects/split_revie
 2. Only after a pass, **Codex starts on this computer**, read-only, with that report in its task. It
    builds and tests nothing here (`verify` refuses it).
 
-The commit needs both passes: until then it isn't finished or published. Each correction goes through
+The commit needs both passes, that tester's own and one from a Codex reviewer: until then it isn't
+finished or published. Another review of the same commit, such as one the coordinator started, can fail
+it but never stands in for the tests. Each correction goes through
 both steps again, as a recheck. The decision is recorded once per commit (`codex-after-tests`).
 
 Codex never holds the work for good. When no permitted Codex account has enough usage, or Codex ends
 twice without a verdict, the first review counts alone and the worker's thread says why. When the
-tester ends without a verdict, the commit is reviewed the ordinary way.
+tester ends without a verdict or can't run the checks, or a reviewer can't start for half an hour for
+lack of a connection, the commit is reviewed the ordinary way.
 
 Reviews run in one step, as described above, when the setting, cloud first or handoffs are off, for critical
 work (two reviews of its own), when the policy requires another provider or keeps one of the two off

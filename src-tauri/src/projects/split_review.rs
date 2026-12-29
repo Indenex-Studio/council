@@ -9,23 +9,29 @@
 //! 2. Only when it passed, Codex starts on this computer. It gets the tests and their results, reads
 //!    the code, and builds and runs nothing here.
 //!
-//! The commit then needs both passes. Which commits are reviewed this way is recorded once per
+//! The commit then needs both passes: that tester's own, and one from a Codex reviewer. Nobody else's
+//! review stands in for either ([`passed`]). Which commits are reviewed this way is recorded once per
 //! commit ([`STEP`] in `autopilot_actions`), so a restart or a changed setting can't switch one
 //! halfway. When Codex can't do its part (out of usage, no verdict twice), Council says so and
 //! Claude's review counts alone, as it does for every review without this ([`drop`]).
-use super::autopilot::{self, claim, complete, history};
+use super::autopilot::{self, claim, complete, history, Verdict};
 use super::Sink;
 use crate::backends::{Account, BackendKind};
 use crate::state::AppState;
 use crate::store::{Project, Thread};
 use anyhow::{Context, Result};
 
-/// The step on the reviewed worker that marks one commit as reviewed in two steps.
-const STEP: &str = "codex-after-tests";
+/// The step on the reviewed worker that marks one commit as reviewed in two steps. Its detail is the
+/// reviewer who tests.
+pub(super) const STEP: &str = "codex-after-tests";
 /// The step that ended it early. Its detail says why.
 const DROPPED: &str = "codex-after-tests-dropped";
 /// Codex reviewers that may end without a verdict before Claude's review counts alone.
 const TRIES: usize = 2;
+/// The step that says since when a reviewer can't start for lack of a connection.
+const OFFLINE: &str = "codex-after-tests-offline";
+/// How long such a start is tried again before the commit is reviewed without the second step.
+const OFFLINE_MS: i64 = 30 * 60_000;
 /// Most of the tester's report that Codex gets.
 const MOST: usize = 30_000;
 
@@ -53,6 +59,37 @@ pub(crate) fn begin(st: &AppState, thread: &str, head: &str) -> Result<()> {
         complete(st, thread, head, STEP);
     }
     Ok(())
+}
+
+/// Who tests this commit, once that review started.
+fn tester_of(st: &AppState, thread: &str, head: &str) -> Option<String> {
+    history(st, thread).ok()?.into_iter().find(|c| c.sha == head && c.action == STEP)?.detail
+}
+
+/// How many of its two steps this commit passed, or None when it isn't reviewed that way: its
+/// tester's own pass, and one by a Codex reviewer, whoever started that.
+pub(crate) fn passed(st: &AppState, thread: &str, head: &str, verdicts: &[Verdict]) -> Option<usize> {
+    if !active(st, thread, head) {
+        return None;
+    }
+    let tester = tester_of(st, thread, head);
+    let mut latest = std::collections::HashMap::new();
+    for v in verdicts.iter().filter(|v| v.sha == head) {
+        latest.insert(v.by_thread.as_str(), v.passed);
+    }
+    let tests = tester.as_deref().is_some_and(|id| latest.get(id) == Some(&true));
+    let codex = latest.iter().any(|(id, passed)| *passed && Some(*id) != tester.as_deref() && st.store.thread(id).is_ok_and(|r| r.backend == "codex"));
+    Some(tests as usize + codex as usize)
+}
+
+/// Whether to try again to start a reviewer that couldn't for lack of a connection.
+pub(crate) fn again(st: &AppState, thread: &str, head: &str, place: &autopilot::Place) -> Result<bool> {
+    let step = format!("{OFFLINE}:{}", if matches!(place, autopilot::Place::AfterTests(_)) { "codex" } else { "tests" });
+    if claim(st, thread, head, &step, None)? {
+        complete(st, thread, head, &step);
+    }
+    let since = history(st, thread)?.into_iter().find(|c| c.sha == head && c.action == step).map_or(0, |c| c.created_at);
+    Ok(crate::store::now_ms() - since < OFFLINE_MS)
 }
 
 /// Codex won't review this commit after all. Says so once, in the worker's thread.
@@ -98,12 +135,13 @@ pub(crate) fn tester(st: &AppState, project: &Project, t: &Thread, head: &str) -
 /// can't do it, in words for [`drop`].
 pub(crate) fn second(st: &AppState, project: &Project, t: &Thread, head: &str) -> std::result::Result<(Account, String), String> {
     let plain = |e: anyhow::Error| format!("{e:#}");
-    // `verdicts` leaves out invalidated ones, oldest first.
-    let passed = autopilot::verdicts_of(st, t).map_err(plain)?.into_iter().rev().find(|v| v.sha == head && v.passed)
-        .ok_or("the review with the tests ended without a verdict")?;
-    if st.store.thread(&passed.by_thread).is_ok_and(|r| r.backend == "codex") {
-        return Err("another Codex review already passed it".into());
+    let tester = tester_of(st, &t.id, head).ok_or("nobody ran its tests in the cloud first")?;
+    if autopilot::is_blocked(st, &t.id, &tester) {
+        return Err("the required checks can't run in the cloud environment".into());
     }
+    // Only the tester's own word, its latest: somebody else's review says nothing about the tests.
+    let passed = autopilot::verdicts_of(st, t).map_err(plain)?.into_iter().rev().find(|v| v.sha == head && v.by_thread == tester)
+        .filter(|v| v.passed).ok_or("the review with the tests ended without a pass")?;
     let tries: Vec<String> = history(st, &t.id).map_err(plain)?.into_iter()
         .filter(|c| c.sha == head && c.action.starts_with("review:")).filter_map(|c| c.detail)
         .filter_map(|id| st.store.thread(&id).ok()).filter(|r| !r.cloud && r.backend == "codex").filter_map(|r| r.account_id).collect();
@@ -137,7 +175,17 @@ pub(crate) fn evidence(report: &str) -> String {
 /// Why this commit can't be published or finished yet, although a review passed it. Without handoffs,
 /// or once somebody finished the worker by hand, nobody would start Codex, so it holds nothing.
 pub(crate) fn due(st: &AppState, t: &Thread, head: &str) -> Option<String> {
-    (t.status != "done" && autopilot::drives(st, t) && active(st, &t.id, head) && !autopilot::fully_passed(st, t, head).unwrap_or(false))
-        .then(|| format!("Codex still has to review {}, now that the tests passed. Council starts that by itself", &head[..8.min(head.len())]))
+    if t.status == "done" || !autopilot::drives(st, t) || !active(st, &t.id, head) || autopilot::fully_passed(st, t, head).unwrap_or(false) {
+        return None;
+    }
+    let short = &head[..8.min(head.len())];
+    let given = autopilot::verdicts_of(st, t).unwrap_or_default();
+    let tester = tester_of(st, &t.id, head);
+    let tested = given.iter().rfind(|v| v.sha == head && Some(&v.by_thread) == tester.as_ref()).is_some_and(|v| v.passed);
+    Some(if tested {
+        format!("Codex still has to review {short}, now that the tests passed. Council starts that by itself")
+    } else {
+        let by = tester.and_then(|id| st.store.thread(&id).ok()).map(|r| format!(" by thread {}", r.number)).unwrap_or_default();
+        format!("The review{by} that tests {short} in the cloud hasn't passed it yet, and no other review stands in for it")
+    })
 }
-
