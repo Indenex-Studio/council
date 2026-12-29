@@ -78,22 +78,24 @@ fn plain(s: &str) -> String {
 
 /// The words that say what a title is about, plurals taken off.
 fn key_words(s: &str) -> HashSet<String> {
-    const FILLER: &[&str] = &["add", "and", "are", "for", "from", "have", "into", "its", "make", "more", "new", "that", "the", "this", "try", "use", "when", "with"];
+    const FILLER: &[&str] = &["a", "an", "as", "at", "be", "by", "do", "in", "is", "it", "of", "on", "or", "s", "so", "t", "to", "we", "add", "and", "are", "for", "from", "have", "into", "its", "make", "more", "new", "that", "the", "this", "try", "use", "when", "with"];
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() > 2 && !FILLER.contains(w))
+        .filter(|w| !w.is_empty() && !FILLER.contains(w))
         .map(|w| match w.strip_suffix("ies") {
             Some(stem) => format!("{stem}y"),
-            None if w.ends_with("ss") => w.to_string(),
+            None if w.ends_with("ss") || w.len() < 4 => w.to_string(),
             None => w.strip_suffix('s').unwrap_or(w).to_string(),
         })
         .collect()
 }
 
-/// The same idea in nearly the same words. Strict, because a wrong yes loses an idea without a trace.
+/// The same idea in nearly the same words. Strict, because a wrong yes loses an idea without a trace:
+/// a short word or a number that only one of them has (2D and 3D, AI, act 2) makes it another idea.
 fn same_idea(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     let shared = a.intersection(b).count();
-    shared >= 2 && shared * 5 >= a.len().max(b.len()) * 4
+    let telling = |w: &String| w.chars().count() < 3 || w.chars().any(|c| c.is_ascii_digit());
+    !a.symmetric_difference(b).any(telling) && shared >= 2 && shared * 5 >= a.len().max(b.len()) * 4
 }
 
 /// The board's titles that have most to do with this conversation, then the newest. A board can hold
@@ -420,6 +422,16 @@ mod tests {
         // Close, but another idea.
         assert_eq!(titles(worth_parking(vec![said("Guild bank permissions")], &lines, &board)), ["Guild bank permissions"]);
         assert_eq!(titles(worth_parking(vec![said("Seasonal fishing spots"), said("Fishing spots, seasonal"), said("Boss music"), said("Pet names")], &lines, &board)), ["Seasonal fishing spots", "Boss music"]);
+    }
+
+    #[test]
+    fn a_short_word_or_number_can_make_it_another_idea() {
+        let same = |a: &str, b: &str| same_idea(&key_words(a), &key_words(b));
+        assert!(same("A 3D level editor", "Level editor in 3D"));
+        assert!(!same("2D level editor", "3D level editor"));
+        assert!(!same("Boss tactics", "AI boss tactics"));
+        assert!(!same("Rework the shop prices in act 1", "Rework the shop prices in act 2"));
+        assert!(same("Rework shop prices for boss drops", "Rework the shop prices of boss drop"));
     }
 
     #[test]
