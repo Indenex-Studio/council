@@ -1616,7 +1616,8 @@ pub async fn approve_waiting(st: &Arc<AppState>) {
         if now.auto_approve != "all" {
             return;
         }
-        if t.kind == "coordinator" && now.coordinator_delegates {
+        // Everything never widens a lead (see `leads`), and if in doubt it is one.
+        if t.kind == "coordinator" && now.coordinator_delegates || leads::is_lead(&st.store, &tid).unwrap_or(true) {
             continue;
         }
         let _ = answer(st, &tid, &iid, true, false).await;

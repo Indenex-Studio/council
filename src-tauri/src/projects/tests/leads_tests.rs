@@ -154,7 +154,7 @@ async fn a_lead_is_refused_everything_else() {
 async fn a_lead_starts_only_when_allowed_and_only_as_a_reader() {
     let r = rig();
     let args = json!({"title": "Lead", "task": "Lead it", "backend": "claude", "lead": true});
-    for (key, value) in [("cloud", json!(true)), ("files", json!(["src"])), ("permission_profile", json!("edit_and_push")), ("visual", json!(true)), ("review_of", json!("x")), ("part_of", json!("x"))] {
+    for (key, value) in [("cloud", json!(true)), ("files", json!(["src"])), ("permission_profile", json!("edit_and_push")), ("device", json!("this")), ("visual", json!(true)), ("review_of", json!("x")), ("part_of", json!("x"))] {
         let mut bad = args.clone();
         bad[key] = value;
         r.refused(Owner::Coordinator, "planner", "spawn_worker", bad, &format!("Leave out {key} for a lead")).await;
@@ -245,7 +245,7 @@ async fn council_waits_for_the_lead_and_brings_it_questions_and_the_result() {
     assert_eq!(r.news(&lead), 0);
     fs::write(r.d.path().join("says"), "Started.\nFOR_COORDINATOR: which format does the user want?").unwrap();
     wake("Go on again").await.unwrap();
-    eventually("the news", || r.news(&lead) == 1).await;
+    eventually("the note", || r.notes("which format does the user want?") == 1).await;
     fs::remove_file(r.d.path().join("says")).unwrap();
 
     // The question goes to the lead alone. Unanswered, the end of its turn is news.
@@ -323,62 +323,171 @@ async fn closing_its_work_closes_the_lead() {
 /// A Codex task has no check-ins, so its question is only in what it says at the end of a turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_codex_workers_question_reaches_the_lead_once_per_turn() {
+    for role in ["owner", "part"] {
+        let r = rig();
+        let lead = r.lead(json!({})).await;
+        let mut worker = r.owner(&lead.id).await;
+        if role == "part" {
+            let part = json!({"title": "Docs", "task": "Do the thing: write the docs.", "request_id": "guide", "backend": "claude", "files": ["docs/export.md"], "output": "The export docs", "why_parallel": "They don't wait for the code"});
+            let row = r.call(Owner::Lead, &lead.id, "spawn_worker", part).await.unwrap();
+            worker = r.st.store.thread(row["id"].as_str().unwrap()).unwrap();
+            assert!(delivery::part(&r.st.store, &worker.id).unwrap().is_some());
+        }
+        let turn = |says: &str| {
+            r.st.store.add_item(&worker.id, "assistant", "Codex", says, None, None, None).unwrap();
+            completed_turn(&r.st, &worker);
+        };
+        let row = |sql: &str| { r.st.store.conn().execute(sql, [&worker.id]).unwrap(); };
+        row("UPDATE threads SET backend='codex',session_id='cloud-thread-1' WHERE id=?1");
+        let heard_once = |text: &'static str| {
+            let r = &r;
+            let id = worker.id.clone();
+            async move {
+                for _ in 0..3 {
+                    autopilot::advance(&r.st, &r.sink, &id).await;
+                }
+                eventually(text, || r.heard(text) == 1).await;
+                assert_eq!(r.notes(text), 0, "{text}");
+            }
+        };
+
+        // Its branch is still at the commit it started from.
+        fs::write(r.d.path().join("head"), "b".repeat(40)).unwrap();
+        fs::write(r.d.path().join("comparison"), "0").unwrap();
+        turn("CSV or JSON?");
+        heard_once("CSV or JSON?").await;
+        turn("With a header row?");
+        heard_once("With a header row?").await;
+
+        // It never pushed, although Council asked it to once.
+        fs::remove_file(r.d.path().join("head")).unwrap();
+        r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,'','publish',1,1)", [&worker.id]).unwrap();
+        row("UPDATE threads SET updated_at=2 WHERE id=?1");
+        turn("Which folder?");
+        heard_once("Which folder?").await;
+
+        // It pushed a checkpoint, was asked whether that is ready, and asks something each time.
+        let head = "c".repeat(40);
+        fs::write(r.d.path().join("head"), &head).unwrap();
+        fs::write(r.d.path().join("comparison"), "1").unwrap();
+        r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'ask-ready',1,1)", [&worker.id, &head]).unwrap();
+        turn("Which delimiter?");
+        heard_once("Which delimiter?").await;
+        turn("Which encoding?");
+        heard_once("Which encoding?").await;
+
+        // Its commit is under review when it answers the lead.
+        r.st.store.add_item(&worker.id, "assistant", "Codex", "Ready.", None, None, None).unwrap();
+        delivery::mark_ready(&r.st.store, &worker, &head, "its finish line").unwrap();
+        r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'review:test',1,1)", [&worker.id, &head]).unwrap();
+        r.st.store.add_item(&worker.id, "user", leads::SENDER, "Quote every field.", None, None, None).unwrap();
+        turn("Even the numbers?");
+        heard_once("Even the numbers?").await;
+
+        // Without a lead to hear it, the coordinator gets the end of the turn as before.
+        super::super::stop(&r.st, &lead.id).await.unwrap();
+        wait_status(&r.st, &lead.id, &["stopped"]).await;
+        assert!(!leads::quiet(&r.st.store.conn(), &worker.id).unwrap());
+    }
+}
+
+/// A question isn't lost with the lead that was reading it: stopped, failed, or cut off by a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_question_goes_to_the_coordinator_once_its_lead_is_gone() {
+    for case in ["stopped", "failed", "restart", "handoffs off"] {
+        let r = rig();
+        let lead = r.lead(json!({})).await;
+        let owner = r.owner(&lead.id).await;
+        fs::write(r.d.path().join("busy"), "").unwrap();
+        r.asks(&owner, 0, "CSV or JSON?").await;
+        eventually("the question", || r.heard("CSV or JSON?") == 1).await;
+        crate::projects::instructions::reconcile(&r.st, &r.sink).await;
+        assert_eq!(r.notes("CSV or JSON?"), 0, "{case}: the lead still has it");
+        match case {
+            "stopped" => {
+                super::super::stop(&r.st, &lead.id).await.unwrap();
+                // Its status change alone is enough.
+                eventually("the note", || r.notes("CSV or JSON?") == 1).await;
+            }
+            "failed" => r.st.store.set_thread_status(&lead.id, "failed", None).unwrap(),
+            "restart" => {
+                r.st.store.mark_threads_interrupted().unwrap();
+                r.st.workers.lock().await.remove(&lead.id);
+            }
+            _ => {
+                r.st.settings.write().unwrap().autonomous_handoffs = false;
+                autopilot::sync_enabled(&r.st);
+            }
+        }
+        for _ in 0..3 {
+            crate::projects::instructions::reconcile(&r.st, &r.sink).await;
+        }
+        assert_eq!(r.notes("CSV or JSON?"), 1, "{case}");
+        let _ = fs::remove_file(r.d.path().join("busy"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_lead_needs_outlives_its_next_turn() {
+    let r = rig();
+    let lead = r.lead(json!({})).await;
+    r.owner(&lead.id).await;
+    let wake = |text: &'static str| super::super::send(r.st.clone(), r.sink.clone(), &lead.id, text, "Council");
+    fs::write(r.d.path().join("says"), "Started.\n- **FOR_COORDINATOR:** which format?").unwrap();
+    wake("One").await.unwrap();
+    eventually("the first turn", || r.heard("One") == 1).await;
+    fs::remove_file(r.d.path().join("says")).unwrap();
+    wake("Two").await.unwrap();
+    eventually("the next turn", || r.heard("Two") == 1).await;
+    r.idle(&lead.id).await;
+    eventually("the note", || r.notes("which format?") == 1).await;
+    crate::projects::instructions::reconcile(&r.st, &r.sink).await;
+    assert_eq!((r.notes("which format?"), r.news(&lead)), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_handoffs_off_the_coordinator_hears_every_turn() {
     let r = rig();
     let lead = r.lead(json!({})).await;
     let owner = r.owner(&lead.id).await;
-    let turn = |says: &str| {
-        r.st.store.add_item(&owner.id, "assistant", "Codex", says, None, None, None).unwrap();
-        completed_turn(&r.st, &owner);
-    };
-    let row = |sql: &str| { r.st.store.conn().execute(sql, [&owner.id]).unwrap(); };
-    row("UPDATE threads SET backend='codex',session_id='cloud-thread-1' WHERE id=?1");
-    let heard_once = |text: &'static str| {
-        let r = &r;
-        let id = owner.id.clone();
-        async move {
-            for _ in 0..3 {
-                autopilot::advance(&r.st, &r.sink, &id).await;
-            }
-            eventually(text, || r.heard(text) == 1).await;
-            assert_eq!(r.notes(text), 0, "{text}");
-        }
-    };
+    let quiet = |id: &str| leads::quiet(&r.st.store.conn(), id).unwrap();
+    assert!(quiet(&owner.id) && quiet(&lead.id) && leads::listening(&r.st, &owner).is_some());
+    r.st.settings.write().unwrap().autonomous_handoffs = false;
+    autopilot::sync_enabled(&r.st);
+    assert!(!quiet(&owner.id) && !quiet(&lead.id) && leads::listening(&r.st, &owner).is_none());
+}
 
-    // Its branch is still at the commit it started from.
-    fs::write(r.d.path().join("head"), "b".repeat(40)).unwrap();
-    fs::write(r.d.path().join("comparison"), "0").unwrap();
-    turn("CSV or JSON?");
-    heard_once("CSV or JSON?").await;
-    turn("With a header row?");
-    heard_once("With a header row?").await;
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_cannot_start_work_again_that_was_closed_as_not_needed() {
+    let r = rig();
+    let lead = r.lead(json!({})).await;
+    let owner = r.owner(&lead.id).await;
+    fs::write(r.d.path().join("busy"), "").unwrap();
+    super::super::send(r.st.clone(), r.sink.clone(), &lead.id, "Go", "Council").await.unwrap();
+    wait_status(&r.st, &lead.id, &["working"]).await;
+    let _ = web_watch::summary(&r.st.store, &owner).unwrap();
+    r.call(Owner::Coordinator, "planner", "mark_worker_done", json!({"id": owner.id, "reason": "not wanted", "not_needed": true, "force": true})).await.unwrap();
+    let mut again = owner_args();
+    again["request_id"] = json!("owner-2");
+    r.refused(Owner::Lead, &lead.id, "spawn_worker", again, "isn't needed any more").await;
+    fs::remove_file(r.d.path().join("busy")).unwrap();
+    eventually("the lead to be done", || r.st.store.thread(&lead.id).unwrap().status == "done").await;
+}
 
-    // It never pushed, although Council asked it to once.
-    fs::remove_file(r.d.path().join("head")).unwrap();
-    r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,'','publish',1,1)", [&owner.id]).unwrap();
-    row("UPDATE threads SET updated_at=2 WHERE id=?1");
-    turn("Which folder?");
-    heard_once("Which folder?").await;
-
-    // It pushed a checkpoint, was asked whether that is ready, and asks something each time.
-    let head = "c".repeat(40);
-    fs::write(r.d.path().join("head"), &head).unwrap();
-    fs::write(r.d.path().join("comparison"), "1").unwrap();
-    r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'ask-ready',1,1)", [&owner.id, &head]).unwrap();
-    turn("Which delimiter?");
-    heard_once("Which delimiter?").await;
-    turn("Which encoding?");
-    heard_once("Which encoding?").await;
-
-    // Its commit is under review when it answers the lead.
-    r.st.store.add_item(&owner.id, "assistant", "Codex", "Ready.", None, None, None).unwrap();
-    delivery::mark_ready(&r.st.store, &owner, &head, "its finish line").unwrap();
-    r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'review:test',1,1)", [&owner.id, &head]).unwrap();
-    r.st.store.add_item(&owner.id, "user", leads::SENDER, "Quote every field.", None, None, None).unwrap();
-    turn("Even the numbers?");
-    heard_once("Even the numbers?").await;
-
-    // Without a lead to hear it, the coordinator gets the end of the turn as before.
-    super::super::stop(&r.st, &lead.id).await.unwrap();
-    wait_status(&r.st, &lead.id, &["stopped"]).await;
-    assert!(!leads::quiet(&r.st.store.conn(), &owner.id).unwrap());
+/// Everything is switched on while requests are open: a worker's is approved, a lead's isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn everything_switched_on_leaves_a_leads_open_request_alone() {
+    let r = rig();
+    let lead = r.lead(json!({})).await;
+    let worker = r.st.store.create_thread(&r.project.id, "Other", "-", "claude", "a", None, "edit_in_worktree", "coordinator").unwrap();
+    let mut answers = vec![];
+    for t in [&worker, &lead] {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        r.st.workers.lock().await.insert(t.id.clone(), super::worker::Registration::fixture(t.generation, tx));
+        r.st.store.add_item(&t.id, "approval", "Bash", "git push origin main", Some(&json!({"tool":"Bash","input":{"command":"git push origin main"}})), Some("open"), Some("req-x")).unwrap();
+        answers.push(rx);
+    }
+    super::super::approve_waiting(&r.st).await;
+    assert!(answers[0].try_recv().is_ok(), "the worker's request is answered");
+    assert!(answers[1].try_recv().is_err(), "the lead's isn't");
 }

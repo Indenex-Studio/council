@@ -1018,6 +1018,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
                 tokio::spawn(async move { super::autopilot::advance(&st, &sink, &id).await });
             }
+            super::leads::mind(st, sink, Some(&t.id));
             let quiet = was_running && ch.new == "idle" && super::leads::quiet(&st.store.conn(), &t.id).unwrap_or(false);
             if was_running && ch.new == "idle" && !t.cloud {
                 let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());

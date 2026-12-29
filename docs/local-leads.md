@@ -48,6 +48,7 @@ Council does the waiting. A lead ends its turn and costs nothing until Council w
 
 When all its workers are done and it has reported, Council marks the lead done and passes the report on.
 If you stop a lead, or it fails, its workers go on and the coordinator hears everything about them.
+That includes a question the lead got but hadn't answered. The same goes while Handoffs is off.
 Council doesn't start a stopped lead again by itself, except after Pause project or, with "Resume the
 workers" on, after a restart.
 

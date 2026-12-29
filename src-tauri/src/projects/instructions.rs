@@ -407,6 +407,7 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
         let step = format!("instructions:{thread_id}");
         super::steps::run(st, sink, step, std::time::Duration::from_secs(60), |st, sink| Box::pin(async move { pump(&st, &sink, &thread_id, false).await })).await;
     }
+    super::leads::mind(st, sink, None);
 }
 
 fn due_page(st: &AppState, now: i64, after: &str) -> Vec<String> {

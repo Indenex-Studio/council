@@ -36,7 +36,7 @@ pub(crate) fn init(c: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS lead_workers(
             thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
             lead_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-            created_at INTEGER NOT NULL, asked_at INTEGER);
+            created_at INTEGER NOT NULL, asked_at INTEGER, asked TEXT);
          CREATE INDEX IF NOT EXISTS lead_workers_lead ON lead_workers(lead_id);",
     )?;
     Ok(())
@@ -75,9 +75,14 @@ pub(crate) fn led(store: &Store, lead: &str) -> Result<Vec<Thread>> {
 }
 
 /// The lead that hears about this worker now. One that was stopped, failed or is done doesn't, and
-/// Council never starts one again that somebody stopped.
+/// Council never starts one again that somebody stopped. With Handoffs off none does, because
+/// nothing would wake it.
 pub(crate) fn listening(st: &AppState, worker: &Thread) -> Option<Thread> {
-    lead_of(&st.store, &worker.id).ok().flatten().filter(|l| matches!(l.status.as_str(), "idle" | "starting" | "working" | "waiting_for_you"))
+    lead_of(&st.store, &worker.id).ok().flatten().filter(|l| hears(st, l))
+}
+
+fn hears(st: &AppState, lead: &Thread) -> bool {
+    super::autopilot::enabled(st) && matches!(lead.status.as_str(), "idle" | "starting" | "working" | "waiting_for_you")
 }
 
 fn accepted(store: &Store, worker: &str) -> Result<bool> {
@@ -92,7 +97,7 @@ pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value
     ensure!(delivery::on(st), "A lead needs \"One worker owns each deliverable\" (Settings → Workers), because the cloud worker it starts has to own the work");
     ensure!(super::autopilot::enabled(st), "A lead needs Handoffs (Settings → Workers), because Council does its waiting");
     ensure!(st.store.project(project)?.github_repo.is_some(), "A lead works through cloud workers, and this project isn't on GitHub");
-    for key in ["review_of", "part_of", "output", "why_parallel", "files", "scope", "visual", "cloud", "hold_pr", "start_from_branch", "permission_profile"] {
+    for key in ["review_of", "part_of", "output", "why_parallel", "files", "scope", "visual", "cloud", "hold_pr", "start_from_branch", "permission_profile", "device"] {
         ensure!(args.get(key).is_none(), "Leave out {key} for a lead. It writes nothing: put what its cloud workers need in the task");
     }
     let mut out = args.clone();
@@ -102,6 +107,8 @@ pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value
     let issue = o.remove("issue").unwrap_or_default();
     o.insert("permission_profile".into(), json!("read_only"));
     o.insert("cloud".into(), json!(false));
+    // Not where Settings → Devices sends other local work: it runs beside Council.
+    o.insert("device".into(), json!("this"));
     Ok((out, json!({"issue": issue})))
 }
 
@@ -137,6 +144,8 @@ pub(crate) fn request(st: &AppState, g: &Grant, args: &Value) -> Result<Value> {
         ensure!(!accepted(&st.store, &t.id)?, "Thread {} finished this deliverable, and a lead has only one. Tell the coordinator what else is needed", t.number);
         if t.status != "done" {
             owner = Some(t);
+        } else {
+            ensure!(super::auto_publish::held(st, &t.id).is_none(), "Thread {} was closed because this work isn't needed any more, so don't start it again. End your turn", t.number);
         }
     }
     match owner {
@@ -161,9 +170,15 @@ pub(crate) fn request(st: &AppState, g: &Grant, args: &Value) -> Result<Value> {
 ///
 /// For a worker of a lead that hears about it, it never is: Council reads what the worker handed in,
 /// and its questions go to the lead. For a lead it isn't while it only waits for its workers, unless
-/// one of them waits for an answer that the lead didn't give, or the lead says it needs something.
-/// Once all its workers are done, [`close`] passes on what it said.
+/// one of them waits for an answer that the lead didn't give. What the lead says it needs is a note
+/// of its own ([`mind`]). Once all its workers are done, [`close`] passes on what it said.
+///
+/// With Handoffs off nobody watches for either, so everything is news.
 pub(crate) fn quiet(c: &Connection, thread: &str) -> Result<bool> {
+    super::autopilot::init(c)?;
+    if !c.query_row("SELECT EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id='' AND action='enabled_since')", [], |r| r.get::<_, bool>(0))? {
+        return Ok(false);
+    }
     let heard: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM lead_workers w JOIN threads l ON l.id=w.lead_id WHERE w.thread_id=?1 AND l.status IN ('idle','starting','working','waiting_for_you'))",
         [thread], |r| r.get(0))?;
@@ -174,17 +189,12 @@ pub(crate) fn quiet(c: &Connection, thread: &str) -> Result<bool> {
         "SELECT count(*),count(*) FILTER (WHERE t.status<>'done'),count(w.asked_at) FILTER (WHERE t.status<>'done')
          FROM lead_workers w JOIN threads t ON t.id=w.thread_id WHERE w.lead_id=?1",
         [thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    if all == 0 || asked > 0 {
-        return Ok(false);
-    }
-    if open == 0 {
-        return Ok(true);
-    }
-    Ok(!last_words(c, thread)?.is_some_and(|s| reports(&s)))
+    Ok(all > 0 && (open == 0 || asked == 0 || last_words(c, thread)?.is_some_and(|s| reports(&s))))
 }
 
 fn reports(said: &str) -> bool {
-    said.lines().any(|l| l.trim_start().starts_with(REPORT))
+    // Also in bold, in a list or in a quote.
+    said.lines().any(|l| l.replace(['*', '`'], "").trim_start_matches(['-', '>', ' ', '\t']).starts_with(REPORT))
 }
 
 fn last_words(c: &Connection, thread: &str) -> Result<Option<String>> {
@@ -194,7 +204,7 @@ fn last_words(c: &Connection, thread: &str) -> Result<Option<String>> {
 
 /// Somebody answered this worker.
 pub(crate) fn answered(store: &Store, worker: &str) -> Result<()> {
-    store.conn().execute("UPDATE lead_workers SET asked_at=NULL WHERE thread_id=?1", [worker])?;
+    store.conn().execute("UPDATE lead_workers SET asked_at=NULL,asked=NULL WHERE thread_id=?1", [worker])?;
     Ok(())
 }
 
@@ -219,12 +229,82 @@ pub(super) async fn question(st: &Arc<AppState>, sink: &Sink, worker: &Thread, t
         return false;
     }
     // First: a lead that answers at once clears it again.
-    let marked = st.store.conn().execute("UPDATE lead_workers SET asked_at=?2 WHERE thread_id=?1", params![worker.id, now_ms()]);
+    let marked = st.store.conn().execute("UPDATE lead_workers SET asked_at=?2,asked=?3 WHERE thread_id=?1", params![worker.id, now_ms(), text]);
     if marked.is_err() {
         return false;
     }
-    tell(st, sink, worker, &format!(
-        "[Council] {text}\nAnswer it with message_worker if your task settles it. If the user or the coordinator has to decide, end your message with a line `{REPORT} <the question>`.")).await
+    let told = tell(st, sink, worker, &format!(
+        "[Council] {text}\nAnswer it with message_worker if your task settles it. If the user or the coordinator has to decide, end your message with a line `{REPORT} <the question>`.")).await;
+    if !told {
+        // The caller tells the coordinator now.
+        let _ = answered(&st.store, &worker.id);
+    }
+    told
+}
+
+/// Give the coordinator what would otherwise be lost, once each: what a lead said it needs, whatever
+/// it does next, and the open questions of workers whose lead no longer hears them. Runs when a
+/// lead's status changes and on every heartbeat tick, because a restart changes it silently.
+pub(super) fn mind(st: &AppState, sink: &Sink, only: Option<&str>) {
+    let run = || -> Result<()> {
+        let ids: Vec<String> = {
+            let c = st.store.conn();
+            let mut q = c.prepare(
+                "SELECT DISTINCT w.lead_id FROM lead_workers w JOIN threads t ON t.id=w.thread_id WHERE t.status<>'done' AND (?1 IS NULL OR w.lead_id=?1)")?;
+            let rows = q.query_map([only], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in ids {
+            let lead = st.store.thread(&id)?;
+            // A pause stops a lead, and the resume starts it again.
+            if super::pause::is(st, &lead.project_id) {
+                continue;
+            }
+            if super::autopilot::enabled(st) && !matches!(lead.status.as_str(), "starting" | "working") {
+                pass_on_needs(st, sink, &lead)?;
+            }
+            if !hears(st, &lead) {
+                pass_on_questions(st, sink, &lead)?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = run() {
+        eprintln!("council: couldn't look after the leads: {e:#}");
+    }
+}
+
+fn pass_on_needs(st: &AppState, sink: &Sink, lead: &Thread) -> Result<()> {
+    let said: Vec<(String, String)> = {
+        let c = st.store.conn();
+        super::autopilot::init(&c)?;
+        // Before its first worker, the end of its turn is ordinary news.
+        let mut q = c.prepare(
+            "SELECT i.id,i.text FROM thread_items i WHERE i.thread_id=?1 AND i.kind='assistant' AND instr(i.text,?2)>0
+               AND i.created_at>=(SELECT min(created_at) FROM lead_workers WHERE lead_id=?1)
+               AND NOT EXISTS(SELECT 1 FROM autopilot_actions a WHERE a.thread_id=?1 AND a.action='said:'||i.id)
+             ORDER BY i.created_at,i.rowid")?;
+        let rows = q.query_map([&lead.id, REPORT.trim_end_matches(':')], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, text) in said.iter().filter(|(_, text)| reports(text)) {
+        let short: String = text.chars().take(1500).collect();
+        super::autopilot::report_once(st, sink, lead, "", &format!("said:{id}"), &format!(
+            "Lead {} \"{}\" needs something from you while its workers go on. Answer it with message_worker. It said: {short}", lead.number, lead.title))?;
+    }
+    Ok(())
+}
+
+fn pass_on_questions(st: &AppState, sink: &Sink, lead: &Thread) -> Result<()> {
+    for w in led(&st.store, &lead.id)?.iter().filter(|w| w.status != "done") {
+        let open: Option<(i64, String)> = st.store.conn().query_row(
+            "SELECT asked_at,asked FROM lead_workers WHERE thread_id=?1 AND asked_at IS NOT NULL AND asked IS NOT NULL", [&w.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((at, text)) = open else { continue };
+        super::autopilot::report_once(st, sink, w, "", &format!("asked:{at}"), &format!(
+            "{text}\nLead {} doesn't answer it any more, so answer it yourself with message_worker. Ask the user only when the decision is really theirs.", lead.number))?;
+        st.store.conn().execute("UPDATE lead_workers SET asked_at=NULL,asked=NULL WHERE thread_id=?1 AND asked_at=?2", params![w.id, at])?;
+    }
+    Ok(())
 }
 
 /// A worker is done. Once its deliverable was accepted the lead reports; otherwise somebody closed
