@@ -27,7 +27,7 @@ beforeEach(() => {
   vi.spyOn(app, "refreshStatus").mockResolvedValue();
   vi.spyOn(api, "signinStart").mockResolvedValue({ state: "waiting" });
   vi.spyOn(api, "signinWait").mockImplementation(() => new Promise((r) => (end = r)));
-  vi.spyOn(api, "signinCancel").mockResolvedValue(true);
+  vi.spyOn(api, "signinCancel").mockResolvedValue({ gone: true, left: null });
   vi.spyOn(api, "signinTerminal").mockResolvedValue("env A=/b claude auth login");
   vi.spyOn(api, "signinCheck").mockResolvedValue({ result: "not_signed_in" });
   vi.spyOn(api, "signinSave").mockResolvedValue({ state: "saved", account_id: "n" });
@@ -95,7 +95,7 @@ it("cancels, and can try again", async () => {
 });
 
 it("doesn't ask again by itself when stopping can't be confirmed", async () => {
-  vi.mocked(api.signinCancel).mockResolvedValueOnce(false);
+  vi.mocked(api.signinCancel).mockResolvedValueOnce({ gone: false, left: null });
   await click("Continue with Claude");
   await click("Cancel sign-in");
   expect(text()).toContain("couldn’t be closed");
@@ -126,7 +126,7 @@ it("stops when the time is up", async () => {
   expect(api.signinCancel).toHaveBeenCalledTimes(1);
 });
 
-it.each([["workers_running", "Workers are using this account"], ["port_busy", "port Codex needs"], ["cli_outdated", "Update it"]] as const)("explains %s", async (reason, says) => {
+it.each([["workers_running", "Workers or replies are using this account"], ["port_busy", "port Codex needs"], ["cli_outdated", "Update it"]] as const)("explains %s", async (reason, says) => {
   vi.mocked(api.signinStart).mockResolvedValue({ state: "failed", reason });
   await click("Continue with ChatGPT");
   expect(text()).toContain(says);
@@ -141,4 +141,62 @@ it("stops the sign-in when the user leaves", async () => {
   view = mount(AccountSignIn, { target: document.body });
   await settle();
   expect(button("Continue with Claude")!.disabled).toBe(false);
+});
+
+it("warns about an account that is already here, and where the sign-in stays", async () => {
+  await click("Continue with Claude");
+  end(fresh({ same_as: "Work", folder: "/h/.claude-council-1" }));
+  await settle();
+  expect(text()).toContain("This is the account that Work uses");
+  expect(text()).toContain("the sign-in stays in /h/.claude-council-1");
+  expect(button("Add account")).toBeUndefined();
+  await click("Add anyway");
+  expect(api.signinSave).toHaveBeenCalledTimes(1);
+});
+
+it("says what to look out for when Codex can't tell", async () => {
+  app.accounts = [...app.accounts, { id: "x", kind: "codex", name: "Team", folder: null }];
+  await click("Continue with ChatGPT");
+  end(fresh({ email: null }));
+  await settle();
+  expect(text()).toContain("it may be the same as Team");
+});
+
+it.each([
+  [{ state: "changed", email: "b@example.com", previous_email: "a@example.com" }, "Work is now signed in as b@example.com, not a@example.com"],
+  [{ state: "kept" }, "Work is still signed in to the same account"],
+  [{ state: "signed_out" }, "Work is signed out now"],
+  [null, "it may need signing in again"],
+] as const)("says after Cancel what the account holds: %j", async (left, says) => {
+  vi.mocked(api.signinCancel).mockResolvedValue({ gone: true, left });
+  signIn.reconnect(work);
+  await settle();
+  await click("Sign in again");
+  // The program's own end can be reported first, and says less.
+  let cancelled: (v: { gone: boolean; left: typeof left }) => void = () => {};
+  vi.mocked(api.signinCancel).mockImplementation(() => new Promise((r) => (cancelled = r)));
+  await click("Cancel sign-in");
+  end({ state: "stopped" });
+  await settle();
+  cancelled({ gone: true, left });
+  await settle();
+  expect(text()).toContain(says);
+});
+
+it("offers a test prompt when Codex can't confirm a sign-in from the terminal", async () => {
+  const team = { id: "x", kind: "codex" as const, name: "Team", folder: null };
+  app.accounts = [...app.accounts, team];
+  vi.mocked(api.signinStart).mockResolvedValue({ state: "terminal", command: "codex login" });
+  vi.mocked(api.signinCheck).mockResolvedValue({ result: "unchanged" });
+  const test = vi.spyOn(app, "runTest").mockResolvedValue();
+  signIn.reconnect(team);
+  await settle();
+  await click("Sign in again");
+  expect(button("Close and send a test prompt")).toBeUndefined();
+  await click("I’ve finished");
+  expect(text()).toContain("Codex can’t show");
+  await click("Close and send a test prompt");
+  expect(api.signinCancel).toHaveBeenCalledTimes(1);
+  expect(test).toHaveBeenCalledExactlyOnceWith("x");
+  expect(button("Continue with Claude")).toBeTruthy();
 });

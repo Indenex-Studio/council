@@ -88,7 +88,7 @@ Each account is one CLI config folder:
 To add an account, open Settings → Accounts and choose **Continue with Claude** or **Continue with ChatGPT**.
 Council makes a new folder (`~/.claude-council-1`, `~/.codex-council-1` and so on) and starts the provider's own
 `claude auth login` or `codex login`, which opens your browser. **Sign in again** does the same for an account
-you already have. If no page opens, Council shows the command to run in a terminal instead. This works only on the computer
+you already have; its workers and replies wait until the sign-in ends. If no page opens, Council shows the command to run in a terminal instead. This works only on the computer
 Council runs on, not from a paired device. A folder that you signed in to yourself can still be added by its path.
 
 Leave the folder empty for the default account. (Council then *unsets* the variable: pointing

@@ -3,7 +3,7 @@
   // sign-in in the browser; this shows where it stands. Nothing here asks for a password or code.
   import { onMount, tick } from "svelte";
   import { isRemote, type BackendKind } from "./api.svelte";
-  import type { Outcome, SaveFailure, SignInTarget, StartFailure, UnconfirmedReason } from "./accountSignin/model";
+  import type { Left, Outcome, SaveFailure, SignInTarget, StartFailure, UnconfirmedReason } from "./accountSignin/model";
   import { signIn } from "./accountSignin/session.svelte";
   import { app } from "./state.svelte";
   import BackendMark from "./BackendMark.svelte";
@@ -43,7 +43,7 @@
     cli_missing: (k) => `${program(k)} isn't installed, or Council can't find it. Install it, or set its path in Settings.`,
     cli_outdated: () => "This version of Claude Code can lose a sign-in. Update it, then try again.",
     port_busy: () => "Another program is using the port Codex needs, perhaps another Codex sign-in. Finish or close it, then try again.",
-    workers_running: () => "Workers are using this account. Stop them first, then try again.",
+    workers_running: () => "Workers or replies are using this account. Stop them or let them finish, then try again.",
     shared_profile: () => "This account shares its folder or sign-in file with another one, so signing in here would change both. Add a new account instead.",
     profile_unclear: (k) => `Council can't tell which sign-in ${program(k)} uses in this folder, so it changed nothing. An API key or a setting may be in charge there. Add a new account instead.`,
     busy: () => "The earlier sign-in is still closing. Try again in a moment.",
@@ -61,11 +61,23 @@
     name_taken: "Another account has that name. Choose a different one.",
     could_not_save: "Council couldn't add the account. Check the name (48 characters at most) and try again.",
   };
+  // What the account holds after a sign-in that was stopped.
+  function now(l: Left, t: SignInTarget): string {
+    const who = t.mode === "reconnect" ? t.name : "The account";
+    switch (l.state) {
+      case "changed": return `But the browser had already finished: ${who} is now signed in as ${l.email}, not ${l.previous_email}.`;
+      case "kept": return `${who} is still signed in to the same account.`;
+      case "signed_out": return `${who} is signed out now, so sign in again before you use it.`;
+      case "stored": return `But the browser had already finished, so that sign-in stays in ${l.folder}. Council doesn’t use it.`;
+    }
+  }
+  // Codex accounts already here. Codex doesn't say whether a new one is the same.
+  const others = $derived(app.accounts.filter((x) => x.kind === "codex" && !(s.phase !== "choosing" && s.attempt.target.mode === "reconnect" && s.attempt.target.accountId === x.id)).map((x) => x.name));
   function ended(o: Outcome, t: SignInTarget): { title: string; text: string } {
     const again = t.mode === "reconnect" ? ` If ${t.name} was signed in before, it may need signing in again.` : "";
     switch (o.kind) {
-      case "cancelled": return { title: "Sign-in cancelled", text: `You can close the browser tab.${again}` };
-      case "timed_out": return { title: "Sign-in timed out", text: `Nobody finished it within 10 minutes.${again}` };
+      case "cancelled": return { title: "Sign-in cancelled", text: `You can close the browser tab. ${o.left ? now(o.left, t) : again}` };
+      case "timed_out": return { title: "Sign-in timed out", text: `It wasn’t finished within 10 minutes. ${o.left ? now(o.left, t) : again}` };
       case "failed": return { title: "Sign-in didn't start", text: START[o.reason](t.kind) };
       case "unconfirmed": return { title: "Sign-in not confirmed", text: `${CHECK[o.reason]}${o.reason === "not_signed_in" ? "" : again}` };
     }
@@ -129,9 +141,11 @@
             {#if kind === "claude"}If the page gives you a code, paste it into the terminal, not here.{:else if s.command.endsWith("--device-auth")}Enter the code it shows on that page. Device codes must be turned on in ChatGPT’s security settings.{/if}
           </p>
           <div class="command"><code>{s.command}</code><CopyButton text={s.command} /></div>
-          {#if s.note}<div class="error-box small" role="alert">{CHECK[s.note]}</div>{/if}
+          {@const again = s.note === "unchanged" && kind === "codex" && a.target.mode === "reconnect" ? a.target.accountId : null}
+          {#if s.note}<div class="error-box small" role="alert">{again ? "Codex can’t show whether this sign-in is new. If the terminal said it worked, close this and send a test prompt." : CHECK[s.note]}</div>{/if}
           <div class="row wrap">
             <button class="primary" onclick={() => signIn.send({ type: "terminal_check_requested", attemptId: a.id })} disabled={s.checking}>{s.checking ? "Checking…" : "I’ve finished"}</button>
+            {#if again}<button onclick={() => signIn.testInstead(a.id, again)} disabled={s.checking}>Close and send a test prompt</button>{/if}
             <button onclick={cancel}>Cancel sign-in</button>
           </div>
         {:else}
@@ -151,22 +165,26 @@
           <button onclick={close}>Close</button>
         </div>
       {:else if s.phase === "review" || s.phase === "saving"}
-        {@const { email, previousEmail, environment } = s.account}
+        {@const { email, previousEmail, environment, sameAs, folder } = s.account}
         {@const isNew = a.target.mode === "new"}
         <strong>{email ? `Signed in as ${email}` : `Signed in to ${brand(kind)}`}</strong>
         {#if !isNew && email && previousEmail && email !== previousEmail}
           <div class="error-box small" role="alert">{a.target.mode === "reconnect" ? a.target.name : ""} was signed in as {previousEmail} before. It now uses {email}.</div>
         {:else if !email}
-          <p class="small muted">{program(kind)} doesn’t say which account this is, so name it for the one you just used.</p>
+          <p class="small muted">{program(kind)} doesn’t say which account this is, so name it for the one you just used.{#if others.length} If your browser was already signed in, it may be the same as {others.join(" or ")}.{/if}</p>
+        {/if}
+        {#if sameAs}
+          <div class="error-box small" role="alert">{isNew ? "This is" : "That is also"} the account that {sameAs} uses. Two of the same share one limit, and a second review from it isn’t a second opinion.</div>
         {/if}
         {#if environment.length}
           <div class="error-box small">Council was started with {environment.join(", ")} set. Workers may use that instead of this account.</div>
         {/if}
         <form class="row wrap" onsubmit={(ev) => { ev.preventDefault(); signIn.send({ type: "save_requested", attemptId: a.id, name }); }}>
           {#if isNew}<input type="text" class="grow" bind:value={name} maxlength="48" aria-label="Account name" disabled={s.phase === "saving"} />{/if}
-          <button type="submit" class="primary" disabled={s.phase === "saving" || (isNew && !name.trim())}>{s.phase === "saving" ? "Saving…" : isNew ? "Add account" : "Done"}</button>
+          <button type="submit" class="primary" disabled={s.phase === "saving" || (isNew && !name.trim())}>{s.phase === "saving" ? "Saving…" : isNew ? (sameAs ? "Add anyway" : "Add account") : "Done"}</button>
           {#if isNew}<button type="button" onclick={close} disabled={s.phase === "saving"}>Don’t add it</button>{/if}
         </form>
+        {#if isNew && folder}<p class="small muted">If you don’t add it, the sign-in stays in {folder}, and Council doesn’t use it.</p>{/if}
         {#if s.phase === "review" && s.saveError}<div class="error-box small" role="alert">{SAVE[s.saveError]}</div>{/if}
       {:else if s.phase === "saved"}
         <div class="row wrap" role="status">

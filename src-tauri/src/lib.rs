@@ -31,6 +31,7 @@ pub mod settings_patch;
 mod selftest;
 pub mod setup;
 pub mod signin;
+pub mod account_gate;
 pub mod state;
 pub mod store;
 mod dbguard;

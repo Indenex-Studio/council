@@ -586,6 +586,11 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
     if t.kind == "worker" && crate::projects::pause::is(st, &t.project_id) {
         return Ok(Some(crate::projects::pause::plan(t)));
     }
+    // New work waits in the queue. A worker that has started before waits in its own task instead
+    // (worker::wait_for_sign_in), so a message to it isn't refused.
+    if t.kind == "worker" && t.session_id.is_none() && t.account_id.as_deref().is_some_and(|a| st.gate.is_closed(a)) {
+        return Ok(Some(crate::account_gate::plan(t)));
+    }
     let Some((config, capacity)) = planner_state(st, t)? else { return Ok(None) };
     let mut p = planner::plan(&config);
     ensure!(

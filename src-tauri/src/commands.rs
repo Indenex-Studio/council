@@ -100,17 +100,30 @@ pub fn account_remove(st: State<'_, Shared>, id: String) -> R<()> {
 #[tauri::command]
 pub async fn signin_start(st: State<'_, Shared>, attempt: String, kind: String, account_id: Option<String>) -> R<signin::Started> {
     let kind = BackendKind::parse(&kind).map_err(err)?;
-    signin::start(st.inner(), &attempt, kind, account_id.as_deref()).await.map_err(err)
+    let r = signin::start(st.inner(), &attempt, kind, account_id.as_deref()).await.map_err(err);
+    // One that didn't start, or that replaced another, can have held work up for a moment.
+    work_goes_on(st.inner());
+    r
 }
 
 #[tauri::command]
 pub async fn signin_wait(st: State<'_, Shared>, attempt: String) -> R<signin::Ended> {
-    signin::wait(st.inner(), &attempt).await.map_err(err)
+    let r = signin::wait(st.inner(), &attempt).await.map_err(err);
+    work_goes_on(st.inner());
+    r
 }
 
 #[tauri::command]
-pub async fn signin_cancel(st: State<'_, Shared>, attempt: String) -> R<bool> {
-    signin::cancel(st.inner(), &attempt).await.map_err(err)
+pub async fn signin_cancel(st: State<'_, Shared>, attempt: String) -> R<signin::Cancelled> {
+    let r = signin::cancel(st.inner(), &attempt).await.map_err(err);
+    work_goes_on(st.inner());
+    r
+}
+
+/// Queued work that waited for the sign-in starts now, not at the next heartbeat.
+fn work_goes_on(st: &Shared) {
+    let st = st.clone();
+    tauri::async_runtime::spawn(async move { projects::coordinator::start_queued(&st, &st.sink()).await });
 }
 
 #[tauri::command]
@@ -120,7 +133,9 @@ pub async fn signin_terminal(st: State<'_, Shared>, attempt: String, unreachable
 
 #[tauri::command]
 pub async fn signin_check(st: State<'_, Shared>, attempt: String) -> R<signin::ProfileCheck> {
-    signin::check(st.inner(), &attempt).await.map_err(err)
+    let r = signin::check(st.inner(), &attempt).await.map_err(err);
+    work_goes_on(st.inner());
+    r
 }
 
 #[tauri::command]
@@ -158,6 +173,7 @@ pub async fn setup_status(st: State<'_, Shared>) -> R<SetupReport> {
 pub async fn setup_test_prompt(st: State<'_, Shared>, id: String) -> R<setup::TestResult> {
     let st = st.inner().clone();
     let a = st.store.account(&id).map_err(err)?;
+    let Some(_use) = st.gate.try_enter(&id) else { return Err("This account is being signed in to. Finish that first.".into()) };
     let dir = st.paths.new_scratch("check").map_err(err)?;
     let spec = chats::seat_spec(&st, &a, dir.clone()).await;
     let r = match spec {

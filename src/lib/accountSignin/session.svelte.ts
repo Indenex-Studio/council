@@ -10,6 +10,7 @@ export class SignIn {
   state: SignInState = $state.raw(createSignIn(crypto.randomUUID(), SETTINGS, isRemote));
   /** The page opened but couldn't connect back, so opening it by hand won't help either. */
   private unreachable = false;
+  private stopped: Promise<void> = Promise.resolve();
 
   /** A sign-in is under way, so no other can start. */
   get busy() {
@@ -28,6 +29,14 @@ export class SignIn {
     this.unreachable = unreachable;
     this.send({ type: "terminal_requested", attemptId });
   }
+  /** Codex can't show that a sign-in from a terminal is new, but a reply shows that it works. */
+  async testInstead(attemptId: string, accountId: string) {
+    this.send({ type: "cancel_requested", attemptId });
+    await this.stopped;
+    if (this.state.phase !== "ended" || this.state.attempt.id !== attemptId) return;
+    this.send({ type: "dismissed", attemptId });
+    await app.runTest(accountId);
+  }
   opened() {
     this.send({ type: "context_changed", context: SETTINGS });
   }
@@ -41,7 +50,7 @@ export class SignIn {
     if (now === was) return;
     this.state = now;
     const stop = stopNeeded(now);
-    if (stop && e.type !== "stop_unconfirmed" && (stop !== stopNeeded(was) || e.type === "cancel_requested")) void this.stop(stop);
+    if (stop && e.type !== "stop_unconfirmed" && (stop !== stopNeeded(was) || e.type === "cancel_requested")) this.stopped = this.stop(stop);
     if (now.phase === "choosing") return;
     const id = now.attempt.id;
     if (now.phase === "starting") void this.start(id, now.attempt.target);
@@ -63,6 +72,8 @@ export class SignIn {
     this.send({ type: "browser_waiting", attemptId });
     try {
       const end = await api.signinWait(attemptId);
+      // Cancelled meanwhile: `stop` reports how it ended and what it left.
+      if (stopNeeded(this.state) === attemptId) return;
       const { state: s } = this;
       const mine = s.phase !== "choosing" && s.attempt.id === attemptId ? s.phase : null;
       if (end.state === "checked") this.send({ type: "profile_checked", attemptId, check: end.check });
@@ -76,8 +87,8 @@ export class SignIn {
   }
 
   private async stop(attemptId: string) {
-    const gone = await api.signinCancel(attemptId).catch(() => false);
-    this.send({ type: gone ? "stopped" : "stop_unconfirmed", attemptId });
+    const r = await api.signinCancel(attemptId).catch(() => null);
+    this.send(r?.gone ? { type: "stopped", attemptId, left: r.left } : { type: "stop_unconfirmed", attemptId });
   }
 
   private async toTerminal(attemptId: string) {

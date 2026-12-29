@@ -380,6 +380,7 @@ pub(super) async fn launch(
     if let Err(e) = super::autopilot::promise_finish_marker(st, &t.id) {
         eprintln!("council: couldn't record the finish-trailer request for thread {}: {e:#}", t.number);
     }
+    let _use = st.gate.try_enter(&account.id).ok_or_else(|| crate::account_gate::held(account))?;
     Client {
         program: &program,
         account,
@@ -403,7 +404,7 @@ pub(super) async fn launch(
     )
     .await
     // A pause is no trouble with the folder, and the caller has to recognize it.
-    .map_err(|e| if super::pause::caused(&e) { e } else { anyhow::anyhow!("{e:#} For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()) })
+    .map_err(|e| if super::pause::caused(&e) || crate::account_gate::caused(&e) { e } else { anyhow::anyhow!("{e:#} For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()) })
 }
 
 /// Nothing is sent to this session while the guard lives.
@@ -428,6 +429,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
     // thread that was already done is the user's own choice.
     anyhow::ensure!(t.status == "done" || st.store.thread(&t.id)?.status != "done",
         "This thread was marked done before the message could be sent; resume it first");
+    let _use = st.gate.enter(&account.id).await;
     let turn = web_turns::begin(&st.store, &t.id)?;
     web_turns::keep(&st.store, &t.id, turn, message)?;
     let sent = Client {

@@ -290,11 +290,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "signin_wait": {
         const id = args.attempt;
         const email = signin?.kind === "claude" ? "new@example.com" : null;
-        return new Promise((done) => setTimeout(() => done(signin?.id === id && !signin?.terminal ? { state: "checked", check: { result: "fresh", email, previous_email: null, environment: [] } } : { state: "stopped" }), 4000));
+        return new Promise((done) => setTimeout(() => done(signin?.id === id && !signin?.terminal ? { state: "checked", check: { result: "fresh", email, previous_email: null, environment: [], same_as: null, folder: signin?.account ? null : `/home/user/.${signin?.kind}-council-1` } } : { state: "stopped" }), 4000));
       }
-      case "signin_cancel": signin = null; return true;
+      case "signin_cancel": { const left = signin?.account ? { state: "kept" } : null; signin = null; return { gone: true, left }; }
       case "signin_terminal": if (signin) signin.terminal = true; return `env CLAUDE_CONFIG_DIR=/home/user/.claude-council-1 /home/user/.local/bin/claude auth login`;
-      case "signin_check": return { result: "not_signed_in" };
+      case "signin_check": return { result: signin?.account ? "unchanged" : "not_signed_in" };
       case "signin_save": {
         const acc = signin?.account ?? { id: crypto.randomUUID(), kind: signin!.kind, name: String(args.name), folder: `/home/user/.${signin!.kind}-council-1` };
         if (!signin?.account) accounts = [...accounts, acc];

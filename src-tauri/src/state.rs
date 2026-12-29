@@ -80,6 +80,8 @@ pub struct AppState {
     pub(crate) instruction_cursor: Mutex<String>,
     /// Codex cloud launch cooldowns and learned per-account limits (projects::cloud_capacity).
     pub(crate) cloud_capacity: Mutex<crate::projects::cloud_capacity::Book>,
+    /// Keeps work off an account while it is being signed in to.
+    pub(crate) gate: crate::account_gate::Gate,
     /// The account sign-in under way, if any.
     pub signin: crate::signin::Desk,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
@@ -131,6 +133,7 @@ impl AppState {
             dispatch_health: Default::default(),
             instruction_cursor: Default::default(),
             cloud_capacity: Default::default(),
+            gate: Default::default(),
             signin: Default::default(),
             selftest: crate::selftest::mode(),
         }

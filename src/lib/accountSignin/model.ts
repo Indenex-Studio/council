@@ -33,7 +33,18 @@ export interface VerifiedAccount {
   previousEmail: string | null;
   /** Names of variables Council was started with that its workers may use instead of this sign-in. */
   environment: string[];
+  /** The name of another account in Council with the same email. Codex doesn't tell. */
+  sameAs: string | null;
+  /** A new account's folder. The sign-in stays there even if the user doesn't add it. */
+  folder: string | null;
 }
+
+/** What a cancelled or timed-out sign-in left in its profile. The browser may have finished just before. */
+export type Left =
+  | { state: "changed"; email: string; previous_email: string }
+  | { state: "kept" }
+  | { state: "signed_out" }
+  | { state: "stored"; folder: string };
 
 const UNCONFIRMED = ["unchanged", "not_finished", "not_subscription", "not_signed_in", "could_not_check"] as const;
 const START_FAILURES = ["cli_missing", "cli_outdated", "port_busy", "workers_running", "shared_profile", "profile_unclear", "busy", "could_not_start"] as const;
@@ -46,9 +57,9 @@ const known = <T extends string>(list: readonly T[], v: string): T => list.find(
 
 /** Why an attempt ended without an account to review. */
 export type Outcome =
-  | { kind: "cancelled" }
+  | { kind: "cancelled"; left?: Left }
   /** The time limit passed and the CLI is confirmed stopped. */
-  | { kind: "timed_out" }
+  | { kind: "timed_out"; left?: Left }
   /** The CLI ended by itself, but no new sign-in was verified. */
   | { kind: "unconfirmed"; reason: UnconfirmedReason }
   | { kind: "failed"; reason: StartFailure };
@@ -110,7 +121,7 @@ export type SignInContextEvent = { type: "context_changed"; context: SignInConte
  * a subscription: a sign-in billed through an API key is "not_subscription".
  */
 export type ProfileCheck =
-  | { result: "fresh"; email: string | null; previous_email?: string | null; environment?: string[] }
+  | { result: "fresh"; email: string | null; previous_email?: string | null; environment?: string[]; same_as?: string | null; folder?: string | null }
   /** "unchanged": the sign-in from before is still there, so this attempt proved nothing. */
   | { result: UnconfirmedReason };
 
@@ -127,7 +138,7 @@ export type SignInBackendEvent = { attemptId: string } & (
   /** The backend gave up waiting. The CLI may still be running. */
   | { type: "time_limit_reached" }
   /** The CLI is confirmed gone, for whatever reason. */
-  | { type: "stopped" }
+  | { type: "stopped"; left?: Left | null }
   | { type: "stop_unconfirmed" }
   /** The CLI is confirmed gone and its profile was checked. */
   | { type: "profile_checked"; check: ProfileCheck }
@@ -234,6 +245,7 @@ function onBackend(s: SignInState, e: SignInBackendEvent): SignInState {
       return running ? to(s, { phase: "stopping", attempt, because: "timed_out", stopUnconfirmed: false }) : s;
     case "stop_unconfirmed":
       if (s.phase === "terminal" && !s.command) return to(s, { phase: "stopping", attempt, because: "cancelled", stopUnconfirmed: true });
+      if (running) return to(s, { phase: "stopping", attempt, because: "timed_out", stopUnconfirmed: true });
       return s.phase === "stopping" && !s.stopUnconfirmed
         ? to(s, { phase: "stopping", attempt, because: s.because, stopUnconfirmed: true })
         : s;
@@ -243,7 +255,10 @@ function onBackend(s: SignInState, e: SignInBackendEvent): SignInState {
         ? to(s, { phase: "ended", attempt, outcome: { kind: "failed", reason: known(START_FAILURES, e.reason) } })
         : s;
     case "stopped":
-      if (s.phase === "stopping") return to(s, { phase: "ended", attempt, outcome: { kind: s.because } });
+      if (s.phase === "stopping") {
+        const left = plainLeft(e.left);
+        return to(s, { phase: "ended", attempt, outcome: left ? { kind: s.because, left } : { kind: s.because } });
+      }
       return running ? to(s, { phase: "checking", attempt }) : s;
     case "profile_checked":
       // Cancelled or timed out first: that stands, even if the sign-in went through.
@@ -275,6 +290,8 @@ function checked(s: SignInState, attempt: Attempt, check: ProfileCheck): SignInS
       email: plainEmail(check.email),
       previousEmail: plainEmail(check.previous_email ?? null),
       environment: (check.environment ?? []).filter((n) => /^[A-Z][A-Z0-9_]{0,63}$/.test(n)),
+      sameAs: typeof check.same_as === "string" ? check.same_as.slice(0, 48) : null,
+      folder: plainFolder(check.folder),
     };
     return to(s, { phase: "review", attempt, account, name, saves: 0, saveError: null });
   }
@@ -334,6 +351,26 @@ function to(s: SignInState, phase: Phase): SignInState {
 }
 
 const copyContext = (c: SignInContext): SignInContext => ({ view: c.view, projectId: c.projectId });
+
+const plainFolder = (v: unknown): string | null => (typeof v === "string" && /^\/[^\p{C}?]{1,500}$/u.test(v) ? v : null);
+
+function plainLeft(l: Left | null | undefined): Left | null {
+  switch (l?.state) {
+    case "changed": {
+      const [email, previous_email] = [plainEmail(l.email), plainEmail(l.previous_email)];
+      return email && previous_email ? { state: "changed", email, previous_email } : null;
+    }
+    case "stored": {
+      const folder = plainFolder(l.folder);
+      return folder ? { state: "stored", folder } : null;
+    }
+    case "kept":
+    case "signed_out":
+      return { state: l.state };
+    default:
+      return null;
+  }
+}
 
 /** Only something shaped like an email address is ever shown, never an address to open or CLI text. */
 function plainEmail(v: string | null): string | null {

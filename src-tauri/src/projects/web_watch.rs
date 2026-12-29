@@ -768,6 +768,7 @@ async fn dismiss_session(st: &AppState, session: &str, account: &str) {
         if crate::chats::exhausted(st, &account.id) {
             return Ok(());
         }
+        let _use = st.gate.enter(&account.id).await;
         let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
         let dir = tempfile::tempdir_in(&st.paths.runtime)?;
         crate::backends::claude::cloud::Client { program: &program, account: &account, cwd: dir.path(), before_dispatch: &|| Ok(()) }

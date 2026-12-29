@@ -58,10 +58,13 @@ impl Desktop {
     }
     /// An account in its own folder, signed in as the fake's first account.
     async fn signed_in(&self, kind: BackendKind) -> String {
+        self.signed_in_as(kind, "First").await
+    }
+    async fn signed_in_as(&self, kind: BackendKind, name: &str) -> String {
         self.set("login", "success");
         self.begin("first", kind, None).await;
         assert!(matches!(self.finish("first").await, ProfileCheck::Fresh { .. }));
-        match save(&self.st, "first", "First").await.unwrap() {
+        match save(&self.st, "first", name).await.unwrap() {
             Saved::Saved { account_id } => account_id,
             other => panic!("{other:?}"),
         }
@@ -157,13 +160,13 @@ async fn cancelling_stops_the_program_and_allows_another_try() {
         let d = desktop();
         d.set("login", "wait");
         d.begin("a", kind, None).await;
-        let pid = lock(&d.st.signin.pid).expect("running");
+        let pid = lock(&d.st.signin.pid).as_ref().expect("running").pid;
         let (ended, stopped) = tokio::join!(wait(&d.st, "a"), cancel(&d.st, "a"));
-        assert!(stopped.unwrap());
+        assert!(stopped.unwrap().gone);
         assert_eq!(ended.unwrap(), Ended::Stopped);
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the program is gone");
         assert!(lock(&d.st.signin.pid).is_none());
-        assert!(cancel(&d.st, "a").await.unwrap(), "asking again is harmless");
+        assert!(cancel(&d.st, "a").await.unwrap().gone, "asking again is harmless");
         d.set("login", "success");
         d.begin("b", kind, None).await;
         assert!(matches!(d.finish("b").await, ProfileCheck::Fresh { .. }));
@@ -186,7 +189,7 @@ async fn a_new_start_first_ends_the_one_left_behind() {
     let d = desktop();
     d.set("login", "wait");
     d.begin("old", BackendKind::Claude, None).await;
-    let pid = lock(&d.st.signin.pid).unwrap();
+    let pid = lock(&d.st.signin.pid).as_ref().unwrap().pid;
     let started = start(&d.st, "new", BackendKind::Claude, None).await.unwrap();
     assert_eq!(started, Started::Waiting);
     assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
@@ -317,8 +320,174 @@ async fn real_clis_start_and_stop() {
             assert!(!port_free(1455));
         }
         let t = std::time::Instant::now();
-        assert!(cancel(&d.st, "r").await.unwrap());
+        assert!(cancel(&d.st, "r").await.unwrap().gone);
         println!("{} stopped in {:?}", kind.as_str(), t.elapsed());
         assert!(port_free(1455));
     }
+}
+
+fn worker_of(st: &AppState, account: &str) -> crate::projects::NewThread {
+    let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+    crate::projects::NewThread { project_id: p.id, title: "x".into(), task: "Do it".into(), account_id: account.into(), profile: "read_only".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
+}
+
+/// Everything the account's CLI was started for, other than versions, help and status.
+fn work_calls(root: &Path, skip: usize) -> Vec<String> {
+    let calls = std::fs::read_to_string(root.join("bin/calls")).unwrap();
+    calls.lines().skip(skip).filter(|l| !["--version", "\"status\"", "--help", "\"login\"", "\"list\""].iter().any(|x| l.contains(x))).map(String::from).collect()
+}
+
+async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..100 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_waits_for_a_sign_in_to_its_account_and_then_goes_on() {
+    for kind in [BackendKind::Claude, BackendKind::Codex] {
+        let d = desktop();
+        let id = d.signed_in(kind).await;
+        d.set("login", "wait");
+        d.begin("a", kind, Some(&id)).await;
+        let n = d.calls().len();
+        let Desktop { root, st } = d;
+        let st = Arc::new(st);
+        let _ = st.sink_cell.set(Arc::new(|_, _| {}));
+        let t = crate::projects::start_thread(st.clone(), st.sink(), worker_of(&st, &id)).await.unwrap();
+        crate::chats::ask_send(st.clone(), st.sink(), None, "Hello".into(), vec![id.clone()]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(work_calls(root.path(), n), Vec::<String>::new());
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "queued");
+        // Also in the terminal step.
+        assert!(terminal(&st, "a", false).await.unwrap().is_some());
+        crate::projects::coordinator::start_queued(&st, &st.sink()).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(work_calls(root.path(), n), Vec::<String>::new());
+        assert!(cancel(&st, "a").await.unwrap().gone);
+        crate::projects::coordinator::start_queued(&st, &st.sink()).await;
+        // The fake refuses to do real work (and Codex's worker start already ends at its feature list),
+        // which is enough to see that both went on.
+        eventually("the reply starts", || !work_calls(root.path(), n).is_empty()).await;
+        assert_ne!(st.store.thread(&t.id).unwrap().status, "queued");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_had_started_before_waits_and_can_be_stopped() {
+    let d = desktop();
+    let id = d.signed_in(BackendKind::Claude).await;
+    let Desktop { root, st } = d;
+    let st = Arc::new(st);
+    let _ = st.sink_cell.set(Arc::new(|_, _| {}));
+    let t = crate::projects::start_thread(st.clone(), st.sink(), worker_of(&st, &id)).await.unwrap();
+    for _ in 0..100 {
+        if !crate::projects::is_running(&st, &t.id).await { break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    st.store.set_thread_session(&t.id, Some("5c0a4a54-3a6e-4d0e-9d52-4b1f7c1f2a11")).unwrap();
+    std::fs::write(root.path().join("bin/login"), "wait").unwrap();
+    let mut a = prepare(&st, "a", BackendKind::Claude, Some(&id)).await.unwrap().unwrap();
+    a.exit = Some(launch(&a, st.signin.pid.clone(), TIME_LIMIT).unwrap());
+    *st.signin.current.lock().await = Some(a);
+    let n = std::fs::read_to_string(root.path().join("bin/calls")).unwrap().lines().count();
+    crate::projects::resume(st.clone(), st.sink(), &t.id, Some("Go on".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(crate::projects::is_running(&st, &t.id).await);
+    crate::projects::stop(&st, &t.id).await.unwrap();
+    for _ in 0..50 {
+        if !crate::projects::is_running(&st, &t.id).await { break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "stopped");
+    assert_eq!(work_calls(root.path(), n), Vec::<String>::new());
+    cancel(&st, "a").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_sign_in_is_refused_while_a_reply_or_worker_uses_the_account() {
+    let d = desktop();
+    let id = d.signed_in(BackendKind::Claude).await;
+    let reply = d.st.gate.try_enter(&id).unwrap();
+    assert_eq!(d.refused(BackendKind::Claude, Some(&id)).await, StartFailure::WorkersRunning);
+    drop(reply);
+    let t = d.st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+    let t = d.st.store.create_thread(&t.id, "x", "y", "claude", &id, None, "read_only", "user").unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    d.st.workers.lock().await.insert(t.id.clone(), crate::projects::worker::Registration::fixture(t.generation, tx));
+    assert_eq!(d.refused(BackendKind::Claude, Some(&id)).await, StartFailure::WorkersRunning);
+    assert!(!d.st.gate.is_closed(&id), "a refusal leaves the account open");
+    d.st.workers.lock().await.clear();
+    d.begin("a", BackendKind::Claude, Some(&id)).await;
+    assert!(d.st.gate.is_closed(&id));
+    d.finish("a").await;
+    assert!(!d.st.gate.is_closed(&id), "open again once the sign-in is checked");
+}
+
+#[tokio::test]
+async fn the_same_claude_account_twice_is_named() {
+    let d = desktop();
+    let id = d.signed_in(BackendKind::Claude).await;
+    let same = |c: ProfileCheck| match c { ProfileCheck::Fresh { same_as, .. } => same_as, other => panic!("{other:?}") };
+    d.begin("b", BackendKind::Claude, None).await;
+    assert_eq!(same(d.finish("b").await).as_deref(), Some("First"));
+    d.set("login", "second_account");
+    d.begin("c", BackendKind::Claude, None).await;
+    assert_eq!(same(d.finish("c").await), None);
+    assert!(matches!(save(&d.st, "c", "Second").await.unwrap(), Saved::Saved { .. }));
+    d.begin("d", BackendKind::Claude, Some(&id)).await;
+    assert_eq!(same(d.finish("d").await).as_deref(), Some("Second"), "signing in again can become a duplicate too");
+}
+
+#[tokio::test]
+async fn cancel_also_ends_a_cli_behind_a_script() {
+    for ignores in ["", "trap '' TERM\n"] {
+        let d = desktop();
+        d.set("login", "wait");
+        let real = d.st.settings.read().unwrap().claude_path.clone();
+        let script = d.root.path().join("script");
+        // Beside the CLI, something without the sign-in arguments, as a browser would be.
+        std::fs::write(&script, format!("#!/bin/sh\n{ignores}[ \"$2\" = login ] && sleep 47 &\n'{real}' \"$@\"\nexit $?\n")).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        d.st.settings.write().unwrap().claude_path = script.display().to_string();
+        d.begin("a", BackendKind::Claude, None).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let r = lock(&d.st.signin.pid).as_ref().map(|r| Running { pid: r.pid, mark: r.mark.clone(), args: r.args }).unwrap();
+        assert!(!behind(&r).is_empty());
+        assert!(cancel(&d.st, "a").await.unwrap().gone);
+        assert_eq!(behind(&r), Vec::<i32>::new());
+        let mark = format!("{MARK}={}", r.mark);
+        let others: Vec<i32> = std::fs::read_dir("/proc").unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|p: &i32| std::fs::read(format!("/proc/{p}/environ")).is_ok_and(|e| e.split(|b| *b == 0).any(|v| v == mark.as_bytes()))).collect();
+        assert!(!others.is_empty(), "the browser is left alone");
+        for p in others { unsafe { libc::kill(p, libc::SIGKILL) }; }
+    }
+}
+
+#[tokio::test]
+async fn cancel_says_what_the_profile_holds_now() {
+    let d = desktop();
+    let id = d.signed_in(BackendKind::Claude).await;
+    for (login, left) in [
+        ("wait", Left::Kept),
+        ("stored_then_wait", Left::Changed { email: "second@example.com".into(), previous_email: "first@example.com".into() }),
+    ] {
+        d.set("login", login);
+        d.begin("a", BackendKind::Claude, Some(&id)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(cancel(&d.st, "a").await.unwrap().left, Some(left));
+    }
+    d.begin("b", BackendKind::Claude, None).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let left = cancel(&d.st, "b").await.unwrap().left;
+    assert!(matches!(&left, Some(Left::Stored { folder }) if folder.contains(".claude-council-")), "{left:?}");
+    let codex = d.signed_in_as(BackendKind::Codex, "Codex").await;
+    d.set("login", "wait");
+    d.begin("c", BackendKind::Codex, Some(&codex)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cancel(&d.st, "c").await.unwrap().left, Some(Left::SignedOut));
 }

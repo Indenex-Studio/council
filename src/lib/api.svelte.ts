@@ -2,7 +2,7 @@
 import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
 import type { Category, Lane, NewCard, PartChange, Plan } from "./design/plan";
 import type { DesignState, Entry as DesignEntry, EntryDataOf, EntryKind, Evidence, ImportPreview, StoredFile } from "./design/types";
-import type { ProfileCheck, SaveFailure, StartFailure } from "./accountSignin/model";
+import type { Left, ProfileCheck, SaveFailure, StartFailure } from "./accountSignin/model";
 import { forgetHistory } from "./historyCache";
 import { readGroupList } from "./groupLists";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
@@ -274,6 +274,8 @@ export interface TestResult {
 /** What the sign-in commands answer (src-tauri/src/signin.rs). */
 export type SignInStarted = { state: "waiting" } | { state: "terminal"; command: string } | { state: "failed"; reason: StartFailure };
 export type SignInEnded = { state: "checked"; check: ProfileCheck } | { state: "timed_out" | "stopped" | "stop_unconfirmed" };
+/** `gone`: the program is confirmed stopped. `left`: what the profile holds now, when known. */
+export type SignInCancelled = { gone: boolean; left: Left | null };
 export type SignInSaved = { state: "saved"; account_id: string } | { state: "failed"; reason: SaveFailure };
 
 export interface SetupReport {
@@ -1026,7 +1028,7 @@ export const api = {
   signinStart: (attempt: string, kind: BackendKind, accountId: string | null) => invoke<SignInStarted>("signin_start", { attempt, kind, accountId }),
   signinWait: (attempt: string) => invoke<SignInEnded>("signin_wait", { attempt }),
   /** True once the CLI is confirmed gone. */
-  signinCancel: (attempt: string) => invoke<boolean>("signin_cancel", { attempt }),
+  signinCancel: (attempt: string) => invoke<SignInCancelled>("signin_cancel", { attempt }),
   /** Null: the CLI may still be running. */
   signinTerminal: (attempt: string, unreachable: boolean) => invoke<string | null>("signin_terminal", { attempt, unreachable }),
   signinCheck: (attempt: string) => invoke<ProfileCheck>("signin_check", { attempt }),
