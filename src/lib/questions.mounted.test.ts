@@ -169,8 +169,7 @@ it("removes a worker's folder and its uncommitted changes only when each is agre
 it("uses ask() instead of window.confirm and alert everywhere", () => {
   const found = Object.entries(sources).filter(([name, text]) => {
     const code = text.replace(/^\s*(\/\/|\*|\/\*).*$/gm, "");
-    // The parking lot changes in pull request 158, which takes this exception out.
-    return !/\.test\./.test(name) && name !== "/src/views/ParkingLot.svelte" && !/\bconst confirm = /.test(code) && /(?<![.\w$])(?:(?:window|globalThis)\.)?(?:confirm|alert)\(/.test(code);
+    return !/\.test\./.test(name) && !/\bconst confirm = /.test(code) && /(?<![.\w$])(?:(?:window|globalThis)\.)?(?:confirm|alert)\(/.test(code);
   }).map(([name]) => name);
   expect(found).toEqual([]);
 });
