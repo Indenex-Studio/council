@@ -32,6 +32,7 @@ pub(crate) mod workspace;
 pub mod heartbeat;
 pub mod net;
 pub mod instructions;
+pub(crate) mod leads;
 pub(crate) mod queue;
 pub(crate) mod recovery;
 pub mod resource_pause;
@@ -372,6 +373,8 @@ pub fn effective_instructions(st: &AppState, thread: &Thread) -> Result<String> 
         coordinator::prompt(st, &project, &thread.kind)
     } else if thread.cloud {
         cloud::brief(&project, thread, &worker_rules(&st, thread))?
+    } else if leads::is_lead(&st.store, &thread.id)? {
+        leads::brief(st, &project, thread)
     } else {
         brief(&project, thread, profile_of(&thread.profile), &worker_rules(st, thread))
     })
@@ -497,7 +500,8 @@ async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         e
     })?;
     spec.extra_allow = thread.extra_allow.clone();
-    spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &worker_rules(st, thread)) });
+    let lead = !seat && leads::is_lead(&st.store, &thread.id)?;
+    spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else if lead { leads::brief(st, &project, thread) } else { brief(&project, thread, profile, &worker_rules(st, thread)) });
     spec.repo_settings = project.worker_tools.repo_settings;
     if let Some(plan) = dispatch::snapshot(st, thread)? {
         if let Some(review) = plan["reviews"].as_array().into_iter().flatten().find(|r| r["id"] == thread.id) {
@@ -520,6 +524,12 @@ async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         spec.account_connectors = project.worker_tools.account_connectors;
         spec.allowed_sites = s.allowed_sites.clone();
     }
+    // A lead works through Council's own tools alone.
+    if lead {
+        spec.extra_allow.clear();
+        spec.mcp_servers.clear();
+        spec.account_connectors = false;
+    }
     match account.kind {
         BackendKind::Claude => {
             spec.extra_dirs = vec![files_dir];
@@ -532,7 +542,7 @@ async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         BackendKind::Codex => {
             #[cfg(test)]
             st.codex_probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let restricted = seat || crate::orchestration::review_host::assigned(thread);
+            let restricted = seat || lead || crate::orchestration::review_host::assigned(thread);
             let features = match &remote {
                 Some((device, _)) => launch::device_codex_features(&spec, device).await?,
                 None => codex_probe(&spec, &["features", "list"]).await?,
@@ -619,6 +629,8 @@ fn attach_worker_tools(st: &AppState, thread: &Thread, spec: &mut LaunchSpec) {
     let owner = match thread.kind.as_str() {
         "coordinator" => crate::mcp::Owner::Coordinator,
         "reviewer" => crate::mcp::Owner::Reviewer,
+        // Unreadable gives the lesser rights: a lead's tools do nothing for a thread that isn't one.
+        _ if leads::is_lead(&st.store, &thread.id).unwrap_or(true) => crate::mcp::Owner::Lead,
         _ => crate::mcp::Owner::Worker,
     };
     spec.mcp = crate::mcp::launch_for(st, owner, &thread.project_id, &thread.id);
@@ -1545,13 +1557,17 @@ async fn send_now(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
         queue_codex(st.clone(), sink.clone(), thread.clone(), text, from, Some(&attempt.id)).await?;
     } else {
         let data = (!images.is_empty()).then(|| json!({"images": images}));
-        if from == "Coordinator" { prompt.text = format!("[Coordinator]: {text}"); }
+        if matches!(from, "Coordinator" | leads::SENDER) { prompt.text = format!("[{from}]: {text}"); }
         if let Some(m) = marker { prompt.text = format!("{}\n\n{m}", prompt.text); }
         let delivered = attempt.deliver(&st.store, &sink, thread_id, from, text, data.as_ref(),
             coordinator::enqueue(&st, &sink, &thread, prompt)).await?;
         if !delivered { return Ok(()); }
     }
-    if from != "Coordinator" && from != "Council" && thread.kind == "worker" {
+    // The message is out, so a failure here only means that the coordinator hears once more.
+    if from != "Council" {
+        let _ = leads::answered(&st.store, thread_id);
+    }
+    if !matches!(from, "Coordinator" | "Council" | leads::SENDER) && thread.kind == "worker" {
         let short: String = text.chars().take(300).collect();
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
     }
@@ -1600,7 +1616,8 @@ pub async fn approve_waiting(st: &Arc<AppState>) {
         if now.auto_approve != "all" {
             return;
         }
-        if t.kind == "coordinator" && now.coordinator_delegates {
+        // Everything never widens a lead (see `leads`), and if in doubt it is one.
+        if t.kind == "coordinator" && now.coordinator_delegates || leads::is_lead(&st.store, &tid).unwrap_or(true) {
             continue;
         }
         let _ = answer(st, &tid, &iid, true, false).await;
@@ -1844,6 +1861,9 @@ async fn finish_now(st: &Arc<AppState>, sink: &Sink, workers: Workers<'_>, t: Th
     drop(workers);
     web_watch::clean_up(st, &t);
     emit(sink, thread_id, "status", json!({"status": "done", "generation": t.generation, "project_id": t.project_id}));
+    if applied && t.status != "done" {
+        leads::worker_done(st, sink, &t).await;
+    }
     if applied {
         if t.status == "done" {
             coordinator::start_queued(st, sink).await;
@@ -2127,6 +2147,7 @@ mod tests {
     mod cloud_launch_tests;
     mod dispatch_tests;
     mod overflow_tests;
+    mod leads_tests;
     #[path = "player_reports_tests.rs"]
     mod player_reports_tests;
     use super::*;

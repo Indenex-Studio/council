@@ -1310,6 +1310,22 @@ pub(super) fn advance_worker<'a>(st: &'a Arc<AppState>, sink: &'a Sink, t: &'a T
 }
 
 async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+    if !codex_cloud(t) {
+        return next_step(st, sink, t, &mut false).await;
+    }
+    // Before anything below sends the worker another message.
+    super::leads::turns(st, sink, Some(&t.id), 0).await?;
+    let turn = super::leads::latest_message(&st.store.conn(), &t.id)?;
+    let mut looked = false;
+    next_step(st, sink, t, &mut looked).await?;
+    if let Some(turn) = turn.filter(|_| looked) {
+        super::leads::turn_settled(&st.store, &turn)?;
+    }
+    Ok(())
+}
+
+/// `looked` is set once this pass saw a finished turn rather than work in progress.
+async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut bool) -> Result<()> {
     if !t.cloud && t.status == "usage_limit" {
         return continue_after_limit(st, sink, t).await;
     }
@@ -1331,12 +1347,20 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
         }
         f
     };
+    *looked = f.idle;
     let head = f.head.clone();
     // A finished cloud turn whose branch never reached GitHub: its work is only in the cloud.
     if t.cloud && f.idle && head.is_empty() && !f.failed {
         return publish_cloud(st, sink, t).await;
     }
+    if f.idle && f.ahead && !f.failed && replied_to_lead(st, t, &head)? {
+        tell_lead(st, sink, t, "answered you without a new commit").await?;
+    }
     match decide(&f) {
+        // Nothing to review, so nothing else would come of this turn.
+        Step::Wait if f.idle && !f.ahead => {
+            tell_lead(st, sink, t, "ended its turn without a commit").await?;
+        }
         Step::Wait if f.idle && f.ahead => escalate_lost_reviews(st, sink, t, &f).await?,
         Step::Wait => {}
         Step::Commit => {
@@ -1368,7 +1392,21 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                 complete(st, &t.id, &head, "ask-ready");
             } else if asked >= READY_ASKS || answered_without_change(st, t, &head, "ask-ready") {
                 let text = format!("Thread {} \"{}\" ended its turn at {} without saying that it is ready, so it isn't being reviewed. Read its last message: answer it with message_worker if it waits for something, or call ready_for_review with its id if the work is finished.", t.number, t.title, &head[..8]);
-                report_once(st, sink, t, &head, "not-ready", &text)?;
+                if tell_lead(st, sink, t, "ended its turn without saying that its work is ready, so it isn't being reviewed").await? {
+                    return Ok(());
+                }
+                // Its lead reads it first, once. The coordinator does when there is none to hear it.
+                if super::leads::listening(st, t).is_some() {
+                    if claim(st, &t.id, &head, "not-ready", None)? {
+                        complete(st, &t.id, &head, "not-ready");
+                        let ask = format!("Thread {} \"{}\" ended its turn at {} without saying that it is ready, so it isn't being reviewed. Read its last message with read_worker. If the work is finished, tell it to hand that commit in.", t.number, t.title, &head[..8]);
+                        if !super::leads::question(st, sink, t, &ask).await {
+                            coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
+                        }
+                    }
+                } else {
+                    report_once(st, sink, t, &head, "not-ready", &text)?;
+                }
             }
         }
         Step::Correct { findings } => {
@@ -2451,6 +2489,47 @@ fn answered_without_change(st: &AppState, t: &Thread, head: &str, action: &str) 
     completed_at(st, &t.id, head, action).is_some_and(|at| t.updated_at.is_some_and(|u| u > at))
 }
 
+/// Whether a lead's message to this Codex task came after Council had already acted on this commit,
+/// so that the end of the turn it started leads to nothing new.
+fn replied_to_lead(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
+    if !codex_cloud(t) {
+        return Ok(false);
+    }
+    Ok(st.store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM autopilot_actions a JOIN
+           (SELECT label,created_at FROM thread_items WHERE thread_id=?1 AND kind='user' ORDER BY created_at DESC,rowid DESC LIMIT 1) m
+         ON a.created_at<=m.created_at WHERE a.thread_id=?1 AND a.sha=?2 AND m.label=?3)",
+        params![t.id, head, super::leads::SENDER], |r| r.get(0))?)
+}
+
+/// A Codex task's turn ended and no step of Council's follows from it. It may have asked something,
+/// and unlike a web session it has no check-ins to say so, while the coordinator doesn't hear of a
+/// led worker's turns (`leads::quiet`). Tell its lead what it said, once per turn.
+/// False when no lead hears about this worker, or when the turn answered the coordinator or the
+/// user: the coordinator then gets the end of the turn as ordinary news.
+async fn tell_lead(st: &Arc<AppState>, sink: &Sink, t: &Thread, what: &str) -> Result<bool> {
+    if !codex_cloud(t) || super::leads::listening(st, t).is_none() || super::leads::others_turn(&st.store.conn(), &t.id)? {
+        return Ok(false);
+    }
+    let Some(turn) = super::leads::latest_message(&st.store.conn(), &t.id)? else { return Ok(false) };
+    tell_turn(st, sink, t, &turn, what).await?;
+    Ok(true)
+}
+
+/// Tell a worker's lead what it said at the end of this turn, once.
+pub(super) async fn tell_turn(st: &Arc<AppState>, sink: &Sink, t: &Thread, turn: &str, what: &str) -> Result<()> {
+    let step = format!("turn-over:{turn}");
+    if !claim(st, &t.id, "", &step, None)? {
+        return Ok(());
+    }
+    let text = super::leads::said(st, t, turn, what);
+    if !super::leads::question(st, sink, t, &text).await {
+        coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
+    }
+    complete(st, &t.id, "", &step);
+    Ok(())
+}
+
 /// A reviewer this module created for this worker and head that no claim records.
 fn orphan_reviewer(st: &AppState, t: &Thread, head: &str) -> Result<Option<String>> {
     let known: Vec<String> = history(st, &t.id)?.into_iter().filter_map(|c| c.detail).collect();
@@ -2882,7 +2961,7 @@ async fn publish_cloud(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()
         );
         send_step(st, sink, &t.id, &text, || release(st, &t.id, "", "publish")).await?;
         complete(st, &t.id, "", "publish");
-    } else if answered_without_change(st, t, "", "publish") {
+    } else if answered_without_change(st, t, "", "publish") && !tell_lead(st, sink, t, "ended its turn, and its branch still isn't on GitHub").await? {
         return escalate(st, sink, t, "", &format!("its branch `{branch}` never reached GitHub and its reply had no patch Council could apply, so its work is only in Codex. Open it on chatgpt.com/codex")).await;
     }
     Ok(())

@@ -887,8 +887,17 @@ async fn an_answer_and_a_push_during_a_pause_wait_for_the_resume() {
     assert_eq!(head(&r, &checkpoint), late);
     std::fs::write(r.control().join("unhang"), "").unwrap();
     pause::resume(st, &st.sink(), &r.project.id).await.unwrap();
-    let w = next_review(&r, 1).await;
-    assert!(w.iter().any(|w| w.2 == late), "the late commit is what gets reviewed");
+    // The other worker finishes too, and its review may come first.
+    let deadline = Instant::now() + LIMIT;
+    let review = loop {
+        if let Some(w) = waiting(&r).into_iter().find(|w| w.1 == checkpoint) {
+            break w;
+        }
+        assert!(Instant::now() < deadline, "no review: {:?}", r.summary());
+        heartbeat::tick(st, &st.sink(), now_ms(), false).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(review.2, late, "the late commit is what gets reviewed");
     finish(&r, "both", || r.status(&asking) == "done" && r.status(&checkpoint) == "done").await;
 }
 

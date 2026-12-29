@@ -395,3 +395,18 @@ it("saves a program path from Accounts", async () => {
   await save();
   expect(await store()).toEqual({ ...opened, claude_path: "/opt/claude" });
 });
+
+it("allows local leads only with one owner and handoffs", async () => {
+  await reopen({ single_owner: true, autonomous_handoffs: true, local_leads: true });
+  await tab("Workers");
+  expect($<HTMLInputElement>("#set-local_leads").disabled).toBe(false);
+  $("#set-single_owner").click();
+  await tick();
+  expect($<HTMLInputElement>("#set-local_leads").disabled).toBe(true);
+  $("#set-single_owner").click();
+  await tick();
+  $("#set-local_leads").click();
+  await tick();
+  await save();
+  expect(await store()).toEqual({ ...opened, local_leads: false });
+});

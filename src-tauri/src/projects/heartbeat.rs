@@ -178,6 +178,7 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
             coordinator::hold_followup(st, &f);
         }
         if full && s.heartbeat_minutes > 0 {
+            super::leads::sweep(st, sink, &p.id).await;
             let workers: Vec<(Thread, i64)> = st
                 .store
                 .threads(Some(&p.id))
@@ -201,7 +202,10 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
                         if first_time(&t.id, &head) {
                             let text = format!("[Council] Claude web thread {} pushed {} at {head}. {}", t.number, t.branch.as_deref().unwrap_or_default(), super::autopilot::claude_push_note(st));
                             super::note(st, sink, &t.id, &text);
-                            notes.push(text);
+                            // Only news. A lead's workers don't wake the coordinator for it.
+                            if super::leads::listening(st, t).is_none() {
+                                notes.push(text);
+                            }
                         }
                     }
                 }

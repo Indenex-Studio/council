@@ -18,6 +18,9 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 }
 
 pub fn list(owner: Owner) -> Vec<Value> {
+    if owner == Owner::Lead {
+        return lead_tools();
+    }
     let id = json!({"type": "string", "description": "Worker thread id, or its number (e.g. \"3\")"});
     let mut t = vec![];
     if owner == Owner::Coordinator {
@@ -51,6 +54,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "part_of": {"type":"string","description":"Only for separable work that saves time done beside its owner: the ID of the worker that owns the deliverable and takes this part into its branch. Needs output, why_parallel and files the owner doesn't write. A part gets no review or pull request of its own. Work that one worker can do in sequence stays with that worker."},
                 "output": {"type":"string","description":"With part_of: what this part hands over, in one sentence"},
                 "why_parallel": {"type":"string","description":"With part_of: what doing it at the same time saves"},
+                "lead": {"type":"boolean","description":"Start a lead instead of a worker, when Settings → Workers allows it: a read-only session on this computer that starts and answers the cloud workers for this one deliverable, then reports. Leave out files, scope, cloud, permission_profile, visual, part_of and review_of."},
                 "request_id": {"type":"string","description":"Optional ID of this request. Reuse it when you retry a spawn whose answer you never got: the same worker is returned instead of a second one."},
                 "hold_pr": {"type": "string", "description": "Only for work that must not get a pull request by itself, because the user wants to hold it or another branch takes it in: why, in one short sentence. Otherwise Council opens its PR once its review passes"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
@@ -401,6 +405,40 @@ pub fn list(owner: Owner) -> Vec<Value> {
     t
 }
 
+/// What a lead can do: start and message its own cloud workers, and read. Nothing here hands in,
+/// reviews, settles, holds or publishes anything.
+fn lead_tools() -> Vec<Value> {
+    const READS: [&str; 13] = ["list_workers", "read_worker", "search_knowledge", "read_knowledge", "list_files", "read_file", "github_branch_head", "github_compare",
+        "github_file_at_commit", "github_pr_view", "github_pr_checks", "github_actions_runs", "github_actions_logs"];
+    let mut t = vec![
+        tool(
+            "spawn_worker",
+            "Start a cloud worker for your deliverable, on its own branch. The first one owns the whole of it. Any further one is a part that the owner takes into its branch. Returns its id. Then end your turn: Council wakes you when there is something to do.",
+            json!({
+                "title": {"type": "string", "description": "Short title, e.g. 'Fix login bug'"},
+                "task": {"type": "string", "description": "Self-contained brief: goal, where, constraints, how to check it's done. The worker sees only this and the repository on GitHub"},
+                "request_id": {"type": "string", "description": "A short name of your own for this worker, such as \"owner\". Reuse it when you try the same start again: the same worker is returned instead of a second one."},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Project-relative paths, files or folders, that only this worker writes, with its tests and docs. Without them it reserves the whole project."},
+                "scope": {"type": "array", "items": {"type": "string"}, "description": "Wider paths your task allows, which the worker may add to its files by itself."},
+                "acceptance": {"type": "string", "description": "What has to be true when it is done"},
+                "risk": {"type": "string", "enum": ["routine", "standard", "low", "medium", "high", "critical"]},
+                "backend": {"type": "string", "enum": ["claude", "codex"], "description": "Only when your task says which. Council chooses otherwise."},
+                "output": {"type": "string", "description": "Only for a part: what it hands over, in one sentence"},
+                "why_parallel": {"type": "string", "description": "Only for a part: what doing it at the same time saves"}
+            }),
+            &["title", "task", "request_id"],
+        ),
+        tool(
+            "message_worker",
+            "Send one of your workers an answer or more work. This starts a new turn of it, so never use it to check status.",
+            json!({"id": {"type": "string", "description": "Worker thread id, or its number"}, "text": {"type": "string"}}),
+            &["id", "text"],
+        ),
+    ];
+    t.extend(list(Owner::Reviewer).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| READS.contains(&n))));
+    t
+}
+
 fn s<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
     args[k].as_str().filter(|x| !x.trim().is_empty()).with_context(|| format!("`{k}` is required"))
 }
@@ -412,6 +450,8 @@ fn worker_of(st: &AppState, g: &Grant, id: &str) -> Result<Thread> {
         Err(_) => st.store.thread(id).ok(),
     };
     match t {
+        // A lead knows only the workers it started.
+        Some(t) if g.owner == Owner::Lead && !projects::leads::lead_of(&st.store, &t.id)?.is_some_and(|l| l.id == g.thread_id) => bail!("Thread {} isn't one of your workers", t.number),
         Some(t) if t.project_id == g.project_id && t.kind == "worker" => Ok(t),
         _ => bail!("No worker {id:?} in this project"),
     }
@@ -423,7 +463,7 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
     let label = match (g.owner, &t) {
         (Owner::Coordinator, _) => "Coordinator".to_string(),
         (Owner::Reviewer, _) => "Reviewer".to_string(),
-        (Owner::Worker, Some(t)) => format!("Thread {}: {}", t.number, t.title),
+        (Owner::Worker | Owner::Lead, Some(t)) => format!("Thread {}: {}", t.number, t.title),
         _ => "Worker".into(),
     };
     (backend, label)
@@ -599,7 +639,22 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         bail!("Unknown spawn_worker field {key}");
                     }
                 }
-                let standard = crate::orchestration::standard_request(args);
+                let mut standard = crate::orchestration::standard_request(args);
+                let mut record = json!({});
+                let _starts = if g.owner == Owner::Lead {
+                    let one = projects::leads::STARTS.lock().await;
+                    standard = projects::leads::request(st, g, &standard)?;
+                    record["led_by"] = json!(g.thread_id);
+                    Some(one)
+                } else {
+                    None
+                };
+                let lead = standard.get("lead").map(|v| v.as_bool().context("lead must be a boolean")).transpose()?.unwrap_or(false);
+                if lead {
+                    (standard, record["lead"]) = projects::leads::start(st, &g.project_id, &standard)?;
+                } else if let Some(o) = standard.as_object_mut() {
+                    o.remove("lead");
+                }
                 let args = &standard;
                 let project = st.store.project(&g.project_id)?;
                 let profile = match args.get("permission_profile") {
@@ -608,7 +663,6 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 }.to_string();
                 let hold = args.get("hold_pr").map(|_| s(args, "hold_pr").map(|why| why.trim().chars().take(300).collect::<String>())).transpose()?;
                 let issue = args["issue"].as_i64();
-                let mut record = json!({});
                 if let Some(id) = args["part_of"].as_str() {
                     let owner = worker_of(st, g, id)?;
                     if profile == "read_only" || args["review_of"].is_string() || args["visual"] == true || !projects::delivery::on(st) {
@@ -652,12 +706,20 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 for key in ["task_kind","risk","complexity","dependencies","files","acceptance","context_tokens","blocking","max_retries","review_of"] {
                     if let Some(v) = args.get(key) { task[key] = v.clone(); }
                 }
+                // Claude's web can't act on a task hint, so a lead's work there runs on the account's
+                // defaults. Critical work never loses its routing.
+                if g.owner == Owner::Lead && args["backend"] == "claude" {
+                    if crate::orchestration::dispatch::critical_facts(&task, false)? {
+                        bail!("Critical work runs only on a model with confirmed coverage, and Claude's web can't promise one. Don't ask again with a lower risk: that would also drop its second review. End your turn with a line `{} this work is critical and can't run on Claude's web`", projects::leads::REPORT);
+                    }
+                    task["routing_fallback"] = json!(true);
+                }
                 let mut options = json!({"task":task});
                 for key in ["effort","speed","pinned","model"] {
                     if let Some(v) = args.get(key) { options[key] = v.clone(); }
                 }
                 let mut account = crate::orchestration::delegate_or_default(st,&project,args,&mut options)?;
-                let defaults = options["task"]["routing_fallback"] == true;
+                let defaults = options["task"]["routing_fallback"] == true && task["routing_fallback"] != true;
                 let task = options["task"].clone();
                 let rerouted = crate::orchestration::rerouted_from(args, &account);
                 if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"]=json!(account.kind.as_str()); }
@@ -668,7 +730,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 // A coordinator can't keep work on this computer by asking for it (cloud=false or
                 // a device): under cloud first, only work that needs this computer runs here. Tests
                 // and builds go to the cloud; one the user should run here is asked of the user.
-                let overruled = requested == Some(false) && g.owner == Owner::Coordinator && st.settings().cloud_first;
+                let overruled = requested == Some(false) && !lead && g.owner == Owner::Coordinator && st.settings().cloud_first;
                 // The project's Claude web setting can't apply to graphical work, so cloud first places it.
                 let web_graphics = account.kind.as_str() == "claude" && projects::placement::web_graphics(st, &project, args);
                 let (mut cloud, mut placement) = match requested {
@@ -827,12 +889,14 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let open = projects::auto_publish::open_now(st, &g.project_id, &threads).await;
             let rows: Vec<Value> = threads
                 .into_iter()
-                .filter(|t| t.kind == "worker")
+                .filter(|t| t.kind == "worker" && (g.owner != Owner::Lead || worker_of(st, g, &t.id).is_ok()))
                 .map(|t| {
                     let d = projects::delivery_of(&t);
                     let session = (projects::claude_cloud::applies(&t) && t.status == "cloud_pending").then(|| projects::web_watch::summary(&st.store, &t).ok()).flatten();
                     with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url, "web_session": session, "publication": projects::auto_publish::state(st, &t, &open),
                         "deliverable": if projects::delivery::enrolled(&st.store, &t.id).unwrap_or(false) { projects::delivery::overview_of(st, &t, crate::store::now_ms()).unwrap_or_default() } else { Value::Null },
+                        "leads": projects::leads::is_lead(&st.store, &t.id).unwrap_or(false).then(|| projects::leads::led(&st.store, &t.id).unwrap_or_default().iter().map(|w| w.number).collect::<Vec<_>>()),
+                        "led_by": projects::leads::lead_of(&st.store, &t.id).ok().flatten().map(|l| l.number),
                         "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))}))
                 })
                 .collect();
@@ -877,7 +941,8 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !t.cloud && t.kind == "worker" {
                 return message_local_worker(st, &sink, &t, args).await;
             }
-            projects::send(st.clone(), sink, &t.id, s(args, "text")?, "Coordinator").await?;
+            let from = if g.owner == Owner::Lead { projects::leads::SENDER } else { "Coordinator" };
+            projects::send(st.clone(), sink, &t.id, s(args, "text")?, from).await?;
             if t.cloud && t.backend == "codex" {
                 return Ok(format!("Queued a follow-up turn for thread {} ({}). Delivery is unconfirmed. Council retries explicit busy rejections up to three times.", t.number, t.title));
             }
@@ -1668,6 +1733,8 @@ fn own_or_named(st: &AppState, g: &Grant, args: &Value) -> Result<Thread> {
     match (g.owner, id) {
         (Owner::Worker, Some(id)) if worker_of(st, g, id).map(|w| w.id != g.thread_id).unwrap_or(true) => bail!("Workers may only do this for their own work"),
         (Owner::Worker, _) => st.store.thread(&g.thread_id),
+        // It has no tool that comes here. The owner hands in its own work.
+        (Owner::Lead, _) => bail!("A lead can't do this for its workers"),
         (_, Some(id)) => worker_of(st, g, id),
         (_, None) => bail!("`id` is required"),
     }

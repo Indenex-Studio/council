@@ -23,6 +23,8 @@ pub enum Owner {
     Coordinator,
     Reviewer,
     Worker,
+    /// A local worker that runs one deliverable through cloud workers (`projects::leads`).
+    Lead,
 }
 
 #[derive(Debug, Clone)]
