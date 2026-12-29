@@ -97,8 +97,7 @@ When you mention a worker to the user, in a message or on a question card, name 
     }
     if kind == "coordinator" && super::delivery::on(st) {
         out.push_str(OWNERSHIP);
-        // Only where a lead can start (`leads::start`).
-        if st.settings().local_leads && super::autopilot::enabled(st) && project.github_repo.is_some() {
+        if super::leads::can_start(st, project).is_ok() {
             out.push_str(super::leads::COORDINATOR);
         }
     }
