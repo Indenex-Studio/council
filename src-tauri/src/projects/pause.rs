@@ -55,6 +55,12 @@ pub(crate) fn going(st: &AppState, project: &str) -> Result<()> {
     Ok(())
 }
 
+/// For what an agent asks for and Council doesn't take up again by itself.
+pub(crate) fn board_rests(st: &AppState, project: &str) -> Result<()> {
+    anyhow::ensure!(!is(st, project), "This project is paused, so its plan board and its issues on GitHub stay as they are. Nothing was changed, and Council won't do this by itself later. Tell the user: they can change the board themselves now, or resume the project and ask again");
+    Ok(())
+}
+
 /// Whether `e` only says that the project is paused.
 pub(crate) fn caused(e: &anyhow::Error) -> bool {
     e.chain().filter_map(|c| c.downcast_ref::<crate::orchestration::dispatch::Held>()).any(|h| h.0 == REASON

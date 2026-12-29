@@ -538,9 +538,36 @@ async fn a_paused_project_keeps_its_board_as_it_is() {
     move_to(&st, &f.p, &card.id, "testing", "You").await.unwrap();
     assert_eq!(state()["board"][n.to_string()], "Testing");
 
+    // The coordinator's tools change nothing either, whichever way it tries. A person's own tag does.
+    let before = state();
+    let c = st.store.create_thread_kind(&f.p, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+    let g = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: f.p.clone(), thread_id: c.id };
+    let tag_args = json!({"number": n, "tags": ["rain"]});
+    let tries = [
+        ("plan_feature", json!({"title": "Bees", "description": "Bees fly", "kind": "Art"})),
+        ("tag_card", tag_args.clone()),
+        ("board_set_status", json!({"number": n, "status": "Done"})),
+        ("github_issue_create", json!({"title": "Bees"})),
+        ("github_issue_update", json!({"number": n, "add_labels": ["rain"]})),
+    ];
+    for (tool, args) in &tries {
+        let e = crate::mcp::tools::call(&st, &g, tool, args).await.unwrap_err().to_string();
+        assert!(e.starts_with("This project is paused"), "{tool}: {e}");
+    }
+    // Also when the pause comes after the tool was let through.
+    let bees = || NewCard { title: "Bees".into(), body: String::new(), category: None, tags: vec![], part: None };
+    assert!(add(&st, &f.p, bees(), "Coordinator", "Planned by the coordinator").await.is_err());
+    assert!(tag(&st, &f.p, |c| c.number == Some(n), None, &["rain".into()], Some(&[]), "Coordinator").await.is_err());
+    assert_eq!(state(), before);
+    assert!(!get(&st, &f.p, false).await.unwrap().cards.iter().any(|c| c.title == "Bees"), "nothing waits for the resume");
+    tag(&st, &f.p, |c| c.number == Some(n), None, &["snow".into()], Some(&[]), "You").await.unwrap();
+    assert!(state()["issues"][n.to_string()].to_string().contains("snow"));
+
     crate::projects::pause::resume(&st, &sink, &f.p).await.unwrap();
     sync::keep(&st, &f.p).await.unwrap();
     let after = state();
     let titles: Vec<_> = after["issues"].as_object().unwrap().values().map(|i| i["title"].as_str().unwrap().to_string()).collect();
     assert!(titles.contains(&"Mend nets".to_string()) && !titles.contains(&"Hooks".to_string()), "{titles:?}");
+    crate::mcp::tools::call(&st, &g, "tag_card", &tag_args).await.unwrap();
+    assert!(state()["issues"][n.to_string()].to_string().contains("rain"));
 }
