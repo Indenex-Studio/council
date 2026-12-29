@@ -720,6 +720,10 @@ pub fn critical_verdicts(store: &Store, t: &Thread, head: &str) -> Result<()> {
         .filter(|i| i.kind == "review")
     {
         let d = item.data.unwrap_or_default();
+        // It came after the branch had left its commit, so it says nothing about a rewind.
+        if d["late"] == true && d["commit"] != head {
+            continue;
+        }
         if d["commit"] != head || d["branch"].as_str() != t.branch.as_deref() {
             // A reviewed revision in between also supersedes old passes after a rewind.
             break;

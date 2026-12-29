@@ -527,6 +527,45 @@ async fn a_late_failure_keeps_its_findings_for_the_next_review() {
     until("the work to be done", LIMIT, || (r.status(&id) == "done").then_some(())).await;
 }
 
+/// One of two passes doesn't settle the new commit, so what the old one failed for stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_failure_of_critical_work_outlives_the_first_of_two_passes() {
+    let r = owned(6, 3);
+    for a in r.reviewers.iter().chain([&r.author]) {
+        cover(&r, a);
+    }
+    let id = spawn(&r, "Payments", "Do it.", &["a"], json!({"risk": "critical"})).await;
+    let old = next_review(&r, 2).await;
+    let wt = thread(&r, &id).worktree_path.unwrap();
+    git::git(Path::new(&wt), &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "--allow-empty", "-qm", "more"]).unwrap();
+    tool(&r, "ready_for_review", json!({"id": id})).await.unwrap();
+    let new = head(&r, &id);
+    // The other old reviewer ends without a word, which frees its slot.
+    std::fs::write(&old[1].3, "").unwrap();
+    let mut at_new = vec![];
+    let deadline = Instant::now() + LIMIT;
+    while at_new.len() < 2 {
+        heartbeat::tick(r.st(), &r.st().sink(), now_ms(), false).await;
+        at_new = waiting(&r).into_iter().filter(|w| w.2 == new).collect();
+        assert!(Instant::now() < deadline, "{:?} {:?}", r.summary(), r.actions(&id));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    answer(&r, &at_new[0], json!({})).await.unwrap();
+    let said = answer(&r, &old[0], json!({"passed": false, "summary": "Panics.", "findings": [finding("Empty input panics")]})).await.unwrap();
+    assert!(said.contains("kept"), "{said}");
+    assert_eq!(delivery::open_ids(&r.st().store, &id).unwrap(), ["F1"]);
+    // The second pass has to answer it, and only then is the work accepted.
+    assert!(answer(&r, &at_new[1], json!({})).await.unwrap_err().to_string().contains("Empty input panics"));
+    assert_ne!(r.status(&id), "done");
+    answer(&r, &at_new[1], json!({"resolved": ["F1"]})).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while r.status(&id) != "done" {
+        assert!(Instant::now() < deadline, "{:?} {:?} {:?}", r.summary(), autopilot::history(r.st(), &id), r.st().store.items(&id, None).unwrap().iter().map(|i| format!("{} {} {:?}", i.kind, i.text, i.data)).collect::<Vec<_>>());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(delivery::open_ids(&r.st().store, &id).unwrap().is_empty());
+}
+
 // ---- 7: pause ---------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

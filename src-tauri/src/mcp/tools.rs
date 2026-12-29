@@ -411,8 +411,8 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
 }
 
 /// A failure that came after the branch had moved on. It says nothing about the new commit, but
-/// what it found may still be there: the next review has to answer it. Once the new commit passed,
-/// the coordinator hears about it instead.
+/// what it found may still be there: the next review has to answer it. Once the new commit has every
+/// pass it needs, the coordinator hears about it instead.
 #[allow(clippy::too_many_arguments)]
 async fn keep_late_findings(st: &Arc<AppState>, reviewer: &Thread, t: &Thread, summary: &str, expected: &str, backend: &str, by: &str, report: &projects::delivery::Report) -> Result<Option<String>> {
     if !projects::delivery::enrolled(&st.store, &t.id)? || !projects::delivery::full_sha(expected) {
@@ -422,7 +422,7 @@ async fn keep_late_findings(st: &Arc<AppState>, reviewer: &Thread, t: &Thread, s
     if head == expected {
         return Ok(None);
     }
-    let settled = projects::autopilot::has_pass(st, t, &head)?;
+    let settled = projects::autopilot::fully_passed(st, t, &head)?;
     let text = if settled {
         format!("[Council] {by} failed thread {} \"{}\" at {}, after a newer commit had already passed review: {summary} Check whether it still applies, and start separate work if it does.", t.number, t.title, &expected[..8])
     } else {

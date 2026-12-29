@@ -1631,8 +1631,11 @@ fn passes(verdicts: &[Verdict], head: &str) -> usize {
     latest.values().filter(|v| v.passed).map(|v| v.by_account.as_deref().unwrap_or(&v.by_thread)).collect::<std::collections::HashSet<_>>().len()
 }
 
-pub(crate) fn has_pass(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
-    Ok(passes(&verdicts(&st.store.items(&t.id, None)?), head) > 0)
+/// Every review this commit needs is in and passed, and no reviewer's latest word on it is a failure.
+pub(crate) fn fully_passed(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
+    let given = verdicts(&st.store.items(&t.id, None)?);
+    let failed = given.iter().enumerate().any(|(i, v)| v.sha == head && !v.passed && !given[i + 1..].iter().any(|n| n.sha == head && n.by_thread == v.by_thread));
+    Ok(!failed && passes(&given, head) >= required(st, t))
 }
 
 /// This commit has its verdict: enough passes, or a failure that sends it back.
