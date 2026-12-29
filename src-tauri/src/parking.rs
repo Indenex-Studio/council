@@ -2,7 +2,9 @@
 //! * the **index**: a one-line summary of each question or topic, with a category and tags, pointing
 //!   at the message it starts at (every conversation: Ask, group chats, project chat, workers);
 //! * the **parking lot** (project conversations only): ideas raised and then set aside: tangents,
-//!   "later"s, questions dropped when the conversation moved on.
+//!   "later"s, questions dropped when the conversation moved on. Only what the user said themselves
+//!   counts: agents working on their own raise side issues all day, and have `park_idea` for the ones
+//!   that matter.
 //!
 //! It runs after a conversation turn ends (a worker or the coordinator goes idle, a group-chat round
 //! or an Ask reply finishes), on the new messages since the last time (a cursor per conversation), at
@@ -33,31 +35,99 @@ fn pending() -> &'static Mutex<HashSet<String>> {
     P.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// Side ideas from one reading, at most.
+const MAX_IDEAS: usize = 2;
+/// Titles already on the board that the model gets to see.
+const BOARD_SHOWN: usize = 80;
+
 struct Line {
     id: String,
     who: String,
+    /// Sent to the agent. In a worker's thread that is mostly the coordinator.
     user: bool,
+    /// Written by the person using Council.
+    person: bool,
     text: String,
     at: i64,
 }
 
 fn new_lines(st: &AppState, kind: &str, source_id: &str, since: i64) -> Result<Vec<Line>> {
+    let me = st.settings().user_name;
     Ok(match kind {
         "thread" => st
             .store
             .items(source_id, Some(since + 1))?
             .into_iter()
             .filter(|i| i.kind == "user" || i.kind == "assistant")
-            .map(|i| Line { id: i.id, who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
+            .map(|i| Line { id: i.id, person: i.kind == "user" && (i.label == me || i.label == "You"), who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
             .collect(),
         _ => st
             .store
             .messages(source_id)?
             .into_iter()
             .filter(|m| m.created_at > since && m.status == "done" && (m.speaker == "user" || m.seat_id.is_some()))
-            .map(|m| Line { id: m.id, user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
+            .map(|m| Line { id: m.id, person: m.speaker == "user", user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
             .collect(),
     })
+}
+
+/// Lowercase letters and digits, so a quote still matches when its spacing or punctuation differs.
+fn plain(s: &str) -> String {
+    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The words that say what a title is about, plurals taken off.
+fn key_words(s: &str) -> HashSet<String> {
+    const FILLER: &[&str] = &["add", "and", "are", "for", "from", "have", "into", "its", "make", "more", "new", "that", "the", "this", "try", "use", "when", "with"];
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 2 && !FILLER.contains(w))
+        .map(|w| match w.strip_suffix("ies") {
+            Some(stem) => format!("{stem}y"),
+            None if w.ends_with("ss") => w.to_string(),
+            None => w.strip_suffix('s').unwrap_or(w).to_string(),
+        })
+        .collect()
+}
+
+/// The same idea in nearly the same words. Strict, because a wrong yes loses an idea without a trace.
+fn same_idea(a: &HashSet<String>, b: &HashSet<String>) -> bool {
+    let shared = a.intersection(b).count();
+    shared >= 2 && shared * 5 >= a.len().max(b.len()) * 4
+}
+
+/// The board's titles that have most to do with this conversation, then the newest. A board can hold
+/// thousands, and the model only needs the ones it might repeat.
+fn board_near<'a>(board: &'a [String], convo: &str) -> Vec<&'a str> {
+    let said = key_words(convo);
+    let mut near: Vec<(usize, &str)> = board.iter().map(|t| (key_words(t).intersection(&said).count(), t.as_str())).collect();
+    near.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    near.into_iter().take(BOARD_SHOWN).map(|(_, t)| t).collect()
+}
+
+/// The ideas worth a card, each with the message it came from: in the user's own words, and not on the
+/// board in any column, dropped ones included.
+fn worth_parking(found: Vec<Idea>, lines: &[Line], board: &[String]) -> Vec<(Idea, String)> {
+    let mut known: Vec<_> = board.iter().map(|t| key_words(t)).collect();
+    let mut keep = vec![];
+    for i in found {
+        let quote = plain(&i.quote);
+        // Shorter than this turns up anywhere.
+        if quote.chars().count() < 8 {
+            continue;
+        }
+        let Some(line) = lines.iter().find(|l| l.person && plain(&l.text).contains(&quote)) else { continue };
+        let words = key_words(&i.title);
+        if known.iter().any(|k| same_idea(k, &words)) {
+            continue;
+        }
+        known.push(words);
+        keep.push((i, line.id.clone()));
+        if keep.len() == MAX_IDEAS {
+            break;
+        }
+    }
+    keep
 }
 
 /// Scan a conversation in the background after `delay` (so replies that finish together make one scan).
@@ -98,6 +168,10 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
     if total < MIN_CHARS {
         return Ok((0, 0));
     }
+    let do_park = do_park && lines.iter().any(|l| l.person);
+    if !do_index && !do_park {
+        return Ok((0, 0));
+    }
     let project = project_id.and_then(|p| st.store.project(p).ok());
     let account_id = project
         .as_ref()
@@ -122,6 +196,13 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
     };
     let in_project = project.as_ref().map(|p| format!(" in the project \"{}\"", p.name)).unwrap_or_default();
 
+    // Every column counts, dropped too: an idea that was turned down shouldn't come back.
+    let board: Vec<String> = match (do_park, project_id) {
+        (true, Some(p)) => st.store.parked(p)?.into_iter().map(|p| p.title).collect(),
+        _ => vec![],
+    };
+    let me = settings.user_name.trim();
+    let me = if me.is_empty() { "You" } else { me };
     let mut asks = vec![];
     // An Ask chat still named after the start of its first message gets a real title.
     let retitle = kind == "chat"
@@ -144,10 +225,10 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
         ));
     }
     if do_park {
-        let board: Vec<String> = st.store.parked(project_id.unwrap_or_default())?.into_iter().filter(|p| p.status != "dropped").take(80).map(|p| p.title).collect();
+        let near = board_near(&board, &convo);
         asks.push(format!(
-            "\"ideas\": side ideas for the project's parking lot: things that came up but were set aside, deferred (\"later\", \"park that\"), interrupted by a tangent, dropped when the conversation moved on, or a side path the assistant wandered into; include ideas the user mentioned in passing. Skip anything done or settled here, the current task's routine steps, and anything already on the board. Usually none or one or two, at most 5. Each: \"title\" (at most 80 characters), \"detail\" (one or two sentences: what and why), \"quote\" (a few exact words from the message it came from).{}",
-            if board.is_empty() { String::new() } else { format!(" Already on the board: {}.", board.join(" | ")) }
+            "\"ideas\": side ideas for the project's parking lot. Only what {me} (the person) raised in their own words and then left: put off (\"later\", \"park that\"), or mentioned in passing and never picked up. Each must be something {me} would want to come back to weeks from now. Never include: anything only the assistant, the coordinator or another agent brought up; anything asked for, started, done, answered or settled here; steps, bugs, checks or follow-ups of the current task; status, reviews, tests, branches or releases; and anything already on the board, in other words too. Nearly always there are none, so when unsure leave it out; at most {MAX_IDEAS}. Each: \"title\" (at most 80 characters), \"detail\" (one or two sentences: what and why), \"quote\" (4 to 12 exact words in a row from {me}'s message that raised it).{}",
+            if near.is_empty() { String::new() } else { format!(" Already on the board: {}.", near.join(" | ")) }
         ));
     }
     let prompt = format!(
@@ -187,11 +268,10 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
     }
     let mut ideas = 0;
     if let (true, Some(pid)) = (do_park, project_id) {
-        for i in found.ideas.into_iter().take(5) {
-            let item = find(&i.quote, false).map(|l| l.id.clone());
+        for (i, item) in worth_parking(found.ideas, &lines, &board) {
             if st
                 .store
-                .add_parked(NewParked { project_id: pid, title: &i.title, detail: &i.detail, source_kind: Some(if kind == "thread" { "thread" } else { "chat" }), source_id: Some(source_id), source_item: item.as_deref(), by_label: "Caught automatically" })?
+                .add_parked(NewParked { project_id: pid, title: &i.title, detail: &i.detail, source_kind: Some(if kind == "thread" { "thread" } else { "chat" }), source_id: Some(source_id), source_item: Some(&item), by_label: "Caught automatically" })?
                 .is_some()
             {
                 ideas += 1;
@@ -303,5 +383,63 @@ mod tests {
         let only = parse("{\"topics\": []}").unwrap();
         assert!(only.topics.is_empty() && only.ideas.is_empty());
         assert!(parse("nothing").is_none());
+    }
+
+    fn idea(title: &str, quote: &str) -> Idea {
+        Idea { title: title.into(), detail: String::new(), quote: quote.into() }
+    }
+    fn line(id: &str, person: bool, text: &str) -> Line {
+        Line { id: id.into(), who: String::new(), user: true, person, text: text.into(), at: 1 }
+    }
+    fn titles(kept: Vec<(Idea, String)>) -> Vec<String> {
+        kept.into_iter().map(|(i, _)| i.title).collect()
+    }
+
+    #[test]
+    fn only_the_users_own_words_make_an_idea() {
+        let lines = [
+            line("brief", false, "Fix the queue. A retry limit would be nice to have later."),
+            line("said", true, "Fix the lanterns first.\nMaybe a day/night  cycle later, not now."),
+        ];
+        let found = vec![
+            idea("Queue retry limit", "a retry limit would be nice"),
+            idea("Invented", "words that nobody wrote"),
+            idea("Too short to place", "later"),
+            idea("Day/night cycle", "maybe a day/night cycle later"),
+        ];
+        let kept = worth_parking(found, &lines, &[]);
+        assert_eq!(kept.iter().map(|(i, from)| (i.title.as_str(), from.as_str())).collect::<Vec<_>>(), [("Day/night cycle", "said")]);
+    }
+
+    #[test]
+    fn repeats_and_extras_are_left_out() {
+        let lines = [line("m", true, "some other time perhaps")];
+        let said = |title: &str| idea(title, "some other time perhaps");
+        let board = ["Limit coordinator retries".to_string(), "Guild bank tabs".to_string()];
+        assert!(worth_parking(vec![said("Add coordinator retry limits")], &lines, &board).is_empty());
+        // Close, but another idea.
+        assert_eq!(titles(worth_parking(vec![said("Guild bank permissions")], &lines, &board)), ["Guild bank permissions"]);
+        assert_eq!(titles(worth_parking(vec![said("Seasonal fishing spots"), said("Fishing spots, seasonal"), said("Boss music"), said("Pet names")], &lines, &board)), ["Seasonal fishing spots", "Boss music"]);
+    }
+
+    #[test]
+    fn a_long_board_shows_the_model_the_related_titles() {
+        let mut board: Vec<String> = (0..3600).map(|n| format!("Unrelated thing {n}")).collect();
+        board.push("Lantern flicker at dusk".into());
+        let near = board_near(&board, "the lanterns flicker again");
+        assert_eq!((near.len(), near[0], near[1]), (BOARD_SHOWN, "Lantern flicker at dusk", "Unrelated thing 0"));
+    }
+
+    #[test]
+    fn a_coordinators_brief_is_not_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = AppState::new(crate::paths::Paths::under(dir.path()), crate::store::Store::in_memory().unwrap(), Default::default());
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let t = st.store.create_thread(&p.id, "Fix", "task", "claude", "a", None, "read_only", "user").unwrap();
+        for (kind, label) in [("user", "Coordinator"), ("user", "Council"), ("assistant", "Claude"), ("note", "Council"), ("user", st.settings().user_name.as_str())] {
+            st.store.add_item(&t.id, kind, label, "text", None, None, None).unwrap();
+        }
+        let lines = new_lines(&st, "thread", &t.id, 0).unwrap();
+        assert_eq!(lines.iter().map(|l| l.person).collect::<Vec<_>>(), [false, false, false, true]);
     }
 }
