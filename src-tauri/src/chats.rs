@@ -173,6 +173,14 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
     let chat_id = seat.chat_id.clone();
     let result: Result<turn::TurnOutcome> = async {
         let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
+        if st.gate.is_closed(&account.id) {
+            emit(&app, ChatEvent::Activity { chat_id: chat_id.clone(), message_id: message_id.clone(), text: format!("Waiting for the sign-in to {}", account.name) });
+        }
+        // Stopped while it waits: no program is started.
+        let _use = tokio::select! {
+            u = st.gate.enter(&account.id) => u,
+            _ = cancel.cancelled() => return Ok(turn::TurnOutcome::stopped()),
+        };
         let chat = st.store.chat(&chat_id)?;
         let mut spec = scoped_seat_spec(&st, &account, seat_dir(&st, &seat.id)?, chat.project_id.as_deref(), Some(&seat.id)).await?;
         if st.settings().chunked_replies {

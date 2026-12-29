@@ -1,0 +1,53 @@
+{
+  "about": "Synthetic sign-in status output for docs/account-provider-compatibility.md. Nothing here came from a real account. 'expect' is what Council should conclude about the STORED sign-in: subscription, other_method, signed_out or unknown. It never says the provider still accepts it. 'wording' says where the text comes from: documented, recorded (docs/cli-notes.md), package (read in the published Codex 0.180.0 package; which stream it uses is assumed) or assumed. Replace {folder} with the profile's folder, JSON-escaped. 'credential_variables' are the names to remove before sign-in and status.",
+  "credential_variables": {
+    "claude": ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_SERVICE_ACCOUNT_ID", "ANTHROPIC_IDENTITY_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE", "ANTHROPIC_WORKSPACE_ID", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_SIMPLE", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDECODE"],
+    "codex": ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_IDENTITY_TOKEN_SOURCE", "OPENAI_SPIFFE_ID", "OPENAI_SPIFFE_AUDIENCE", "SPIFFE_ENDPOINT_SOCKET", "OPENAI_WORKLOAD_IDENTITY_CONTEXT", "CODEX_REFRESH_TOKEN_URL_OVERRIDE", "CODEX_REVOKE_TOKEN_URL_OVERRIDE", "CODEX_APP_SERVER_LOGIN_ISSUER", "CODEX_APP_SERVER_LOGIN_CLIENT_ID"]
+  },
+  "claude": {
+    "subscription": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\",\"email\":\"first@example.com\",\"loginExpiresAt\":\"2030-01-01T00:00:00.000Z\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "subscription", "wording": "recorded"},
+    "second_account": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"pro\",\"email\":\"second@example.com\",\"loginExpiresAt\":null,\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "subscription", "wording": "recorded"},
+    "warning_before_json": {"exit": 0, "stdout": "Synthetic warning line\n{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"team\",\"email\":\"first@example.com\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "subscription", "wording": "recorded"},
+    "api_key": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"api_key\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "other_method", "wording": "documented"},
+    "api_key_helper": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"api_key_helper\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "other_method", "wording": "documented"},
+    "oauth_token": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"oauth_token\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "other_method", "wording": "documented"},
+    "third_party": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"third_party\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "other_method", "wording": "documented"},
+    "signed_out": {"exit": 1, "stdout": "{\"loggedIn\":false,\"authMethod\":\"none\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "signed_out", "wording": "documented"},
+    "signed_out_exit_0": {"exit": 0, "stdout": "{\"loggedIn\":false,\"authMethod\":\"none\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "signed_out", "wording": "recorded"},
+    "unknown_method": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"something_new\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "method_missing": {"exit": 0, "stdout": "{\"loggedIn\":true,\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "not_json": {"exit": 0, "stdout": "You are logged in\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "crashed": {"exit": 1, "stdout": "", "stderr": "Synthetic failure\n", "expect": "unknown", "wording": "assumed"},
+    "other_folder": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\",\"email\":\"first@example.com\",\"loginExpiresAt\":\"2030-01-01T00:00:00.000Z\",\"configDirectory\":\"/example/other\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "no_folder": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\",\"email\":\"first@example.com\",\"loginExpiresAt\":\"2030-01-01T00:00:00.000Z\"}\n", "stderr": "", "expect": "unknown", "wording": "documented"},
+    "relative_folder": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"first@example.com\",\"configDirectory\":\".claude\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "signed_out_elsewhere": {"exit": 1, "stdout": "{\"loggedIn\":false,\"authMethod\":\"none\",\"configDirectory\":\"/example/other\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "signed_in_exit_1": {"exit": 1, "stdout": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"first@example.com\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "signed_in_method_none": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"none\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "signed_out_with_method": {"exit": 1, "stdout": "{\"loggedIn\":false,\"authMethod\":\"claude.ai\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "signed_out_exit_2": {"exit": 2, "stdout": "{\"loggedIn\":false,\"authMethod\":\"none\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "logged_in_not_boolean": {"exit": 0, "stdout": "{\"loggedIn\":\"true\",\"authMethod\":\"claude.ai\",\"configDirectory\":\"{folder}\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"}
+  },
+  "codex": {
+    "subscription": {"exit": 0, "stdout": "Logged in using ChatGPT\n", "stderr": "", "expect": "subscription", "wording": "recorded"},
+    "subscription_on_stderr": {"exit": 0, "stdout": "", "stderr": "WARNING: synthetic\nLogged in using ChatGPT\n", "expect": "subscription", "wording": "assumed"},
+    "api_key": {"exit": 0, "stdout": "", "stderr": "API key configured - EXAMPLE***KEY\nAuthentication is checked when you send a request.\n", "expect": "other_method", "wording": "package"},
+    "access_token": {"exit": 0, "stdout": "", "stderr": "Logged in using access token\n", "expect": "other_method", "wording": "package"},
+    "signed_out": {"exit": 1, "stdout": "", "stderr": "Not logged in\n", "expect": "signed_out", "wording": "recorded"},
+    "folder_missing": {"exit": 1, "stdout": "", "stderr": "WARNING: synthetic\nError loading configuration: CODEX_HOME points to \"/example\"\n", "expect": "unknown", "wording": "recorded"},
+    "contradiction": {"exit": 1, "stdout": "Logged in using ChatGPT\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "silent": {"exit": 0, "stdout": "", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "second_account": {"exit": 0, "stdout": "Logged in using ChatGPT\n", "stderr": "", "expect": "subscription", "wording": "recorded"},
+    "personal_access_token": {"exit": 0, "stdout": "", "stderr": "Logged in using personal access token\n", "expect": "other_method", "wording": "package"},
+    "workload_identity": {"exit": 0, "stdout": "", "stderr": "Logged in using workload identity\n", "expect": "other_method", "wording": "package"},
+    "bedrock_api_key": {"exit": 0, "stdout": "", "stderr": "Logged in using Amazon Bedrock API key\n", "expect": "other_method", "wording": "package"},
+    "bedrock_access_keys": {"exit": 0, "stdout": "", "stderr": "Logged in using Amazon Bedrock AWS access keys\n", "expect": "other_method", "wording": "package"},
+    "new_wording": {"exit": 0, "stdout": "", "stderr": "Logged in using something new\n", "expect": "unknown", "wording": "assumed"},
+    "signed_in_and_out": {"exit": 0, "stdout": "Logged in using ChatGPT\n", "stderr": "Not logged in\n", "expect": "unknown", "wording": "assumed"},
+    "signed_out_and_in": {"exit": 1, "stdout": "Logged in using ChatGPT\n", "stderr": "Not logged in\n", "expect": "unknown", "wording": "assumed"},
+    "two_methods": {"exit": 0, "stdout": "Logged in using ChatGPT\n", "stderr": "Logged in using workload identity\n", "expect": "unknown", "wording": "assumed"},
+    "subscription_and_api_key": {"exit": 0, "stdout": "Logged in using ChatGPT\n", "stderr": "API key configured - EXAMPLE***KEY\nAuthentication is checked when you send a request.\n", "expect": "unknown", "wording": "assumed"},
+    "signed_out_exit_0": {"exit": 0, "stdout": "", "stderr": "Not logged in\n", "expect": "unknown", "wording": "assumed"},
+    "api_key_exit_1": {"exit": 1, "stdout": "", "stderr": "API key configured - EXAMPLE***KEY\nAuthentication is checked when you send a request.\n", "expect": "unknown", "wording": "assumed"}
+  }
+}

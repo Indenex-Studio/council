@@ -83,14 +83,19 @@ Rust side (`src/lib/devmock.ts`, excluded from production builds).
 
 Each account is one CLI config folder:
 
-* Claude: the default (`~/.claude`) or any folder selected with `CLAUDE_CONFIG_DIR`. To add a second
-  Claude account, sign in once in a terminal: `CLAUDE_CONFIG_DIR=~/.claude-new claude`, then add
-  `~/.claude-new` in Settings → Accounts.
-* ChatGPT: the default `~/.codex`, or another `CODEX_HOME` folder (`CODEX_HOME=~/.codex-2 codex login`).
+* Claude: the default (`~/.claude`) or any folder selected with `CLAUDE_CONFIG_DIR`.
+* ChatGPT: the default `~/.codex`, or another `CODEX_HOME` folder.
+
+To add an account, open Settings → Accounts and choose **Continue with Claude** or **Continue with ChatGPT**.
+Council makes a new folder (`~/.claude-council-1`, `~/.codex-council-1` and so on) and starts the provider's own
+`claude auth login` or `codex login`, which opens your browser. **Sign in again** does the same for an account
+you already have; its workers and replies wait until the sign-in ends. If no page opens, Council shows the command to run in a terminal instead. This works only on the computer
+Council runs on, not from a paired device. A folder that you signed in to yourself can still be added by its path.
 
 Leave the folder empty for the default account. (Council then *unsets* the variable: pointing
 `CLAUDE_CONFIG_DIR` at `~/.claude` breaks the default account.) Council never reads the credential files
-in these folders; it only runs `claude auth status` and `codex login status`, and never signs you in.
+in these folders; it only runs their sign-in and
+status commands, and never sees your password or code.
 
 ## Ask and group chat
 
@@ -232,6 +237,8 @@ curl -fsSL https://raw.githubusercontent.com/Indenex/council/main/scripts/setup-
 ## Parking lot
 
 Each project has a **Parking lot**: a small board (Parked → Next → Doing → Done) for side ideas, tangents and "later"s, so they aren't lost when a conversation moves on. Council catches them by itself after each conversation turn in the project chat, workers and group chats (a short model call on the coordinator's account; Settings → Workers turns it off). The coordinator and workers park ideas with `park_idea`, and any message has a **Park** button. Each card links back to where it came from; **Pick up** hands it to the coordinator.
+
+To clean up, search the board or narrow it by who added an idea and how old it is, press **Select**, and move, drop or delete everything that matches at once. Dropping can be undone and restored later; deleting can't.
 
 ## Knowledge
 

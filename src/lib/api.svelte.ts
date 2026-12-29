@@ -2,6 +2,7 @@
 import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
 import type { Category, Lane, NewCard, PartChange, Plan } from "./design/plan";
 import type { DesignState, Entry as DesignEntry, EntryDataOf, EntryKind, Evidence, ImportPreview, StoredFile } from "./design/types";
+import type { Left, ProfileCheck, SaveFailure, StartFailure } from "./accountSignin/model";
 import { forgetHistory } from "./historyCache";
 import { readGroupList } from "./groupLists";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
@@ -270,6 +271,13 @@ export interface TestResult {
   message: string | null;
   fix: string | null;
 }
+
+/** What the sign-in commands answer (src-tauri/src/signin.rs). */
+export type SignInStarted = { state: "waiting" } | { state: "terminal"; command: string } | { state: "failed"; reason: StartFailure };
+export type SignInEnded = { state: "checked"; check: ProfileCheck } | { state: "timed_out" | "stopped" | "stop_unconfirmed" };
+/** `gone`: the program is confirmed stopped. `left`: what the profile holds now, when known. */
+export type SignInCancelled = { gone: boolean; left: Left | null };
+export type SignInSaved = { state: "saved"; account_id: string } | { state: "failed"; reason: SaveFailure };
 
 export interface SetupReport {
   clis: CliStatus[];
@@ -1026,6 +1034,14 @@ export const api = {
     invoke<Account>("account_add", { account: { kind, name, folder } }),
   accountRename: (id: string, name: string) => invoke<Account>("account_rename", { id, name }),
   accountRemove: (id: string) => invoke<void>("account_remove", { id }),
+  signinStart: (attempt: string, kind: BackendKind, accountId: string | null) => invoke<SignInStarted>("signin_start", { attempt, kind, accountId }),
+  signinWait: (attempt: string) => invoke<SignInEnded>("signin_wait", { attempt }),
+  /** True once the CLI is confirmed gone. */
+  signinCancel: (attempt: string) => invoke<SignInCancelled>("signin_cancel", { attempt }),
+  /** Null: the CLI may still be running. */
+  signinTerminal: (attempt: string, unreachable: boolean) => invoke<string | null>("signin_terminal", { attempt, unreachable }),
+  signinCheck: (attempt: string) => invoke<ProfileCheck>("signin_check", { attempt }),
+  signinSave: (attempt: string, name: string) => invoke<SignInSaved>("signin_save", { attempt, name }),
   setupStatus: () => invoke<SetupReport>("setup_status"),
   setupTestPrompt: (id: string) => invoke<TestResult>("setup_test_prompt", { id }),
   chatsRecent: () => invoke<Chat[]>("chats_recent"),
@@ -1205,6 +1221,8 @@ export const api = {
     invoke<Parked | null>("parked_add", { projectId, title, detail, sourceKind: source?.kind ?? null, sourceId: source?.id ?? null, sourceItem: source?.item ?? null, autoTitle, expectedGeneration }),
   parkedUpdate: (id: string, title: string, detail: string, status: ParkStatus) => invoke<Parked>("parked_update", { id, title, detail, status }),
   parkedDelete: (id: string) => invoke<void>("parked_delete", { id }),
+  parkedMoveMany: (projectId: string, ids: string[], status: ParkStatus) => invoke<number>("parked_move_many", { projectId, ids, status }),
+  parkedDeleteMany: (projectId: string, ids: string[]) => invoke<number>("parked_delete_many", { projectId, ids }),
   parkedScan: (projectId: string) => invoke<number>("parked_scan", { projectId }),
   indexList: (filter: { q?: string; category?: string | null; tag?: string | null; project_id?: string | null; limit?: number }) => invoke<IndexData>("index_list", { filter: { q: "", ...filter } }),
   indexUpdate: (id: string, title: string, category: string, tags: string[]) => invoke<unknown>("index_update", { id, title, category, tags }),

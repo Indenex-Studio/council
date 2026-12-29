@@ -610,6 +610,8 @@ async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         if d != dev { bail!("Device changed during discovery"); }
         // The device must be signed in as this worker's account, or its work and usage would
         // land on another one.
+        // It reads who is signed in here, which a sign-in is changing.
+        let _use = st.gate.enter(&spec.account.id).await;
         let verified = crate::devices::check_account(&d, &spec.account, &st.paths.home).await?;
         launch::check_mapping(st, thread, &d, false)?;
         if crate::devices::repo_on(&d, &project.id)? != dir {
@@ -1076,7 +1078,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
         crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
         let result = claude_cloud::create(&st, &project, thread, &account, &brief).await;
         // Nothing was asked of Claude yet and the cause can pass: `run_cloud_launch` decides.
-        if result.as_ref().is_err_and(|e| autopilot::may_pass(e) || pause::caused(e)) && st.store.cloud_unsent(&thread.id)? {
+        if result.as_ref().is_err_and(|e| autopilot::may_pass(e) || pause::caused(e) || crate::account_gate::caused(e)) && st.store.cloud_unsent(&thread.id)? {
             result?;
             return Ok(());
         }
