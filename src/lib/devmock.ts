@@ -332,6 +332,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "parked_add": { const p = { id: crypto.randomUUID(), project_id: String(args.projectId), title: String(args.title), detail: String(args.detail), status: "parked", source_kind: args.sourceKind ?? null, source_id: args.sourceId ?? null, source_item: args.sourceItem ?? null, by_label: "You", created_at: Date.now(), updated_at: Date.now() } as Parked; parkedMock.unshift(p); return p; }
       case "parked_update": { const p = parkedMock.find((x) => x.id === args.id)!; Object.assign(p, { title: args.title, detail: args.detail, status: args.status, updated_at: Date.now() }); return { ...p }; }
       case "parked_delete": parkedMock.splice(parkedMock.findIndex((x) => x.id === args.id), 1); return null;
+      case "parked_move_many": {
+        const moved = parkedMock.filter((x) => (args.ids as string[]).includes(x.id) && x.project_id === args.projectId && x.status !== args.status);
+        for (const p of moved) Object.assign(p, { status: args.status, updated_at: Date.now() });
+        return moved.length;
+      }
+      case "parked_delete_many": {
+        const before = parkedMock.length;
+        const kept = parkedMock.filter((x) => !(args.ids as string[]).includes(x.id) || x.project_id !== args.projectId);
+        parkedMock.splice(0, before, ...kept);
+        return before - kept.length;
+      }
       case "parked_scan": return 1;
       case "index_list": {
         const f = args.filter as { q: string; category?: string | null; tag?: string | null };

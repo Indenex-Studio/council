@@ -233,6 +233,8 @@ curl -fsSL https://raw.githubusercontent.com/Indenex/council/main/scripts/setup-
 
 Each project has a **Parking lot**: a small board (Parked → Next → Doing → Done) for side ideas, tangents and "later"s, so they aren't lost when a conversation moves on. Council catches them by itself after each conversation turn in the project chat, workers and group chats (a short model call on the coordinator's account; Settings → Workers turns it off). The coordinator and workers park ideas with `park_idea`, and any message has a **Park** button. Each card links back to where it came from; **Pick up** hands it to the coordinator.
 
+To clean up, search the board or narrow it by who added an idea and how old it is, press **Select**, and move, drop or delete everything that matches at once. Dropping can be undone and restored later; deleting can't.
+
 ## Knowledge
 
 Each project has a **Knowledge** page: one place to look things up quickly.

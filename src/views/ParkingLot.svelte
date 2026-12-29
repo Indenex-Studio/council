@@ -19,7 +19,10 @@
     { id: "doing", label: "Doing" },
     { id: "done", label: "Done" },
   ];
-  const TABS = [["mine", "My ideas"], ["missed", "Possibly missed"], ["all", "All"]] as const;
+  const TABS = [["mine", "My ideas"], ["missed", "Possibly missed"], ["coordinator", "Coordinator"], ["other", "Workers and reviews"], ["all", "All"]] as const;
+  const DAY = 86_400_000;
+  /** A board can hold thousands of cards, so each list draws this many and offers more. */
+  const PAGE = 50;
 
   let cards = $state<Parked[]>([]);
   let err = $state<string | null>(null);
@@ -37,6 +40,17 @@
   let addButton = $state<HTMLButtonElement>();
   let menu = $state<{ id: string; kind: "move" | "more" } | null>(null);
   let page: HTMLElement;
+  let query = $state("");
+  /** Only ideas added more than this many days ago. */
+  let olderThan = $state(0);
+  let limits = $state<Record<string, number>>({});
+  let selecting = $state(false);
+  let picked = $state.raw<ReadonlySet<string>>(new Set());
+  let bulkMenu = $state(false);
+  let busy = $state(false);
+  let selectButton = $state<HTMLButtonElement>();
+  /** What the last bulk change did, and where its cards were before. */
+  let last = $state.raw<{ text: string; undo: Map<ParkStatus, string[]> } | null>(null);
   /** Every thread of the project, seats included. Undefined until it is read. */
   let threadIds = $state.raw<Set<string>>();
 
@@ -52,11 +66,38 @@
 
   // `parking.rs` signs what it found by itself. The user's cards carry their name in Council.
   const origin = (c: Parked) => c.by_label === "Caught automatically" ? "missed"
-    : c.by_label === "You" || c.by_label === app.settings?.user_name ? "mine" : "other";
-  const kind = (c: Parked) => ({ mine: "My idea", missed: "Possibly missed", other: `From ${c.by_label}` })[origin(c)];
-  const shown = $derived(tab === "all" ? cards : cards.filter((c) => origin(c) === tab));
+    : c.by_label === "You" || c.by_label === app.settings?.user_name ? "mine"
+    : c.by_label === "Coordinator" ? "coordinator" : "other";
+  const kind = (c: Parked) => ({ mine: "My idea", missed: "Possibly missed", coordinator: "From Coordinator", other: `From ${c.by_label}` })[origin(c)];
+  const words = $derived(query.toLowerCase().split(/\s+/).filter(Boolean));
+  const filtered = $derived(words.length > 0 || olderThan > 0 || tab !== "all");
+  const shown = $derived.by(() => {
+    const before = olderThan ? Date.now() - olderThan * DAY : Infinity;
+    return cards.filter((c) => {
+      if (tab !== "all" && origin(c) !== tab || c.created_at >= before) return false;
+      const text = words.length ? `${c.title}\n${c.detail}\n${c.by_label}`.toLowerCase() : "";
+      return words.every((w) => text.includes(w));
+    });
+  });
+  /** How many open ideas each tab holds, so it shows where a crowded board comes from. */
+  const open = $derived.by(() => {
+    const n: Record<string, number> = { all: 0 };
+    for (const c of cards) if (c.status === "parked" || c.status === "next") {
+      n.all++;
+      n[origin(c)] = (n[origin(c)] ?? 0) + 1;
+    }
+    return n;
+  });
   const col = (s: ParkStatus) => shown.filter((c) => c.status === s);
   const dropped = $derived(shown.filter((c) => c.status === "dropped"));
+  // Bulk actions only ever touch ideas that match the filters now and aren't folded away.
+  const pickable = $derived(shown.filter((c) => showDropped || c.status !== "dropped"));
+  const chosen = $derived(pickable.filter((c) => picked.has(c.id)));
+  const ideas = (n: number) => `${n.toLocaleString()} idea${n === 1 ? "" : "s"}`;
+  $effect(() => {
+    void [tab, query, olderThan];
+    limits = {};
+  });
 
   async function run(f: () => Promise<unknown>) {
     err = null;
@@ -85,7 +126,62 @@
     menu = menu?.id === id && menu.kind === kind ? null : { id, kind };
   }
   function dismiss(e: Event) {
-    if (menu && e.target instanceof Element && !e.target.closest(".menu")) menu = null;
+    if (!(e.target instanceof Element) || e.target.closest(".menu")) return;
+    menu = null;
+    bulkMenu = false;
+  }
+
+  function pick(list: Parked[], on: boolean) {
+    const next = new Set(picked);
+    for (const c of list) on ? next.add(c.id) : next.delete(c.id);
+    picked = next;
+  }
+  function stopSelecting() {
+    selecting = bulkMenu = false;
+    picked = new Set();
+  }
+  $effect(() => {
+    if (selecting) return openLayer({ close: stopSelecting, opener: () => selectButton ?? null });
+  });
+  $effect(() => {
+    if (bulkMenu) return openLayer({ close: () => (bulkMenu = false), opener: () => page.querySelector<HTMLElement>(".bulk .move") });
+  });
+
+  /** `f` returns what to report, which waits until the board shows the change. */
+  async function bulk(f: () => Promise<typeof last>) {
+    bulkMenu = false;
+    busy = true;
+    let done: typeof last | undefined;
+    await run(async () => (done = await f()));
+    busy = false;
+    if (done === undefined) return;
+    last = done;
+    picked = new Set();
+  }
+  async function moveChosen(to: ParkStatus) {
+    const list = chosen.filter((c) => c.status !== to);
+    if (!list.length) return void (bulkMenu = false);
+    const undo = new Map<ParkStatus, string[]>();
+    for (const c of list) undo.set(c.status, [...(undo.get(c.status) ?? []), c.id]);
+    await bulk(async () => {
+      const n = await api.parkedMoveMany(project.id, list.map((c) => c.id), to);
+      return { text: to === "dropped" ? `Dropped ${ideas(n)}.` : `Moved ${ideas(n)} to ${COLS.find((c) => c.id === to)!.label}.`, undo };
+    });
+  }
+  async function undoLast() {
+    const undo = last?.undo;
+    if (!undo) return;
+    await bulk(async () => {
+      for (const [status, ids] of undo) await api.parkedMoveMany(project.id, ids, status);
+      return null;
+    });
+  }
+  async function removeMany(list: Parked[]) {
+    if (!list.length || !confirm(`Delete ${ideas(list.length)} for good? This can't be undone. (Drop keeps them out of the way but recoverable.)`)) return;
+    await bulk(async () => {
+      const n = await api.parkedDeleteMany(project.id, list.map((c) => c.id));
+      return { text: `Deleted ${ideas(n)}.`, undo: new Map() };
+    });
   }
 
   async function add() {
@@ -93,7 +189,10 @@
     await run(() => api.parkedAdd(project.id, title.trim(), detail.trim()));
     if (err) return;
     title = detail = "";
-    if (tab === "missed") tab = "all";
+    // Show the new idea, whatever was being looked at.
+    if (tab !== "mine") tab = "all";
+    query = "";
+    olderThan = 0;
     adding = false;
     await tick();
     addButton?.focus();
@@ -169,12 +268,22 @@
   <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true"><path d={path} /></svg>
 {/snippet}
 
+{#snippet more(id: string, total: number)}
+  {@const left = total - (limits[id] ?? PAGE)}
+  {#if left > 0}<button class="link" onclick={() => (limits[id] = (limits[id] ?? PAGE) + PAGE)}>Show {Math.min(left, PAGE)} more of {left.toLocaleString()}</button>{/if}
+{/snippet}
+
+{#snippet all(rows: Parked[], label: string)}
+  {@const n = rows.filter((c) => picked.has(c.id)).length}
+  <label class="all"><input type="checkbox" checked={n === rows.length} indeterminate={n > 0 && n < rows.length} onchange={(e) => pick(rows, e.currentTarget.checked)} aria-label="Select all in {label}" /> All {rows.length.toLocaleString()}</label>
+{/snippet}
+
 <div class="lot" bind:this={page}>
   <div class="column">
     <h1>Parking lot</h1>
     <div class="tabs" role="group" aria-label="Ideas to show">
       {#each TABS as [id, label] (id)}
-        <button aria-pressed={tab === id} onclick={() => (tab = id)}>{label}</button>
+        <button aria-pressed={tab === id} onclick={() => (tab = id)}>{label}{#if open[id]} <small title="Open ideas (parked and next)">{open[id].toLocaleString()}</small>{/if}</button>
       {/each}
     </div>
     <p class="muted intro">Side ideas and “later”s from your conversations.{app.settings?.parking_auto === false ? " Catching them automatically is off in Settings → Workers." : " Council catches some by itself."} Press “Park” on any message to add one.</p>
@@ -183,12 +292,28 @@
       <button class="link" onclick={scan} disabled={scanning || !project.coordinator_account_id} title={project.coordinator_account_id ? "Read the project's recent conversations for side ideas now (a short model call on the coordinator's account)" : "Pick the coordinator's account first"}>{scanning ? "Looking…" : "Look for side ideas"}</button>
       <span class="muted" role="status">{scanMsg ?? ""}</span>
     </div>
+    <div class="find">
+      <input type="search" bind:value={query} placeholder="Search ideas…" aria-label="Search ideas" />
+      <select bind:value={olderThan} aria-label="Age">
+        <option value={0}>Any age</option>
+        <option value={7}>Older than a week</option>
+        <option value={14}>Older than 2 weeks</option>
+        <option value={30}>Older than a month</option>
+        <option value={90}>Older than 3 months</option>
+      </select>
+      <button bind:this={selectButton} aria-pressed={selecting} disabled={!selecting && !cards.length} onclick={() => (selecting ? stopSelecting() : (selecting = true))}>{selecting ? "Done selecting" : "Select"}</button>
+    </div>
+    {#if filtered}<p class="muted count" role="status">{shown.length.toLocaleString()} of {ideas(cards.length)} match.</p>{/if}
+    <div class="last" role="status">
+      {#if last}<span>{last.text}</span>{#if last.undo.size}<button class="link" disabled={busy} onclick={undoLast}>Undo</button>{/if}{/if}
+    </div>
 
     {#each COLS as c (c.id)}
       {@const rows = col(c.id)}
       <section aria-label={c.label}>
         <header>
           <h2>{c.label} · {rows.length}</h2>
+          {#if selecting && rows.length}{@render all(rows, c.label)}{/if}
           {#if c.id === "parked"}
             <button class="link" bind:this={addButton} aria-expanded={adding} onclick={() => (adding = !adding)}>{adding ? "Cancel" : "+ Add idea"}</button>
           {/if}
@@ -204,14 +329,15 @@
             </div>
           </form>
         {/if}
-        {#each rows as k (k.id)}
-          <article class="idea" data-card={k.id}>
+        {#each rows.slice(0, limits[c.id] ?? PAGE) as k (k.id)}
+          <article class="idea" class:picked={selecting && picked.has(k.id)} data-card={k.id}>
             {#if editing === k.id}
               <input type="text" bind:value={draft.title} aria-label="Title" />
               <textarea rows="3" bind:value={draft.detail} aria-label="Context"></textarea>
               <div class="actions"><button class="ghost" onclick={() => closeEdit(k.id)}>Cancel</button><button class="primary" onclick={() => saveEdit(k)}>Save</button></div>
             {:else}
               <div class="kind">
+                {#if selecting}<input type="checkbox" checked={picked.has(k.id)} onchange={(e) => pick([k], e.currentTarget.checked)} aria-label="Select {k.title}" />{/if}
                 {@render icon("M9 17h6M10 21h4M8.5 14Q5 11.500 5 8.500a7 7 0 0 1 14 0Q19 11.500 15.500 14V17h-7z")}
                 <span>{kind(k)}</span><small>{ago(k.created_at)}</small>
                 <div class="menu">
@@ -243,20 +369,44 @@
             {/if}
           </article>
         {:else}
-          {#if c.id === "parked"}<p class="muted">{tab === "missed" ? "Nothing caught automatically." : "Nothing parked."}</p>{/if}
+          {#if c.id === "parked"}<p class="muted">{words.length || olderThan ? "Nothing here matches." : tab === "missed" ? "Nothing caught automatically." : "Nothing parked."}</p>{/if}
         {/each}
+        {@render more(c.id, rows.length)}
       </section>
     {/each}
 
     {#if dropped.length}
       <button class="link" aria-expanded={showDropped} onclick={() => (showDropped = !showDropped)}>{showDropped ? "Hide" : "Show"} dropped · {dropped.length}</button>
       {#if showDropped}
+        <div class="scan">
+          {#if selecting}{@render all(dropped, "Dropped")}{/if}
+          <button class="link danger" disabled={busy} onclick={() => removeMany(dropped)}>Delete {filtered ? "these" : "all"} {dropped.length.toLocaleString()} for good</button>
+        </div>
         <ul aria-label="Dropped">
-          {#each dropped as k (k.id)}
-            <li><span>{k.title}</span><button class="ghost" onclick={() => move(k, "parked")}>Restore</button><button class="ghost danger" onclick={() => remove(k)}>Delete</button></li>
+          {#each dropped.slice(0, limits.dropped ?? PAGE) as k (k.id)}
+            <li>{#if selecting}<input type="checkbox" checked={picked.has(k.id)} onchange={(e) => pick([k], e.currentTarget.checked)} aria-label="Select {k.title}" />{/if}<span>{k.title}</span><button class="ghost" onclick={() => move(k, "parked")}>Restore</button><button class="ghost danger" onclick={() => remove(k)}>Delete</button></li>
           {/each}
         </ul>
+        {@render more("dropped", dropped.length)}
       {/if}
+    {/if}
+
+    {#if selecting}
+      <div class="bulk" role="group" aria-label="Selected ideas">
+        <strong role="status">{chosen.length.toLocaleString()} selected</strong>
+        {#if chosen.length < pickable.length}<button class="link" onclick={() => pick(pickable, true)}>Select all {pickable.length.toLocaleString()}{filtered ? " matching" : ""}</button>
+        {:else if chosen.length}<button class="link" onclick={() => (picked = new Set())}>Clear</button>{/if}
+        <div class="menu">
+          <button class="move" aria-expanded={bulkMenu} disabled={busy || !chosen.length} onclick={() => (bulkMenu = !bulkMenu)}>Move to…</button>
+          {#if bulkMenu}
+            <div class="list">
+              {#each COLS as to (to.id)}<button onclick={() => moveChosen(to.id)}>{to.label}</button>{/each}
+            </div>
+          {/if}
+        </div>
+        <button disabled={busy || !chosen.length} onclick={() => moveChosen("dropped")} title="Not doing them (kept under Dropped)">Drop</button>
+        <button class="danger" disabled={busy || !chosen.length} onclick={() => removeMany(chosen)}>Delete</button>
+      </div>
     {/if}
   </div>
 </div>
@@ -271,9 +421,23 @@
   .tabs { display: flex; flex-wrap: wrap; gap: 0 26px; border-bottom: 1px solid var(--border); }
   .tabs button { background: none; border: none; border-radius: 0; padding: 0; min-height: 44px; font-weight: 600; }
   .tabs button[aria-pressed="true"] { color: var(--accent); box-shadow: 0 3px var(--accent); }
+  .tabs small { margin-left: 4px; }
   .intro { margin: 18px 0 0; font-size: .9em; }
   .error-box { margin-top: 12px; }
   .scan { display: flex; align-items: center; flex-wrap: wrap; gap: 0 14px; font-size: .9em; }
+  .find { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+  .find input { flex: 1 1 200px; min-width: 0; padding: 6px 12px; font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+  .find select { width: auto; }
+  .find > * { min-height: 40px; }
+  .count { margin-top: 10px; font-size: .9em; }
+  .last { display: flex; align-items: center; gap: 14px; font-size: .95em; }
+  input[type="checkbox"] { flex: none; width: 20px; height: 20px; min-height: 0; margin: 0; accent-color: var(--accent); }
+  .all { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; margin: 0 auto 0 18px; color: var(--muted); cursor: pointer; }
+  .scan .all { margin-left: 0; }
+  .picked { border-color: var(--accent); }
+  .bulk { position: sticky; bottom: 12px; z-index: 4; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 18px; padding: 10px 16px; background: var(--surface); border: 1px solid var(--accent); border-radius: 14px; box-shadow: 0 6px 20px #0003; }
+  .bulk button { min-height: 40px; }
+  .bulk .list { top: auto; bottom: 100%; }
   section { margin: 14px 0 26px; }
   header { display: flex; align-items: center; justify-content: space-between; min-height: 44px; }
   .idea { display: block; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 24px 10px; margin-bottom: 18px; }
@@ -299,5 +463,9 @@
     h1 { font-size: 1.75em; }
     .tabs { gap: 0 16px; font-size: .93em; }
     .idea { padding: 14px 16px 8px; }
+    .bulk { gap: 6px; padding: 8px 10px; }
+    .bulk strong { flex: 1 0 50%; }
+    .bulk .menu { margin-left: 0; }
+    .bulk .list { right: auto; left: 0; }
   }
 </style>

@@ -1198,6 +1198,8 @@ export const api = {
     invoke<Parked | null>("parked_add", { projectId, title, detail, sourceKind: source?.kind ?? null, sourceId: source?.id ?? null, sourceItem: source?.item ?? null, autoTitle, expectedGeneration }),
   parkedUpdate: (id: string, title: string, detail: string, status: ParkStatus) => invoke<Parked>("parked_update", { id, title, detail, status }),
   parkedDelete: (id: string) => invoke<void>("parked_delete", { id }),
+  parkedMoveMany: (projectId: string, ids: string[], status: ParkStatus) => invoke<number>("parked_move_many", { projectId, ids, status }),
+  parkedDeleteMany: (projectId: string, ids: string[]) => invoke<number>("parked_delete_many", { projectId, ids }),
   parkedScan: (projectId: string) => invoke<number>("parked_scan", { projectId }),
   indexList: (filter: { q?: string; category?: string | null; tag?: string | null; project_id?: string | null; limit?: number }) => invoke<IndexData>("index_list", { filter: { q: "", ...filter } }),
   indexUpdate: (id: string, title: string, category: string, tags: string[]) => invoke<unknown>("index_update", { id, title, category, tags }),

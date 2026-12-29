@@ -38,6 +38,8 @@ beforeEach(async () => {
   vi.spyOn(api, "parkedUpdate").mockImplementation(async (id, title, detail, status) => Object.assign(cards.find(c => c.id === id)!, { title, detail, status }));
   vi.spyOn(api, "parkedAdd").mockImplementation(async (_, title, detail) => { cards.unshift(idea("new", { title, detail })); return cards[0]; });
   vi.spyOn(api, "parkedDelete").mockImplementation(async id => { cards = cards.filter(c => c.id !== id); });
+  vi.spyOn(api, "parkedMoveMany").mockImplementation(async (_, ids, status) => { const some = cards.filter(c => ids.includes(c.id)); some.forEach(c => (c.status = status)); return some.length; });
+  vi.spyOn(api, "parkedDeleteMany").mockImplementation(async (_, ids) => { const n = cards.length; cards = cards.filter(c => !ids.includes(c.id)); return n - cards.length; });
   vi.spyOn(api, "projectChatSend").mockResolvedValue(undefined as never);
   vi.spyOn(api, "threadsList").mockResolvedValue([{ id: "t" }, { id: "c" }] as Thread[]);
   vi.spyOn(api, "projectGroupChats").mockResolvedValue([]);
@@ -130,4 +132,93 @@ it("adds, edits, picks up, drops, restores and deletes", async () => {
   expect(api.projectChatSend).toHaveBeenCalledWith("p", expect.stringContaining("Planting calendar"));
   expect(cards.find(c => c.id === "new")!.status).toBe("doing");
   expect(app.view).toEqual({ kind: "project", id: "p", section: "chat" });
+});
+
+const box = (label: string) => root.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+const tickBox = async (label: string) => { box(label).click(); await settle(); };
+const search = async (text: string) => {
+  const f = box("Search ideas");
+  f.value = text;
+  f.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+};
+const bar = () => root.querySelector<HTMLElement>(".bulk")!;
+
+it("finds ideas by words, sender and age", async () => {
+  cards.push(idea("fresh", { title: "Coordinator retries", created_at: Date.now() }), idea("stale", { detail: "how the COORDINATOR retries" }));
+  projects.parkedTick++;
+  await settle();
+  await search("coordinator retries");
+  expect(heading()[0]).toBe("Parked · 2");
+  const age = root.querySelector<HTMLSelectElement>('[aria-label="Age"]')!;
+  age.selectedIndex = 3;
+  age.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  expect(card("fresh")).toBeNull();
+  expect(card("stale")).toBeTruthy();
+  await search("");
+  await click("Coordinator");
+  expect([...root.querySelectorAll("[data-card]")].map(c => c.getAttribute("data-card"))).toEqual(["seat"]);
+});
+
+it("drops the selected ideas at once and puts each back where it was", async () => {
+  await click("Select");
+  await tickBox("Select Idea mine");
+  await tickBox("Select Idea seat");
+  expect(bar().textContent).toContain("2 selected");
+  await click("Drop", bar());
+  expect(api.parkedMoveMany).toHaveBeenCalledWith("p", ["mine", "seat"], "dropped");
+  expect(root.textContent).toContain("Dropped 2 ideas.");
+  expect(card("mine")).toBeNull();
+  await click("Undo");
+  expect(cards.map(c => c.status)).toEqual(["parked", "parked", "next", "doing", "dropped"]);
+  await tickBox("Select all in Parked");
+  await click("Move to", bar());
+  await click("Next", bar());
+  expect(heading().slice(0, 2)).toEqual(["Parked · 0", "Next · 3"]);
+});
+
+it("never touches a selected idea that the filters or the closed dropped list hide", async () => {
+  await click("Select");
+  await click("Select all 4", bar());
+  await search("caught");
+  expect(bar().textContent).toContain("1 selected");
+  const ask = vi.fn(() => false);
+  vi.stubGlobal("confirm", ask);
+  await click("Delete", bar());
+  expect(ask).toHaveBeenCalledWith(expect.stringContaining("Delete 1 idea for good?"));
+  expect(api.parkedDeleteMany).not.toHaveBeenCalled();
+  ask.mockReturnValue(true);
+  await click("Delete", bar());
+  vi.unstubAllGlobals();
+  expect(api.parkedDeleteMany).toHaveBeenCalledWith("p", ["caught"]);
+  expect(cards.map(c => c.id)).toEqual(["mine", "seat", "moved", "old"]);
+});
+
+it("keeps the selection when a bulk change fails, and Escape ends selecting", async () => {
+  await click("Select");
+  await tickBox("Select Idea mine");
+  vi.mocked(api.parkedMoveMany).mockRejectedValueOnce("offline");
+  await click("Drop", bar());
+  expect(root.querySelector('[role="alert"]')!.textContent).toBe("offline");
+  expect(bar().textContent).toContain("1 selected");
+  expect(closeTopLayer(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }))).toBe(true);
+  await settle();
+  expect(bar()).toBeNull();
+  expect(document.activeElement).toBe(find("Select"));
+});
+
+it("draws a page of a long list but selects all of it", async () => {
+  cards = Array.from({ length: 3635 }, (_, i) => idea("n" + i));
+  projects.parkedTick++;
+  await settle();
+  expect(root.querySelectorAll("[data-card]").length).toBe(50);
+  await click("Show 50 more");
+  expect(root.querySelectorAll("[data-card]").length).toBe(100);
+  await click("Select");
+  await click("Select all 3,635", bar());
+  await click("Drop", bar());
+  expect(vi.mocked(api.parkedMoveMany).mock.calls[0][1].length).toBe(3635);
+  await click("Show dropped");
+  expect(root.querySelectorAll("li").length).toBe(50);
 });
