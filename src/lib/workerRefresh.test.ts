@@ -715,6 +715,8 @@ it("still notices a lost request within minutes after a reply that took hours", 
   for (const read of reads) read.arrive();
   await settle(0);
   expect(projects.workers).toEqual(saved);
+  // Let the timer planned for the slow reads run out.
+  await settle(1_200_000);
 });
 
 it("shows what changed entirely during a short disconnect, in its own project only", async () => {
