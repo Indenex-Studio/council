@@ -2,7 +2,7 @@
   import { api, type Decision } from "./api.svelte";
   import { projects } from "./projects.svelte";
   import ThreadText from "./ThreadText.svelte";
-  import VisualThumb from "./VisualThumb.svelte";
+  import SharedMedia from "./SharedMedia.svelte";
 
   let { d, canAnswer = () => true }: { d: Decision; canAnswer?: () => boolean } = $props();
   let other = $state("");
@@ -27,7 +27,7 @@
     <div class="small muted">Commit <code style="overflow-wrap:anywhere">{d.signoff_sha}</code></div>
   {/if}
   {#if d.images?.length}
-    <div class="imgs">{#each d.images as v (v)}<VisualThumb id={v} size={d.images.length > 2 ? 140 : 220} />{/each}</div>
+    <div class="imgs">{#each d.images as v (v)}<SharedMedia id={v} size={d.images.length > 2 ? 140 : 220} />{/each}</div>
   {/if}
   {#if d.answer}
     <div class="small">You answered: <b>{d.answer}</b></div>

@@ -152,6 +152,8 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     steps::run(st, sink, "merging".into(), PART, |st, sink| Box::pin(async move { super::merge_keeper::run(&st, &sink).await })).await;
     // New problems that players reported, and workers for them.
     steps::run(st, sink, "reports".into(), PART, |st, sink| Box::pin(async move { super::player_reports::run(&st, &sink).await })).await;
+    // Cards on the plan boards that Council keeps up to date.
+    steps::run(st, sink, "plan".into(), PART, |st, _| Box::pin(async move { crate::design::plan::run(&st).await })).await;
     // Workers stopped to save memory: prompt their coordinator once it has recovered.
     steps::run(st, sink, "pauses".into(), STEP, |st, sink| Box::pin(async move { super::resource_pause::check(&st, &sink).await })).await;
     let Ok(projects) = st.store.projects() else { return };

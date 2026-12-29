@@ -83,10 +83,10 @@
   });
   // On Remote any newer worker list will do, whoever asked for it. It also
   // answers for a request from here that failed or is still waiting.
-  let shown = projects.workers;
+  let shown = projects.workersRead;
   $effect(() => {
-    if (!isRemote || projects.workersStale || projects.workers === shown) return;
-    shown = projects.workers;
+    if (!isRemote || projects.workersStale || projects.workersRead === shown) return;
+    shown = projects.workersRead;
     awaiting = false;
     error = "";
   });

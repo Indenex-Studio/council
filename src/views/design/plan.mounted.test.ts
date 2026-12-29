@@ -1,0 +1,138 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+import { api, type Project } from "../../lib/api.svelte";
+import type { Lane, Part, Plan, PlanCard } from "../../lib/design/plan";
+import { Studio } from "../../lib/design/studio.svelte";
+import PlanView from "./Plan.svelte";
+
+const project = { id: "p", name: "Sample" } as Project;
+const target = document.createElement("main");
+let shown: ReturnType<typeof mount> | undefined;
+const card = (number: number, lane: Lane, title: string, part: string | null): PlanCard => ({
+  id: "c" + number, number, title, url: null, kind: "issue", open: true, lane, column: null, reason: "", category: null, tags: [], assignees: [], workers: [], waiting: null, part, updated_at: number });
+const part = (id: string, parent: string | null, title: string): Part => ({ id, parent, kind: "System", title, summary: "", by: "You", updated_at: 1 });
+const plan = (more: Partial<Plan> = {}): Plan => ({
+  auto: true, problem: null, board: { title: "Sample", url: "https://github.com/orgs/example/projects/1", repo: "example/sample" }, columns: ["Todo", "Done"],
+  lanes: { planned: "Todo", progress: null, testing: null, done: "Done" }, cards: [card(1, "planned", "Rain sounds", "marsh"), card(2, "done", "Reed baskets", null)],
+  docs: [], parts: [part("world", null, "The reed country"), part("marsh", "world", "The marsh")], log: [], fetched_at: Date.now(), ...more });
+const settle = async () => { await new Promise(done => setTimeout(done, 30)); flushSync(); };
+async function show(p: Plan) {
+  vi.spyOn(api, "designPlan").mockResolvedValue(p);
+  vi.spyOn(api, "visualsList").mockResolvedValue([]);
+  shown = mount(PlanView, { target, props: { studio: new Studio("p"), project } });
+  await settle();
+}
+const button = (text: string) => [...target.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent!.trim()).startsWith(text))!;
+const press = async (text: string) => { button(text).click(); await settle(); };
+const type = (el: HTMLInputElement, value: string) => { el.value = value; el.dispatchEvent(new Event("input", { bubbles: true })); flushSync(); };
+const drag = async (from: Element, to: Element) => {
+  const send = (el: Element, name: string) => { const e = new Event(name, { bubbles: true, cancelable: true }); el.dispatchEvent(e); flushSync(); return e; };
+  send(from, "dragstart");
+  const taken = send(to, "dragover").defaultPrevented;
+  if (taken) send(to, "drop"); else send(from, "dragend");
+  await settle();
+  return taken;
+};
+const node = (title: string) => [...target.querySelectorAll(".node")].find(n => n.querySelector("strong")!.textContent === title)!;
+
+beforeEach(() => { document.body.append(target); localStorage.clear(); });
+afterEach(() => { if (shown) void unmount(shown); shown = undefined; vi.restoreAllMocks(); target.remove(); });
+
+it("plans what was asked for, then asks the coordinator to start on it", async () => {
+  await show(plan());
+  const add = vi.spyOn(api, "designPlanAdd").mockResolvedValue({ number: 3, plan: plan({ cards: [card(3, "planned", "Night market", null)] }) });
+  const start = vi.spyOn(api, "designPlanStart").mockResolvedValue();
+  type(target.querySelector("#plan-ask")!, "  Night market ");
+  await press("Plan and start");
+  expect(add).toHaveBeenCalledWith("p", { title: "Night market", body: "", category: null, tags: [] });
+  expect(start).toHaveBeenCalledWith("p", 3);
+  expect(target.querySelector(".card strong")!.textContent).toBe("Night market");
+});
+it("keeps the text when the card couldn't be saved", async () => {
+  await show(plan());
+  vi.spyOn(api, "designPlanAdd").mockRejectedValue("GitHub said no");
+  const start = vi.spyOn(api, "designPlanStart");
+  const input = target.querySelector<HTMLInputElement>("#plan-ask")!;
+  type(input, "Night market");
+  await press("Plan and start");
+  expect(input.value).toBe("Night market");
+  expect(target.querySelector("[role=alert]")!.textContent).toContain("GitHub said no");
+  expect(start).not.toHaveBeenCalled();
+});
+it("doesn't ask for a start on a card that has no issue yet", async () => {
+  await show(plan());
+  vi.spyOn(api, "designPlanAdd").mockResolvedValue({ number: null, plan: plan() });
+  const start = vi.spyOn(api, "designPlanStart");
+  type(target.querySelector("#plan-ask")!, "Night market");
+  await press("Plan and start");
+  expect(start).not.toHaveBeenCalled();
+  expect(target.querySelector(".said")!.textContent).toContain("as soon as that works");
+});
+it("moves a part by dragging it, but never into something inside it", async () => {
+  await show(plan());
+  await press("Design tree");
+  const save = vi.spyOn(api, "designPlanPartSave").mockResolvedValue(plan());
+  expect(await drag(node("The reed country"), node("The marsh"))).toBe(false);
+  expect(save).not.toHaveBeenCalled();
+  expect(await drag(node("The marsh"), target.querySelector(".map")!)).toBe(true);
+  expect(save).toHaveBeenCalledWith("p", { id: "marsh", parent: "" });
+});
+it("files a card in the part it is dropped on", async () => {
+  await show(plan());
+  await press("Design tree");
+  const file = vi.spyOn(api, "designPlanFile").mockResolvedValue(plan({ cards: [card(2, "done", "Reed baskets", "world")] }));
+  await drag(target.querySelector(".loose .leaf")!, node("The reed country"));
+  expect(file).toHaveBeenCalledWith("p", { number: 2 }, "world");
+  expect(target.querySelector(".loose")).toBeNull();
+  expect(node("The reed country").textContent).toContain("All 1 completed");
+});
+it("opens the branches that hold what is looked for, and closes them again after", async () => {
+  await show(plan());
+  await press("Design tree");
+  await press("Close The reed country");
+  expect(node("The marsh")).toBeUndefined();
+  const find = target.querySelector<HTMLInputElement>("[aria-label='Find in the design']")!;
+  type(find, "rain");
+  expect(node("The marsh")).toBeDefined();
+  type(find, "");
+  expect(node("The marsh")).toBeUndefined();
+});
+it("adds a part inside another, and opens it", async () => {
+  await show(plan());
+  await press("Design tree");
+  node("The marsh").querySelector<HTMLElement>(".face")!.click();
+  await settle();
+  await press("Add a part inside");
+  const save = vi.spyOn(api, "designPlanPartSave").mockResolvedValue(plan({ parts: [...plan().parts, part("new", "marsh", "Herons")] }));
+  type(target.querySelector("aside input")!, "Herons");
+  await press("Save");
+  expect(save).toHaveBeenCalledWith("p", { title: "Herons", kind: "System", summary: "", parent: "marsh" });
+  expect(target.querySelector("aside h2")!.textContent).toBe("Herons");
+});
+it("moves a card dropped in another row to that lane and that part", async () => {
+  await show(plan());
+  const rows = target.querySelector<HTMLInputElement>(".rows input")!;
+  rows.click();
+  await settle();
+  const move = vi.spyOn(api, "designPlanMove").mockResolvedValue(plan({ cards: [card(1, "planned", "Rain sounds", "marsh"), card(2, "planned", "Reed baskets", null)] }));
+  const file = vi.spyOn(api, "designPlanFile").mockResolvedValue(plan());
+  const find = (title: string) => [...target.querySelectorAll(".card")].find(c => c.textContent!.includes(title))!;
+  expect(await drag(find("Reed baskets"), find("Rain sounds"))).toBe(true);
+  expect(move).toHaveBeenCalledWith("p", "c2", "planned");
+  expect(file).toHaveBeenCalledWith("p", { number: 2 }, "marsh");
+});
+it("explains what is missing when there is no board", async () => {
+  await show(plan({ board: null, cards: [], parts: [], problem: "GitHub isn't connected" }));
+  expect(target.textContent).toContain("GitHub isn't connected");
+  expect(target.querySelector("#plan-ask")).toBeNull();
+});
+it("gives up a card that never reached GitHub", async () => {
+  await show(plan({ cards: [{ ...card(1, "planned", "Rain sounds", null), id: "w", number: null, kind: "waiting", waiting: "Not on GitHub yet: refused" }] }));
+  target.querySelector<HTMLElement>(".card")!.click();
+  await settle();
+  const drop = vi.spyOn(api, "designPlanDrop").mockResolvedValue(plan({ cards: [] }));
+  await press("Don't add it");
+  expect(drop).toHaveBeenCalledWith("p", "w");
+  expect(target.querySelector(".details")).toBeNull();
+});

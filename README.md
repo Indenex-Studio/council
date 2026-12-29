@@ -59,6 +59,7 @@ npx tauri build --debug --no-bundle     # → src-tauri/target/debug/council
 
 Before a change merges, a cloud worker proves the whole commit with `python3 scripts/proof.py`: every
 test below that needs no real account, plus the real app window. See [docs/proof.md](docs/proof.md).
+A change to the interface is also compared with today's in a browser: [docs/ui-baseline.md](docs/ui-baseline.md).
 
 Run tests one at a time:
 

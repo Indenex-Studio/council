@@ -183,6 +183,8 @@ const chatItems = () => [
   { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish.", { created_at: Date.now() - 26 * 3_600_000 + 60_000 }), thread_id: "c1" },
   { ...item("c3a", "assistant", "Claude", "**The login fix (T1) needs you:** open it and answer its request. The docs (T2) carry on, and threads 2 and 3 don't wait for it.", { created_at: Date.now() - 26 * 3_600_000 + 80_000 }), thread_id: "c1" },
   { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
+  { ...item("c4i", "image", "Coordinator", "The docs page with the new sidebar.", { data: { visual: "8a1c0000-0000-4000-8000-000000000003", kind: "final", mime: "image/png", before: null, worker: null } }), thread_id: "c1" },
+  { ...item("c4p", "image", "Coordinator", "Bridge railing: cracked stone instead of plain.", { data: { visual: "8a1c0000-0000-4000-8000-000000000002", kind: "progress", mime: "image/png", before: "8a1c0000-0000-4000-8000-000000000001", worker: 2 } }), thread_id: "c1" },
 ];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -213,7 +215,7 @@ function saveEdits(args: Values) {
 }
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
-  if (isDesign(cmd)) return await mockDesign(cmd, args ?? {}, project_id => fire("design-changed", { project_id })) as T;
+  if (isDesign(cmd)) return await mockDesign(cmd, args ?? {}, project_id => fire("design-changed", { project_id }), project_id => fire("plan-changed", { project_id })) as T;
   await wait(150);
   function timeline(items: Item[]) {
     const limit = typeof args.limit === "number" ? args.limit : items.length;
@@ -363,12 +365,12 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "knowledge_ask": return { answer: "Loot rarity rolls once per drop, weighted by zone level [1]. Legendaries need a boss kill [2].", sources: [{ n: 1, id: kn[0].id, kind: kn[0].kind, title: kn[0].title }, { n: 2, id: kn[1].id, kind: kn[1].kind, title: kn[1].title }], account: "Claude" };
       case "visuals_list": return [
         { id: "8a1c0000-0000-4000-8000-000000000001", project_id: "p1", thread_id: "t2", kind: "concept", caption: "Bridge concept: weathered stone, moss in the joints, one broken railing.", file: "a.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "approved", feedback: null, created_at: Date.now() - 3600_000 },
-        { id: "8a1c0000-0000-4000-8000-000000000002", project_id: "p1", thread_id: "t2", kind: "progress", caption: "Blockout in Godot from the camera's usual height.", file: "b.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "new", feedback: null, created_at: Date.now() - 600_000 },
+        { id: "8a1c0000-0000-4000-8000-000000000002", project_id: "p1", thread_id: "t2", kind: "progress", caption: "Blockout in Godot from the camera's usual height.", file: "b.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "new", feedback: null, created_at: Date.now() - 600_000, before_id: "8a1c0000-0000-4000-8000-000000000001" },
         { id: "8a1c0000-0000-4000-8000-000000000003", project_id: "p1", thread_id: null, kind: "final", caption: "Final pass with textures.", file: "c.png", mime: "image/png", by_label: "Coordinator", by_backend: "claude", status: "changes", feedback: "More cracks on the arches", created_at: Date.now() - 60_000 },
         { id: "8a1c0000-0000-4000-8000-000000000004", project_id: "p1", thread_id: "t6", kind: "final", caption: "Status page of the check runner", file: "d.png", mime: "image/png", by_label: "Thread 6: CI migration", by_backend: "claude", status: "new", feedback: null, created_at: Date.now() - 130_000 },
       ];
       case "visual_delete": return null;
-      case "visual_get": return { id: args.id, project_id: "p1", thread_id: String(args.id).endsWith("4") ? "t6" : null, caption: "Status page of the check runner", mime: "image/png" };
+      case "visual_get": return { id: args.id, project_id: "p1", thread_id: String(args.id).endsWith("4") ? "t6" : null, caption: "Status page of the check runner", mime: "image/png", before_id: String(args.id).endsWith("2") ? "8a1c0000-0000-4000-8000-000000000001" : null };
       case "visual_upload": return { id: crypto.randomUUID(), project_id: args.projectId, thread_id: null, kind: args.kind, caption: args.caption, file: "x", mime: "image/png", by_label: "You", by_backend: "user", status: "new", feedback: null, created_at: Date.now() };
       case "project_delete": {
         const groups = chats.filter(c => c.project_id === args.id).map(c => c.id);
@@ -421,7 +423,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, ...timeline([]), decisions: [],
       } : {
         coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
-        reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
+        reviewer: { ...mockThreads[1], backend: "codex", account_id: "a3", id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
         coordinator_running: true, reviewer_running: false,
         ...timeline([
           ...chatItems(),

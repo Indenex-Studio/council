@@ -1882,6 +1882,100 @@ pub async fn design_get(st: State<'_, Shared>, project_id: String) -> R<crate::d
     design_run(&st, move |st| crate::design::store::state(st, &project_id)).await
 }
 
+/// The plan board: the project's GitHub board with what Council knows about each card.
+#[tauri::command]
+pub async fn design_plan(st: State<'_, Shared>, project_id: String, refresh: bool) -> R<crate::design::plan::Plan> {
+    crate::design::plan::get(&st, &project_id, refresh).await.map_err(err)
+}
+
+/// Let Council keep the board up to date by itself, or stop it.
+#[tauri::command]
+pub async fn design_plan_set(st: State<'_, Shared>, project_id: String, auto: bool, lanes: crate::design::plan::lanes::Columns) -> R<crate::design::plan::Plan> {
+    crate::design::plan::set(&st, &project_id, auto, lanes).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn design_plan_add(st: State<'_, Shared>, project_id: String, card: crate::design::plan::NewCard) -> R<serde_json::Value> {
+    let number = crate::design::plan::add(&st, &project_id, card, "You", "You asked for it").await.map_err(err)?;
+    let plan = crate::design::plan::get(&st, &project_id, false).await.map_err(err)?;
+    Ok(serde_json::json!({"number": number, "plan": plan}))
+}
+
+/// Ask the coordinator to begin on a card.
+#[tauri::command]
+pub async fn design_plan_start(st: State<'_, Shared>, project_id: String, number: i64) -> R<()> {
+    let text = crate::design::plan::start_message(&st, &project_id, number).map_err(err)?;
+    projects::coordinator::chat_send(st.inner().clone(), st.sink(), &project_id, &text).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn design_plan_move(st: State<'_, Shared>, project_id: String, id: String, lane: String) -> R<crate::design::plan::Plan> {
+    crate::design::plan::move_to(&st, &project_id, &id, &lane, "You").await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn design_plan_tag(st: State<'_, Shared>, project_id: String, id: String, category: Option<String>, tags: Vec<String>) -> R<crate::design::plan::Plan> {
+    crate::design::plan::tag(&st, &project_id, |c| c.id == id, category.as_deref(), &tags, None, "You").await.map_err(err)?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Add or change a part of the design model.
+#[tauri::command]
+pub async fn design_plan_part_save(st: State<'_, Shared>, project_id: String, part: crate::design::plan::parts::Change) -> R<crate::design::plan::Plan> {
+    let project = project_id.clone();
+    design_run(&st, move |st| crate::design::plan::parts::save(st, &project, part, "You")).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Drop a card that never got onto GitHub's board.
+#[tauri::command]
+pub async fn design_plan_drop(st: State<'_, Shared>, project_id: String, id: String) -> R<crate::design::plan::Plan> {
+    crate::design::plan::drop_waiting(&st, &project_id, &id, "You").await.map_err(err)
+}
+
+/// Take a part out of the design tree. What was in it moves up.
+#[tauri::command]
+pub async fn design_plan_part_remove(st: State<'_, Shared>, project_id: String, id: String) -> R<crate::design::plan::Plan> {
+    let project = project_id.clone();
+    design_run(&st, move |st| crate::design::plan::parts::remove(st, &project, &id)).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Say which part a card (by issue number) or a doc (by ID) belongs to. No part: none.
+#[tauri::command]
+pub async fn design_plan_file(st: State<'_, Shared>, project_id: String, number: Option<i64>, doc: Option<String>, part: Option<String>) -> R<crate::design::plan::Plan> {
+    use crate::design::plan::parts;
+    let project = project_id.clone();
+    design_run(&st, move |st| {
+        let part = part.unwrap_or_default();
+        match (number, doc) {
+            (Some(n), None) => parts::file_card(st, &project, n, &part),
+            (None, Some(d)) => parts::file_doc(st, &project, &d, &part),
+            _ => anyhow::bail!("Give a card or a doc"),
+        }
+    }).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Ask the coordinator to make or tidy the design model.
+#[tauri::command]
+pub async fn design_plan_arrange(st: State<'_, Shared>, project_id: String) -> R<()> {
+    projects::coordinator::chat_send(st.inner().clone(), st.sink(), &project_id, crate::design::plan::ARRANGE).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn design_plan_doc(st: State<'_, Shared>, project_id: String, id: String, version: i64) -> R<String> {
+    design_run(&st, move |st| crate::design::plan::docs::read(st, &project_id, &id, version)).await
+}
+
+#[tauri::command]
+pub async fn design_plan_doc_save(st: State<'_, Shared>, project_id: String, id: Option<String>, title: String, text: String, number: Option<i64>) -> R<crate::design::plan::Plan> {
+    use crate::design::plan::docs::{write, Write};
+    let project = project_id.clone();
+    design_run(&st, move |st| write(st, &project, Write { id: id.as_deref(), title: Some(&title), text: Some(&text), note: None, cards: number.into_iter().collect(), part: None, backend: "user", by: "You", thread: None })).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
 /// Show or hide the Design tab for one project. Nothing is imported or removed.
 #[tauri::command]
 pub async fn design_enable(st: State<'_, Shared>, project_id: String, enabled: bool) -> R<crate::design::DesignState> {

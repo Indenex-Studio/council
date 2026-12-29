@@ -12,6 +12,8 @@ const net = vi.hoisted(() => {
     calls: [] as string[],
     workers: (): unknown => [],
     projects: (): unknown => ({ ok: [] }),
+    /** Ends every request without an answer yet. Until then a given up one may still answer late. */
+    end: new Set<() => void>(),
   };
   vi.stubGlobal("EventSource", class extends EventTarget {
     static CLOSED = 2;
@@ -21,11 +23,17 @@ const net = vi.hoisted(() => {
       net.sources.push(this as unknown as EventSource);
     }
   });
+  const ending = async (answer: unknown) => {
+    let end!: () => void;
+    const ended = new Promise<never>((_, reject) => (end = () => reject(new TypeError("Failed to fetch"))));
+    net.end.add(end);
+    try { return await Promise.race([answer, ended]); } finally { net.end.delete(end); }
+  };
   const empty: Record<string, unknown> = { projects_list: [], decisions_open: [], chats_list: [] };
   vi.stubGlobal("fetch", async (url: string) => {
     const cmd = url.split("/").pop()!;
     net.calls.push(cmd);
-    const answer = cmd === "workers_list" ? await net.workers()
+    const answer = cmd === "workers_list" ? await ending(net.workers())
       : cmd === "projects_list" ? await net.projects() : { ok: empty[cmd] ?? null };
     return { status: 200, json: async () => answer };
   });
@@ -98,6 +106,7 @@ afterEach(async () => {
   // Settle whatever a test left failed or lost.
   net.projects = () => ({ ok: [] });
   net.workers = () => list();
+  for (const end of net.end) end();
   await outage(10);
   await wait(minutes);
   target.remove();
@@ -119,7 +128,7 @@ it("asks for the workers once after a short drop, stays Unknown until the answer
   net.workers = () => answer.promise;
   reopen();
   expect(remoteState.offline).toBe(false);
-  await wait(5000);
+  await wait(4900);
   expect(requests()).toBe(1);
   unknown();
 
@@ -594,7 +603,8 @@ it("opens the monitor with a newer list while its own first request is still wai
   await wait();
   net.workers = () => list();
   event();
-  await wait(300);
+  // Nothing is out of date, so an event waits for the read under way until that seems lost.
+  await wait(5000);
   expect(monitor()).toContain("Process confirmed");
   older.resolve({ error: "Council is busy" });
   await wait();
@@ -734,7 +744,8 @@ it.each(endings)("shows the newer list in Monitor and Activity at once when the 
   current();
   net.workers = () => list("idle", false);
   event();
-  await wait(300);
+  // Nothing is out of date, so an event waits for the read under way until that seems lost.
+  await wait(5000);
   end(own);
   await wait();
   expect(status(1)).toContain("Turn finished");
@@ -782,7 +793,8 @@ it("lets whoever waits for a hanging request go on once a newer list is shown", 
   expect(waiting).not.toHaveBeenCalled();
   net.workers = () => list();
   event();
-  await wait(300);
+  // Nothing is out of date, so an event waits for the read under way until that seems lost.
+  await wait(5000);
   expect(waiting).toHaveBeenCalledTimes(1);
   current();
 });

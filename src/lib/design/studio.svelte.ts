@@ -4,14 +4,16 @@ import { buildSnapshot } from "./adapt";
 import { memoryKey } from "./enabled.svelte";
 import type { DesignRecord, DesignState, Edge, Entry, EntryDataOf, EntryKind, Snapshot } from "./types";
 
-export type Tab = "home" | "library" | "encyclopedia" | "progression" | "economy" | "visuals" | "decisions" | "delivery" | "quests";
+export type Tab = "home" | "plan" | "library" | "encyclopedia" | "progression" | "economy" | "visuals" | "decisions" | "delivery" | "quests";
 /** What is open. `subject` is a record, page, media or quest ID; `anchor` a heading in a page. */
 export interface Place { tab: Tab; subject?: string | null; anchor?: string }
 
 export const TABS: readonly (readonly [Tab, string])[] = [
-  ["home", "Overview"], ["library", "Library"], ["encyclopedia", "Encyclopedia"], ["progression", "Progression"], ["economy", "Economy"],
+  ["home", "Overview"], ["plan", "Plan"], ["library", "Library"], ["encyclopedia", "Encyclopedia"], ["progression", "Progression"], ["economy", "Economy"],
   ["visuals", "Visuals"], ["quests", "Quests"], ["decisions", "Decisions"], ["delivery", "Delivery"],
 ];
+/** These need no imported files. */
+export const FREE: readonly Tab[] = ["home", "plan"];
 
 const emptyState: DesignState = { enabled: false, current: null, revisions: [], entries: [] };
 
