@@ -324,8 +324,8 @@
     {@render toggle("single_owner", "One owner per deliverable", "One worker takes it from the design to its pull request.",
       "It says when a commit is ready, so checkpoints start no reviews. The first review lists every blocker, and later ones check only those and what the corrections touch. Off: new workers go the older way, one per task and a review after each finished turn. Work already under way keeps the way it started.")}
     {@render toggle("local_leads", "Local leads", "The coordinator can start a lead: a session here that runs the cloud workers for one deliverable.",
-      "A lead starts the cloud workers, answers their questions and reports. It only reads: the cloud workers write, build and test. It waits without using anything, but each of its turns counts toward your usage. Needs the two settings above.",
-      !draft.single_owner || !draft.autonomous_handoffs)}
+      "A lead starts the cloud workers, answers their questions and reports. It only reads: the cloud workers write, build and test. It waits without using anything, but each of its turns counts toward your usage. Needs the two settings above and GitHub features (under GitHub and backup). It also needs Cloud first, or a project whose own workers run in the cloud.",
+      !draft.single_owner || !draft.autonomous_handoffs || !draft.github_enabled)}
 
     <h3>Cloud</h3>
     {@render toggle("cloud_first", "Cloud first", "Run the coordinator's new work as Codex cloud tasks unless it needs this computer.",
