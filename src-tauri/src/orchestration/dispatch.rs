@@ -677,7 +677,7 @@ pub fn critical(store: &Store, t: &Thread) -> Result<bool> {
 }
 
 /// [`critical`] for a worker that doesn't exist yet.
-pub(super) fn critical_facts(task: &Value, visual: bool) -> Result<bool> {
+pub(crate) fn critical_facts(task: &Value, visual: bool) -> Result<bool> {
     if task == &json!({}) {
         return Ok(false);
     }

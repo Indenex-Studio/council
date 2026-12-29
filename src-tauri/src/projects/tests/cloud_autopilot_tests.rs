@@ -6,7 +6,7 @@ use super::*;
 use crate::store::{now_ms, CloudMonitor};
 use std::fs;
 
-fn completed_turn(st: &AppState, t: &Thread) {
+pub(super) fn completed_turn(st: &AppState, t: &Thread) {
     let monitor = CloudMonitor { state: "completed".into(), since: now_ms(), last_event: Some(now_ms()), ..Default::default() };
     st.store
         .conn()

@@ -569,6 +569,7 @@ fn keep_local(s: &mut Settings, here: &Settings) {
     // Handing work off without anyone is a per-computer choice too.
     s.autonomous_handoffs = here.autonomous_handoffs;
     s.single_owner = here.single_owner;
+    s.local_leads = here.local_leads;
 }
 
 /// This computer's name in sync messages ("laptop", "desktop"…): Settings, else the hostname.

@@ -257,6 +257,11 @@ async fn listen(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
     note(st, sink, &t.id, &format!("{}: {}", if r.waiting { "The worker is waiting for an answer" } else { "The worker checked in" }, r.text));
     if r.waiting {
         let text = format!("Thread {} \"{}\" stopped and waits for an answer: {}", t.number, t.title, r.text);
+        // An answer to the coordinator or the user is theirs, not the lead's.
+        let others = super::leads::others_turn(&st.store.conn(), &t.id)?;
+        if !others && super::leads::question(st, sink, t, &text).await {
+            return Ok(());
+        }
         tell(st, sink, t, &text, "Answer it with message_worker. Ask the user only when the decision is really theirs.").await?;
     }
     Ok(())

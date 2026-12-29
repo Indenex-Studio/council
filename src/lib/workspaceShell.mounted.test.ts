@@ -5,6 +5,7 @@ import App from "../App.svelte";
 import { api } from "./api.svelte";
 import { projects } from "./projects.svelte";
 import { app } from "./state.svelte";
+import { chat } from "./chat.svelte";
 import { layout } from "./remote.svelte";
 
 let shell: ReturnType<typeof mount>;
@@ -49,7 +50,7 @@ afterEach(async () => {
 
 it("keeps the same composer, scroll container and request through Focus and layered Escape", async () => {
   expect(tabs().map(t => t.firstChild?.textContent?.trim())).toEqual([
-    "Command", "Focus", "Work", "Inbox", "Library",
+    "Command", "Focus", "Work", "Inbox", "Library", "Usage",
   ]);
   const editor = field();
   const history = document.querySelector<HTMLElement>("main .scroll")!;
@@ -147,7 +148,7 @@ it("closes an open category with Escape, a click elsewhere or a choice, and keep
   expect([menu(), document.activeElement]).toEqual([null, work]);
 });
 
-it("opens Settings from the cog beside the project picker, and account status from the rail", async () => {
+it("opens Settings from the cog beside the project picker, and lists usage beside Library", async () => {
   app.settings = await api.settingsGet();
   app.accounts = await api.accountsList();
   await app.refreshStatus();
@@ -156,9 +157,28 @@ it("opens Settings from the cog beside the project picker, and account status fr
   flushSync(() => cog.click());
   expect(app.view).toEqual({ kind: "settings" });
   expect(cog.getAttribute("aria-current")).toBe("page");
-  flushSync(() => document.querySelector<HTMLButtonElement>(".strip .acct")!.click());
+  const { limits } = chat;
+  chat.limits = { [app.accounts[0].id]: { used_pct: 42 } } as typeof limits;
+  flushSync();
+  const usage = tabs().find(t => t.firstChild!.textContent!.trim() === "Usage")!;
+  expect(usage.querySelector(".dot.bad"), "one account is signed out").toBeTruthy();
+  flushSync(() => usage.click());
+  const rows = [...document.querySelectorAll<HTMLButtonElement>("header .acct")];
+  expect(rows.map(r => [r.querySelector(".used")!.textContent, r.querySelector(".dot")!.className.match(/ok|bad/)![0]]))
+    .toEqual([["42%", "ok"], ["Signed out", "bad"], ["Ready", "ok"]]);
+  flushSync(() => rows[0].click());
+  chat.limits = limits;
   const page = document.querySelector("main .settings")!;
   expect(page.querySelector("nav [aria-current]")?.textContent).toContain("Accounts");
   expect(page.textContent).toContain("Signed in");
   expect(page.textContent).toContain("Programs");
+});
+
+it("reaches the board, files, knowledge and project settings without the links at the foot of the rail", () => {
+  for (const [name, category, section] of [["Board", "Work", "board"], ["Files", "Library", "files"], ["Knowledge", "Library", "knowledge"]] as const) {
+    pick(name, category);
+    expect(app.view).toEqual({ kind: "project", id: "p1", section });
+  }
+  flushSync(() => document.querySelector<HTMLButtonElement>('nav.sidebar [aria-label="Project settings"]')!.click());
+  expect(app.view).toEqual({ kind: "project", id: "p1", section: "settings" });
 });

@@ -38,11 +38,12 @@
     if (e.key === "ArrowRight") width = Math.max(MIN, width - 20);
   }
 
-  const tabs: { id: RightTab; label: string }[] = [
+  // A preview gets its tab once there is something in it.
+  const tabs = $derived<{ id: RightTab; label: string }[]>([
     { id: "workers", label: "Workers" },
-    { id: "artifact", label: "Artifact" },
-    { id: "file", label: "File" },
-  ];
+    ...(artifacts.openId || app.rightTab === "artifact" ? [{ id: "artifact", label: "Artifact" } as const] : []),
+    ...(projects.openFile || app.rightTab === "file" ? [{ id: "file", label: "File" } as const] : []),
+  ]);
 </script>
 
 <aside aria-label="Activity" class="pane" style="width:{width}px">
@@ -75,7 +76,7 @@
       {#if artifacts.openId}
         <ArtifactPreview id={artifacts.openId} />
       {:else}
-        <p class="muted small">Open an artifact to preview it here: use “Open as artifact” on a reply, or pick one from Artifacts in the sidebar.</p>
+        <p class="muted small">Open an artifact to preview it here: use “Open as artifact” on a reply, or pick one from Library → Artifacts.</p>
       {/if}
     {:else if projects.openFile}
       <FilePreview projectId={projects.openFile.projectId} name={projects.openFile.name} />

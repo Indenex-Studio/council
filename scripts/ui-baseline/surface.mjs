@@ -23,11 +23,12 @@ export function surface({ page }) {
     await button.click();
   }
   /** Pages under the header: the category whose menu has them, and their name there. */
-  const TABS = { Orchestration: ["Work", "Operations"], "Parking lot": ["Library", "Parking lot"], Visuals: ["Library", "Studio"], Artifacts: ["Library", "Artifacts"] };
-  /** Production has every page as a tab of its own, and its other places at the foot of the rail. */
+  const TABS = { Orchestration: ["Work", "Operations"], "Parking lot": ["Library", "Parking lot"], Visuals: ["Library", "Studio"], Artifacts: ["Library", "Artifacts"],
+    Board: ["Work", "Board"], Files: ["Library", "Files"], Knowledge: ["Library", "Knowledge"] };
+  /** Production has every page as a tab of its own, and the rest at the foot of the rail. */
   const flat = async () => !await cog.count();
   async function tabbed([category, label]) {
-    if (await flat()) return label === "Artifacts" ? reach(nav.locator(".shortcuts").getByRole("button", { name: label }))
+    if (await flat()) return ["Artifacts", "Board", "Files", "Knowledge"].includes(label) ? reach(nav.locator(".shortcuts").getByRole("button", { name: label }))
       : tabs.getByRole("button", { name: label }).click();
     await tabs.getByRole("button", { name: new RegExp(`^${category}`) }).click();
     await tabs.locator(".menu").getByRole("button", { name: label }).click();
@@ -43,8 +44,11 @@ export function surface({ page }) {
     async place(label) {
       if (await flat()) return reach(nav.locator(".footer").getByRole("button", { name: label, exact: true }));
       if (label === "Settings") return cog.click();
-      // The accounts at the foot of the rail open their status in Settings.
-      if (label === "Check setup") return reach(nav.locator(".strip button").first());
+      // An account in the Usage menu opens its status in Settings.
+      if (label === "Check setup") {
+        await tabs.getByRole("button", { name: /^Usage/ }).click();
+        return tabs.locator(".acct").first().click();
+      }
       await tabbed(TABS.Artifacts);
       // With a project open this is the project's list first.
       const all = main.getByRole("button", { name: "All artifacts", exact: true });
@@ -54,7 +58,7 @@ export function surface({ page }) {
     index: () => reach(nav.getByRole("button", { name: "Index" })),
     /** A page of the open project: a tab under the header, or a shortcut in the rail. */
     section: label => label in TABS ? tabbed(TABS[label])
-      : reach(nav.locator(".shortcuts").getByRole("button", { name: label === "Settings" ? "Project settings" : label })),
+      : reach(nav.getByRole("button", { name: label === "Settings" ? "Project settings" : label })),
     newThread: () => reach(nav.getByRole("button", { name: "New thread" })),
     newProject: () => pick(picker.getByRole("button", { name: "New project" })),
     async group() {

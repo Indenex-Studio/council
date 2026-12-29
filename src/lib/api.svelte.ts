@@ -198,6 +198,7 @@ export interface Settings {
   resume_after_restart: boolean;
   autonomous_handoffs: boolean;
   single_owner: boolean;
+  local_leads: boolean;
   cloud_first: boolean;
   cloud_overflow: boolean;
   cloud_overflow_limit: number;
@@ -818,6 +819,7 @@ export interface Deliverable {
   findings: { id: string; problem: string; origin: string }[];
   parts: { id: string; number: number; output: string; state: "working" | "handed" | "integrated" | "dropped"; why: string }[];
   part_of: number | null;
+  led_by: number | null;
   evidence: { kind: string; command: string; outcome: string; commit: string; tree: string | null; environment: string | null; skipped: string[]; failures: string[]; current: boolean; at: number }[];
   metrics: Record<string, number | null>;
 }

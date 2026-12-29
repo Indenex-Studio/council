@@ -4,6 +4,7 @@
   import { projects } from "./projects.svelte";
   import { layout } from "./remote.svelte";
   import { remoteState } from "./api.svelte";
+  import AccountUsage, { DOT, HEALTH } from "./AccountUsage.svelte";
   import { openLayer } from "./layers";
   import { designEnabled } from "./design/enabled.svelte";
 
@@ -18,9 +19,9 @@
   const groups = [
     { tabs: [["chat", "Command"]] },
     { tabs: [["focus", "Focus"]] },
-    { name: "Work", tabs: [["orchestration", "Operations"], ["map", "Map"], ["review", "Review"], ["timeline", "Timeline"]] },
+    { name: "Work", tabs: [["orchestration", "Operations"], ["map", "Map"], ["review", "Review"], ["timeline", "Timeline"], ["board", "Board"]] },
     { tabs: [["inbox", "Inbox"]] },
-    { name: "Library", tabs: [["visuals", "Studio"], ["artifacts", "Artifacts"], ["parking", "Parking lot"],
+    { name: "Library", tabs: [["visuals", "Studio"], ["artifacts", "Artifacts"], ["files", "Files"], ["knowledge", "Knowledge"], ["parking", "Parking lot"],
       // Last, so that the others stay where they are when it appears.
       ["design", "Design"]] },
   ] as const satisfies readonly { name?: string; tabs: readonly (readonly [string, string])[] }[];
@@ -31,10 +32,11 @@
     app.view.kind === "project" ? app.view.section :
     app.view.kind === "artifacts" ? "artifacts" : null);
   $effect(() => { if (projectId) void designEnabled.load(projectId); });
-  // Only projects that turned the Design Studio on show its tab.
+  // Only projects that turned the Design Studio on show its tab, and only those with a GitHub board show Board.
   const shown = $derived(groups.map(g => ({
     name: "name" in g ? g.name : undefined,
-    tabs: (g.tabs as readonly (readonly [Tab, string])[]).filter(([id]) => id !== "design" || (projectId && designEnabled.on[projectId])),
+    tabs: (g.tabs as readonly (readonly [Tab, string])[]).filter(([id]) =>
+      id === "design" ? projectId && designEnabled.on[projectId] : id === "board" ? current?.board : true),
   })));
   const current = $derived(projects.list.find(p => p.id === projectId));
   // A project-only destination chosen from Ask continues after selecting a project.
@@ -46,18 +48,21 @@
   let cog: HTMLButtonElement;
   // The open category. Its menu is fixed to the window, because the strip scrolls and would cut it off.
   let category = $state<string | null>(null);
+  const USAGE = "Usage";
+  /** The account that is worst off, so trouble shows without opening the list. */
+  const worst = $derived((["signed_out", "limited", "unknown", "ok"] as const).find(h => app.accounts.some(a => app.accountHealth(a.id) === h)));
   let opener: HTMLButtonElement | undefined;
   let place = $state({ left: 0, top: 0 });
   function toggleCategory(name: string, button: HTMLButtonElement) {
     opener = button;
-    follow();
     category = category === name ? null : name;
+    follow();
   }
   /** Keeps the menu under its button when the strip scrolls, which focusing the button can start. */
   function follow() {
     if (!opener) return;
     const at = opener.getBoundingClientRect();
-    place = { left: Math.max(8, Math.min(at.left, innerWidth - 208)), top: at.bottom + 5 };
+    place = { left: Math.max(8, Math.min(at.left, innerWidth - (category === USAGE ? 288 : 208))), top: at.bottom + 5 };
   }
   $effect(() => {
     if (category) return openLayer({ close: () => (category = null), opener });
@@ -191,6 +196,15 @@
           </div>
         {:else}{@render tab(g.tabs[0])}{/if}
       {/each}
+      <div class="category">
+        <button aria-expanded={category === USAGE} title={worst && worst !== "ok" ? `Usage: an account needs a look (${HEALTH[worst].toLowerCase()})` : "Usage"}
+          onfocus={(e) => e.currentTarget.scrollIntoView?.({ inline: "nearest", block: "nearest" })}
+          onclick={(e) => toggleCategory(USAGE, e.currentTarget)}>{USAGE}{#if worst}<span class="dot {DOT[worst]}"></span>{/if}
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        {#if category === USAGE}
+          <div class="menu usage" style:left="{place.left}px" style:top="{place.top}px"><AccountUsage /></div>
+        {/if}
+      </div>
     </nav>
     <button class="search" aria-label="Quick switcher" title="Quick switcher (Ctrl/Cmd+K)" onclick={() => app.switcherOpen = true}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="m16 16 6 6"/></svg>
@@ -242,8 +256,10 @@
   .category { flex: none; }
   .category > button { gap: 0; padding-right: 12px; }
   .category svg { width: 16px; height: 16px; margin-left: 5px; }
+  .category .dot { margin-left: 7px; }
   .current { white-space: pre; font-weight: 450; }
   .menu { position: fixed; z-index: 18; width: 200px; display: grid; gap: 2px; padding: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 6px 20px #0002; }
+  .usage { width: min(280px, calc(100vw - 16px)); }
   button.active { background: var(--nav-active, var(--selected-tab)); color: var(--nav-active-text, var(--selected-label)); }
   [role=status] { color: var(--warn); text-align: center; }
   @media(max-width:1200px) {

@@ -172,7 +172,7 @@
     [discarded, next, mark] = [true, null, marked()];
   }
 
-  type Toggle = "notifications" | "chunked_replies" | "resume_after_restart" | "autonomous_handoffs" | "single_owner" | "cloud_first" | "cloud_overflow"
+  type Toggle = "notifications" | "chunked_replies" | "resume_after_restart" | "autonomous_handoffs" | "single_owner" | "local_leads" | "cloud_first" | "cloud_overflow"
     | "coordinator_delegates" | "web_research" | "adaptive_routing" | "index_auto" | "parking_auto";
 
   // ---- shared tools (MCP servers) ----
@@ -208,9 +208,9 @@
 {#snippet more(text: string)}
   <details class="more"><summary>Details</summary><p>{text}</p></details>
 {/snippet}
-{#snippet toggle(key: Toggle, label: string, about: string, details = "")}
+{#snippet toggle(key: Toggle, label: string, about: string, details = "", disabled = false)}
   <div class="toggle">
-    <input id="set-{key}" type="checkbox" bind:checked={draft![key]} aria-describedby="set-{key}-about" />
+    <input id="set-{key}" type="checkbox" bind:checked={draft![key]} {disabled} aria-describedby="set-{key}-about" />
     <div>
       <label for="set-{key}">{label}</label>
       <div id="set-{key}-about" class="small muted">{about}</div>
@@ -323,6 +323,9 @@
       "Failed reviews go back to the worker to fix (up to 2 times, or the task's retry limit). Council asks the coordinator and you only when it runs out of corrections or reviewers. This covers local and Codex cloud workers (cloud work is reviewed on this computer). Approvals, publishing and visual sign-offs are unchanged.")}
     {@render toggle("single_owner", "One owner per deliverable", "One worker takes it from the design to its pull request.",
       "It says when a commit is ready, so checkpoints start no reviews. The first review lists every blocker, and later ones check only those and what the corrections touch. Off: new workers go the older way, one per task and a review after each finished turn. Work already under way keeps the way it started.")}
+    {@render toggle("local_leads", "Local leads", "The coordinator can start a lead: a session here that runs the cloud workers for one deliverable.",
+      "A lead starts the cloud workers, answers their questions and reports. It only reads: the cloud workers write, build and test. It waits without using anything, but each of its turns counts toward your usage. Needs the two settings above.",
+      !draft.single_owner || !draft.autonomous_handoffs)}
 
     <h3>Cloud</h3>
     {@render toggle("cloud_first", "Cloud first", "Run the coordinator's new work as Codex cloud tasks unless it needs this computer.",

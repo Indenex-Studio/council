@@ -734,10 +734,13 @@ impl Ctx {
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
                     let thread = self.st.store.thread(&self.thread_id).ok();
-                    let coordinator = thread.as_ref().is_some_and(|t| t.kind == "coordinator");
+                    // A lead only delegates, whatever the settings say.
+                    let lead = super::leads::is_lead(&self.st.store, &self.thread_id).unwrap_or(true);
+                    let coordinator = lead || thread.as_ref().is_some_and(|t| t.kind == "coordinator");
                     let folder = thread.as_ref().and_then(super::folder_of);
                     let s = self.st.settings();
-                    let auto = super::routine::auto_decision(&s.auto_approve, coordinator, s.coordinator_delegates, &tool, &summary, &input, folder.as_deref());
+                    let delegates = lead || s.coordinator_delegates;
+                    let auto = super::routine::auto_decision(&s.auto_approve, coordinator, delegates, &tool, &summary, &input, folder.as_deref());
                     if let Some((what, cmd)) = auto {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
@@ -745,12 +748,12 @@ impl Ctx {
                         });
                         let short: String = cmd.chars().take(120).collect();
                         self.activity(&format!("Council allowed {what}: {short}"));
-                    } else if coordinator && self.st.settings().coordinator_delegates && tool != "mcpToolCall" {
+                    } else if coordinator && delegates && tool != "mcpToolCall" {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
                             let _ = super::answer(&st, &tid, &iid, false, false).await;
                         });
-                        self.activity("Asked to change something itself; Council declined it (the coordinator delegates to workers)");
+                        self.activity(&format!("Asked to change something itself; Council declined it ({} delegates to workers)", if lead { "a lead" } else { "the coordinator" }));
                     } else {
                         self.activity(&format!("Waiting for you: {summary}"));
                         super::request_opened(&self.st, super::coordinator::WaitingRequest {
@@ -1549,7 +1552,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             continue;
         }
         let msg = match &item {
-            Some(it) if it.label == "Coordinator" => format!("[Coordinator]: {}", it.text),
+            Some(it) if it.label == "Coordinator" || it.label == super::leads::SENDER => format!("[{}]: {}", it.label, it.text),
             Some(it) => it.text.clone(),
             None => initial.take().expect("initial cloud prompt"),
         };
@@ -1733,7 +1736,12 @@ fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Ite
         &ctx.thread_id, ctx.generation, &ctx.account_id, session, ctx.cloud_env.as_deref(),
         &ctx.stream_turn, monitor, item, error, |tx, worker, turn| {
             // The store lock is held. Use this transaction only.
-            if handoffs { crate::optimization::notices::capture(tx, worker, turn)?; }
+            if handoffs {
+                crate::optimization::notices::capture(tx, worker, turn)?;
+            } else if worker.status == "idle" {
+                // The heartbeat is off, but a lead's workers are still looked after.
+                super::leads::turn_ended(tx, worker)?;
+            }
             Ok(())
         },
     );
