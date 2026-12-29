@@ -128,45 +128,45 @@ Compare builds in one run, never with this table.
 
 | | Median | Lowest–highest |
 |---|---|---|
-| Phone: cold start (ms) | 131.5 | 119.8–149.8 |
+| Phone: cold start (ms) | 183.3 | 165.7–193.1 |
 | Phone: cold start, files fetched | 4 | always |
-| Phone: cold start, KB of files | 1203.5 | always |
+| Phone: cold start, KB of files | 1683.8 | always |
 | Phone: cold start, reads | 17 | always |
 | Phone: cold start, KB read | 229.9 | always |
-| Phone: warm start (ms) | 48.9 | 44.1–53.3 |
+| Phone: warm start (ms) | 59.3 | 49.4–67.9 |
 | Phone: warm start, files fetched | 1 | always |
 | Phone: warm start, KB of files | 0.7 | always |
 | Phone: warm start, reads | 17 | always |
 | Phone: warm start, KB read | 229.9 | always |
-| Phone: open a project, cold (ms) | 56.0 | 53.5–61.1 |
-| Phone: open two projects, cold, reads | 4 | always |
-| Phone: open two projects, cold, KB read | 24.5 | always |
-| Phone: open a project, warm (ms) | 22.7 | 22.1–24.9 |
+| Phone: open a project, cold (ms) | 66.1 | 60.8–74.6 |
+| Phone: open two projects, cold, reads | 6 | always |
+| Phone: open two projects, cold, KB read | 24.6 | always |
+| Phone: open a project, warm (ms) | 29.3 | 25.4–35.0 |
 | Phone: open two projects, warm, reads | 2 | always |
 | Phone: open two projects, warm, KB read | 2.4 | always |
-| Desktop: cold start (ms) | 122.4 | 107.1–144.3 |
+| Desktop: cold start (ms) | 170.2 | 156.6–191.2 |
 | Desktop: cold start, files fetched | 5 | always |
-| Desktop: cold start, KB of files | 1219.7 | always |
+| Desktop: cold start, KB of files | 1700.0 | always |
 | Desktop: cold start, reads | 18 | always |
 | Desktop: cold start, KB read | 229.9 | always |
-| Desktop: warm start (ms) | 45.8 | 42.0–57.6 |
+| Desktop: warm start (ms) | 56.6 | 47.2–62.8 |
 | Desktop: warm start, files fetched | 1 | always |
 | Desktop: warm start, KB of files | 0.7 | always |
 | Desktop: warm start, reads | 18 | always |
 | Desktop: warm start, KB read | 229.9 | always |
-| Desktop: open a project, cold (ms) | 58.3 | 51.5–68.6 |
-| Desktop: open two projects, cold, reads | 4 | always |
-| Desktop: open two projects, cold, KB read | 24.5 | always |
-| Desktop: open a project, warm (ms) | 33.0 | 26.2–38.3 |
+| Desktop: open a project, cold (ms) | 68.9 | 65.3–80.7 |
+| Desktop: open two projects, cold, reads | 6 | always |
+| Desktop: open two projects, cold, KB read | 24.6 | always |
+| Desktop: open a project, warm (ms) | 36.3 | 30.9–41.2 |
 | Desktop: open two projects, warm, reads | 2 | always |
 | Desktop: open two projects, warm, KB read | 2.4 | always |
-| Open a project with 300 workers (ms) | 61.5 | 56.0–66.8 |
-| Type a letter (ms) | 15.9 | 15.7–16.0 |
-| Type a letter, slowest 5% (ms) | 16.6 | 16.3–16.7 |
-| Type a letter while a reply streams (ms) | 15.9 | 15.6–16.0 |
-| Type a letter while a reply streams, slowest 5% (ms) | 17.3 | 16.4–21.1 |
-| Scroll, slowest 5% of frames (ms) | 18.0 | 17.7–18.6 |
-| Long tasks in the session (ms) | 0.0 | 0.0–0.0 |
+| Open a project with 300 workers (ms) | 72.8 | 63.8–86.8 |
+| Type a letter (ms) | 15.7 | 15.5–15.8 |
+| Type a letter, slowest 5% (ms) | 16.7 | 16.3–18.5 |
+| Type a letter while a reply streams (ms) | 15.8 | 15.5–16.0 |
+| Type a letter while a reply streams, slowest 5% (ms) | 18.0 | 16.7–19.3 |
+| Scroll, slowest 5% of frames (ms) | 18.2 | 18.1–18.9 |
+| Long tasks in the session (ms) | 0.0 | 0.0–109.0 |
 | Elements in the page | 867 | always |
 
 `--measure` builds both commits, warms up, then runs them in turns. Each run is a new browser profile on a phone and on a
