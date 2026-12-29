@@ -252,6 +252,7 @@
   .line small { color: var(--muted); font-size: 13px; text-align: right; }
   form { display: grid; gap: 12px; }
   form label { display: grid; gap: 4px; font-size: 14px; }
-  @container (max-width: 1000px) { .split.with { grid-template-columns: minmax(0, 1fr); } aside { order: -1; position: static; max-height: none; } }
+  @container (max-width: 1080px) { .split.with { grid-template-columns: minmax(0, 1fr) 320px; } }
+  @container (max-width: 820px) { .split.with { grid-template-columns: minmax(0, 1fr); } aside { order: -1; position: static; max-height: none; } }
   @container (max-width: 620px) { .list .face { grid-template-columns: minmax(0, 1fr); gap: 2px; } .map, .list { padding: 12px; } }
 </style>

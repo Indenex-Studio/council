@@ -113,8 +113,9 @@
   function close() {
     const id = open;
     open = null;
-    // A card that was filed meanwhile is drawn again somewhere else. A part that it covered comes back.
-    void tick().then(() => (from?.isConnected ? from : root?.querySelector<HTMLElement>(`[data-card="${CSS.escape(id ?? "")}"], aside`))?.focus());
+    // A card that was filed meanwhile is drawn again somewhere else. A part that it covered comes back. It can also be
+    // gone, or in a part that is closed.
+    void tick().then(() => (from?.isConnected ? from : root?.querySelector<HTMLElement>(`[data-card="${CSS.escape(id ?? "")}"], aside`) ?? root?.querySelector<HTMLElement>(".bar .views [aria-pressed=true]"))?.focus());
   }
   /** On the board, whatever is filtered away or further down its lane. */
   async function showOnBoard(c: PlanCard) {
@@ -125,7 +126,9 @@
     if (lane) more[lane.name] = Math.max(more[lane.name] ?? 0, Math.floor(lane.cards.findIndex(x => x.id === c.id) / PAGE));
     from = null;
     await tick();
-    root?.querySelector(".card.selected")?.scrollIntoView?.({ block: "center" });
+    const el = root?.querySelector<HTMLElement>(".card.selected");
+    el?.focus({ preventScroll: true });
+    el?.scrollIntoView?.({ block: "center" });
   }
   function readDoc(id: string) { open = null; doc = id; view = "docs"; }
   function openCard(number: number) { const c = cards.find(x => x.number === number); if (c) { from = null; view = "board"; open = c.id; } }
@@ -182,7 +185,7 @@
 
     <!-- A card opens beside what it was clicked in. The docs may hold unsaved text, so they have no room for one. -->
     {@const beside = view === "docs" || (view === "board" && !plan.board) ? null : opened}
-    <div class="split" class:with={beside}>
+    <div class="split" class:with={beside} class:lanes={view === "board"}>
       <div class="main">
         {#if view === "board" && plan.board}
           {#if rows && plan.parts.length}
@@ -338,7 +341,13 @@
   .link { min-height: 0; padding: 0; border: none; background: none; font-weight: inherit; text-align: left; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--border); }
   .wide-none { max-width: 60ch; }
 
+  /* Four lanes need the width. A tree or a list keeps a narrower card beside it for longer. */
   @container (max-width: 1080px) {
+    .split.with { grid-template-columns: minmax(0, 1fr) 320px; }
+    .split.with.lanes { grid-template-columns: minmax(0, 1fr); }
+    .split.with.lanes > :global(.details) { order: -1; position: static; max-height: none; }
+  }
+  @container (max-width: 820px) {
     .split.with { grid-template-columns: minmax(0, 1fr); }
     .split.with > :global(.details) { order: -1; position: static; max-height: none; }
   }

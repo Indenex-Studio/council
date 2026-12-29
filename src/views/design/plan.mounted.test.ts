@@ -190,6 +190,26 @@ it("shows a card on the board from the tree, however far down it is and whatever
   expect(target.querySelector(".card.selected strong")!.textContent).toBe("Card 58");
   expect(target.querySelector<HTMLInputElement>(".find")!.value).toBe("");
   expect(details()).not.toBeNull();
+  expect(document.activeElement).toBe(target.querySelector(".card.selected"));
+});
+it("keeps the focus on the page when the closed card isn't drawn any more", async () => {
+  await show(plan());
+  await press("Design tree");
+  leaf("Rain sounds").click();
+  await settle();
+  await press("Close all");
+  details()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await settle();
+  expect(document.activeElement).toBe(button("Design tree"));
+});
+it("keeps the focus on the page when a waiting card is given up", async () => {
+  vi.spyOn(api, "designPlanDrop").mockResolvedValue(plan());
+  await show(plan({ cards: [{ ...card(9, "planned", "Lanterns", null), kind: "waiting", waiting: "GitHub can't be reached" }] }));
+  target.querySelector<HTMLButtonElement>(".card")!.click();
+  await settle();
+  await press("Don't add it");
+  expect(details()).toBeNull();
+  expect(document.activeElement).toBe(button("Board"));
 });
 it("opens a card beside the activity list", async () => {
   await show(plan({ log: [{ id: 1, number: 2, title: "Reed baskets", text: "Testing → Completed", why: "", by: "Council", at: 1 }] }));
