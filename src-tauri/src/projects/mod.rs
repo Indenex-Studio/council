@@ -103,6 +103,9 @@ pub fn request_opened(st: &AppState, request: coordinator::WaitingRequest) {
     }
 }
 
+/// What a local session is told when it goes on after a restart of Council.
+pub(crate) const RESTARTED: &str = "Council restarted while you were working. Continue where you left off; check `git status` first.";
+
 /// Resume only interrupted workers when enabled (Settings → Workers). Codex gets a local,
 /// deadline-bound observer and a project timeline notice, never a prompt.
 pub async fn resume_interrupted(st: &Arc<AppState>) {
@@ -148,7 +151,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
             }
             continue;
         }
-        let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
+        let msg = (!t.cloud).then(|| RESTARTED.to_string());
         let what = match resume(st.clone(), sink.clone(), &id, msg).await {
             Ok(()) => "was resumed after Council restarted.".to_string(),
             Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),

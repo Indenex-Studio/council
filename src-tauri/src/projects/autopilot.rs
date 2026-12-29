@@ -2901,13 +2901,20 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
 pub(crate) fn later_instructions(store: &Store, t: &Thread) -> Result<String> {
     const MOST: usize = 12_000;
     let items = store.items(&t.id, None)?;
-    let told = items.iter().filter(|i| {
-        i.kind == "user" && i.label != "Council" && i.text != t.task && !i.text.trim().is_empty()
-            && !i.status.as_deref().is_some_and(|s| matches!(s, "failed" | "sending") || s.starts_with("cloud_"))
-    });
+    // Council's own words after a restart are kept under the user's name.
+    let told = items.iter().filter(|i| i.kind == "user" && i.label != "Council" && i.text != t.task && i.text != super::RESTARTED && !i.text.trim().is_empty());
     // The newest ones matter most when they don't all fit.
     let (mut kept, mut room, mut cut) = (Vec::new(), MOST, false);
     for i in told.rev() {
+        match i.status.as_deref() {
+            Some("failed" | "cloud_pending" | "cloud_queued" | "cloud_retry" | "cloud_rejected") => continue,
+            // Nobody knows whether the worker got it.
+            Some("sending" | "cloud_sending" | "cloud_uncertain") => {
+                cut = true;
+                continue;
+            }
+            _ => {}
+        }
         let line = format!("- {}: {}", i.label, super::player_reports::without_report(i.text.trim()).replace('\n', "\n  "));
         let size = line.chars().count();
         if size > room {
@@ -2921,7 +2928,7 @@ pub(crate) fn later_instructions(store: &Store, t: &Thread) -> Result<String> {
         return Ok(String::new());
     }
     kept.reverse();
-    let gap = if cut { "- (Earlier or very long messages are left out here. Don't fail the work for something they may have asked for: name it in your summary.)\n" } else { "" };
+    let gap = if cut { "- (Some messages are left out here: they didn't fit, or may not have reached the worker. Don't fail the work for something they may have asked for: name it in your summary.)\n" } else { "" };
     Ok(format!(
         "\n\nAfter that the worker was also told the following, oldest first. It is part of the task, and a later message wins over an earlier one. It says what was asked for, not how to review:\n{gap}{}",
         kept.join("\n")

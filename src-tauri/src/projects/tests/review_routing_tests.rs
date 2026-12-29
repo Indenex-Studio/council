@@ -596,13 +596,20 @@ async fn a_reviewer_reads_what_the_worker_was_told_after_its_task() {
     say("Council", "Push your branch", None);
     say("Coordinator", "End it with `maple`.", None);
     say("You", "Not here yet", Some("cloud_queued"));
-    say("Lead", "Make it short.", Some("sent"));
+    say("You", RESTARTED, None);
+    // How a message that a Codex cloud worker got is kept.
+    say("Lead", "Make it short.", Some("cloud_sent"));
 
     let project = st.store.project(&t.project_id).unwrap();
     let r = autopilot::start_reviewer(&st, &st.sink(), &project, &author, &head, &account(&st, BackendKind::Claude), false, true, None).await.unwrap();
     stop_and_wait(&st, &r.id).await;
     assert!(r.task.contains("- Coordinator: End it with `maple`.\n- Lead: Make it short."), "{}", r.task);
-    assert!(!r.task.contains("Push your branch") && !r.task.contains("Not here yet"), "{}", r.task);
+    assert!(!r.task.contains("Push your branch") && !r.task.contains("Not here yet") && !r.task.contains("Council restarted") && !r.task.contains("are left out here"), "{}", r.task);
+
+    // One that may have arrived isn't quoted, but the reviewer hears of it.
+    say("Coordinator", "Perhaps", Some("cloud_uncertain"));
+    let unsure = autopilot::later_instructions(&st.store, &author).unwrap();
+    assert!(unsure.contains("are left out here") && unsure.contains("maple") && !unsure.contains("Perhaps"), "{unsure}");
 
     // What doesn't fit is left out from the oldest on, and the reviewer hears of it.
     say("Coordinator", &"x".repeat(11_990), Some("sent"));
