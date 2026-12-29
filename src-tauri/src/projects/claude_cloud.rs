@@ -413,6 +413,22 @@ pub(crate) async fn hold_sends(st: &AppState, thread: &str) -> tokio::sync::Owne
     slot.lock_owned().await
 }
 
+/// A coordinator's tool call ends after 15 minutes. A message that still waited then could be sent twice.
+const SIGN_IN_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 600 });
+
+/// Waits while the user signs in to this account. This is before `hold_sends`, so that the thread can be
+/// marked done or handed on meanwhile, and `send` sees that afterwards.
+async fn signed_in(st: &AppState, sink: &Sink, t: &Thread, account: &Account) -> Result<crate::account_gate::Use> {
+    // Those that wait go on in the order they came.
+    let _line = hold_sends(st, &format!("{}:sign-in", t.id)).await;
+    if let Some(u) = st.gate.try_enter(&account.id) {
+        return Ok(u);
+    }
+    note(st, sink, &t.id, &format!("The message waits for the sign-in to {} to end.", account.name));
+    tokio::time::timeout(SIGN_IN_WAIT, st.gate.enter(&account.id)).await
+        .map_err(|_| anyhow::anyhow!("The message wasn't sent: the user is still signing in to {} in Settings. Send it again when that has ended", account.name))
+}
+
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {
     super::cloud::check_profile(&t.profile)?;
     anyhow::ensure!(t.profile != "read_only" || super::autopilot::is_cloud_reviewer(t), "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Only reviews can run there.");
@@ -423,13 +439,13 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         .account(t.account_id.as_deref().context("Missing Claude account")?)?;
     let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
     let dir = tempfile::tempdir_in(&st.paths.runtime)?;
+    let _use = signed_in(st, sink, t, &account).await?;
     // One message at a time, so that the session gets them in the order of their numbers.
     let _slot = hold_sends(st, &t.id).await;
     // Finished while this waited: its files are free and nobody would review an answer. Resuming a
     // thread that was already done is the user's own choice.
     anyhow::ensure!(t.status == "done" || st.store.thread(&t.id)?.status != "done",
         "This thread was marked done before the message could be sent; resume it first");
-    let _use = st.gate.enter(&account.id).await;
     let turn = web_turns::begin(&st.store, &t.id)?;
     web_turns::keep(&st.store, &t.id, turn, message)?;
     let sent = Client {

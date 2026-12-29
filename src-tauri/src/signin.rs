@@ -186,7 +186,14 @@ struct Attempt {
     exit: Option<watch::Receiver<Option<Exit>>>,
     fresh: bool,
     /// Keeps other work off an existing account.
-    closed: Option<Closed>,
+    /// `launch` opens it again when a CLI that couldn't be stopped has gone after all.
+    closed: Arc<Mutex<Option<Closed>>>,
+}
+
+impl Attempt {
+    fn open_account(&self) {
+        lock(&self.closed).take();
+    }
 }
 
 /// The CLI that is running.
@@ -325,7 +332,7 @@ async fn prepare(st: &AppState, id: &str, kind: BackendKind, account_id: Option<
     let was_signed_in = matches!(before, Held::Subscription { .. });
     Ok(Ok(Attempt {
         id: id.to_string(), account, existing: account_id.is_some(), cli, before, previous_email, was_signed_in,
-        cancel: CancellationToken::new(), exit: None, fresh: false, closed,
+        cancel: CancellationToken::new(), exit: None, fresh: false, closed: Arc::new(Mutex::new(closed)),
     }))
 }
 
@@ -531,7 +538,7 @@ fn launch(a: &Attempt, pid: Arc<Mutex<Option<Running>>>, limit: Duration) -> Res
         });
     }
     let (tx, rx) = watch::channel(None);
-    let cancel = a.cancel.clone();
+    let (cancel, closed) = (a.cancel.clone(), a.closed.clone());
     tokio::spawn(async move {
         let _input = child.stdin.take();
         let because = tokio::select! {
@@ -547,6 +554,8 @@ fn launch(a: &Attempt, pid: Arc<Mutex<Option<Running>>>, limit: Duration) -> Res
                 if tokio::time::timeout(GRACE, until_gone(&pid, number)).await.is_err() {
                     let _ = tx.send(Some(Exit::Stuck));
                     until_gone(&pid, number).await;
+                    // Nobody may ask again.
+                    lock(&closed).take();
                 }
             }
         }
@@ -611,7 +620,7 @@ pub async fn wait(st: &AppState, id: &str) -> Result<Ended> {
             // `cancel` still says what is left.
             if let Ok(a) = current(&mut *st.signin.current.lock().await, id) {
                 if a.exit.is_some() {
-                    a.closed = None;
+                    a.open_account();
                 }
             }
             return Ok(Ended::TimedOut);
@@ -632,7 +641,7 @@ pub async fn wait(st: &AppState, id: &str) -> Result<Ended> {
     };
     a.fresh = matches!(check, ProfileCheck::Fresh { .. });
     // The CLI is gone, so nothing changes the account any more.
-    a.closed = None;
+    a.open_account();
     Ok(Ended::Checked { check })
 }
 
@@ -709,7 +718,7 @@ pub async fn cancel(st: &AppState, id: &str) -> Result<Cancelled> {
 
 /// The user finishes this one, and may forget it.
 fn in_terminal(a: &Attempt) {
-    if let Some(c) = &a.closed {
+    if let Some(c) = &*lock(&a.closed) {
         c.open_after(TERMINAL_LIMIT);
     }
 }
@@ -719,7 +728,7 @@ fn in_terminal(a: &Attempt) {
 pub async fn terminal(st: &AppState, id: &str, unreachable: bool) -> Result<Option<String>> {
     let mut desk = st.signin.current.lock().await;
     let a = current(&mut desk, id)?;
-    if a.existing && a.closed.is_none() {
+    if a.existing && lock(&a.closed).is_none() {
         bail!("That sign-in has just ended by itself");
     }
     if !stop(a).await {
@@ -752,7 +761,7 @@ pub async fn check(st: &AppState, id: &str) -> Result<ProfileCheck> {
     };
     a.fresh = matches!(check, ProfileCheck::Fresh { .. });
     if a.fresh {
-        a.closed = None;
+        a.open_account();
     }
     Ok(check)
 }

@@ -16,11 +16,11 @@ commands work without a terminal, open the browser through `xdg-open`, wait, and
 - **Codex port:** when 1455 is taken, the sign-in doesn't start. The user closes the other program and tries again.
 - **Terminal:** Council shows the command to copy and opens no window. In a Distrobox the command enters the box first.
 - **Work on the account waits.** While an account is signed in to again, its workers, coordinators and replies wait and go on afterwards. In the
-  terminal step that lasts 30 minutes at most. A sign-in is refused while any of them runs (`account_gate.rs`).
+  terminal step that lasts 30 minutes at most. A message to a Claude web session waits 10 minutes at most, then says that it wasn't sent. A sign-in is refused while any of them runs (`account_gate.rs`).
 - **The same Claude account twice** is allowed after a warning that names the other one, by email. Codex tells no email, so there the user is
   told what to look out for. A Codex sign-in that started in a terminal over an existing one can't be confirmed; a test prompt is offered.
 - **Stopping** signals the program and any CLI behind it, found by a mark in its environment and its arguments, but not the browser they
-  opened. After five seconds they are killed. If one is still there, Council says that it couldn't close the sign-in.
+  opened. After five seconds they are killed. (A CLI behind a script that hid its own arguments would be missed; 2.1.358 doesn't.) If one is still there, Council says that it couldn't close the sign-in.
 - **After Cancel** Council checks the profile again and says what it holds now, since the browser may have finished just before.
 - **Leaving Settings → Accounts** cancels the sign-in. An unfinished new folder is used again while it is signed out, and never
   deleted. A signed-in one that the user doesn't add stays too, and Council says where.
