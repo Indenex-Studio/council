@@ -1336,7 +1336,14 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
     if t.cloud && f.idle && head.is_empty() && !f.failed {
         return publish_cloud(st, sink, t).await;
     }
+    if f.idle && f.ahead && !f.failed && replied_to_lead(st, t, &head)? {
+        tell_lead(st, sink, t, "answered you without a new commit").await?;
+    }
     match decide(&f) {
+        // Nothing to review, so nothing else would come of this turn.
+        Step::Wait if f.idle && !f.ahead => {
+            tell_lead(st, sink, t, "ended its turn without a commit").await?;
+        }
         Step::Wait if f.idle && f.ahead => escalate_lost_reviews(st, sink, t, &f).await?,
         Step::Wait => {}
         Step::Commit => {
@@ -1368,6 +1375,9 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                 complete(st, &t.id, &head, "ask-ready");
             } else if asked >= READY_ASKS || answered_without_change(st, t, &head, "ask-ready") {
                 let text = format!("Thread {} \"{}\" ended its turn at {} without saying that it is ready, so it isn't being reviewed. Read its last message: answer it with message_worker if it waits for something, or call ready_for_review with its id if the work is finished.", t.number, t.title, &head[..8]);
+                if tell_lead(st, sink, t, "ended its turn without saying that its work is ready, so it isn't being reviewed").await? {
+                    return Ok(());
+                }
                 // Its lead reads it first, once. The coordinator does when there is none to hear it.
                 if super::leads::listening(st, t).is_some() {
                     if claim(st, &t.id, &head, "not-ready", None)? {
@@ -2462,6 +2472,51 @@ fn answered_without_change(st: &AppState, t: &Thread, head: &str, action: &str) 
     completed_at(st, &t.id, head, action).is_some_and(|at| t.updated_at.is_some_and(|u| u > at))
 }
 
+/// The newest message to or from a worker, which names its latest turn also after a restart, and
+/// what it said if that message is its own.
+fn latest_turn(st: &AppState, t: &Thread) -> Result<Option<(String, Option<String>)>> {
+    Ok(st.store.conn().query_row(
+        "SELECT id,CASE WHEN kind='assistant' THEN text END FROM thread_items WHERE thread_id=?1 AND kind IN ('user','assistant') ORDER BY created_at DESC,rowid DESC LIMIT 1",
+        [&t.id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?)
+}
+
+/// Whether a lead's message to this Codex task came after Council had already acted on this commit,
+/// so that the end of the turn it started leads to nothing new.
+fn replied_to_lead(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
+    if !codex_cloud(t) {
+        return Ok(false);
+    }
+    Ok(st.store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM autopilot_actions a JOIN
+           (SELECT label,created_at FROM thread_items WHERE thread_id=?1 AND kind='user' ORDER BY created_at DESC,rowid DESC LIMIT 1) m
+         ON a.created_at<=m.created_at WHERE a.thread_id=?1 AND a.sha=?2 AND m.label=?3)",
+        params![t.id, head, super::leads::SENDER], |r| r.get(0))?)
+}
+
+/// A Codex task's turn ended and no step of Council's follows from it. It may have asked something,
+/// and unlike a web session it has no check-ins to say so, while the coordinator doesn't hear of a
+/// led worker's turns (`leads::quiet`). Tell its lead what it said, once per turn.
+/// False when no lead hears about this worker.
+async fn tell_lead(st: &Arc<AppState>, sink: &Sink, t: &Thread, what: &str) -> Result<bool> {
+    if !codex_cloud(t) || super::leads::listening(st, t).is_none() {
+        return Ok(false);
+    }
+    let Some((turn, said)) = latest_turn(st, t)? else { return Ok(false) };
+    let step = format!("turn-over:{turn}");
+    if !claim(st, &t.id, "", &step, None)? {
+        return Ok(true);
+    }
+    let said: String = said.unwrap_or_default().chars().take(1500).collect();
+    let said = if said.trim().is_empty() { "It said nothing.".to_string() } else { format!("It said: {said}") };
+    let text = format!("Thread {} \"{}\" {what}. {said}", t.number, t.title);
+    if !super::leads::question(st, sink, t, &text).await {
+        coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
+    }
+    complete(st, &t.id, "", &step);
+    Ok(true)
+}
+
 /// A reviewer this module created for this worker and head that no claim records.
 fn orphan_reviewer(st: &AppState, t: &Thread, head: &str) -> Result<Option<String>> {
     let known: Vec<String> = history(st, &t.id)?.into_iter().filter_map(|c| c.detail).collect();
@@ -2893,7 +2948,7 @@ async fn publish_cloud(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()
         );
         send_step(st, sink, &t.id, &text, || release(st, &t.id, "", "publish")).await?;
         complete(st, &t.id, "", "publish");
-    } else if answered_without_change(st, t, "", "publish") {
+    } else if answered_without_change(st, t, "", "publish") && !tell_lead(st, sink, t, "ended its turn, and its branch still isn't on GitHub").await? {
         return escalate(st, sink, t, "", &format!("its branch `{branch}` never reached GitHub and its reply had no patch Council could apply, so its work is only in Codex. Open it on chatgpt.com/codex")).await;
     }
     Ok(())

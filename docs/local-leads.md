@@ -39,7 +39,7 @@ Council does the waiting. A lead ends its turn and costs nothing until Council w
 
 | What happens | Who hears it |
 | --- | --- |
-| A worker asks a question, or stops without saying it is ready | The lead |
+| A worker asks a question, or stops without saying it is ready | The lead. A Codex task has no check-ins, so its lead gets what it said when a turn ends without a new result |
 | A review fails | The owner gets the findings, as always |
 | The deliverable passes review | The coordinator, as always, and the lead, which then reports |
 | A launch fails, a session goes silent, a review is lost | The coordinator: only it has the tools to settle that |

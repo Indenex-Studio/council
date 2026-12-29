@@ -319,3 +319,66 @@ async fn closing_its_work_closes_the_lead() {
     eventually("the lead to be done", || r.st.store.thread(&lead.id).unwrap().status == "done").await;
     assert_eq!((r.heard("passed its review"), r.notes("Its report")), (0, 0));
 }
+
+/// A Codex task has no check-ins, so its question is only in what it says at the end of a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_workers_question_reaches_the_lead_once_per_turn() {
+    let r = rig();
+    let lead = r.lead(json!({})).await;
+    let owner = r.owner(&lead.id).await;
+    let turn = |says: &str| {
+        r.st.store.add_item(&owner.id, "assistant", "Codex", says, None, None, None).unwrap();
+        completed_turn(&r.st, &owner);
+    };
+    let row = |sql: &str| { r.st.store.conn().execute(sql, [&owner.id]).unwrap(); };
+    row("UPDATE threads SET backend='codex',session_id='cloud-thread-1' WHERE id=?1");
+    let heard_once = |text: &'static str| {
+        let r = &r;
+        let id = owner.id.clone();
+        async move {
+            for _ in 0..3 {
+                autopilot::advance(&r.st, &r.sink, &id).await;
+            }
+            eventually(text, || r.heard(text) == 1).await;
+            assert_eq!(r.notes(text), 0, "{text}");
+        }
+    };
+
+    // Its branch is still at the commit it started from.
+    fs::write(r.d.path().join("head"), "b".repeat(40)).unwrap();
+    fs::write(r.d.path().join("comparison"), "0").unwrap();
+    turn("CSV or JSON?");
+    heard_once("CSV or JSON?").await;
+    turn("With a header row?");
+    heard_once("With a header row?").await;
+
+    // It never pushed, although Council asked it to once.
+    fs::remove_file(r.d.path().join("head")).unwrap();
+    r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,'','publish',1,1)", [&owner.id]).unwrap();
+    row("UPDATE threads SET updated_at=2 WHERE id=?1");
+    turn("Which folder?");
+    heard_once("Which folder?").await;
+
+    // It pushed a checkpoint, was asked whether that is ready, and asks something each time.
+    let head = "c".repeat(40);
+    fs::write(r.d.path().join("head"), &head).unwrap();
+    fs::write(r.d.path().join("comparison"), "1").unwrap();
+    r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'ask-ready',1,1)", [&owner.id, &head]).unwrap();
+    turn("Which delimiter?");
+    heard_once("Which delimiter?").await;
+    turn("Which encoding?");
+    heard_once("Which encoding?").await;
+
+    // Its commit is under review when it answers the lead.
+    r.st.store.add_item(&owner.id, "assistant", "Codex", "Ready.", None, None, None).unwrap();
+    delivery::mark_ready(&r.st.store, &owner, &head, "its finish line").unwrap();
+    r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'review:test',1,1)", [&owner.id, &head]).unwrap();
+    r.st.store.add_item(&owner.id, "user", leads::SENDER, "Quote every field.", None, None, None).unwrap();
+    turn("Even the numbers?");
+    heard_once("Even the numbers?").await;
+
+    // Without a lead to hear it, the coordinator gets the end of the turn as before.
+    super::super::stop(&r.st, &lead.id).await.unwrap();
+    wait_status(&r.st, &lead.id, &["stopped"]).await;
+    assert!(!leads::quiet(&r.st.store.conn(), &owner.id).unwrap());
+}
