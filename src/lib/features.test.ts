@@ -64,6 +64,8 @@ it("goes by the deliverable in a project without a board", () => {
   expect(with_({ review: "passed", pr_url: "https://x/pull/3", next: { who: "you", action: "Review the pull request" } }).section).toBe("test");
   const held = with_({ review: "passed", next: { who: "you", action: "On hold: signoff" } });
   expect([held.section, held.ask]).toEqual(["needs", "On hold: signoff"]);
+  // Council still returns what was closed within a day.
+  for (const review of ["passed", "not handed in"] as const) expect(with_({ review, assignment: "closed", next: { who: "nobody", action: "" } }).section, "closed").toBe("done");
   expect(with_({ next: { who: "you", action: "Resume the project" } }, true).section, "a pause isn't a question for each feature").toBe("work");
 });
 

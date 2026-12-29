@@ -96,7 +96,7 @@ export function featuresOf(f: Facts): Feature[] {
     // A reviewer that failed is replaced by Council. The worker that failed is only news while nobody took over.
     const failed = !live && !!lead && !reviewers.includes(lead) && !isSavedHistory(lead) && ["failed", "usage_limit"].includes(lead.status);
     const held = !f.paused && deliverable?.next.who === "you" && !(passed && deliverable.pr_url) ? deliverable.next.action : "";
-    const over = card ? card.lane === "done" : !!lead && !live && !deliverable && !failed;
+    const over = card ? card.lane === "done" : !!lead && !live && (!deliverable || deliverable.assignment === "closed") && !failed;
     let section: Section;
     if (waits || (!over && (failed || held))) section = "needs";
     else if (over) section = "done";
