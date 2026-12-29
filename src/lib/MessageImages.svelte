@@ -12,5 +12,5 @@
 {/if}
 <style>
   .imgs { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
-  .imgs :global(img) { max-height: 220px; max-width: 100%; border-radius: 6px; border: 1px solid var(--border); display: block; }
+  .imgs :global(.zoomable > img) { max-height: 220px; max-width: 100%; border-radius: 6px; border: 1px solid var(--border); display: block; }
 </style>

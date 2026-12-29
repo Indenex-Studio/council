@@ -53,7 +53,8 @@
   dialog { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; background: rgb(12 12 14 / .94); color: #eee; overflow: hidden; outline: none; }
   dialog[open] { display: grid; grid-template-rows: minmax(0, 1fr) auto; }
   .stage { position: relative; overflow: hidden; touch-action: none; user-select: none; }
-  img { position: absolute; left: 50%; top: 50%; max-width: none; max-height: none; cursor: zoom-in; }
+  /* The viewer sits inside whatever opened it, so a thumbnail rule there must not limit it. */
+  img { position: absolute; left: 50%; top: 50%; max-width: none !important; max-height: none !important; cursor: zoom-in; }
   .zoomed img { cursor: grab; }
   .dragging img { cursor: grabbing; }
   .vector { background: repeating-conic-gradient(#ddd 0 25%, #fff 0 50%) 0 0 / 16px 16px; }
