@@ -478,3 +478,42 @@ it("keeps a focused link in the first page when a live burst exceeds the cache w
   expect(notices()).toHaveLength(67);
   expect(document.activeElement).toBe(link);
 });
+
+it("replies to one message, shows what a sent reply answers, and keeps the reply when sending fails", async () => {
+  const answer: Item = { ...question, id: "answer", kind: "assistant", label: "Claude", text: "**Two** options:\n- Offset\n- Riso", created_at: 3 };
+  const sent: Item = { ...question, id: "sent", text: "the second", created_at: 4,
+    data: { reply_to: { id: "question", from: "You", text: question.text } } };
+  vi.spyOn(api, "projectChat").mockResolvedValue({ ...snapshot(), items: [question, answer, sent] });
+  const send = vi.spyOn(api, "projectChatSend").mockRejectedValueOnce(new Error("offline")).mockResolvedValue(undefined);
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const replyOn = (id: string) => target.querySelector<HTMLButtonElement>(`[data-item="${id}"] button[title="Reply to this message"]`)!;
+  const quote = () => target.querySelector<HTMLElement>('.composer [aria-label="Replying to"]');
+  expect(target.querySelector('[data-item="sent"] [aria-label="In reply to"]')?.textContent?.replace(/\s+/g, " ").trim()).toBe("You Is the index ready?");
+
+  replyOn("answer").click();
+  await tick();
+  expect(quote()?.textContent?.replace(/\s+/g, " ").trim()).toBe("Coordinator Two options: Offset Riso");
+  expect(document.activeElement).toBe(field());
+  // Escape drops the reply and nothing else.
+  field().value = "Riso";
+  field().dispatchEvent(new Event("input", { bubbles: true }));
+  const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  field().dispatchEvent(escape);
+  await tick();
+  expect([escape.defaultPrevented, quote(), field().value]).toEqual([true, null, "Riso"]);
+
+  replyOn("answer").click();
+  await tick();
+  toggle("Send").click();
+  await settle();
+  expect(quote()).toBeTruthy();
+  expect(field().value).toBe("Riso");
+  toggle("Send").click();
+  await settle();
+  expect(quote()).toBeNull();
+  expect(field().value).toBe("");
+  const args = ["garden", "Riso", [], ["lead", null, false], expect.any(String), "answer"];
+  expect(send.mock.calls).toEqual([args, args]);
+  expect(send.mock.calls[1][4]).toBe(send.mock.calls[0][4]);
+});

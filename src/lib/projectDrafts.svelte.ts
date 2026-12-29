@@ -1,3 +1,4 @@
+import type { ReplyTo } from "./api.svelte";
 import { ImageDraft } from "./images.svelte";
 import { onForget } from "./historyCache";
 
@@ -15,6 +16,8 @@ class ProjectDraft extends ImageDraft {
   private value = $state("");
   private revision = 0;
   sending = $state(false);
+  /** The message the next one answers. */
+  reply = $state.raw<ReplyTo | null>(null);
 
   get text() {
     return this.value;
@@ -24,13 +27,15 @@ class ProjectDraft extends ImageDraft {
     this.revision++;
   }
 
-  async send(submit: (text: string, images: string[], sendId: string) => Promise<void>) {
+  async send(submit: (text: string, images: string[], sendId: string, replyTo?: string) => Promise<void>) {
     if (this.sending || this.blocked || (!this.text.trim() && !this.pending.length)) return false;
     const revision = this.revision;
-    const images = this.snapshot(this.text);
+    const reply = this.reply;
+    const images = this.snapshot(this.text, reply?.id);
     this.sending = true;
     try {
-      await submit(this.text, images.ids, images.sendId);
+      await (reply ? submit(this.text, images.ids, images.sendId, reply.id) : submit(this.text, images.ids, images.sendId));
+      if (this.reply === reply) this.reply = null;
       if (this.revision === revision) this.text = "";
       images.accept();
       return true;
