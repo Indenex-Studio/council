@@ -13,7 +13,7 @@ export function surface({ page }) {
   const picker = page.locator("header details");
   /** On a phone the rail with threads is behind the Council button. */
   async function reach(button) {
-    const menu = page.getByRole("button", { name: "Threads", exact: true });
+    const menu = page.getByRole("button", { name: /^Threads( and settings)?$/ });
     if (await menu.getAttribute("aria-expanded") !== "true") await menu.click();
     await button.click();
   }
@@ -24,7 +24,11 @@ export function surface({ page }) {
   }
   /** Pages under the header: the category whose menu has them, and their name there. */
   const TABS = { Orchestration: ["Work", "Operations"], "Parking lot": ["Library", "Parking lot"], Visuals: ["Library", "Studio"], Artifacts: ["Library", "Artifacts"] };
+  /** Production has every page as a tab of its own, and its other places at the foot of the rail. */
+  const flat = async () => !await cog.count();
   async function tabbed([category, label]) {
+    if (await flat()) return label === "Artifacts" ? reach(nav.locator(".shortcuts").getByRole("button", { name: label }))
+      : tabs.getByRole("button", { name: label }).click();
     await tabs.getByRole("button", { name: new RegExp(`^${category}`) }).click();
     await tabs.locator(".menu").getByRole("button", { name: label }).click();
   }
@@ -37,11 +41,10 @@ export function surface({ page }) {
     project: id => pick(picker.getByRole("button", { name: named(id), exact: true })),
     /** Artifacts, Check setup, Settings. */
     async place(label) {
-      if (label !== "Artifacts") {
-        await cog.click();
-        if (label === "Check setup") await main.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Accounts" }).click();
-        return;
-      }
+      if (await flat()) return reach(nav.locator(".footer").getByRole("button", { name: label, exact: true }));
+      if (label === "Settings") return cog.click();
+      // The accounts at the foot of the rail open their status in Settings.
+      if (label === "Check setup") return reach(nav.locator(".strip button").first());
       await tabbed(TABS.Artifacts);
       // With a project open this is the project's list first.
       const all = main.getByRole("button", { name: "All artifacts", exact: true });
@@ -119,7 +122,7 @@ export async function workers(w) {
       return lists;
     }))) Object.assign(lists[name] ??= {}, rows);
   };
-  const menu = w.page.getByRole("button", { name: "Threads", exact: true });
+  const menu = w.page.getByRole("button", { name: /^Threads( and settings)?$/ });
   const away = await menu.getAttribute("aria-expanded") !== "true";
   if (away) {
     await menu.click();
