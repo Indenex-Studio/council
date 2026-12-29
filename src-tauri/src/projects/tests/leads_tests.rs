@@ -505,3 +505,98 @@ async fn everything_switched_on_leaves_a_leads_open_request_alone() {
     assert!(answers[0].try_recv().is_ok(), "the worker's request is answered");
     assert!(answers[1].try_recv().is_err(), "the lead's isn't");
 }
+
+/// A led Codex worker whose commit is in review.
+async fn codex_in_review(r: &Rig) -> (Thread, Thread) {
+    let lead = r.lead(json!({})).await;
+    let w = r.owner(&lead.id).await;
+    r.st.store.conn().execute("UPDATE threads SET backend='codex',session_id='cloud-thread-1' WHERE id=?1", [&w.id]).unwrap();
+    let head = "c".repeat(40);
+    fs::write(r.d.path().join("head"), &head).unwrap();
+    fs::write(r.d.path().join("comparison"), "1").unwrap();
+    delivery::mark_ready(&r.st.store, &w, &head, "its finish line").unwrap();
+    r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'review:test',1,1)", rusqlite::params![w.id, head]).unwrap();
+    (lead, w)
+}
+
+/// What the end (`turn`) or the start of a turn writes down in its transaction.
+fn capture(r: &Rig, w: &Thread, turn: Option<&str>) {
+    let t = r.st.store.thread(&w.id).unwrap();
+    let c = r.st.store.conn();
+    let tx = c.unchecked_transaction().unwrap();
+    crate::optimization::notices::capture(&tx, &t, turn).unwrap();
+    tx.commit().unwrap();
+}
+
+fn ends(r: &Rig, w: &Thread, says: &str, turn: &str) {
+    r.st.store.add_item(&w.id, "assistant", "Codex", says, None, None, None).unwrap();
+    completed_turn(&r.st, w);
+    capture(r, w, Some(turn));
+}
+
+fn begins(r: &Rig, w: &Thread) {
+    r.st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&w.id]).unwrap();
+    capture(r, w, None);
+}
+
+/// The next message, whoever it is from, reaches the worker before anybody looked at its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_workers_answer_outlives_the_next_message() {
+    for asks in ["Coordinator", "You", leads::SENDER, "Council"] {
+        for next in ["Coordinator", "Council", leads::SENDER] {
+            for queued in [false, true] {
+                let case = format!("{asks}, then {next}, queued: {queued}");
+                let r = rig();
+                let (_, w) = codex_in_review(&r).await;
+                let to_lead = asks == leads::SENDER || asks == "Council";
+                let said = |from: &str, status: &str| r.st.store.add_item(&w.id, "user", from, "Which version?", Some(&json!({"session": "cloud-thread-1"})), Some(status), None).unwrap();
+                said(asks, "cloud_sent");
+                let mut waits = queued.then(|| said(next, "cloud_queued"));
+                ends(&r, &w, "Version 2, but is 3 allowed?", "turn-1");
+                if queued {
+                    autopilot::advance(&r.st, &r.sink, &w.id).await;
+                }
+                let next = waits.take().unwrap_or_else(|| said(next, "cloud_queued"));
+                r.st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE id=?1", [&next.id]).unwrap();
+                begins(&r, &w);
+                ends(&r, &w, "Done.", "turn-2");
+                for _ in 0..3 {
+                    autopilot::advance(&r.st, &r.sink, &w.id).await;
+                    crate::projects::instructions::reconcile(&r.st, &r.sink).await;
+                }
+                if to_lead {
+                    eventually(&case, || r.heard("is 3 allowed?") == 1).await;
+                }
+                assert_eq!((r.heard("is 3 allowed?"), r.notes("is 3 allowed?")), (usize::from(to_lead), usize::from(!to_lead)), "{case}");
+                let left: i64 = r.st.store.conn().query_row("SELECT count(*) FROM lead_turns", [], |r| r.get(0)).unwrap();
+                assert_eq!(left, 0, "{case}");
+            }
+        }
+    }
+}
+
+/// The lead stops before Council looked at what its worker said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_workers_answer_goes_to_the_coordinator_once_its_lead_is_gone() {
+    let r = rig();
+    let (lead, w) = codex_in_review(&r).await;
+    r.st.store.add_item(&w.id, "user", leads::SENDER, "Quote every field.", None, Some("cloud_sent"), None).unwrap();
+    ends(&r, &w, "Even the numbers?", "turn-1");
+    super::super::stop(&r.st, &lead.id).await.unwrap();
+    wait_status(&r.st, &lead.id, &["stopped"]).await;
+    for _ in 0..2 {
+        autopilot::advance(&r.st, &r.sink, &w.id).await;
+    }
+    assert_eq!((r.heard("Even the numbers?"), r.notes("Even the numbers?")), (0, 1));
+}
+
+/// A web session's check-in that answers the coordinator is the coordinator's to read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_sessions_answer_to_the_coordinator_is_the_coordinators() {
+    let r = rig();
+    let lead = r.lead(json!({})).await;
+    let owner = r.owner(&lead.id).await;
+    r.call(Owner::Coordinator, "planner", "message_worker", json!({"id": owner.id, "text": "Use CSV."})).await.unwrap();
+    r.asks(&owner, 1, "With a header row?").await;
+    assert_eq!((r.heard("With a header row?"), r.notes("With a header row?")), (0, 1));
+}

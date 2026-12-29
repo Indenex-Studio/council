@@ -408,6 +408,9 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
         super::steps::run(st, sink, step, std::time::Duration::from_secs(60), |st, sink| Box::pin(async move { pump(&st, &sink, &thread_id, false).await })).await;
     }
     super::leads::mind(st, sink, None);
+    if let Err(e) = super::leads::turns(st, sink, None, 2 * 60_000).await {
+        eprintln!("council: couldn't pass on what a lead's workers said: {e:#}");
+    }
 }
 
 fn due_page(st: &AppState, now: i64, after: &str) -> Vec<String> {

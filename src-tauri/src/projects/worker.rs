@@ -1697,7 +1697,12 @@ fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Ite
         &ctx.thread_id, ctx.generation, &ctx.account_id, session, ctx.cloud_env.as_deref(),
         &ctx.stream_turn, monitor, item, error, |tx, worker, turn| {
             // The store lock is held. Use this transaction only.
-            if handoffs { crate::optimization::notices::capture(tx, worker, turn)?; }
+            if handoffs {
+                crate::optimization::notices::capture(tx, worker, turn)?;
+            } else if worker.status == "idle" {
+                // The heartbeat is off, but a lead's workers are still looked after.
+                super::leads::turn_ended(tx, worker)?;
+            }
             Ok(())
         },
     );

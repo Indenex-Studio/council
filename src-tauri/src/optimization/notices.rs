@@ -152,7 +152,7 @@ pub(crate) fn capture(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> R
         return Ok(());
     }
     // A lead that only waits, or a worker that a lead looks after, has no news for the coordinator.
-    if t.status == "idle" && crate::projects::leads::quiet(tx, &t.id)? {
+    if t.status == "idle" && (crate::projects::leads::turn_ended(tx, t)? || crate::projects::leads::quiet(tx, &t.id)?) {
         return Ok(());
     }
     append(tx, t, turn)

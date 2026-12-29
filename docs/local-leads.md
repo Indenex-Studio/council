@@ -55,5 +55,5 @@ workers" on, after a restart.
 
 ## Turning it off
 
-New leads are refused. A lead that already runs finishes its work. Its two tables (`leads`,
+New leads are refused. A lead that already runs finishes its work. Its tables (`leads`, `lead_turns`,
 `lead_workers`) are additive, and an older Council ignores them: it shows a lead as a read-only worker.

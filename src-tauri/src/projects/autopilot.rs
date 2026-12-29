@@ -1310,6 +1310,22 @@ pub(super) fn advance_worker<'a>(st: &'a Arc<AppState>, sink: &'a Sink, t: &'a T
 }
 
 async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+    if !codex_cloud(t) {
+        return next_step(st, sink, t, &mut false).await;
+    }
+    // Before anything below sends the worker another message.
+    super::leads::turns(st, sink, Some(&t.id), 0).await?;
+    let turn = super::leads::latest_message(&st.store.conn(), &t.id)?;
+    let mut looked = false;
+    next_step(st, sink, t, &mut looked).await?;
+    if let Some(turn) = turn.filter(|_| looked) {
+        super::leads::turn_settled(&st.store, &turn)?;
+    }
+    Ok(())
+}
+
+/// `looked` is set once this pass saw a finished turn rather than work in progress.
+async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut bool) -> Result<()> {
     if !t.cloud && t.status == "usage_limit" {
         return continue_after_limit(st, sink, t).await;
     }
@@ -1331,6 +1347,7 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
         }
         f
     };
+    *looked = f.idle;
     let head = f.head.clone();
     // A finished cloud turn whose branch never reached GitHub: its work is only in the cloud.
     if t.cloud && f.idle && head.is_empty() && !f.failed {
@@ -2472,15 +2489,6 @@ fn answered_without_change(st: &AppState, t: &Thread, head: &str, action: &str) 
     completed_at(st, &t.id, head, action).is_some_and(|at| t.updated_at.is_some_and(|u| u > at))
 }
 
-/// The newest message to or from a worker, which names its latest turn also after a restart, and
-/// what it said if that message is its own.
-fn latest_turn(st: &AppState, t: &Thread) -> Result<Option<(String, Option<String>)>> {
-    Ok(st.store.conn().query_row(
-        "SELECT id,CASE WHEN kind='assistant' THEN text END FROM thread_items WHERE thread_id=?1 AND kind IN ('user','assistant') ORDER BY created_at DESC,rowid DESC LIMIT 1",
-        [&t.id], |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional()?)
-}
-
 /// Whether a lead's message to this Codex task came after Council had already acted on this commit,
 /// so that the end of the turn it started leads to nothing new.
 fn replied_to_lead(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
@@ -2503,19 +2511,23 @@ async fn tell_lead(st: &Arc<AppState>, sink: &Sink, t: &Thread, what: &str) -> R
     if !codex_cloud(t) || super::leads::listening(st, t).is_none() || super::leads::others_turn(&st.store.conn(), &t.id)? {
         return Ok(false);
     }
-    let Some((turn, said)) = latest_turn(st, t)? else { return Ok(false) };
+    let Some(turn) = super::leads::latest_message(&st.store.conn(), &t.id)? else { return Ok(false) };
+    tell_turn(st, sink, t, &turn, what).await?;
+    Ok(true)
+}
+
+/// Tell a worker's lead what it said at the end of this turn, once.
+pub(super) async fn tell_turn(st: &Arc<AppState>, sink: &Sink, t: &Thread, turn: &str, what: &str) -> Result<()> {
     let step = format!("turn-over:{turn}");
     if !claim(st, &t.id, "", &step, None)? {
-        return Ok(true);
+        return Ok(());
     }
-    let said = super::leads::cut_front(&said.unwrap_or_default());
-    let said = if said.trim().is_empty() { "It said nothing.".to_string() } else { format!("It said: {said}") };
-    let text = format!("Thread {} \"{}\" {what}. {said}", t.number, t.title);
+    let text = super::leads::said(st, t, turn, what);
     if !super::leads::question(st, sink, t, &text).await {
         coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
     }
     complete(st, &t.id, "", &step);
-    Ok(true)
+    Ok(())
 }
 
 /// A reviewer this module created for this worker and head that no claim records.

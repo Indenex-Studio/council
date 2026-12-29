@@ -28,6 +28,9 @@ pub(crate) const REPORT: &str = "FOR_COORDINATOR:";
 /// Every worker a lead ever started counts, so a confused one can't keep starting more.
 const MAX_WORKERS: usize = 6;
 
+/// Messages that a worker has, rather than ones that wait for a Codex task or are on their way.
+const REACHED: &str = "(status IS NULL OR status NOT IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain'))";
+
 /// How many characters of a message are passed on.
 const QUOTED: usize = 1500;
 
@@ -40,7 +43,10 @@ pub(crate) fn init(c: &Connection) -> Result<()> {
             thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
             lead_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
             created_at INTEGER NOT NULL, asked_at INTEGER, asked TEXT);
-         CREATE INDEX IF NOT EXISTS lead_workers_lead ON lead_workers(lead_id);",
+         CREATE INDEX IF NOT EXISTS lead_workers_lead ON lead_workers(lead_id);
+         CREATE TABLE IF NOT EXISTS lead_turns(
+            turn TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+            others INTEGER NOT NULL, at INTEGER NOT NULL);",
     )?;
     Ok(())
 }
@@ -183,10 +189,7 @@ pub(crate) fn quiet(c: &Connection, thread: &str) -> Result<bool> {
     if !c.query_row("SELECT EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id='' AND action='enabled_since')", [], |r| r.get::<_, bool>(0))? {
         return Ok(false);
     }
-    let heard: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lead_workers w JOIN threads l ON l.id=w.lead_id WHERE w.thread_id=?1 AND l.status IN ('idle','starting','working','waiting_for_you'))",
-        [thread], |r| r.get(0))?;
-    if heard {
+    if heard(c, thread)? {
         return Ok(!others_turn(c, thread)?);
     }
     let (all, open, asked): (i64, i64, i64) = c.query_row(
@@ -196,13 +199,96 @@ pub(crate) fn quiet(c: &Connection, thread: &str) -> Result<bool> {
     Ok(all > 0 && (open == 0 || asked == 0 || last_words(c, thread)?.is_some_and(|s| reports(&s))))
 }
 
+fn heard(c: &Connection, worker: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id='' AND action='enabled_since')
+           AND EXISTS(SELECT 1 FROM lead_workers w JOIN threads l ON l.id=w.lead_id WHERE w.thread_id=?1 AND l.status IN ('idle','starting','working','waiting_for_you'))",
+        [worker], |r| r.get(0))?)
+}
+
+/// The end of a led Codex task's turn, written down in the transaction that ends it: who it answers
+/// can't be told any more once another message has reached the worker. [`turns`] passes it on.
+/// False when no lead hears about the worker, so that its end is ordinary news.
+pub(crate) fn turn_ended(c: &Connection, t: &Thread) -> Result<bool> {
+    super::autopilot::init(c)?;
+    if !(t.cloud && t.backend == "codex" && heard(c, &t.id)?) {
+        return Ok(false);
+    }
+    let Some(turn) = latest_message(c, &t.id)? else { return Ok(false) };
+    c.execute("INSERT OR IGNORE INTO lead_turns VALUES(?1,?2,?3,?4)", params![turn, t.id, others_turn(c, &t.id)?, now_ms()])?;
+    Ok(true)
+}
+
+/// Whether [`turn_ended`] took the end of this worker's latest turn, so that it isn't told twice.
+pub(super) fn taken(store: &Store, worker: &str) -> Result<bool> {
+    let c = store.conn();
+    super::autopilot::init(&c)?;
+    let Some(turn) = latest_message(&c, worker)? else { return Ok(false) };
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lead_turns WHERE turn=?1) OR EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id=?2 AND action='turn-over:'||?1)",
+        params![turn, worker], |r| r.get(0))?)
+}
+
+/// The newest message to or from a worker that has reached the other side, which names its latest
+/// turn also after a restart.
+pub(super) fn latest_message(c: &Connection, worker: &str) -> Result<Option<String>> {
+    Ok(c.query_row(
+        &format!("SELECT id FROM thread_items WHERE thread_id=?1 AND kind IN ('user','assistant') AND {REACHED} ORDER BY created_at DESC,rowid DESC LIMIT 1"),
+        [worker], |r| r.get(0)).optional()?)
+}
+
+/// Council has looked at this turn and done what follows from it.
+pub(super) fn turn_settled(store: &Store, turn: &str) -> Result<()> {
+    store.conn().execute("DELETE FROM lead_turns WHERE turn=?1", [turn])?;
+    Ok(())
+}
+
+/// Pass on the ends of turns that [`turn_ended`] wrote down, once each. An answer to the coordinator
+/// or the user goes to the coordinator. Any other is `autopilot`'s to look at while it is the
+/// worker's latest. Once another message came after it, that never happens, so the lead gets it.
+/// `quiet_ms` keeps out of the way of a pass that may be looking at it right now.
+pub(super) async fn turns(st: &Arc<AppState>, sink: &Sink, only: Option<&str>, quiet_ms: i64) -> Result<()> {
+    let rows: Vec<(String, String, bool)> = {
+        let c = st.store.conn();
+        let mut q = c.prepare("SELECT turn,thread_id,others FROM lead_turns WHERE (?1 IS NULL OR thread_id=?1) AND (others OR at<=?2) ORDER BY at,rowid")?;
+        let rows = q.query_map(params![only, now_ms() - quiet_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (turn, worker, others) in rows {
+        let t = st.store.thread(&worker)?;
+        if super::pause::is(st, &t.project_id) {
+            continue;
+        }
+        let latest = latest_message(&st.store.conn(), &worker)?.as_deref() == Some(turn.as_str()) && st.store.cloud_head(&worker)?.is_none();
+        let hears = listening(st, &t).is_some();
+        if others || !hears && t.status != "done" {
+            let to = if others { "answered you or the user" } else { "ended its turn, and its lead doesn't run any more" };
+            super::autopilot::report_once(st, sink, &t, "", &format!("turn-over:{turn}"), &said(st, &t, &turn, to))?;
+        } else if t.status != "done" {
+            if latest {
+                continue;
+            }
+            super::autopilot::tell_turn(st, sink, &t, &turn, "ended a turn, and got another message right after it").await?;
+        }
+        turn_settled(&st.store, &turn)?;
+    }
+    Ok(())
+}
+
+/// What a worker said at the end of this turn, as a sentence for its lead or the coordinator.
+pub(super) fn said(st: &AppState, t: &Thread, turn: &str, what: &str) -> String {
+    let text = st.store.item(turn).ok().filter(|i| i.kind == "assistant").map(|i| i.text).unwrap_or_default();
+    let said = if text.trim().is_empty() { "It said nothing.".to_string() } else { format!("It said: {}", cut_front(&text)) };
+    format!("Thread {} \"{}\" {what}. {said}", t.number, t.title)
+}
+
 /// Whether a led worker's latest turn answers the coordinator or the user, rather than its lead,
 /// Council or its task. Messages that didn't reach it yet don't count.
 pub(super) fn others_turn(c: &Connection, worker: &str) -> Result<bool> {
     Ok(c.query_row(
-        "SELECT label NOT IN (?2,'Council') AND id<>(SELECT id FROM thread_items WHERE thread_id=?1 AND kind='user' ORDER BY created_at,rowid LIMIT 1)
-         FROM thread_items WHERE thread_id=?1 AND kind='user' AND (status IS NULL OR status NOT IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain'))
-         ORDER BY created_at DESC,rowid DESC LIMIT 1",
+        &format!("SELECT label NOT IN (?2,'Council') AND id<>(SELECT id FROM thread_items WHERE thread_id=?1 AND kind='user' ORDER BY created_at,rowid LIMIT 1)
+         FROM thread_items WHERE thread_id=?1 AND kind='user' AND {REACHED}
+         ORDER BY created_at DESC,rowid DESC LIMIT 1"),
         params![worker, SENDER], |r| r.get(0)).optional()?.unwrap_or(false))
 }
 
@@ -226,7 +312,7 @@ fn cut(text: &str) -> String {
 }
 
 /// The end of a long message, where a question usually is.
-pub(super) fn cut_front(text: &str) -> String {
+fn cut_front(text: &str) -> String {
     match text.char_indices().rev().nth(QUOTED - 1) {
         Some((start, _)) if start > 0 => format!("…{}", &text[start..]),
         _ => text.into(),
@@ -264,8 +350,8 @@ pub(super) async fn question(st: &Arc<AppState>, sink: &Sink, worker: &Thread, t
     if listening(st, worker).is_none() {
         return false;
     }
-    // First: a lead that answers at once clears it again.
-    let marked = st.store.conn().execute("UPDATE lead_workers SET asked_at=?2,asked=?3 WHERE thread_id=?1", params![worker.id, now_ms(), text]);
+    // First: a lead that answers at once clears it again. An earlier one may still be open.
+    let marked = st.store.conn().execute("UPDATE lead_workers SET asked_at=?2,asked=CASE WHEN asked IS NULL THEN ?3 ELSE asked||char(10)||?3 END WHERE thread_id=?1", params![worker.id, now_ms(), text]);
     if marked.is_err() {
         return false;
     }
