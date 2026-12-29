@@ -4,6 +4,7 @@
   import { projects } from "./projects.svelte";
   import { layout } from "./remote.svelte";
   import { remoteState } from "./api.svelte";
+  import { designEnabled } from "./design/enabled.svelte";
 
   let { projectId, focused, changeFocus, conversation }: {
     projectId?: string;
@@ -16,6 +17,8 @@
     ["chat", "Command"], ["focus", "Focus"], ["visuals", "Studio"],
     ["orchestration", "Operations"], ["review", "Review"], ["map", "Map"],
     ["timeline", "Timeline"], ["inbox", "Inbox"], ["parking", "Parking lot"], ["appearance", "Appearance"],
+    // Last, so that the others stay where they are when it appears.
+    ["design", "Design"],
   ] as const;
   type Tab = typeof tabs[number][0];
   const inChat = $derived(app.view.kind === "ask" || app.view.kind === "thread" ||
@@ -23,6 +26,9 @@
   const active = $derived(focused ? "focus" : inChat ? "chat" :
     app.view.kind === "project" ? app.view.section :
     app.view.kind === "settings" && app.view.appearance ? "appearance" : null);
+  $effect(() => { if (projectId) void designEnabled.load(projectId); });
+  // Only projects that turned the Design Studio on show its tab.
+  const shown = $derived(tabs.filter(([id]) => id !== "design" || (projectId && designEnabled.on[projectId])));
   const current = $derived(projects.list.find(p => p.id === projectId));
   // A project-only destination chosen from Ask continues after selecting a project.
   let pending: Exclude<Tab, "focus" | "appearance"> = "chat";
@@ -135,7 +141,7 @@
     </button>
   </div>
   <nav aria-label="Workspace" bind:this={strip}>
-    {#each tabs as [id, title]}
+    {#each shown as [id, title]}
       <button class:active={active === id} aria-current={active === id ? "page" : undefined}
         onfocus={(e) => e.currentTarget.scrollIntoView?.({ inline: "nearest", block: "nearest" })}
         onmousedown={(e) => { if (id === "focus" && !focused) e.preventDefault(); }}
