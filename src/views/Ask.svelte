@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
   import Attachments from "../lib/Attachments.svelte";
   import AttachButton from "../lib/AttachButton.svelte";
   import MessageImages from "../lib/MessageImages.svelte";
@@ -86,9 +87,10 @@
     await chat.reload();
   }
   async function remove() {
-    if (!v || !chat.contextReady || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
-    const id = v.chat.id;
-    const ok = await chat.run(() => api.chatDelete(id, null, v!.chat.association_generation));
+    if (!v || !chat.contextReady) return;
+    const { id, title, association_generation: generation } = v.chat;
+    if (!await ask(`Delete “${title}”?`, { ok: "Delete", detail: "This can't be undone.", danger: true })) return;
+    const ok = await chat.run(() => api.chatDelete(id, null, generation));
     if (ok !== undefined) {
       await chat.loadRecent();
     }

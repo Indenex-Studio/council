@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../../ask";
   import { onDestroy, tick, untrack } from "svelte";
   import type { Project, Visual } from "../../api.svelte";
   import { visualUrl } from "../../api.svelte";
@@ -331,10 +332,12 @@
     editing = null;
   }
 
+  export const discardNote = () => ask("Discard the unfinished note?", { ok: "Discard", cancel: "Keep writing", danger: true });
   export function hasEditor() { return !!editing; }
   export function escape() {
     if (editing) {
-      if (!editing.text || confirm("Discard the unfinished note?")) editing = null;
+      if (!editing.text) editing = null;
+      else void discardNote().then(yes => { if (yes) editing = null; });
     } else if (expanded) expanded = false;
     else return false;
     return true;

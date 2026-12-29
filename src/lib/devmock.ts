@@ -214,6 +214,8 @@ function saveEdits(args: Values) {
   return settings;
 }
 
+let signin: { id: string; kind: Account["kind"]; account?: Account; terminal?: boolean } | null = null;
+
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   if (isDesign(cmd)) return await mockDesign(cmd, args ?? {}, project_id => fire("design-changed", { project_id }), project_id => fire("plan-changed", { project_id })) as T;
   await wait(150);
@@ -283,6 +285,22 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "account_rename": accounts = accounts.map((a) => (a.id === args.id ? { ...a, name: String(args.name) } : a)); return accounts.find((a) => a.id === args.id);
       case "account_remove": accounts = accounts.filter((a) => a.id !== args.id); return null;
+      // A sign-in that somebody finishes in the browser after a moment.
+      case "signin_start": signin = { id: String(args.attempt), kind: args.kind as Account["kind"], account: accounts.find((a) => a.id === args.accountId) }; return { state: "waiting" };
+      case "signin_wait": {
+        const id = args.attempt;
+        const email = signin?.kind === "claude" ? "new@example.com" : null;
+        return new Promise((done) => setTimeout(() => done(signin?.id === id && !signin?.terminal ? { state: "checked", check: { result: "fresh", email, previous_email: null, environment: [], same_as: null, folder: signin?.account ? null : `/home/user/.${signin?.kind}-council-1` } } : { state: "stopped" }), 4000));
+      }
+      case "signin_cancel": { const left = signin?.account ? { state: "kept" } : null; signin = null; return { gone: true, left }; }
+      case "signin_terminal": if (signin) signin.terminal = true; return `env CLAUDE_CONFIG_DIR=/home/user/.claude-council-1 /home/user/.local/bin/claude auth login`;
+      case "signin_check": return { result: signin?.account ? "unchanged" : "not_signed_in" };
+      case "signin_save": {
+        const acc = signin?.account ?? { id: crypto.randomUUID(), kind: signin!.kind, name: String(args.name), folder: `/home/user/.${signin!.kind}-council-1` };
+        if (!signin?.account) accounts = [...accounts, acc];
+        signin = null;
+        return { state: "saved", account_id: acc.id };
+      }
       case "setup_status": return {
         clis: [
           { kind: "claude", path: "/home/user/.local/bin/claude", version: "2.1.351 (Claude Code)", error: null, fix: null },
@@ -332,6 +350,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "parked_add": { const p = { id: crypto.randomUUID(), project_id: String(args.projectId), title: String(args.title), detail: String(args.detail), status: "parked", source_kind: args.sourceKind ?? null, source_id: args.sourceId ?? null, source_item: args.sourceItem ?? null, by_label: "You", created_at: Date.now(), updated_at: Date.now() } as Parked; parkedMock.unshift(p); return p; }
       case "parked_update": { const p = parkedMock.find((x) => x.id === args.id)!; Object.assign(p, { title: args.title, detail: args.detail, status: args.status, updated_at: Date.now() }); return { ...p }; }
       case "parked_delete": parkedMock.splice(parkedMock.findIndex((x) => x.id === args.id), 1); return null;
+      case "parked_move_many": {
+        const moved = parkedMock.filter((x) => (args.ids as string[]).includes(x.id) && x.project_id === args.projectId && x.status !== args.status);
+        for (const p of moved) Object.assign(p, { status: args.status, updated_at: Date.now() });
+        return moved.length;
+      }
+      case "parked_delete_many": {
+        const before = parkedMock.length;
+        const kept = parkedMock.filter((x) => !(args.ids as string[]).includes(x.id) || x.project_id !== args.projectId);
+        parkedMock.splice(0, before, ...kept);
+        return before - kept.length;
+      }
       case "parked_scan": return 1;
       case "index_list": {
         const f = args.filter as { q: string; category?: string | null; tag?: string | null };

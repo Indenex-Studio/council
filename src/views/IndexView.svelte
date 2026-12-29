@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
   import { autoClear } from "../lib/flash.svelte";
   // The index: one line per question or topic in every conversation, with a category and tags.
   // Search it, filter by category, tag or project, and click a line to jump to that message.
@@ -103,7 +104,7 @@
   }
   async function backfill() {
     const n = Math.min(data?.unindexed ?? 0, 30);
-    if (!confirm(`Index your ${n} most recent conversations that aren't indexed yet? Each is one short model call on its account.`)) return;
+    if (!await ask(`Index your ${n} most recent conversations that aren't indexed yet?`, { ok: "Index", detail: "Each is one short model call on its account." })) return;
     busy = true;
     backfillMsg = null;
     try {

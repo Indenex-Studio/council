@@ -336,7 +336,7 @@ fn paired_devices_can_patch_but_get_nothing_new_besides() {
     let dispatch = include_str!("remote/dispatch.rs");
     let callable = |name: &str| dispatch.contains(&format!("\n        \"{name}\" => "));
     assert!(callable("preferences_patch") && callable("settings_set"));
-    for desktop in ["remote_set", "backup_configure", "devices_set", "runners_patterns", "account_add"] {
+    for desktop in ["remote_set", "backup_configure", "devices_set", "runners_patterns", "account_add", "signin_start", "signin_wait", "signin_cancel", "signin_terminal", "signin_check", "signin_save"] {
         assert!(!callable(desktop), "{desktop}");
     }
     // The arguments as a device sends them.

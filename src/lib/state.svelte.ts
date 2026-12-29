@@ -23,7 +23,7 @@ class AppState {
   rightOpen = $state(true);
   switcherOpen = $state(false);
   /** Set by a view with unfinished work: false keeps it open. Asked before the quick switcher leaves the view. */
-  mayLeave: (() => boolean) | null = null;
+  mayLeave: (() => boolean | Promise<boolean>) | null = null;
   /** A message to scroll to once its conversation is open (from the Index). */
   focusItem = $state<string | null>(null);
 

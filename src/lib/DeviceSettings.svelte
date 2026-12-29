@@ -1,5 +1,6 @@
 <script lang="ts">
   // Settings → Devices: other computers that run workers, and where new local work goes.
+  import { ask } from "./ask";
   import { app } from "./state.svelte";
   import { projects } from "./projects.svelte";
   import { api, isRemote, type DeviceConfig, type DeviceHello } from "./api.svelte";
@@ -44,10 +45,10 @@
     list = [...list, { name, host: fresh.host.trim(), council: "", repos: {} }];
     fresh = { name: "", host: "" };
   }
-  function remove(i: number) {
-    const n = list[i].name;
-    if (!confirm(`Remove ${n}? Workers already running there keep their worktrees.`)) return;
-    list = list.filter((_, j) => j !== i);
+  async function remove(i: number) {
+    const device = list[i], n = device.name;
+    if (!await ask(`Remove ${n}?`, { ok: "Remove", detail: "Workers already running there keep their worktrees.", danger: true })) return;
+    list = list.filter(d => d !== device);
     if (dflt === n) dflt = "";
     if (vis === n) vis = "";
   }

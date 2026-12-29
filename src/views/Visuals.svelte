@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
   import { autoClear } from "../lib/flash.svelte";
   // A project's shared images: concept art, progress shots and finals, newest first.
   import { app } from "../lib/state.svelte";
@@ -21,9 +22,10 @@
     void version;
     return !studio && annotations?.listDrafts(project.id);
   });
-  function discard(key: string) {
-    if (!confirm("Permanently delete this unreadable draft?")) return;
-    try { annotations?.discardUnreadable(project.id, key); version++; }
+  async function discard(key: string) {
+    const { id } = project;
+    if (!await ask("Permanently delete this unreadable draft?", { ok: "Delete", danger: true })) return;
+    try { annotations?.discardUnreadable(id, key); version++; }
     catch (e) { err = String(e); }
   }
   let kind = $state<"" | Visual["kind"]>("");
@@ -96,8 +98,8 @@
   }
 
   async function remove(v: Visual) {
-    if (!confirm("Remove this media from Council? (The original file isn't touched.)")) return;
-    if (failed || !list.includes(v) || project.id !== v.project_id) return;
+    if (!await ask("Remove this media from Council?", { ok: "Remove", detail: "The original file isn't touched.", danger: true })) return;
+    if (failed || !list.some(x => x.id === v.id) || project.id !== v.project_id) return;
     try {
       await api.visualDelete(v.id);
       await refresh();

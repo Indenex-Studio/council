@@ -15,9 +15,10 @@ const stage = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 45
 const nativeClose = HTMLDialogElement.prototype.close;
 const nativeShow = HTMLDialogElement.prototype.showModal;
 let list: Visual[];
+let shown: HTMLDialogElement[] = [];
 let target: HTMLElement;
 let component: ReturnType<typeof mount> | undefined;
-const confirmed = vi.fn(() => false);
+const question = () => document.querySelector<HTMLDialogElement>("dialog.ask");
 
 vi.mock("../../api.svelte", async original => {
   const module = await original<typeof import("../../api.svelte")>();
@@ -102,6 +103,7 @@ async function settle() {
 async function forcedEscape() {
   const event = new Event("cancel", { cancelable: false });
   dialog().dispatchEvent(event);
+  await tick();
   flushSync();
   expect(event.defaultPrevented).toBe(false);
   target.querySelector("dialog")?.close();
@@ -109,12 +111,14 @@ async function forcedEscape() {
 }
 
 beforeEach(() => {
+  shown = [];
   list = [make("iris"), make("rose")];
   target = document.createElement("main");
   document.body.appendChild(target);
   vi.spyOn(api, "visualsList").mockImplementation(async () => list);
   HTMLDialogElement.prototype.showModal = function () {
     this.open = true;
+    shown.push(this);
     this.querySelector<HTMLButtonElement>("button")?.focus();
   };
   HTMLDialogElement.prototype.close = function () {
@@ -133,7 +137,6 @@ beforeEach(() => {
     return new Response("clip", { headers: { "Content-Type": v.mime } });
   }));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
-  vi.stubGlobal("confirm", confirmed);
 });
 afterEach(async () => {
   app.switcherOpen = false;
@@ -145,7 +148,6 @@ afterEach(async () => {
   HTMLDialogElement.prototype.showModal = nativeShow;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  confirmed.mockReset().mockReturnValue(false);
   localStorage.clear();
 });
 
@@ -157,7 +159,12 @@ it("brings back the unfinished note when the browser closes the studio despite a
   const field = find("textarea")!;
   for (let press = 1; press <= 2; press++) {
     await forcedEscape();
-    expect(confirmed).toHaveBeenCalledTimes(press);
+    // The question is shown again after the studio, so it is in front and can be answered.
+    expect(question()!.textContent).toContain("Discard the unfinished note?");
+    expect(shown.at(-1)).toBe(question());
+    question()!.querySelector("button")!.click();
+    await settle();
+    expect(question()).toBeNull();
     expect(dialog().open).toBe(true);
     expect(find("textarea")).toBe(field);
     expect((field as HTMLTextAreaElement).value).toBe("Move the flower");
@@ -212,7 +219,7 @@ it("stays closed for the Ctrl+K switcher and returns with the unfinished note", 
   expect(dialog().open).toBe(true);
   expect(show).toHaveBeenCalledTimes(1);
   expect(find<HTMLTextAreaElement>("textarea")!.value).toBe("Keep me");
-  expect(confirmed).not.toHaveBeenCalled();
+  expect(question()).toBeNull();
 });
 
 async function video(selector: string, duration: number) {

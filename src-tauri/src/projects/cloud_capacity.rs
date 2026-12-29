@@ -149,7 +149,8 @@ pub(super) fn stop_waiting(st: &AppState) -> bool {
 /// pass: the worker is back in the cloud queue and starts again after a wait.
 pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &anyhow::Error) -> bool {
     // Paused before anything was sent: it keeps its place, and that is no failed try.
-    if super::pause::caused(e) {
+    let signing_in = crate::account_gate::caused(e);
+    if signing_in || super::pause::caused(e) {
         let queue = st.queue_lock.lock().await;
         if !st.store.requeue_unsent_cloud(t).unwrap_or(false) {
             return false;
@@ -159,7 +160,7 @@ pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &a
         }
         let _ = super::queue::stage(st, sink, t);
         drop(queue);
-        super::note(st, sink, &t.id, "The project was paused before this cloud launch was sent. It starts after the resume.");
+        super::note(st, sink, &t.id, if signing_in { "This cloud launch waits until the sign-in to its account ends." } else { "The project was paused before this cloud launch was sent. It starts after the resume." });
         super::worker::emit(sink, &t.id, "status", serde_json::json!({"status":"queued","generation":t.generation,"project_id":t.project_id}));
         super::status_changed(st, &t.id, "starting", "queued");
         // The resume may have come and gone already.
