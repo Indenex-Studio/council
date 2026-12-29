@@ -16,6 +16,7 @@ pub mod backends;
 pub mod orchestration;
 pub mod optimization;
 pub mod chats;
+pub mod design;
 mod outgoing;
 mod commands;
 pub mod github;
@@ -180,6 +181,7 @@ pub fn run() {
             commands::artifact_diff,
             commands::artifact_preview_url,
             commands::artifact_export,
+            commands::design_export,
             commands::artifact_open_external,
             commands::pane_popout,
             commands::selftest_mode,
@@ -286,6 +288,19 @@ pub fn run() {
             commands::backup_now,
             commands::backup_list,
             commands::backup_restore,
+            commands::design_get,
+            commands::design_enable,
+            commands::design_preview,
+            commands::design_import,
+            commands::design_cancel,
+            commands::design_switch,
+            commands::design_clear,
+            commands::design_files,
+            commands::design_texts,
+            commands::design_media,
+            commands::design_entry_save,
+            commands::design_entry_delete,
+            commands::design_evidence,
             commands::remote_status,
             commands::remote_set,
             commands::remote_pair,
