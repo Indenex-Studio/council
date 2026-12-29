@@ -184,6 +184,8 @@
   .signin:focus { outline: none; }
   .signin p { margin: 0; }
   .signin :is([role="alert"]) p { margin-top: 4px; }
+  /* On a phone the buttons go below the name. */
+  .signin input { flex: 1 1 200px; min-width: 0; }
   .provider { display: inline-flex; align-items: center; gap: 8px; }
   .command { display: flex; align-items: flex-start; gap: 8px; }
   .command code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; }

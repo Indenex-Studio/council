@@ -3,8 +3,10 @@
   import { openLayer } from "./layers";
   import { autoClear } from "./flash.svelte";
   import { app } from "./state.svelte";
-  import { api, backendLabel, type BackendKind } from "./api.svelte";
+  import { api, backendLabel, isRemote, type BackendKind } from "./api.svelte";
   import BackendMark from "./BackendMark.svelte";
+  import AccountSignIn from "./AccountSignIn.svelte";
+  import { signIn } from "./accountSignin/session.svelte";
 
   let newKind = $state<BackendKind>("claude");
   let newName = $state("");
@@ -87,6 +89,10 @@
             <strong>{a.name}</strong>
             <div class="small muted">{backendLabel(a.kind)} · <span class="mono">{a.folder ?? (a.kind === "claude" ? "default folder (~/.claude)" : "default folder (~/.codex)")}</span></div>
           </div>
+          {#if !isRemote}
+            {@const out = !!s && !s.signed_in}
+            <button class:primary={out} class:ghost={!out} onclick={() => signIn.reconnect(a)} disabled={signIn.busy}>{out ? "Sign in" : "Sign in again"}</button>
+          {/if}
           <button class="ghost" onclick={() => app.runTest(a.id)} disabled={t === "running" || !s?.signed_in} title="Sends one tiny message and uses a little of this account's plan">
             {t === "running" ? "Waiting for reply…" : "Test"}
           </button>
@@ -106,7 +112,7 @@
           <span class="dot bad"></span> <span>{s.error ?? "Not signed in"}</span>
         {/if}
       </div>
-      {#if s && !s.signed_in && s.fix}
+      {#if isRemote && s && !s.signed_in && s.fix}
         <div class="error-box small">{s.fix}</div>
       {/if}
       {#if t && t !== "running"}
@@ -125,26 +131,26 @@
     <p class="muted">No accounts yet. Add one below.</p>
   {/each}
 </div>
-<div class="card add">
-  <div class="row wrap">
-    <select bind:value={newKind} aria-label="Kind" class="kind">
-      <option value="claude">Claude</option>
-      <option value="codex">ChatGPT (Codex)</option>
-    </select>
-    <input type="text" class="grow" placeholder="Name, e.g. Claude work" bind:value={newName} aria-label="Name" />
-    <input type="text" class="grow" placeholder="Folder (empty = default), e.g. ~/.claude-new" bind:value={newFolder} aria-label="Folder" />
-    <button class="primary" onclick={addAccount} disabled={!newName.trim()}>Add account</button>
+<AccountSignIn />
+<details class="how" open={isRemote}>
+  <summary class="small muted">Add a folder you already signed in to</summary>
+  <div class="card add">
+    <div class="row wrap">
+      <select bind:value={newKind} aria-label="Kind" class="kind">
+        <option value="claude">Claude</option>
+        <option value="codex">ChatGPT (Codex)</option>
+      </select>
+      <input type="text" class="grow" placeholder="Name, e.g. Claude work" bind:value={newName} aria-label="Name" />
+      <input type="text" class="grow" placeholder="Folder (empty = default), e.g. ~/.claude-new" bind:value={newFolder} aria-label="Folder" />
+      <button class="primary" onclick={addAccount} disabled={!newName.trim()}>Add account</button>
+    </div>
   </div>
-</div>
-{#if acctErr}<div class="error-box small">{acctErr}</div>{/if}
-<details class="small muted how">
-  <summary>How to add a second account</summary>
-  <p>
+  <p class="small muted">
     Each account is one CLI config folder. Leave the folder empty for the CLI’s default
-    (<span class="mono">~/.claude</span> or <span class="mono">~/.codex</span>). To add a second Claude account, sign in once in a terminal with
-    <code>CLAUDE_CONFIG_DIR=~/.claude-new claude</code>, then add <span class="mono">~/.claude-new</span> here.
+    (<span class="mono">~/.claude</span> or <span class="mono">~/.codex</span>).
   </p>
 </details>
+{#if acctErr}<div class="error-box small">{acctErr}</div>{/if}
 
 <h3>Programs</h3>
 <div class="list">
@@ -170,7 +176,7 @@
   .wrap > .grow { flex: 1 1 200px; min-width: 0; }
   .list { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
   .top { align-items: flex-start; }
-  .add { padding: 10px; }
+  .add { padding: 10px; margin-top: 8px; }
   .kind { width: auto; }
   .how { margin-top: 8px; }
   .how summary { cursor: pointer; }

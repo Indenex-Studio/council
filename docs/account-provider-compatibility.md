@@ -1,6 +1,27 @@
 # Account sign-in: what the provider CLIs support
 
-Handoff for T579 (account sign-in). Research and synthetic fixtures only: nothing here changes the app.
+The research behind Settings → Accounts → **Continue with Claude / ChatGPT** and **Sign in again**
+(`src-tauri/src/signin.rs`, `src/lib/accountSignin/`). It was written before the feature, as the handoff for T579.
+
+## What was built, and where it differs
+
+Checked on 2026-12-29 with the real Claude Code 2.1.358 and Codex 0.180.0 in a cloud container, never signed in: both sign-in
+commands work without a terminal, open the browser through `xdg-open`, wait, and end when asked to stop. That answers question 1 of
+[Still to verify](#still-to-verify). **No real account has been signed in through Council yet**, so the other questions are open.
+
+- **The user's Claude settings:** Council doesn't look at `settings.json` or `.env`, and doesn't refuse a profile because one exists.
+  It asks the CLI's status before and after instead, and refuses when that names another folder or another kind of sign-in.
+- **Shared Anthropic profiles:** sign-in and status run without `ANTHROPIC_CONFIG_DIR`. Council doesn't give each account one of its own.
+- **Workers** still get Council's own environment. When it holds one of the variables below, the user is told by name before saving.
+- **Codex port:** when 1455 is taken, the sign-in doesn't start. The user closes the other program and tries again.
+- **Terminal:** Council shows the command to copy and opens no window. In a Distrobox the command enters the box first.
+- **Stopping** signals the CLI only, since a browser it has just opened can be in its process group. The group is killed only if the CLI
+  ignores that for five seconds.
+- **Leaving Settings → Accounts** cancels the sign-in. An unfinished new folder is used again while it is signed out, and never deleted.
+
+## The research
+
+Research and synthetic fixtures only.
 
 Pinned to Council `afa015e` (v0.1.69) and the official docs as read on 2026-12-27, when the current releases
 were Claude Code 2.1.358 and Codex 0.180.0. Council's own CLI notes were recorded on 2.1.351 and 0.178.0.
