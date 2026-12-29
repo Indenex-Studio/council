@@ -48,3 +48,25 @@ it("reuses an unacknowledged send only for identical ordered images and recipien
   reopened.pending.push(...previews);
   expect(reopened.snapshot("").sendId).not.toBe(next);
 });
+
+it("treats the same words as a new send when they answer another message", async () => {
+  const draft = projectDraft("reply");
+  draft.text = "yes";
+  const failed = vi.fn(async (_text: string, _images: string[], _token: string, _replyTo?: string) => { throw Error("lost connection"); });
+  draft.reply = { id: "one", from: "Coordinator", text: "Ship it?" };
+  await expect(draft.send(failed)).rejects.toThrow();
+  await expect(draft.send(failed)).rejects.toThrow();
+  draft.reply = { id: "two", from: "Coordinator", text: "Delete it?" };
+  await expect(draft.send(failed)).rejects.toThrow();
+  const [first, again, other] = failed.mock.calls;
+  expect(again).toEqual(first);
+  expect([first[3], other[3]]).toEqual(["one", "two"]);
+  expect(other[2]).not.toBe(first[2]);
+  // A reply picked while the last one is on its way belongs to the next message.
+  let complete!: () => void;
+  const sending = draft.send(() => new Promise<void>(resolve => { complete = resolve; }));
+  const next = draft.reply = { id: "three", from: "You", text: "Later" };
+  complete();
+  await sending;
+  expect([draft.text, draft.reply]).toEqual(["", next]);
+});

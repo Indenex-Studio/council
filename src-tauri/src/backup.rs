@@ -360,7 +360,7 @@ async fn run_backup(st: &AppState) -> Result<(Option<String>, usize, u64, Vec<St
 }
 
 /// "2026-12-18 14:05 UTC" without pulling in a date crate.
-fn chrono_like(ms: i64) -> String {
+pub(crate) fn chrono_like(ms: i64) -> String {
     let secs = ms / 1000;
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
