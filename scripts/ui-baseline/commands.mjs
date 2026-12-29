@@ -14,7 +14,7 @@ export const READ = words(`
   workers_list project_chat decisions_open project_group_chats visuals_list visual_get
   knowledge_list knowledge_search knowledge_get index_list parked_list
   voice_status runners_rule backup_status update_status selftest_mode repo_check
-  design_get design_files design_texts design_media
+  design_get design_files design_texts design_media design_plan_doc
 `);
 
 /** Reads that start a program, use the network or re-index in the background. Nothing outside changes,
@@ -22,7 +22,7 @@ export const READ = words(`
 export const PROBE = words(`
   setup_status github_issues github_issue board_get github_boards thread_pr_state mcp_import_candidates
   knowledge_overview runners_overview device_check remote_status backup_list update_check
-  design_preview design_evidence
+  design_preview design_evidence design_plan
 `);
 
 /** Starts or stops a model, a worker or a turn. */
@@ -31,12 +31,13 @@ export const LAUNCH = words(`
   project_group_start project_group_to_coordinator project_chat_send seat_stop seat_interrupt
   thread_create thread_send thread_cloud_recover thread_interrupt thread_stop thread_resume thread_switch thread_rerun_denied
   from_issue knowledge_ask parked_scan index_backfill voice_arm voice_transcribe
+  design_plan_start design_plan_arrange
 `);
 
 /** Gives permission or answers for the user. */
 export const APPROVE = words(`
   thread_answer thread_allow_site decision_answer orchestration_hold_acknowledge orchestration_subscription sync_resolve
-  thread_mark_done
+  thread_mark_done design_plan_set
 `);
 
 /** Changes something outside Council: GitHub, another program, computer or window. */
@@ -44,7 +45,7 @@ export const EXTERNAL = words(`
   github_issue_update github_issue_create board_set_status thread_open_pr thread_release
   open_github open_claude_cloud artifact_open_external file_open_external artifact_export pane_popout
   repo_clone device_clone backup_create_repo backup_now backup_restore update_install voice_download
-  design_export
+  design_export design_plan_add design_plan_move design_plan_tag
   remote_pair remote_revoke remote_set runners_set runners_move
 `);
 
@@ -57,6 +58,7 @@ export const LOCAL = words(`
   parked_add parked_update parked_delete runners_patterns devices_set devices_default backup_configure
   orchestration_set orchestration_archive orchestration_restore
   design_enable design_import design_cancel design_switch design_clear design_entry_save design_entry_delete
+  design_plan_drop design_plan_doc_save design_plan_part_save design_plan_part_remove design_plan_file
   selftest_artifact selftest_probe selftest_report
 `);
 
