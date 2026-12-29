@@ -69,6 +69,8 @@ again in the code of v0.1.69. The others are as reported.
   only 502, 503, 504 and wording about time limits, connections and rate limits.
 - `orphan_reviewer` could adopt a reviewer that another pass is still starting. The window is tiny. Ignoring threads
   newer than a live claim would close it.
+- A pass that looks while another saves its "go on" message takes a lost connection for a crash. The cause, a fix and a test are in
+  [reconnect-race.md](reconnect-race.md). Until then a proof can fail for it now and then.
 - If retiring a silent reviewer keeps failing, the work it reviewed waits without a word.
 - A Codex worker (not a reviewer) whose stream was lost isn't reviewed by itself, because its task may still run.
 - When GitHub was away while the label had to come off, the closing note is missing if the pull request had moved on, closed or merged by then.
