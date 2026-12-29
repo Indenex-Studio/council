@@ -92,7 +92,8 @@ pub(crate) fn view(st: &AppState, p: &Pause) -> Value {
         "reminders_cancelled": p.body["reminders"].as_array().map_or(0, Vec::len)})
 }
 
-/// Pause a project. Pausing twice changes nothing.
+/// Pause a project. Pausing again keeps what the first one holds, and only renews its time: a resume
+/// that was just asked for sees by it that it was overtaken (`go_on`).
 pub(crate) async fn pause(st: &Arc<AppState>, sink: &Sink, project: &str, reason: Option<&str>) -> Result<Value> {
     st.store.project(project)?;
     {
@@ -109,7 +110,7 @@ pub(crate) async fn pause(st: &Arc<AppState>, sink: &Sink, project: &str, reason
         let earlier: Option<(i64, String)> = tx.query_row("SELECT since,body FROM project_pauses WHERE project_id=?1", [project], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         let mut body = json!({"project": project, "reminders": reminders, "stopped": []});
         // A resume that is still under way gives way to this pause. What it hasn't continued yet stays
-        // on the list, and `finish` sees by the new time that the pause isn't the one it is ending.
+        // on the list, and it sees by the new time that the pause isn't the one it is ending.
         let since = match &earlier {
             Some((since, old)) => {
                 let old: Value = serde_json::from_str(old).unwrap_or_default();
@@ -119,13 +120,11 @@ pub(crate) async fn pause(st: &Arc<AppState>, sink: &Sink, project: &str, reason
             }
             None => now_ms(),
         };
-        let new = tx.execute("INSERT INTO project_pauses VALUES(?1,?2,?3,?4) ON CONFLICT(project_id) DO UPDATE SET since=excluded.since, reason=excluded.reason, body=excluded.body
-            WHERE json_extract(project_pauses.body,'$.resuming') IS NOT NULL", params![project, since,
-            reason.map(|r| r.trim().chars().take(300).collect::<String>()).filter(|r| !r.is_empty()), body.to_string()])? == 1;
-        if new {
-            for f in &reminders {
-                tx.execute("DELETE FROM followups WHERE id=?1", [f["id"].as_str()])?;
-            }
+        tx.execute("INSERT INTO project_pauses VALUES(?1,?2,?3,?4) ON CONFLICT(project_id) DO UPDATE SET since=excluded.since, body=excluded.body,
+            reason=CASE WHEN json_extract(project_pauses.body,'$.resuming') IS NULL THEN coalesce(excluded.reason,project_pauses.reason) ELSE excluded.reason END", params![project, since,
+            reason.map(|r| r.trim().chars().take(300).collect::<String>()).filter(|r| !r.is_empty()), body.to_string()])?;
+        for f in &reminders {
+            tx.execute("DELETE FROM followups WHERE id=?1", [f["id"].as_str()])?;
         }
         tx.commit()?;
     }
@@ -175,12 +174,17 @@ pub(crate) async fn resume(st: &Arc<AppState>, sink: &Sink, project: &str) -> Re
         }
     }
     autopilot::retire_stale_reviews(st, sink, Some(project)).await;
+    go_on(st, sink, project, p.since).await
+}
+
+/// End the pause that began at `since`, unless the user paused again meanwhile.
+pub(super) async fn go_on(st: &Arc<AppState>, sink: &Sink, project: &str, since: i64) -> Result<Value> {
     let going_on = remote(st, project);
     // Until every worker it stopped has been continued, the list outlives a restart (`finish`).
-    if st.store.conn().execute("UPDATE project_pauses SET body=json_set(body,'$.resuming',1) WHERE project_id=?1 AND json_extract(body,'$.resuming') IS NULL", [project])? != 1 {
-        return Ok(json!({"resumed": false}));
-    }
-    finish(st, sink, project, p.since, &p.body, going_on).await
+    let body: Option<String> = st.store.conn().query_row("UPDATE project_pauses SET body=json_set(body,'$.resuming',1)
+        WHERE project_id=?1 AND since=?2 AND json_extract(body,'$.resuming') IS NULL RETURNING body", params![project, since], |r| r.get(0)).optional()?;
+    let Some(body) = body else { return Ok(json!({"resumed": false, "paused_again": is(st, project)})) };
+    finish(st, sink, project, since, &serde_json::from_str(&body)?, going_on).await
 }
 
 /// Resumes that an exit cut off.

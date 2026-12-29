@@ -838,7 +838,14 @@ async fn a_pause_during_a_resume_holds() {
     let (st, p) = (r.st(), &r.project.id);
     let running = spawn(&r, "Running", "Do it. [hang]", &["a"], json!({})).await;
     until("it to run", LIMIT, || (r.status(&running) == "working").then_some(())).await;
+    pause::pause(st, &st.sink(), p, Some("lunch")).await.unwrap();
+    // The resume still reads the web sessions when the user pauses again.
+    let asked = pause::get(&st.store, p).unwrap().unwrap().since;
     pause::pause(st, &st.sink(), p, None).await.unwrap();
+    let ended = pause::go_on(st, &st.sink(), p, asked).await.unwrap();
+    assert_eq!((&ended["resumed"], &ended["paused_again"]), (&json!(false), &json!(true)));
+    let now = pause::get(&st.store, p).unwrap().expect("still paused");
+    assert_eq!((now.reason.as_deref(), &now.body["stopped"]), (Some("lunch"), &json!([running])));
     // The resume has only begun when the user pauses again. It then finishes.
     st.store.conn().execute("UPDATE project_pauses SET body=json_set(body,'$.resuming',1)", []).unwrap();
     assert!(!pause::is(st, p));
