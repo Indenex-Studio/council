@@ -421,7 +421,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, ...timeline([]), decisions: [],
       } : {
         coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
-        reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
+        reviewer: { ...mockThreads[1], backend: "codex", account_id: "a3", id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
         coordinator_running: true, reviewer_running: false,
         ...timeline([
           ...chatItems(),
