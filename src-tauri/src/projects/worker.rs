@@ -1993,7 +1993,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             crate::orchestration::dispatch::require_ready(&ctx.st, &t)?;
         } else if super::pause::is(&ctx.st, &t.project_id) {
             // Like a refusal: nothing was created, so the same worker goes back in the queue.
-            bail!("{}: the project was paused before it was sent", super::cloud_capacity::REFUSED);
+            bail!("{}: {}", super::cloud_capacity::REFUSED, super::cloud_capacity::PAUSED);
         }
         verify_route(&ctx.st, &t, &spec, false)?;
         ctx.st.store.check_cloud_turn(&current, ctx.codex_thread.is_none())

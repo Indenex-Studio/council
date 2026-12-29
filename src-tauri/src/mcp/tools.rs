@@ -619,7 +619,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     if let projects::delivery::Request::Existing(id) = projects::delivery::request(&st.store, &g.project_id, &key, named)? {
                         let t = st.store.thread(&id)?;
                         projects::delivery::log(&st.store, &t.id, "duplicate", None, json!({}));
-                        let note = if t.status == "stopped" { "You already started this worker, so no second one was started. It is stopped, with its work kept: continue it with restart_worker or message_worker. To start over instead, call mark_worker_done for it first." } else { "You already started this worker, so no second one was started." };
+                        let note = if t.status == "stopped" { "You already started this worker, so no second one was started. It is stopped, with its work kept: continue it with restart_worker or message_worker. To start over instead, call mark_worker_done for it first." }
+                            else if projects::delivery::unconfirmed(&st.store, &t.id)? { "You already started this worker, so no second one was started. Its cloud launch was never confirmed, so its task may be running. Check it on the provider's site. If it isn't there, call mark_worker_done for this one, then ask again." }
+                            else { "You already started this worker, so no second one was started." };
                         return Ok(with_cloud_progress(&t, json!({"existing": true, "note": note, "id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "cloud": t.cloud})).to_string());
                     }
                     record["request"] = json!(key);

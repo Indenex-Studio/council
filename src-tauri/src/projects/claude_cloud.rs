@@ -396,7 +396,8 @@ pub(super) async fn launch(
         |id| st.store.save_cloud_receipt(&t.id, id),
     )
     .await
-    .map_err(|e| anyhow::anyhow!("{e:#} For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()))
+    // A pause is no trouble with the folder, and the caller has to recognize it.
+    .map_err(|e| if super::pause::caused(&e) { e } else { anyhow::anyhow!("{e:#} For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()) })
 }
 
 /// Nothing is sent to this session while the guard lives.

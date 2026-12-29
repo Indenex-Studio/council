@@ -26,6 +26,8 @@ use std::sync::Arc;
 pub const DEFAULT_LIMIT: u32 = 12;
 /// Starts every error a refused launch leaves on its worker, so the autopilot can recognize it.
 pub const REFUSED: &str = "Codex did not accept the cloud task";
+/// Follows it when Council itself held the launch back for a pause, which is no refusal by Codex.
+pub const PAUSED: &str = "the project was paused before it was sent";
 /// How long a limit learned from a refusal holds.
 const LEARNED_MS: i64 = 30 * 60_000;
 

@@ -446,3 +446,50 @@ async fn a_pause_during_a_codex_launch_keeps_the_work_queued() {
     assert!(!log.exists(), "Codex was asked for a task in a paused project");
     assert_eq!(cloud_capacity::account_hold(&st, late.account_id.as_deref().unwrap()), None, "no refusal by Codex");
 }
+
+/// The pause comes while the repository is being downloaded for the launch, the long part of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_while_the_repository_is_downloaded_keeps_the_work_queued() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, sink, proj) = web_fixture();
+    let root = d.path();
+    let real = st.settings().gh_path.clone();
+    let wrap = root.join("gh-slow");
+    std::fs::write(&wrap, format!("#!/bin/sh\ncase \"$1 $2\" in 'repo clone') [ -e {0}/cloning ] || {{ touch {0}/cloning; sleep 1; }};; esac\nexec \"{real}\" \"$@\"\n", root.display())).unwrap();
+    std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+    let mut req = new(&proj, &st, BackendKind::Claude, "x");
+    req.cloud = true;
+    let begin = start_thread(st.clone(), sink.clone(), req);
+    let stop = async {
+        until("the download", || root.join("cloning").exists()).await;
+        pause::pause(&st, &sink, &proj.id, Some("stop")).await.unwrap();
+    };
+    let (said, _) = tokio::join!(begin, stop);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = st.store.threads(Some(&proj.id)).unwrap().into_iter().find(|t| t.cloud).unwrap();
+    assert_eq!(t.status, "queued", "{:?}; {:?}", t.error, said.err());
+    pause::resume(&st, &sink, &proj.id).await.unwrap();
+    until("the launch", || st.store.thread(&t.id).unwrap().status == "cloud_pending").await;
+}
+
+/// The same while Codex's own checkout is prepared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_while_the_codex_checkout_is_prepared_keeps_the_work_queued() {
+    let (_d, mut st, sink, proj) = web_fixture();
+    Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
+    let (t, _) = queued_cloud_worker(&st, &proj, "codex/dm-1-fetch");
+    st.store.conn().execute("UPDATE threads SET cloud_phase='pending',started_at=NULL WHERE id=?1", [&t.id]).unwrap();
+    let claimed = claim_cloud_launch(&st, &t).unwrap().unwrap();
+    let preparing = cloud::PREPARING.lock().await;
+    let stop = async {
+        // It is past its first look at the pause once it has said this, and waits for the checkout.
+        until("the request", || texts(&st, &t.id).iter().any(|t| t.starts_with("Requesting"))).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        pause::pause(&st, &sink, &proj.id, None).await.unwrap();
+        drop(preparing);
+    };
+    let (said, _) = tokio::join!(run_cloud_launch(&st, &sink, claimed), stop);
+    said.unwrap();
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "queued", "{:?}", texts(&st, &t.id));
+}

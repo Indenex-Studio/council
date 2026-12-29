@@ -201,3 +201,14 @@ fn a_repeated_title_keeps_its_new_evidence() {
     let open: Vec<String> = findings(&store, &t.id).unwrap().iter().filter(|f| f.open()).map(Finding::text).collect();
     assert!(open.iter().any(|p| p.contains("loses rows")), "the owner is sent only: {open:?}");
 }
+
+#[test]
+fn a_cloud_launch_cut_off_by_a_restart_is_the_same_request() {
+    let (_d, _db, store, t) = worker();
+    assert_eq!(request(&store, &t.project_id, "k", false).unwrap(), Request::Mine);
+    enrol(&store, &t, &json!({"request": "k"})).unwrap();
+    store.conn().execute("UPDATE threads SET cloud=1,status='starting',cloud_phase='sent' WHERE id=?1", [&t.id]).unwrap();
+    store.mark_threads_interrupted().unwrap();
+    let now = store.thread(&t.id).unwrap();
+    assert_eq!(request(&store, &t.project_id, "k", false).unwrap(), Request::Existing(t.id.clone()), "{} {:?}", now.status, now.error);
+}

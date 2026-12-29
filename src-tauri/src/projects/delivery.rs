@@ -328,9 +328,17 @@ pub(crate) enum Request {
     Existing(String),
 }
 
+/// A failed cloud launch that the provider was asked for and never confirmed.
+const UNCONFIRMED: &str = "(status='failed' AND cloud=1 AND cloud_phase='sent' AND coalesce(trim(session_id),'')='')";
+
+pub(crate) fn unconfirmed(store: &Store, thread: &str) -> Result<bool> {
+    Ok(store.conn().query_row(&format!("SELECT {UNCONFIRMED} FROM threads WHERE id=?1"), [thread], |r| r.get(0))?)
+}
+
 /// Claim one spawn request. A repeated one finds the first one's worker, also after a restart.
 /// `named` is the caller's own ID and stands for good; otherwise only work that hasn't ended counts
 /// as the same. One that stopped hasn't: a restart stops whatever ran, and its files are still there.
+/// Neither has a cloud launch that was sent but never confirmed: its task may be running.
 pub(crate) fn request(store: &Store, project: &str, key: &str, named: bool) -> Result<Request> {
     let mut c = store.conn();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -339,9 +347,10 @@ pub(crate) fn request(store: &Store, project: &str, key: &str, named: bool) -> R
         "SELECT thread_id, created_at FROM spawn_requests WHERE project_id=?1 AND key=?2", [project, key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let answer = match found {
         Some((Some(id), _)) => {
-            let status: Option<String> = tx.query_row("SELECT status FROM threads WHERE id=?1", [&id], |r| r.get(0)).optional()?;
-            match status.as_deref() {
-                Some(s) if named || !matches!(s, "done" | "failed") => Request::Existing(id),
+            let row: Option<(String, bool)> = tx.query_row(
+                &format!("SELECT status, {UNCONFIRMED} FROM threads WHERE id=?1"), [&id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            match row {
+                Some((s, unconfirmed)) if named || unconfirmed || !matches!(s.as_str(), "done" | "failed") => Request::Existing(id),
                 _ => Request::Mine,
             }
         }
