@@ -22,7 +22,7 @@
 {:else}
   <section class="setup">
     <label class="switch"><input type="checkbox" bind:checked={auto} /><span><strong>Council keeps this board up to date</strong>
-      <small>Council makes a GitHub issue in {plan.board?.repo} for each thing you ask for, labels it, puts it on the board and moves it when a worker starts, its work goes to review or its pull request is merged. It doesn't ask before each of these. If the repository is public, everyone can read those issues. Merging and releasing stay as they are.</small></span></label>
+      <small>Council makes a GitHub issue in {plan.board?.repo} for each thing you ask for, and for each worker that starts without one. It labels the issue, puts it on the board and moves it when a worker starts, its work goes to review or its pull request is merged. It doesn't ask before each of these. If the repository is public, everyone can read those issues. Merging and releasing stay as they are.</small></span></label>
     <h3>Columns on GitHub</h3>
     <div class="columns">
       {#each LANES as l}

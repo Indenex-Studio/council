@@ -1188,8 +1188,10 @@ export const api = {
   designPlan: (projectId: string, refresh = false) => invoke<Plan>("design_plan", { projectId, refresh }),
   /** Turns Council's own upkeep of the board on or off, and says which column each lane uses. */
   designPlanSet: (projectId: string, auto: boolean, lanes: Record<Lane, string | null>) => invoke<Plan>("design_plan_set", { projectId, auto, lanes }),
-  /** Makes a GitHub issue with its labels, in Planned. */
-  designPlanAdd: (projectId: string, card: NewCard) => invoke<Plan>("design_plan_add", { projectId, card }),
+  /** Makes a GitHub issue with its labels, in Planned. Without a number GitHub couldn't be reached, and Council tries again. */
+  designPlanAdd: (projectId: string, card: NewCard) => invoke<{ number: number | null; plan: Plan }>("design_plan_add", { projectId, card }),
+  /** Asks the coordinator to start on a card, in the project chat. */
+  designPlanStart: (projectId: string, number: number) => invoke<void>("design_plan_start", { projectId, number }),
   designPlanMove: (projectId: string, id: string, lane: Lane) => invoke<Plan>("design_plan_move", { projectId, id, lane }),
   designPlanTag: (projectId: string, id: string, category: Category | null, tags: string[]) => invoke<Plan>("design_plan_tag", { projectId, id, category, tags }),
   /** One version of a design doc, as Markdown. */

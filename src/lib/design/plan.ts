@@ -45,7 +45,7 @@ export interface Plan {
   columns: string[]; lanes: Record<Lane, string | null>;
   cards: PlanCard[]; docs: PlanDoc[]; log: PlanMove[]; fetched_at: number;
 }
-export interface NewCard { title: string; body: string; category: Category | null; tags: string[]; /** Ask the coordinator to start on it. */ start: boolean }
+export interface NewCard { title: string; body: string; category: Category | null; tags: string[]; }
 
 /** Where a worker is, in a few words. `stage` comes from src-tauri/src/orchestration/dashboard.rs. */
 const STAGES: Record<string, [string, "ok" | "warn" | "bad" | "busy" | ""]> = {

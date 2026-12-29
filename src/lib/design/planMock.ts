@@ -94,9 +94,9 @@ export async function mockPlan(cmd: string, a: Record<string, unknown>, changed:
       const c = a.card as NewCard, number = next++, id = "PVTI_" + number;
       plan = { ...plan, cards: [...plan.cards, card(number, "planned", c.title, c.category, c.tags, "Added when you asked for it", 0, { updated_at: Date.now() })] };
       say(number, c.title, "Added to Planned", "You asked for it", "You");
-      if (c.start) play(id, c.title, changed);
-      return plan;
+      return { number, plan };
     }
+    case "design_plan_start": { const c = plan.cards.find(x => x.number === a.number)!; play(c.id, c.title, changed); return null; }
     case "design_plan_move": {
       const c = plan.cards.find(x => x.id === a.id)!, lane = a.lane as Lane;
       say(c.number, c.title, `${names[c.lane ?? "planned"]} → ${names[lane]}`, "", "You");

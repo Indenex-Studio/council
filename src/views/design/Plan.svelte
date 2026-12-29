@@ -65,15 +65,22 @@
     e.preventDefault();
     const title = asked.trim();
     if (!title) return;
-    const ok = await change(() => api.designPlanAdd(project.id, { title, body: details.trim(), category: kind, tags: tagsOf(tagText), start }));
+    let number: number | null = null;
+    const ok = await change(async () => { const made = await api.designPlanAdd(project.id, { title, body: details.trim(), category: kind, tags: tagsOf(tagText) }); number = made.number; return made.plan; });
     if (!ok) return;
-    said = start ? `“${title}” is planned, and the coordinator was asked to start on it.` : `“${title}” is planned.`;
+    // The card is saved from here on, whatever happens to the rest.
+    said = number ? `“${title}” is planned.` : `“${title}” is saved. Council adds it to GitHub as soon as that works, and you can start it then.`;
+    if (start && number && await begin(number)) said = `“${title}” is planned, and the coordinator was asked to start on it.`;
     asked = details = tagText = "";
     kind = null;
     wide = false;
     setTimeout(() => (said = ""), 8000);
   }
 
+  async function begin(number: number): Promise<boolean> {
+    try { await api.designPlanStart(project.id, number); return true; }
+    catch (e) { failed = `The card is planned, but the coordinator couldn't be asked to start: ${e}`; return false; }
+  }
   /** The newest worker that still has something to do. */
   const busyOf = (c: PlanCard) => c.workers.filter(w => w.stage !== "done").at(-1);
 
@@ -155,7 +162,7 @@
           {/each}
         </div>
         {#if opened}
-          {#key opened.id}<PlanDetails card={opened} {plan} {project} {busy} {now} {change} {move} onclose={close} ondoc={readDoc} onnewdoc={() => { doc = "new:" + opened.number; view = "docs"; }} />{/key}
+          {#key opened.id}<PlanDetails card={opened} {plan} {project} {busy} {now} {change} {move} {begin} onclose={close} ondoc={readDoc} onnewdoc={() => { doc = "new:" + opened.number; view = "docs"; }} />{/key}
         {/if}
       </div>
     {:else if view === "docs"}

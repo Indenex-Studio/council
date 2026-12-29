@@ -4,6 +4,7 @@
 
 pub mod evidence;
 pub mod import;
+pub mod plan;
 pub mod store;
 
 use serde::{Deserialize, Serialize};

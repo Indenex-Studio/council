@@ -6,9 +6,9 @@
   import type { Evidence } from "../../lib/design/types";
   import { openWorker } from "../../lib/threadLinks";
 
-  let { card, plan, project, busy, now, change, move, onclose, ondoc, onnewdoc }: {
+  let { card, plan, project, busy, now, change, move, begin, onclose, ondoc, onnewdoc }: {
     card: PlanCard; plan: Plan; project: Project; busy: boolean; now: number;
-    change: (what: () => Promise<Plan>) => Promise<boolean>; move: (c: PlanCard, lane: Lane) => Promise<boolean>;
+    change: (what: () => Promise<Plan>) => Promise<boolean>; move: (c: PlanCard, lane: Lane) => Promise<boolean>; begin: (number: number) => Promise<boolean>;
     onclose: () => void; ondoc: (id: string) => void; onnewdoc: () => void;
   } = $props();
   let head = $state<HTMLElement>();
@@ -32,6 +32,9 @@
     return e.state !== "merged" ? e.state ?? "" : e.release ? `merged, in build ${e.release.tag}` : e.release === null ? "merged, not in a published build yet" : "merged";
   };
 
+  let asking = $state<"" | "now" | "done">("");
+  async function start() { asking = "now"; asking = await begin(card.number!) ? "done" : ""; }
+
   // svelte-ignore state_referenced_locally
   let category = $state<Category | null>(card.category), tags = $state(card.tags.join(", ")), editing = $state(false);
   async function save(e: SubmitEvent) {
@@ -54,6 +57,10 @@
     <label class="move">Move to<select value={card.lane} disabled={busy} onchange={e => { const el = e.currentTarget; void move(card, el.value as Lane).then(ok => { if (!ok) el.value = card.lane ?? ""; }); }}>
       {#if !card.lane}<option value={null}>Not sorted</option>{/if}{#each LANES as l}<option value={l.id}>{l.name}</option>{/each}</select></label>
     {#if plan.auto}<p class="muted small">It stays where you put it until something new happens to the work.</p>{/if}
+  {/if}
+
+  {#if card.lane === "planned" && card.number && !card.workers.length}
+    {#if asking === "done"}<p role="status">The coordinator was asked to start on it.</p>{:else}<button class="primary" disabled={!!asking} onclick={start}>Start work on it</button>{/if}
   {/if}
 
   <h3>Kind and tags</h3>
