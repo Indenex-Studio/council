@@ -2,9 +2,10 @@
   // The Design Studio of one project: tabs, search, the reading panel and the inspector.
   import { onMount, tick, untrack } from "svelte";
   import type { Project } from "../../lib/api.svelte";
-  import { Studio, TABS, type Tab } from "../../lib/design/studio.svelte";
+  import { FREE, Studio, TABS, type Tab } from "../../lib/design/studio.svelte";
   import SearchBox from "./SearchBox.svelte";
   import Home from "./Home.svelte";
+  import Plan from "./Plan.svelte";
   import Library from "./Library.svelte";
   import Encyclopedia from "./Encyclopedia.svelte";
   import Progression from "./Progression.svelte";
@@ -28,8 +29,12 @@
   // In a narrow window the reading panel and the details scroll together.
   const scroller = () => body && getComputedStyle(body).display === "block" ? body : reading;
   const tab = $derived(studio.place.tab);
-  const VIEWS = { home: Home, library: Library, encyclopedia: Encyclopedia, progression: Progression, economy: Economy, visuals: Gallery, quests: Quests, decisions: Decisions, delivery: Delivery };
+  const VIEWS = { home: Home, plan: Plan, library: Library, encyclopedia: Encyclopedia, progression: Progression, economy: Economy, visuals: Gallery, quests: Quests, decisions: Decisions, delivery: Delivery };
   const View = $derived(VIEWS[tab]);
+  // Without imported files only the plan has something to show.
+  const tabs = $derived(TABS.filter(([t]) => studio.snapshot || FREE.includes(t)));
+  const current = (t: Tab) => t === tab || (t === "home" && !studio.snapshot && !FREE.includes(tab));
+  const shows = $derived(!!studio.snapshot || (tab === "plan" && !studio.loading));
 
   onMount(() => { void studio.open(); return () => studio.close(); });
 
@@ -37,7 +42,7 @@
   const at = (t: Tab) => "scroll." + t;
   $effect(() => {
     const t = tab;
-    if (!studio.snapshot || !reading) return;
+    if (!shows || !reading) return;
     const target = studio.place.subject ? 0 : untrack(() => studio.recall(at(t), 0));
     void tick().then(() => { const el = scroller(); if (el) el.scrollTop = target; });
   });
@@ -51,8 +56,8 @@
     const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
     if (!step) return;
     e.preventDefault();
-    const i = TABS.findIndex(([t]) => t === tab);
-    studio.go({ tab: TABS[(i + step + TABS.length) % TABS.length][0] });
+    const i = tabs.findIndex(([t]) => t === tab);
+    studio.go({ tab: tabs[(i + step + tabs.length) % tabs.length][0] });
     void tick().then(() => strip?.querySelector<HTMLElement>('[aria-current]')?.focus());
   }
   $effect(() => { void tab; strip?.querySelector('[aria-current]')?.scrollIntoView?.({ inline: "nearest", block: "nearest" }); });
@@ -67,21 +72,21 @@
       <!-- Without something open there is nothing to detail, and the page gets the whole width. -->
       {#if studio.snapshot && studio.place.subject}<button aria-pressed={inspector} onclick={() => { inspector = !inspector; studio.remember("inspector", inspector); }}>Details</button>{/if}
     </div>
-    {#if studio.snapshot}
+    {#if studio.snapshot || !studio.loading}
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <nav aria-label="Design" bind:this={strip} onkeydown={arrows}>
-        {#each TABS as [id, name]}
-          <button class:active={tab === id} aria-current={tab === id ? "page" : undefined} onclick={() => studio.go({ tab: id })}>{name}</button>
+        {#each tabs as [id, name]}
+          <button class:active={current(id)} aria-current={current(id) ? "page" : undefined} onclick={() => studio.go({ tab: id })}>{name}</button>
         {/each}
       </nav>
     {/if}
   </header>
   {#if studio.error}<div class="error-box">{studio.error} <button class="ghost" onclick={() => studio.load()}>Try again</button></div>{/if}
   {#if importing}<ImportPanel {studio} {project} onclose={() => (importing = false)} />{/if}
-  {#if studio.snapshot}
+  {#if shows}
     <div class="body" bind:this={body} onscroll={scrolled}>
       <div class="reading" bind:this={reading} onscroll={scrolled}><View {studio} {project} /></div>
-      {#if inspector && studio.place.subject}<aside aria-label="Details"><Inspector {studio} {project} /></aside>{/if}
+      {#if inspector && studio.snapshot && studio.place.subject}<aside aria-label="Details"><Inspector {studio} {project} /></aside>{/if}
     </div>
   {:else if studio.loading}<p class="muted empty">Opening the design files…</p>
   {:else if !studio.error}

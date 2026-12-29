@@ -115,6 +115,9 @@ Holds: only the user sets lasting limits on launching, cloud, spending or mergin
         if let Some(text) = super::player_reports::prompt(project) {
             out.push_str(&format!("\n\n{text}"));
         }
+        if let Some(text) = crate::design::plan::prompt(st, &project.id) {
+            out.push_str(&format!("\n\n{text}"));
+        }
     }
     if st.settings().chunked_replies {
         out.push_str("\n\n");

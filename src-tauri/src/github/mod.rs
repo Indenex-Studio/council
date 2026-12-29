@@ -347,6 +347,14 @@ pub async fn create_issue(st: &AppState, repo: &str, title: &str, body: &str) ->
     Ok(gh(st, &a(&["issue", "create", "--repo", repo, "--title", title, "--body", body])).await?.trim().to_string())
 }
 
+/// The issue whose text holds a mark that Council put there, among the newest ones. For a creation whose answer got lost.
+pub(crate) async fn find_marked(st: &AppState, repo: &str, mark: &str) -> Result<Option<i64>> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let v: Value = serde_json::from_str(&gh(st, &a(&["issue", "list", "--repo", repo, "--state", "all", "--limit", "100", "--json", "number,body"])).await?)?;
+    Ok(v.as_array().context("Unexpected list of issues")?.iter().find(|i| i["body"].as_str().is_some_and(|b| b.contains(mark))).and_then(|i| i["number"].as_i64()))
+}
+
 /// The claim protocol: labels `claimed` + `lane: <backend>`, assignee @me, and a CLAIM comment.
 pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     let ch = IssueChange {

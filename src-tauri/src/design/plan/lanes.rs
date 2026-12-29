@@ -1,0 +1,229 @@
+//! From what happened to a lane. Pure: nothing here reads or writes anything.
+//!
+//! The four lanes are only a view. A task's state stays where it is kept: in the worker, its reviews and
+//! its pull request on GitHub.
+use std::collections::{BTreeMap, HashMap};
+
+pub const PLANNED: &str = "planned";
+pub const PROGRESS: &str = "progress";
+pub const TESTING: &str = "testing";
+pub const DONE: &str = "done";
+pub const LANES: [&str; 4] = [PLANNED, PROGRESS, TESTING, DONE];
+
+/// Which column of the board each lane uses. A lane without one is still shown in Council.
+pub type Columns = BTreeMap<String, Option<String>>;
+
+pub fn name(lane: &str) -> &'static str {
+    match lane { PLANNED => "Planned", PROGRESS => "In progress", TESTING => "Testing", DONE => "Completed", _ => "Not sorted" }
+}
+
+/// The lane a column's name speaks of.
+pub fn guess(column: &str) -> Option<&'static str> {
+    let lower = column.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let has = |starts: &[&str]| words.iter().any(|w| starts.iter().any(|s| w.starts_with(s)));
+    if has(&["test", "review", "qa", "verif", "playtest"]) {
+        Some(TESTING)
+    } else if has(&["done", "complete", "merged", "closed", "finished", "shipped", "released"]) {
+        Some(DONE)
+    } else if has(&["progress", "doing", "working", "active", "building", "develop"]) {
+        Some(PROGRESS)
+    } else if has(&["todo", "backlog", "plan", "ready", "next", "icebox", "idea", "triage", "new"]) || lower.contains("to do") {
+        Some(PLANNED)
+    } else {
+        None
+    }
+}
+
+/// What a person chose, and the first fitting column for the rest.
+pub fn columns(saved: &Columns, board: &[String]) -> Columns {
+    LANES.iter().map(|l| {
+        let kept = match saved.get(*l) {
+            Some(None) => Some(None),
+            Some(Some(c)) => board.iter().find(|b| b.eq_ignore_ascii_case(c)).map(|b| Some(b.clone())),
+            None => None,
+        };
+        (l.to_string(), kept.unwrap_or_else(|| board.iter().find(|b| guess(b) == Some(*l)).cloned()))
+    }).collect()
+}
+
+/// The lane a card in this column is shown in.
+pub fn lane_of(columns: &Columns, column: &str) -> Option<&'static str> {
+    LANES.iter().find(|l| columns.get(**l).and_then(|c| c.as_deref()).is_some_and(|c| c.eq_ignore_ascii_case(column))).copied().or_else(|| guess(column))
+}
+
+/// One worker of a card.
+#[derive(Debug, Clone)]
+pub struct Work {
+    pub number: i64,
+    /// From `orchestration::dashboard`, the one place that knows where a worker stands.
+    pub stage: String,
+    pub pr_url: Option<String>,
+    /// It can look and answer, but not change any files.
+    pub read_only: bool,
+}
+
+/// Work that goes on, or would if something were given to it.
+fn active(stage: &str) -> bool {
+    matches!(stage, "running" | "correcting" | "needs_you" | "limited")
+}
+
+fn pull_number(url: &str) -> &str {
+    url.rsplit('/').next().unwrap_or_default()
+}
+
+/// Where one worker's part stands, and why. None: GitHub hasn't said yet what became of its pull request.
+fn part(w: &Work, pulls: &HashMap<String, String>) -> Option<(&'static str, String)> {
+    let t = format!("T{}", w.number);
+    if let Some(url) = &w.pr_url {
+        let pr = format!("Pull request {}", pull_number(url));
+        match pulls.get(url).map(String::as_str) {
+            // Given more to do after the merge, it is at work again.
+            Some("MERGED") if !active(&w.stage) => return Some((DONE, format!("{pr} was merged"))),
+            Some("CLOSED") if !active(&w.stage) && !matches!(w.stage.as_str(), "ready" | "blocked") =>
+                return Some((PROGRESS, format!("{pr} was closed without being merged"))),
+            Some(_) => {}
+            None => return None,
+        }
+        // The worker ended its part, and only the merge is missing.
+        if matches!(w.stage.as_str(), "verified" | "done") {
+            return Some((TESTING, format!("{}{pr} isn't merged yet", if w.stage == "verified" { "The review passed. " } else { "" })));
+        }
+    }
+    Some(match w.stage.as_str() {
+        "ready" => (PLANNED, format!("{t} is ready to start")),
+        "blocked" => (PLANNED, format!("{t} waits for other work")),
+        "running" => (PROGRESS, format!("{t} is working on it")),
+        "correcting" | "review_failed" => (PROGRESS, format!("The review of {t}'s work asked for changes")),
+        "needs_you" => (PROGRESS, format!("{t} needs an answer")),
+        "limited" => (PROGRESS, format!("{t} ran out of usage")),
+        "failed" => (PROGRESS, format!("{t} failed")),
+        "stopped" => (PROGRESS, format!("{t} was stopped")),
+        "awaiting_review" => (TESTING, format!("{t}'s work waits for its review")),
+        "in_review" => (TESTING, format!("{t}'s work is being reviewed")),
+        "verified" => (TESTING, format!("The review of {t}'s work passed. It has no pull request yet")),
+        "unreviewed" => (TESTING, format!("{t} finished, and nobody has reviewed its work")),
+        "finished" => (DONE, format!("{t} finished. There was no code to merge")),
+        // Closed by a person or the coordinator. That alone doesn't say that the work was accepted.
+        "done" => (PROGRESS, format!("{t} was closed, and no pull request of it was merged")),
+        _ => return None,
+    })
+}
+
+/// Where a card stands, from all of its workers. None: no workers, or not known yet. `words` is whether the card
+/// asks only for words, such as a design. Otherwise a worker that only looked into it has built nothing.
+pub fn place(work: &[Work], pulls: &HashMap<String, String>, words: bool) -> Option<(&'static str, String)> {
+    let (looked, work): (Vec<&Work>, Vec<&Work>) = work.iter().partition(|w| w.read_only && w.pr_url.is_none() && (w.stage == "done" || (w.stage == "finished" && !words)));
+    if work.is_empty() {
+        let w = looked.iter().filter(|w| w.stage == "finished").max_by_key(|w| w.number)?;
+        return Some((PLANNED, format!("T{} looked into it. Nothing has been built yet", w.number)));
+    }
+    let last = work.iter().map(|w| w.number).max()?;
+    let mut parts = vec![];
+    for w in work {
+        let p = part(w, pulls)?;
+        // A later worker took over from one that came to nothing.
+        let nothing = matches!(w.stage.as_str(), "failed" | "stopped") || (w.stage == "done" && p.0 == PROGRESS);
+        if !(nothing && w.number < last) {
+            parts.push((w.number, p));
+        }
+    }
+    parts.sort_by_key(|p| std::cmp::Reverse(p.0));
+    let newest = |lane: &str| parts.iter().find(|p| p.1.0 == lane).map(|p| p.1.clone());
+    let done = parts.iter().filter(|p| p.1.0 == DONE).count();
+    if let Some(p) = newest(PROGRESS).or_else(|| newest(TESTING)) {
+        return Some(p);
+    }
+    match newest(PLANNED) {
+        Some((_, why)) if done > 0 => Some((PROGRESS, format!("{done} of {} parts {} finished. {why}", parts.len(), if done == 1 { "is" } else { "are" }))),
+        Some(p) => Some(p),
+        None => newest(DONE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(number: i64, stage: &str, pr: Option<i64>) -> Work {
+        Work { read_only: false, number, stage: stage.into(), pr_url: pr.map(|n| format!("https://github.com/X/H/pull/{n}")) }
+    }
+    fn at(work: &[Work], states: &[(i64, &str)]) -> Option<(&'static str, String)> {
+        place(work, &states.iter().map(|(n, s)| (format!("https://github.com/X/H/pull/{n}"), s.to_string())).collect(), true)
+    }
+    fn lane(work: &[Work], states: &[(i64, &str)]) -> Option<&'static str> {
+        at(work, states).map(|p| p.0)
+    }
+
+    #[test]
+    fn columns_by_name() {
+        for (c, l) in [("Todo", PLANNED), ("To do", PLANNED), ("📋 Backlog", PLANNED), ("Ready", PLANNED), ("In Progress", PROGRESS), ("In review", TESTING),
+            ("Ready for review", TESTING), ("QA", TESTING), ("✅ Done", DONE), ("Shipped", DONE)] {
+            assert_eq!(guess(c), Some(l), "{c}");
+        }
+        assert_eq!(guess("On hold"), None);
+        let board = ["Backlog", "Todo", "Doing", "Done"].map(String::from);
+        let c = columns(&Columns::new(), &board);
+        assert_eq!(c[PLANNED].as_deref(), Some("Backlog"));
+        assert_eq!(c[TESTING], None);
+        // A choice wins, unless its column is gone.
+        let saved = Columns::from([(PLANNED.into(), Some("todo".into())), (DONE.into(), Some("Gone".into())), (PROGRESS.into(), None)]);
+        let c = columns(&saved, &board);
+        assert_eq!((c[PLANNED].as_deref(), c[DONE].as_deref(), c[PROGRESS].as_deref()), (Some("Todo"), Some("Done"), None));
+        assert_eq!(lane_of(&c, "Backlog"), Some(PLANNED));
+        let odd = Columns::from([(TESTING.into(), Some("On hold".into()))]);
+        assert_eq!(lane_of(&odd, "on hold"), Some(TESTING));
+    }
+
+    #[test]
+    fn one_worker_from_queue_to_merge() {
+        for (stage, l) in [("ready", PLANNED), ("blocked", PLANNED), ("running", PROGRESS), ("correcting", PROGRESS), ("review_failed", PROGRESS), ("needs_you", PROGRESS),
+            ("limited", PROGRESS), ("failed", PROGRESS), ("stopped", PROGRESS), ("awaiting_review", TESTING), ("in_review", TESTING), ("verified", TESTING), ("unreviewed", TESTING), ("finished", DONE)] {
+            assert_eq!(lane(&[w(1, stage, None)], &[]), Some(l), "{stage}");
+        }
+        assert_eq!(lane(&[], &[]), None);
+        assert_eq!(lane(&[w(1, "something new", None)], &[]), None);
+    }
+
+    #[test]
+    fn only_a_merge_completes_code() {
+        assert_eq!(lane(&[w(1, "done", None)], &[]), Some(PROGRESS), "closed isn't accepted");
+        assert_eq!(lane(&[w(1, "done", Some(5))], &[]), None, "not known yet");
+        assert_eq!(lane(&[w(1, "done", Some(5))], &[(5, "OPEN")]), Some(TESTING));
+        assert_eq!(lane(&[w(1, "verified", Some(5))], &[(5, "OPEN")]), Some(TESTING));
+        assert_eq!(lane(&[w(1, "correcting", Some(5))], &[(5, "OPEN")]), Some(PROGRESS));
+        assert_eq!(lane(&[w(1, "done", Some(5))], &[(5, "CLOSED")]), Some(PROGRESS));
+        assert_eq!(lane(&[w(1, "running", Some(5))], &[(5, "CLOSED")]), Some(PROGRESS));
+        assert_eq!(at(&[w(1, "verified", Some(5))], &[(5, "MERGED")]), Some((DONE, "Pull request 5 was merged".into())));
+    }
+
+    #[test]
+    fn more_work_after_the_merge() {
+        assert_eq!(lane(&[w(1, "running", Some(5))], &[(5, "MERGED")]), Some(PROGRESS));
+        assert_eq!(lane(&[w(1, "unreviewed", Some(5))], &[(5, "MERGED")]), Some(DONE));
+    }
+
+    #[test]
+    fn looking_into_it_builds_nothing() {
+        let r = |number, stage: &str| Work { read_only: true, ..w(number, stage, None) };
+        let code = |work: &[Work]| place(work, &HashMap::from([("https://github.com/X/H/pull/5".to_string(), "MERGED".to_string())]), false).map(|p| p.0);
+        assert_eq!(code(&[r(1, "running")]), Some(PROGRESS));
+        assert_eq!(code(&[r(1, "finished")]), Some(PLANNED));
+        assert_eq!(code(&[r(1, "done")]), None, "it stays where it is");
+        assert_eq!(code(&[r(1, "finished"), w(2, "done", Some(5))]), Some(DONE));
+        assert_eq!(code(&[w(1, "failed", None), r(2, "finished")]), Some(PROGRESS), "it took nothing over");
+        // A design is finished when its worker is, and closing the worker afterwards changes nothing.
+        assert_eq!(lane(&[r(1, "finished")], &[]), Some(DONE));
+        assert_eq!(lane(&[r(1, "done")], &[]), None);
+    }
+
+    #[test]
+    fn several_workers() {
+        assert_eq!(lane(&[w(1, "done", Some(5)), w(2, "running", None)], &[(5, "MERGED")]), Some(PROGRESS));
+        assert_eq!(lane(&[w(1, "in_review", None), w(2, "ready", None)], &[]), Some(TESTING));
+        assert_eq!(at(&[w(1, "done", Some(5)), w(2, "ready", None)], &[(5, "MERGED")]), Some((PROGRESS, "1 of 2 parts is finished. T2 is ready to start".into())));
+        assert_eq!(lane(&[w(1, "failed", None), w(2, "done", Some(5))], &[(5, "MERGED")]), Some(DONE), "T2 took over");
+        assert_eq!(lane(&[w(1, "done", Some(5)), w(2, "failed", None)], &[(5, "MERGED")]), Some(PROGRESS));
+        assert_eq!(lane(&[w(1, "running", None), w(2, "done", Some(5))], &[]), None, "one is unknown");
+    }
+}
