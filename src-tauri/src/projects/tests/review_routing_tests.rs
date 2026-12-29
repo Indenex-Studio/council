@@ -936,3 +936,33 @@ async fn the_coordinator_starts_no_review_beside_a_running_step() {
     assert!(why().is_some_and(|w| w.contains("already under way")), "{:?}", why());
     stop_and_wait(&st, &r.id).await;
 }
+
+/// Codex that runs out of usage in the middle of its review, is signed out or isn't installed ends
+/// its part: the tested review counts alone, and the worker's thread says why. Nothing waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_that_cannot_work_holds_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    for (case, error) in [("out of usage", "You've hit your usage limit"), ("signed out", "Not logged in"), ("not installed", "")] {
+        let (d, st, t, head) = two_steps().await;
+        let cli = d.path().join("codex-here");
+        if error.is_empty() {
+            fs::remove_file(&cli).unwrap();
+        } else {
+            let source = fs::read_to_string(fake("fake_codex_appserver.py")).unwrap();
+            let broken = source.replace("if \"lose-me\" in text:", "if True:").replace("stream disconnected before completion", error);
+            assert_ne!(source, broken);
+            fs::write(&cli, broken).unwrap();
+            fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        autopilot::advance(&st, &st.sink(), &t.id).await;
+        let tester = council_reviewers(&st, &t).remove(0);
+        tested(&d, &st, &tester, &head, "PASS").await;
+        for _ in 0..5 {
+            settle(&st, &t).await;
+            for r in council_reviewers(&st, &t) { autopilot::advance(&st, &st.sink(), &r.id).await; }
+        }
+        let seen = format!("{case}: {:?}\n{:?}\n{:?}", council_reviewers(&st, &t).iter().map(|r| (r.number, r.status.clone(), r.error.clone())).collect::<Vec<_>>(), autopilot::history(&st, &t.id).unwrap(), texts(&st, &t.id));
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "done", "{seen}");
+        assert!(texts(&st, &t.id).iter().any(|x| x.contains("Codex doesn't review")), "{seen}");
+    }
+}
