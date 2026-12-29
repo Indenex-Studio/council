@@ -1,12 +1,13 @@
 <script lang="ts">
   // The design tree: the parts of the game as a list or as a map, with the cards and docs of each.
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { api, type Project } from "../../lib/api.svelte";
   import { PART_KINDS, fits, flat, found, laneName, treeOf, type Node, type PartChange, type PartKind, type Plan, type PlanCard } from "../../lib/design/plan";
   import type { Studio } from "../../lib/design/studio.svelte";
 
-  let { plan, studio, project, busy, change, oncard, ondoc, onrows }: {
-    plan: Plan; studio: Studio; project: Project; busy: boolean; change: (what: () => Promise<Plan>) => Promise<boolean>;
+  let { plan, studio, project, busy, change, oncard, ondoc, onrows, start = null }: {
+    /** The part to open first. */
+    start?: { id: string } | null; plan: Plan; studio: Studio; project: Project; busy: boolean; change: (what: () => Promise<Plan>) => Promise<boolean>;
     oncard: (c: PlanCard) => void; ondoc: (id: string) => void; onrows: () => void;
   } = $props();
   // svelte-ignore state_referenced_locally
@@ -28,6 +29,19 @@
   const current = $derived(nodes.find(n => n.part.id === open) ?? null);
   let side = $state<HTMLElement>();
   function look(id: string) { open = id; form = null; removing = false; void tick().then(() => side?.focus()); }
+  $effect(() => {
+    const id = start?.id;
+    if (!id) return;
+    untrack(() => {
+      const n = nodes.find(n => n.part.id === id);
+      if (!n) return;
+      q = "";
+      // Every branch above it has to be open for it to be seen.
+      if (n.path.some(p => closed.has(p))) closed = new Set([...closed].filter(p => !n.path.includes(p)));
+      look(id);
+      void tick().then(() => map?.querySelector(".node.open")?.scrollIntoView?.({ block: "center", inline: "center" }));
+    });
+  });
   function add(parent: string | null) { removing = false; form = { title: "", kind: "System", summary: "", parent: parent ?? "" }; void tick().then(() => side?.querySelector("input")?.focus()); }
   function edit(n: Node) { form = { id: n.part.id, title: n.part.title, kind: n.part.kind, summary: n.part.summary, parent: n.part.parent ?? "" }; }
   function shutSide() { form = null; open = null; removing = false; }

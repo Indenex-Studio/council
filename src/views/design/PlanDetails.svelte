@@ -14,6 +14,7 @@
   let head = $state<HTMLElement>();
   onMount(() => head?.focus());
 
+  const busyWorker = $derived(card.workers.filter(w => w.stage !== "done" && w.stage !== "finished").at(-1));
   const docs = $derived(plan.docs.filter(d => card.number !== null && d.cards.includes(card.number)));
   const moves = $derived(plan.log.filter(m => card.number !== null && m.number === card.number));
   const pulls = $derived([...new Set(card.workers.flatMap(w => w.pr_url ?? []))]);
@@ -60,6 +61,7 @@
     {#if plan.auto}<p class="muted small">It stays where you put it until something new happens to the work.</p>{/if}
   {/if}
 
+  {#if card.workers.length}<button class="primary" onclick={() => openWorker((busyWorker ?? card.workers.at(-1)!).id, project.id)}>Open its chat</button>{/if}
   {#if card.lane === "planned" && card.number && !card.workers.length}
     {#if asking === "done"}<p role="status">The coordinator was asked to start on it.</p>{:else}<button class="primary" disabled={!!asking} onclick={start}>Start work on it</button>{/if}
   {/if}

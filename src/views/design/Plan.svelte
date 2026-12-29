@@ -3,6 +3,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { api, onEvent, visualUrl, type Project } from "../../lib/api.svelte";
   import { CATEGORIES, ago, lanesOf, rowsOf, stageOf, tagCounts, tagsOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
+  import { planLink } from "../../lib/design/openPlan.svelte";
   import type { Studio } from "../../lib/design/studio.svelte";
   import PlanDetails from "./PlanDetails.svelte";
   import PlanDocs from "./PlanDocs.svelte";
@@ -113,6 +114,22 @@
   function close() { open = null; void tick().then(() => from?.focus()); }
   function readDoc(id: string) { open = null; doc = id; view = "docs"; }
   function openCard(number: number) { const c = cards.find(x => x.number === number); if (c) { view = "board"; open = c.id; } }
+
+  // ---- a link from elsewhere in Council
+  let part = $state.raw<{ id: string } | null>(null);
+  $effect(() => {
+    const to = planLink.to;
+    if (!plan || to?.projectId !== project.id) return;
+    untrack(() => {
+      planLink.to = null;
+      doc = to.doc ?? null;
+      part = to.part ? { id: to.part } : null;
+      view = part ? "model" : doc ? "docs" : "board";
+      open = to.card ?? null;
+      // A filter that was left on would hide the card.
+      if (to.card) { q = ""; category = tag = null; }
+    });
+  });
 </script>
 
 <div class="plan">
@@ -196,7 +213,7 @@
         {/if}
       </div>
     {:else if view === "model"}
-      <PlanModel {plan} {studio} {project} {busy} {change} oncard={c => { view = "board"; open = c.id; }} ondoc={readDoc} onrows={() => { rows = true; view = "board"; }} />
+      <PlanModel start={part} {plan} {studio} {project} {busy} {change} oncard={c => { view = "board"; open = c.id; }} ondoc={readDoc} onrows={() => { rows = true; view = "board"; }} />
     {:else if view === "docs"}
       <PlanDocs {plan} {project} {busy} {now} {change} bind:open={doc} oncard={openCard} />
     {:else if view === "activity"}

@@ -27,7 +27,9 @@ it("isn't part of what Council loads at the start", () => {
   const start = loadedWith("/src/main.ts");
   expect(start).toContain("/src/App.svelte");
   expect(start).toContain("/src/views/ProjectForm.svelte");
-  expect([...start].filter(f => f.includes("/design/")).sort()).toEqual(["/src/lib/design/enabled.svelte.ts", "/src/views/design/DesignTab.svelte"]);
+  expect([...start].filter(f => f.includes("/design/")).sort()).toEqual(["/src/lib/design/enabled.svelte.ts",
+    // The feature list reads the plan and links to it.
+    "/src/lib/design/openPlan.svelte.ts", "/src/lib/design/plan.ts", "/src/views/design/DesignTab.svelte"]);
 });
 it("says when the studio couldn't be loaded, and tries again", async () => {
   const load = vi.fn().mockRejectedValue(new Error("gone"));

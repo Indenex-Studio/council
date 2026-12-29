@@ -3,6 +3,7 @@
   import { onMount, tick, untrack } from "svelte";
   import type { Project } from "../../lib/api.svelte";
   import { FREE, Studio, TABS, type Tab } from "../../lib/design/studio.svelte";
+  import { planLink } from "../../lib/design/openPlan.svelte";
   import SearchBox from "./SearchBox.svelte";
   import Home from "./Home.svelte";
   import Plan from "./Plan.svelte";
@@ -35,6 +36,9 @@
   const tabs = $derived(TABS.filter(([t]) => studio.snapshot || FREE.includes(t)));
   const current = (t: Tab) => t === tab || (t === "home" && !studio.snapshot && !FREE.includes(tab));
   const shows = $derived(!!studio.snapshot || (tab === "plan" && !studio.loading));
+
+  // A link from the feature list. The Plan opens the card or part itself.
+  $effect(() => { if (planLink.to?.projectId === project.id) untrack(() => studio.go({ tab: "plan" })); });
 
   onMount(() => { void studio.open(); return () => studio.close(); });
 

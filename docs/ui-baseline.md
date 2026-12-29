@@ -55,6 +55,7 @@ makes the new one; it refuses when the app differs from `main`.
 | `look` | Linen, Driftwood, type and spacing | preferences, layout, keyboard |
 | `overview` | Operations, Map, Timeline, Monitor | every view, left alone, hidden window, 300 workers |
 | `media` | Bookmarks, comparison, annotation | media, every view, switch projects |
+| `features` | The feature list in the rail, only running work on the right | every view, switch projects, reconnect, 300 workers, cold and warm |
 
 Before review, run all scenarios whatever the slice.
 
@@ -183,7 +184,7 @@ typing rows and nowhere else.
 | Window, routes, narrow layout (760 px) | `App`, `Sidebar`, `RightPane` | `state.svelte.ts`, `remote.svelte.ts` |
 | Project chat | `ProjectChat` → `ProjectTimeline`, `ChatIndex`, `JumpNav`, `Attachments`, `MicButton`, `DecisionCard` | `timeline.svelte.ts`, `projects.svelte.ts`, `historyCache.ts`, `projectDrafts.svelte.ts`, `follow.ts` |
 | Worker | `ThreadView` → `WorkerTimeline`, `ToolRun`, `WorkerModel`, `DeliveryStatus`, `IssuePanel` | `timeline.svelte.ts`, `openingThread.ts` |
-| Worker list and requests | `WorkersPane`, `PendingApprovals`, `DispatchHolds` | `projects.svelte.ts`, `pendingApprovals.ts`, `threadGroups.ts` |
+| Worker list and requests | `WorkersPane`, `PendingApprovals`, `DispatchHolds` | `projects.svelte.ts`, `pendingApprovals.ts`, `features.svelte.ts` (the feature list in the rail) |
 | Ask and group chats | `Ask`, `GroupChat`, `ProjectGroup`, `Reply` | `chat.svelte.ts` |
 | Search | `QuickSwitcher`, `IndexView` | |
 | Orchestration | `OrchestrationView`, `Routing*`, `ModelPolicy`, `lib/optimization/` | `orchestration.ts`, `dashboardLayout.ts` |
