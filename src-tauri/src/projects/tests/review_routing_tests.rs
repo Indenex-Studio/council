@@ -61,7 +61,7 @@ async fn a_read_only_claude_worker_on_the_branch_can_review_without_routing_evid
     stop_and_wait(&st, &r.id).await;
 }
 
-fn weekly_left(st: &AppState, account: &Account, pct: f64) {
+pub(super) fn weekly_left(st: &AppState, account: &Account, pct: f64) {
     let row = json!({"account_id":account.id,"provider":account.kind.as_str(),"observed_at_ms":crate::store::now_ms(),
         "weekly_remaining_pct":pct,"weekly_reset_at_ms":crate::store::now_ms() + 86_400_000,"thread_id":null});
     st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", rusqlite::params![account.id, row.to_string()]).unwrap();
