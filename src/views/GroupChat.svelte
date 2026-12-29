@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
   import Attachments from "../lib/Attachments.svelte";
   import AttachButton from "../lib/AttachButton.svelte";
   import MessageImages from "../lib/MessageImages.svelte";
@@ -75,8 +76,7 @@
     void chat.open(null);
   }
   async function remove() {
-    if (!ready || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
-    const id = v.chat.id;
+    if (!ready || !await ask(`Delete “${v.chat.title}”?`, { ok: "Delete", detail: "This can't be undone.", danger: true })) return;
     if ((await chat.run(() => api.chatDelete(id, association, generation))) !== undefined) {
       await chat.loadRecent();
     }

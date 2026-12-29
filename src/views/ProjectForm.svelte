@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
   import { designEnabled } from "../lib/design/enabled.svelte";
   import { autoClear } from "../lib/flash.svelte";
   // (`edited` is set by the first input event in the form, so a slow load never overwrites typing.)
@@ -106,7 +107,9 @@
     }
   }
   async function remove() {
-    if (!start || !confirm(`Delete the project “${start.name}”? Its files folder and artifacts in Council are deleted. Your repository and branches are not touched.`)) return;
+    if (!start || !await ask(`Delete the project “${start.name}”?`, {
+      ok: "Delete project", danger: true, detail: "Its files folder and artifacts in Council are deleted. Your repository and branches are not touched.",
+    })) return;
     try {
       const warning = await api.projectDelete(start.id);
       if (warning) app.error = warning;

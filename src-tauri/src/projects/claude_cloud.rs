@@ -380,6 +380,7 @@ pub(super) async fn launch(
     if let Err(e) = super::autopilot::promise_finish_marker(st, &t.id) {
         eprintln!("council: couldn't record the finish-trailer request for thread {}: {e:#}", t.number);
     }
+    let _use = st.gate.try_enter(&account.id).ok_or_else(|| crate::account_gate::held(account))?;
     Client {
         program: &program,
         account,
@@ -403,13 +404,30 @@ pub(super) async fn launch(
     )
     .await
     // A pause is no trouble with the folder, and the caller has to recognize it.
-    .map_err(|e| if super::pause::caused(&e) { e } else { anyhow::anyhow!("{e:#} For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()) })
+    .map_err(|e| if super::pause::caused(&e) || crate::account_gate::caused(&e) { e } else { anyhow::anyhow!("{e:#} For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()) })
 }
 
 /// Nothing is sent to this session while the guard lives.
 pub(crate) async fn hold_sends(st: &AppState, thread: &str) -> tokio::sync::OwnedMutexGuard<()> {
     let slot = st.web_sends.lock().unwrap_or_else(|p| p.into_inner()).entry(thread.to_owned()).or_default().clone();
     slot.lock_owned().await
+}
+
+/// A coordinator's tool call ends after 15 minutes. A message that still waited then could be sent twice.
+const SIGN_IN_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 600 });
+
+/// Waits while the user signs in to this account. This is before `hold_sends`, so that the thread can be
+/// marked done or handed on meanwhile, and `send` sees that afterwards.
+async fn signed_in(st: &AppState, sink: &Sink, t: &Thread, account: &Account) -> Result<crate::account_gate::Use> {
+    let end = tokio::time::Instant::now() + SIGN_IN_WAIT;
+    let late = || crate::account_gate::held(account).context(format!("The message wasn't sent: the user is still signing in to {} in Settings. Send it again when that has ended", account.name));
+    // Those that wait go on in the order they came.
+    let _line = tokio::time::timeout_at(end, hold_sends(st, &format!("{}:sign-in", t.id))).await.map_err(|_| late())?;
+    if let Some(u) = st.gate.try_enter(&account.id) {
+        return Ok(u);
+    }
+    note(st, sink, &t.id, &format!("The message waits for the sign-in to {} to end.", account.name));
+    tokio::time::timeout_at(end, st.gate.enter(&account.id)).await.map_err(|_| late())
 }
 
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {
@@ -422,6 +440,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         .account(t.account_id.as_deref().context("Missing Claude account")?)?;
     let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
     let dir = tempfile::tempdir_in(&st.paths.runtime)?;
+    let _use = signed_in(st, sink, t, &account).await?;
     // One message at a time, so that the session gets them in the order of their numbers.
     let _slot = hold_sends(st, &t.id).await;
     // Finished while this waited: its files are free and nobody would review an answer. Resuming a

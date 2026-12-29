@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { raiseQuestion } from "../../ask";
   import { untrack } from "svelte";
   import { app } from "../../state.svelte";
   import { projects } from "../../projects.svelte";
@@ -46,8 +47,10 @@
     return () => wide.removeEventListener("change", dismiss);
   });
 
-  function select(next: Revision, a: Revision | null = null) {
-    if (next.project_id !== project.id || !mayLeave()) return;
+  async function select(next: Revision, a: Revision | null = null) {
+    if (next.project_id !== project.id) return;
+    const may = mayLeave();
+    if (may !== true && !await may) return;
     drawer = false;
     reference = a;
     posters = {};
@@ -56,13 +59,17 @@
     epoch++;
   }
 
-  function mayLeave() { return !workbench?.hasEditor() || confirm("Discard the unfinished note?"); }
+  // Answers at once when there is nothing to ask.
+  function mayLeave() { return !workbench?.hasEditor() || workbench.discardNote(); }
   // The quick switcher replaces the whole view, so it asks the same question first.
   $effect(() => {
     app.mayLeave = mayLeave;
     return () => { if (app.mayLeave === mayLeave) app.mayLeave = null; };
   });
-  function leave() { if (mayLeave()) close(); }
+  async function leave(then = close) {
+    const may = mayLeave();
+    if (may === true || await may) then();
+  }
   let returnTo: Element | null = null;
   function escape(event: Event) {
     event.preventDefault();
@@ -76,16 +83,17 @@
   function closed() {
     if (!dialog || dialog.open || app.switcherOpen) return;
     dialog.showModal();
-    if (returnTo instanceof HTMLElement && dialog.contains(returnTo)) returnTo.focus();
+    if (raiseQuestion()) { /* it has the focus */ }
+    else if (returnTo instanceof HTMLElement && dialog.contains(returnTo)) returnTo.focus();
     returnTo = null;
   }
 </script>
 
 <dialog bind:this={dialog} aria-label="Visual Studio" data-yields-to-switcher oncancel={escape} onclose={closed}>
   <header inert={drawer}>
-    <button class="ghost back" onclick={leave}><Icon name="menu" size={19}/> Visuals</button>
+    <button class="ghost back" onclick={() => leave()}><Icon name="menu" size={19}/> Visuals</button>
     <div class="path"><span>{project.name}</span><span aria-hidden="true">›</span><strong>Visual Studio</strong></div>
-    <button class="ghost exit" aria-label="Close Visual Studio" onclick={leave}><kbd>Esc</kbd><Icon name="close" size={23}/></button>
+    <button class="ghost exit" aria-label="Close Visual Studio" onclick={() => leave()}><kbd>Esc</kbd><Icon name="close" size={23}/></button>
   </header>
   <div class="studio">
     {#if drawer}
@@ -124,7 +132,7 @@
           <p class="small muted">{list ? "No matching media." : "Media list unavailable."}</p>
         {/each}
       </div>
-      <button class="add" onclick={() => { if (mayLeave()) add(); }}><Icon name="plus"/> Add media</button>
+      <button class="add" onclick={() => leave(add)}><Icon name="plus"/> Add media</button>
     </aside>
     {#key key(current) + epoch}
       <Workbench bind:this={workbench} ref={current} bind:reference {project} {list} {select} {refresh} {poster}

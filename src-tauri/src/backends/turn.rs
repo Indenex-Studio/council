@@ -31,6 +31,13 @@ pub struct TurnOutcome {
     pub usage_resets_at: Option<i64>,
 }
 
+impl TurnOutcome {
+    /// Stopped by the user before a program was started.
+    pub fn stopped() -> Self {
+        Self { status: TurnStatus::Stopped, text: String::new(), session_id: None, message: None, elapsed_ms: 0, resets_at: None, used_pct: None, usage_resets_at: None }
+    }
+}
+
 fn parser(kind: BackendKind) -> fn(&str) -> Vec<BackendEvent> {
     match kind {
         BackendKind::Claude => claude::parse_line,
