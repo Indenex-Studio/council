@@ -44,7 +44,7 @@ pass `--base <commit>`, the `origin/main` commit named in the author's report. W
 | Script tests | The proof script, orchestration bench and verification environment tests |
 | Whole app build | The front end and the app build together |
 | Rust, coordinator and worker, and device tests | Unit tests, then a coordinator running workers through the real `council mcp` helper, and a worker on another computer. The CLIs are stand-ins |
-| Orchestration without the desktop | The offline harness and its queue contract |
+| Orchestration without the desktop | The queue contract, the library built without Tauri, and the tests that only that build has. See "One library, two builds" |
 | Artifact sandbox in the real app | The app window blocks every escape attempt, and the probe does catch a sandbox weakened on purpose |
 | Real app opens, closes and reopens | The window draws on both starts, and Everything (`auto_approve = "all"`) is still set after. Pictures: `src-tauri/target/proof/window-1.png` and `window-2.png` |
 
@@ -54,6 +54,21 @@ A failed check, a check that ran no tests or only some of them, a missing tool o
 **not proven**. There are no automatic retries. The report says when it isn't the first run of that commit
 in the container, and how the earlier ones went. If a test fails and then passes, name the test in the
 pull request.
+
+## One library, two builds
+
+`scripts/orchestration-offline.py` builds the app's library a second time, with stand-ins for Tauri. Nearly all of
+its tests are the same functions in the same files as in the app's own library. Each of them runs once, in the Rust
+check, against the build that ships. The headless check still compiles everything, and runs what the Rust check
+didn't pass by the same name in this very run: today the nine `orchestration_commands::` tests. If the app's library
+tests fail, or never ran, every headless test runs.
+
+Each Rust test program is asked for its list of tests, and its counts must be that list less the ignored and the
+left out ones. The headless-only tests are also counted in the source, so losing one fails the check.
+
+What this gives up: a shared test that fails only against the stand-ins or against the features that crates have
+without Tauri (18 of them differ), neither of which ships, and a second try at catching a test that fails now and
+then. To run them all by hand after a proof, in `src-tauri`: `cargo test --manifest-path target/core/Cargo.toml --lib`.
 
 ## When the connection drops
 
