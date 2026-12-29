@@ -1,4 +1,5 @@
 // The Design Studio's commands for `npm run dev`, over the invented sample. Never part of the app.
+import { mockPlan } from "./planMock";
 import { sample } from "./sample";
 import type { DesignState, Entry, Evidence, ImportPreview, StoredFile } from "./types";
 
@@ -38,7 +39,8 @@ const evidence: Evidence[] = [
 
 export const isDesign = (cmd: string) => cmd.startsWith("design_");
 /** `undefined` means: not a Design Studio command. */
-export async function mockDesign(cmd: string, a: Record<string, unknown>, changed: (projectId: string) => void): Promise<unknown> {
+export async function mockDesign(cmd: string, a: Record<string, unknown>, changed: (projectId: string) => void, planChanged: (projectId: string) => void): Promise<unknown> {
+  if (cmd.startsWith("design_plan")) return mockPlan(cmd, a, () => planChanged(String(a.projectId)));
   switch (cmd) {
     case "design_get": return state;
     case "design_enable": state = { ...state, enabled: !!a.enabled }; changed(String(a.projectId)); return state;

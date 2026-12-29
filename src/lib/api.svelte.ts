@@ -1,5 +1,6 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
 import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
+import type { Category, Lane, NewCard, Plan } from "./design/plan";
 import type { DesignState, Entry as DesignEntry, EntryDataOf, EntryKind, Evidence, ImportPreview, StoredFile } from "./design/types";
 import { forgetHistory } from "./historyCache";
 import { readGroupList } from "./groupLists";
@@ -1183,6 +1184,18 @@ export const api = {
   designEntryDelete: (projectId: string, id: string) => invoke<void>("design_entry_delete", { projectId, id }),
   /** Writes an export (.md, .json or .csv) to a path the person chose in the Save dialog. */
   designExport: (path: string, text: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("design_export", { path, text }),
+  /** The Plan board: the project's GitHub board, with what Council knows about each card. `refresh` asks GitHub again. */
+  designPlan: (projectId: string, refresh = false) => invoke<Plan>("design_plan", { projectId, refresh }),
+  /** Turns Council's own upkeep of the board on or off, and says which column each lane uses. */
+  designPlanSet: (projectId: string, auto: boolean, lanes: Record<Lane, string | null>) => invoke<Plan>("design_plan_set", { projectId, auto, lanes }),
+  /** Makes a GitHub issue with its labels, in Planned. */
+  designPlanAdd: (projectId: string, card: NewCard) => invoke<Plan>("design_plan_add", { projectId, card }),
+  designPlanMove: (projectId: string, id: string, lane: Lane) => invoke<Plan>("design_plan_move", { projectId, id, lane }),
+  designPlanTag: (projectId: string, id: string, category: Category | null, tags: string[]) => invoke<Plan>("design_plan_tag", { projectId, id, category, tags }),
+  /** One version of a design doc, as Markdown. */
+  designPlanDoc: (projectId: string, id: string, version: number) => invoke<string>("design_plan_doc", { projectId, id, version }),
+  /** A new version, or a new doc without `id`. `number` links it to a card. */
+  designPlanDocSave: (projectId: string, doc: { id: string | null; title: string; text: string; number: number | null }) => invoke<Plan>("design_plan_doc_save", { projectId, ...doc }),
   /** What GitHub says about links in the project's own repository. Read-only. */
   designEvidence: (projectId: string, urls: string[], refresh = false) => invoke<Evidence[]>("design_evidence", { projectId, urls, refresh }),
   selftestMode: () => invoke<string | null>("selftest_mode"),
