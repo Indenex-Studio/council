@@ -2,7 +2,7 @@
 
 What Council's interface does today, recorded so that each slice of the redesign (#131) can be held to it.
 `scripts/ui-baseline/` opens the production front end, as `vite build` makes it, in Chromium with generated
-data and drives the page like a person would. It does the same with production `afa015e47d5ddbfa2a7ae506106873cc41c8487a`,
+data and drives the page like a person would. It does the same with production `ee86c707dadbd86967b41bf5553ef32d3aace2e1`,
 built from the repository and run beside it in the same browser, and compares the two. `baseline.json` is the published record of production.
 
 It changes nothing in the app and adds nothing to it. No real account, project or computer is involved.
@@ -85,7 +85,7 @@ Before review, run all scenarios whatever the slice.
 
 ## What production does today
 
-617 checks: 568 pass, 49 fail. Visiting every view, desktop and phone, starts, approves, writes and plays nothing.
+617 checks: 604 pass, 13 fail. Visiting every view, desktop and phone, starts, approves, writes and plays nothing.
 
 ### Failing on production
 
@@ -94,13 +94,12 @@ Recorded, not fixed here. A slice may leave them; the redesign is a chance to cl
 | Where | What happens |
 |---|---|
 | Remote, connection gone over 20 s | The page reloads: the open project and an unsent message are lost |
-| Remote, connection gone for less than 20 s | Workers that changed meanwhile keep their old state in the list. Only the open conversation is read again |
-| Middle column with long names, a question or the set-up tip | At 951, 900, 200% zoom and 320 px less than 120 px of conversation is readable, and "New thread" is cut off at most of these. At 900, 200% and 320 the message box can be pushed off the bottom. At 390 only the long project name falls short, with 88 px |
-| Reply's Copy button | Tab reaches it but it stays invisible: `.save:focus-visible` in `ProjectTimeline.svelte` styles the wrapper, which never has the focus |
-| Search (Ctrl/Cmd+K), then Escape | The cursor doesn't go back to the message box |
-| Narrow window, menu closed | Tab still goes through the whole hidden sidebar, 32 stops |
+| Middle column with a long worker title | Less than 120 px of conversation is readable: 119 px at 951, and only 8 px at 200% zoom and at 320 |
 | Board in a hidden window | Keeps asking GitHub every 2 minutes (5 times in 10 minutes). Orchestration stops, as it should |
 | JetBrains Mono, one Cyrillic part | Vite inlines it as `data:`, and the app's `font-src 'self'` blocks it |
+
+The redesign cleared the other 36 failures of the first record, made from `afa015e`. At 200% zoom and 320 px
+the readable part of the conversation is shorter than it was then.
 
 Also seen, and not a failure: opening the project with 300 workers on a desktop reads 6 threads, one for each worker
 that waits for an answer.
@@ -118,57 +117,57 @@ Every count is in `baseline.json`. The ones a redesign is most likely to raise:
 | Five switches before any answer | 5 × `project_chat`, 2 × `project_group_chats` |
 | 100 workers change at once | 1 × `workers_list` |
 | Chat, worker, set-up or Ask left alone for 10 min | none |
-| Cold start, files | 6 on a desktop, 4 on a phone, which fetches one more font with the first project |
+| Cold start, files | 5 on a desktop, 4 on a phone, which fetches one more font with the first project |
 | Warm start, files | 1, the page itself. The reads are the same as cold |
 | Orchestration open for 1 min | 12 × `orchestration_dashboard` |
 
 ### Times, files and sizes
 
-Production, 8 runs, 4 cores of Intel(R) Xeon(R) Processor @ 2.10GHz, Chromium 159.0.8154.112. They describe that container only.
+Production, 8 runs, 4 cores of Intel(R) Xeon(R) Processor @ 2.30GHz, Chromium 159.0.8154.112. They describe that container only.
 Compare builds in one run, never with this table.
 
 | | Median | Lowest–highest |
 |---|---|---|
-| Phone: cold start (ms) | 138.5 | 130.5–142.2 |
+| Phone: cold start (ms) | 131.5 | 119.8–149.8 |
 | Phone: cold start, files fetched | 4 | always |
-| Phone: cold start, KB of files | 955.9 | always |
+| Phone: cold start, KB of files | 1203.5 | always |
 | Phone: cold start, reads | 17 | always |
 | Phone: cold start, KB read | 229.9 | always |
-| Phone: warm start (ms) | 44.8 | 40.1–52.1 |
+| Phone: warm start (ms) | 48.9 | 44.1–53.3 |
 | Phone: warm start, files fetched | 1 | always |
 | Phone: warm start, KB of files | 0.7 | always |
 | Phone: warm start, reads | 17 | always |
 | Phone: warm start, KB read | 229.9 | always |
-| Phone: open a project, cold (ms) | 56.9 | 54.1–58.8 |
+| Phone: open a project, cold (ms) | 56.0 | 53.5–61.1 |
 | Phone: open two projects, cold, reads | 4 | always |
 | Phone: open two projects, cold, KB read | 24.5 | always |
-| Phone: open a project, warm (ms) | 22.4 | 20.5–24.6 |
+| Phone: open a project, warm (ms) | 22.7 | 22.1–24.9 |
 | Phone: open two projects, warm, reads | 2 | always |
 | Phone: open two projects, warm, KB read | 2.4 | always |
-| Desktop: cold start (ms) | 127.2 | 112.7–136.8 |
-| Desktop: cold start, files fetched | 6 | always |
-| Desktop: cold start, KB of files | 1011.6 | always |
+| Desktop: cold start (ms) | 122.4 | 107.1–144.3 |
+| Desktop: cold start, files fetched | 5 | always |
+| Desktop: cold start, KB of files | 1219.7 | always |
 | Desktop: cold start, reads | 18 | always |
 | Desktop: cold start, KB read | 229.9 | always |
-| Desktop: warm start (ms) | 44.9 | 43.9–48.9 |
+| Desktop: warm start (ms) | 45.8 | 42.0–57.6 |
 | Desktop: warm start, files fetched | 1 | always |
 | Desktop: warm start, KB of files | 0.7 | always |
 | Desktop: warm start, reads | 18 | always |
 | Desktop: warm start, KB read | 229.9 | always |
-| Desktop: open a project, cold (ms) | 79.4 | 74.1–84.2 |
+| Desktop: open a project, cold (ms) | 58.3 | 51.5–68.6 |
 | Desktop: open two projects, cold, reads | 4 | always |
 | Desktop: open two projects, cold, KB read | 24.5 | always |
-| Desktop: open a project, warm (ms) | 44.6 | 42.5–47.8 |
+| Desktop: open a project, warm (ms) | 33.0 | 26.2–38.3 |
 | Desktop: open two projects, warm, reads | 2 | always |
 | Desktop: open two projects, warm, KB read | 2.4 | always |
-| Open a project with 300 workers (ms) | 77.4 | 73.1–93.7 |
-| Type a letter (ms) | 15.9 | 15.7–15.9 |
-| Type a letter, slowest 5% (ms) | 16.6 | 16.4–17.6 |
-| Type a letter while a reply streams (ms) | 15.9 | 15.7–15.9 |
-| Type a letter while a reply streams, slowest 5% (ms) | 17.1 | 16.6–18.1 |
-| Scroll, slowest 5% of frames (ms) | 17.9 | 17.8–18.1 |
-| Long tasks in the session (ms) | 56.0 | 0.0–121.0 |
-| Elements in the page | 3424 | always |
+| Open a project with 300 workers (ms) | 61.5 | 56.0–66.8 |
+| Type a letter (ms) | 15.9 | 15.7–16.0 |
+| Type a letter, slowest 5% (ms) | 16.6 | 16.3–16.7 |
+| Type a letter while a reply streams (ms) | 15.9 | 15.6–16.0 |
+| Type a letter while a reply streams, slowest 5% (ms) | 17.3 | 16.4–21.1 |
+| Scroll, slowest 5% of frames (ms) | 18.0 | 17.7–18.6 |
+| Long tasks in the session (ms) | 0.0 | 0.0–0.0 |
+| Elements in the page | 867 | always |
 
 `--measure` builds both commits, warms up, then runs them in turns. Each run is a new browser profile on a phone and on a
 desktop: a cold start, two warm ones, projects opened for the first and the second time, then on the desktop typing with and
@@ -205,5 +204,5 @@ Refreshing on a timer: `OrchestrationView` (5 s, stops when hidden), `BoardView`
   projects and threads, and playing media that does exist.
 - `lib/optimization/SettingsPanel` left open, and the phone's home-screen app (service workers are off here).
 
-Other harnesses: `scripts/arrival/check.py` (text settling) passes on production. `scripts/chat-layout.py` stops on production
-with "Missing or duplicated reviewer"; it was left as it is, and the cause wasn't looked into. Both need Playwright for Python.
+Other harnesses: `scripts/arrival/check.py` (text settling) and
+`scripts/chat-layout.py` (chat positions while text arrives), and `scripts/search-jump/check.py` (search jumps). All need Playwright for Python.

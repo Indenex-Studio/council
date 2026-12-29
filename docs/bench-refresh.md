@@ -1,6 +1,6 @@
 # Measuring busy projects
 
-`scripts/bench-refresh.mjs` compares two production builds of the front end while 30 workers are active. It
+`scripts/bench-refresh.mjs` compares two production builds of the front end while many workers are active. It
 opens each build in headless Chromium the way Council Remote does, against a synthetic Council on localhost,
 and counts requests at that server. It uses no real accounts, projects or models.
 
@@ -21,7 +21,7 @@ git worktree remove --force "$S/src"
 
 Run it with nothing else going on, one command at a time (5 to 8 minutes each). `--json` keeps every sample.
 
-- **Data:** 12 projects, 400 workers of which 30 are active, 400 messages per project chat. The worker list
+- **Data:** 12 projects, 400 workers of which 12 are active (one page of the worker list, so every row can be checked), 400 messages per project chat. The worker list
   is about 1 MB, mostly task texts of 1,800 characters.
 - **Load:** 13.5 seconds of 30 worker events a second. One in 25 changes a status, the rest are activity.
 - **Browsing:** during the load a project is clicked every second: six for the first time, then A, B, A, C, A, D
@@ -42,7 +42,30 @@ Run it with nothing else going on, one command at a time (5 to 8 minutes each). 
 
 The tests in `src/lib/workerRefresh.test.ts` and `workerRefresh.remote.test.ts` hold the behaviour in place without measuring time.
 
+## On the redesigned interface
+
+Base `f868e63` (v0.2.0), head: the same change carried over to it. One trial per build on the slow HTTP/1.1 link with 12 active
+workers, so only the counts are firm. Every cell is base → head.
+
+| Measure | n per build | Slow, HTTP/1.1 |
+|---|---|---|
+| Worker list reads | 1 | 36 → 15 |
+| Worker list MB | 1 | 34.9 → 14.6 |
+| Most worker list reads at once | 1 | 11 → 1 |
+| Last update of the burst shown, ms | 1 | 2293 → 563 |
+| First visit, median / slowest ms | 6 | 229 / 700 → 133 / 150 |
+| Return visit, median ms | 6 | 47 → 50 |
+| One update while quiet, median ms | 2 | 759 → 764 |
+
+One rule differs from the result below. The redesign brought its own: an answer asked for before a lost connection never counts,
+because it may miss what changed meanwhile. That rule won. So if Remote reconnects again and again while each answer takes
+longer than the connection lasts, the rows stay marked as out of date until one read gets through. A read that a gap
+overtook is cancelled and frees its place. The wait for an unanswered read never grows beyond 10 minutes.
+
 ## Result: worker list refresh
+
+Measured before the redesign, with 30 active workers.
+
 
 Base `afa015e`, head `64b4540`, the last commit that changes the app, Chromium in a 4-core cloud container, 5 trials per build, each with the same 420
 events (417 with `--cpu`, which leaves out the three updates at the end). Every cell is base → head. With 5 or 10

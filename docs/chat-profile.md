@@ -44,7 +44,22 @@ slower, so they say which build does less work and nothing about the speed anyon
 
 `scripts/bench-chat.mjs` is older and narrower: it times queries and Markdown in Node without a browser.
 
+## On the redesigned interface
+
+Base `f868e63` (v0.2.0), head: the change below carried over to it. Warm project chat on the desktop, 2 runs per build, medians.
+
+| | Base | Head |
+|---|---:|---:|
+| Main thread while a reply streams, ms | 4816 | 2022 |
+| Script while a reply streams, ms | 2314 | 505 |
+| Input delay, 95th percentile, ms | 19.4 | 2.6 |
+| Input to paint, 95th percentile, ms | 38.5 | 20.2 |
+| Main thread while switching during a reply, ms | 2216 | 1227 |
+
 ## Redrawing only the changed blocks of a reply (December 2026)
+
+Measured before the redesign.
+
 
 Base `afa015e`, head `b9dbd0d` (since then only which inline code counts as naming a worker has changed). Chromium 159, Node 22.24, 4 × Xeon 2.60 GHz, no
 throttling. All figures come from one container and from 4 runs per build. Every cell is base → head. Busy time is the

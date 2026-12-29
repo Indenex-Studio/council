@@ -40,7 +40,27 @@ and browser. The real backend also has more work to do than the stand-in.
 There is no time limit in the tests, because times vary between machines. `src/lib/startupBundle.test.ts`
 instead checks the production build: highlight.js and three.js must not be in the startup script.
 
+## On the redesigned interface
+
+Base `f868e63` (v0.2.0), head: the same change carried over to it. `--trials 7 --warmup 1 --cpu 4 --net 10,40`, a slow device.
+The startup script went from 1,045.8 to 885.3 kB. Times are ms, median / 95th percentile.
+
+| cold | base | head | head change |
+|---|---:|---:|---:|
+| Projects listed | 1671.6 / 1730.5 | 1473.9 / 1519.9 | -158.7 [-305.1, -92.7] |
+| Project chat usable | 2517.8 / 2638.7 | 2318.1 / 2489.3 | -188.3 [-489.4, +32.2] |
+| Code file, 1st open: text | 584.5 / 735.5 | 160.8 / 165.9 | -423.7 [-582.7, -390.9] |
+| Code file, 1st open: colours | 584.6 / 736.0 | 870.8 / 1001.9 | +256.9 [+93.8, +461.4] |
+
+The project list is reliably sooner on a cold start. With only 7 rounds the chat isn't reliably so, and no warm start time is.
+The colours of the first code file come later, as before.
+
+Colouring now also waits for a drag that starts beside the code, not only for one that starts in it.
+
 ## Loading the syntax highlighter later
+
+Measured before the redesign.
+
 
 Base `afa015e47d5ddbfa2a7ae506106873cc41c8487a`, head `f1b5d8bea87b3cb54a68d9620a1680c73faf4db3`, 28 December
 2026, Chromium 159, 4 cores of a 2.1 GHz Xeon.
