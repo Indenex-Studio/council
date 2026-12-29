@@ -904,7 +904,7 @@ it.each(["coordinator", "worker", "ask", "group", "project group"])("pastes, rem
     expect(preview()).toBeTruthy();
     action("Send").click();
     await vi.waitFor(() => expect(preview()).toBeNull());
-    if (kind === "coordinator") expect(coordinator).toHaveBeenCalledExactlyOnceWith("P", "", ["shot"], ["a", null, false], expect.any(String));
+    if (kind === "coordinator") expect(coordinator).toHaveBeenCalledExactlyOnceWith("P", "", ["shot"], ["a", null, false], expect.any(String), undefined);
     else if (kind === "worker") expect(worker).toHaveBeenCalledExactlyOnceWith("W", "caption", ["shot"], "a", expect.any(String));
     else if (kind === "ask") expect(ask).toHaveBeenCalledExactlyOnceWith("G", "", ["a"], ["shot"], expect.any(String));
     else expect(group).toHaveBeenCalledExactlyOnceWith("G", "", projectId, 3, ["shot"], expect.any(String));

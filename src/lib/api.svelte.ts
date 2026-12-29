@@ -484,6 +484,13 @@ export interface Thread {
   cloud_env: string | null;
 }
 
+/** The message a project chat message answers, as the timeline keeps it. */
+export interface ReplyTo {
+  id: string;
+  from: string;
+  text: string;
+}
+
 export interface Item {
   id: string;
   thread_id: string;
@@ -1027,7 +1034,7 @@ export const api = {
   },
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
-  projectChatSend: (projectId: string, text: string, images: string[] = [], expectedSeats?: [string, string | null, boolean], sendId?: string) => invoke<void>("project_chat_send", { projectId, text, images, expectedSeats, sendId }),
+  projectChatSend: (projectId: string, text: string, images: string[] = [], expectedSeats?: [string, string | null, boolean], sendId?: string, replyTo?: string) => invoke<void>("project_chat_send", { projectId, text, images, expectedSeats, sendId, replyTo }),
   clipboardImage: inTauri ? () => invoke<string | null>("clipboard_image") : undefined,
   /** Save a pasted image (a data URL) and return its ID. */
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),

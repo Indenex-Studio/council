@@ -12,6 +12,7 @@
   import ToolRun from "../lib/ToolRun.svelte";
   import { projectBlocks } from "../lib/workerUpdates";
   import WorkerUpdates from "./chat/WorkerUpdates.svelte";
+  import ReplyQuote from "./chat/ReplyQuote.svelte";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import { historyOf, projectPlace } from "../lib/ui131/continuity";
@@ -277,17 +278,30 @@
   }
   async function send() {
     if (!project.coordinator_account_id) return;
-    const sent = await timeline.mutate(() => draft.send((text, images, sendId) =>
-      api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply], sendId)));
+    const sent = await timeline.mutate(() => draft.send((text, images, sendId, replyTo) =>
+      api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply], sendId, replyTo)));
     if (sent) {
       if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
       await timeline.refresh();
     }
   }
+  let composer = $state<HTMLTextAreaElement>();
+  function replyTo(i: Item) {
+    draft.reply = { id: i.id, from: i.kind === "user" ? i.label : seatOf(i).name, text: i.text };
+    composer?.focus();
+  }
+  function cancelReply() {
+    draft.reply = null;
+    composer?.focus();
+  }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
       e.preventDefault();
       void send();
+    } else if (e.key === "Escape" && draft.reply && !e.isComposing) {
+      // Used here, so the shell doesn't leave Focus as well.
+      e.preventDefault();
+      cancelReply();
     }
   }
   let savedItems = $state<Record<string, boolean>>({});
@@ -347,6 +361,13 @@
 
 <svelte:window onkeydown={onWinKey} onfocusin={dismissMenu} />
 
+{#snippet replyButton(item?: Item)}
+  <button class="ghost reply" onclick={() => item && replyTo(item)} disabled={!item || !project.coordinator_account_id} title="Reply to this message">
+    <ChatIcon name="reply" size={17} />
+    <span class="sr">Reply</span>
+  </button>
+{/snippet}
+
 {#snippet replyHeader(thread_id: string, item?: Item)}
   {@const seat = seatOf({ thread_id })}
   {@const at = item && replyTime(item.created_at, today)}
@@ -356,6 +377,7 @@
     {#if seat.account}<span class="account muted" title={seat.account}>{seat.account}</span>{/if}
     {#if at}<time class="small muted" datetime={at.iso} title={at.full}>{at.short}</time>{/if}
     <div class="actions row">
+      {@render replyButton(item)}
       <CopyButton text={item?.text ?? ""} />
       <button class="ghost" onclick={() => item && saveItem(item)} disabled={!timeline.canAct || !item || savedItems[item.id]} title="Save this reply to Knowledge">
         <ChatIcon name={item && savedItems[item.id] ? "check" : "save"} size={17} />
@@ -512,8 +534,10 @@
         <div class="user" data-item={i.id}>
           <div class="who row">
             <b class="grow">{i.label}</b>
+            {@render replyButton(i)}
             <CopyButton text={i.text} />
           </div>
+          {#if i.data?.reply_to}<ReplyQuote reply={i.data.reply_to} onOpen={jumpTo} />{/if}
           <DeliveryStatus item={i} />
           <MessageImages ids={i.data?.images} />
           {#if i.text.trim()}<Markdown text={i.text} projectId={project.id} />{/if}
@@ -572,8 +596,9 @@
   {#if projects.error}<div class="error-box small failure" role="alert">{projects.error}</div>{/if}
 
   <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
+    {#if draft.reply}<ReplyQuote reply={draft.reply} onOpen={jumpTo} onCancel={cancelReply} />{/if}
     <Attachments {draft} />
-    <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey}
+    <textarea rows="2" bind:this={composer} use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey}
       placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick a coordinator in Seats first"}
       aria-label="Message" data-keep-focus="composer" disabled={!project.coordinator_account_id}></textarea>
     <div class="controls row">
@@ -675,12 +700,13 @@
     border-radius: 16px 16px 4px 16px;
     padding: 10px 18px 14px;
   }
+  .user :global(.reply-quote) { margin-bottom: 8px; }
   .user .who { color: var(--accent); }
   .who { flex-wrap: wrap; margin-bottom: 6px; }
   .who .account { font-size: .94em; max-width: 38%; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
   .who b { font-weight: 650; }
   .who time { white-space: nowrap; }
-  .who :global(.copy), .actions button { padding: 4px 7px; color: var(--muted); font-size: 12px; min-height: 32px; }
+  .who :global(.copy), .who .reply, .actions button { padding: 4px 7px; color: var(--muted); font-size: 12px; min-height: 32px; }
   .actions { margin-left: auto; gap: 2px; }
   .live .actions { visibility: hidden; }
   .scroll :global(.md), textarea {
@@ -769,7 +795,7 @@
     .assistant .who time { font-size: 12px; }
     .assistant .who .account { flex: 1; min-width: 0; max-width: none; }
     .composer textarea { height: 2.15em; resize: vertical; }
-    .who :global(.copy), .actions button { padding-inline: 5px; min-height: 36px; }
+    .who :global(.copy), .who .reply, .actions button { padding-inline: 5px; min-height: 36px; }
     .appr { padding: 12px; gap: 8px; }
     .appr pre { font-size: 13px; }
     .appr button { flex: 1; }

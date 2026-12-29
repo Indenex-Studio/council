@@ -69,7 +69,7 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "repo_check" => res(commands::repo_check(app.state(), arg(&a, "path")?)),
         "mcp_import_candidates" => res(commands::mcp_import_candidates(app.state()).await),
         "project_chat" => res(commands::project_chat(app.state(), arg(&a, "projectId")?, arg(&a, "limit")?, arg(&a, "known")?).await),
-        "project_chat_send" => res(commands::project_chat_send(app.state(), arg(&a, "projectId")?, arg(&a, "text")?, arg(&a, "images")?, arg(&a, "expectedSeats")?, arg(&a, "sendId")?).await),
+        "project_chat_send" => res(commands::project_chat_send(app.state(), arg(&a, "projectId")?, arg(&a, "text")?, arg(&a, "images")?, arg(&a, "expectedSeats")?, arg(&a, "sendId")?, arg(&a, "replyTo")?).await),
         "chat_image_add" => res(commands::chat_image_add(app.state(), arg(&a, "data")?)),
         "decision_answer" => res(commands::decision_answer(app.state(), arg(&a, "id")?, arg(&a, "answer")?).await),
         "decisions_open" => res(commands::decisions_open(app.state())),

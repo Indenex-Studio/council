@@ -897,9 +897,9 @@ pub async fn project_chat(st: State<'_, Shared>, project_id: String, limit: Opti
 }
 
 #[tauri::command]
-pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>) -> R<()> {
+pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>, reply_to: Option<String>) -> R<()> {
     let sink = st.sink();
-    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref()).await.map_err(err)
+    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref(), reply_to.as_deref()).await.map_err(err)
 }
 
 /// Desktop only. Requested by a focused composer on explicit paste when WebKit
