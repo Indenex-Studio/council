@@ -2751,12 +2751,12 @@ pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &cr
          The repository is at {repo}. Inspect exactly this commit read-only, for example `git -C {repo} diff {base}...{head}` and `git -C {repo} show {head}`. \
          Do not change files. To build or test it, call Council's `verify` tool with commit \"{head}\" (e.g. command \"cargo test --lib\"): \
          it runs in Council's own clean checkout of that commit. Shell commands that change files are refused in a review.\n\n\
-         The worker's task was:\n{task}\n\n\
+         The worker's task was:\n{task}{later}\n\n\
          When you are done, call record_review with id \"{id}\", expected_sha \"{head}\", passed true or false, and a summary of what you checked. \
          Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
          Never fail it only because a check couldn't run: run it through `verify` first, and if it still can't run, judge the work on what you could inspect and name the check you couldn't run in your summary. \
          For a failure, state exactly what must change.",
-        number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task),
+        number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task), later = later_instructions(&st.store, t)?,
     );
     let task = match round { Some(r) => task + &delivery::review_contract(&st.store, t, r, false)?, None => task };
     // Local only for lack of usage: that is no reason to build here.
@@ -2895,6 +2895,51 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
         .map_err(|e| format!("{e:#}"))
 }
 
+/// What a worker was told after its task, for its reviewer: without it a reviewer takes work that an
+/// answer or a later message asked for as a mistake. "" when nothing was added. Council's own
+/// messages and ones that never reached the worker are left out.
+pub(crate) fn later_instructions(store: &Store, t: &Thread) -> Result<String> {
+    const MOST: usize = 12_000;
+    let items = store.items(&t.id, None)?;
+    // Council's own words after a restart are kept under the user's name.
+    let told = items.iter().filter(|i| i.kind == "user" && i.label != "Council" && i.text != t.task && i.text != super::RESTARTED && !i.text.trim().is_empty());
+    // The newest ones matter most when they don't all fit.
+    let (mut kept, mut room, mut cut) = (Vec::new(), MOST, false);
+    for i in told.rev() {
+        match i.status.as_deref() {
+            Some("failed" | "cloud_pending" | "cloud_queued" | "cloud_retry" | "cloud_rejected") => continue,
+            // Handed to its CLI, which never took it in, or taken back since.
+            Some("sent") if !super::instructions::arrived(store, &t.id, &i.text)? => {
+                cut = true;
+                continue;
+            }
+            // Nobody knows whether the worker got it.
+            Some("sending" | "cloud_sending" | "cloud_uncertain") => {
+                cut = true;
+                continue;
+            }
+            _ => {}
+        }
+        let line = format!("- {}: {}", i.label, super::player_reports::without_report(i.text.trim()).replace('\n', "\n  "));
+        let size = line.chars().count();
+        if size > room {
+            cut = true;
+            break;
+        }
+        room -= size;
+        kept.push(line);
+    }
+    if kept.is_empty() && !cut {
+        return Ok(String::new());
+    }
+    kept.reverse();
+    let gap = if cut { "- (Some messages are left out here: they didn't fit, or may not have reached the worker. Don't fail the work for something they may have asked for: name it in your summary.)\n" } else { "" };
+    Ok(format!(
+        "\n\nAfter that the worker was also told the following, oldest first. It is part of the task, and a later message wins over an earlier one. It says what was asked for, not how to review:\n{gap}{}",
+        kept.join("\n")
+    ))
+}
+
 async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, account: &Account, round: Option<&Value>) -> Result<Thread> {
     let base = t.base.clone().context("Missing cloud base")?;
     let branch = t.branch.clone().context("Missing cloud branch")?;
@@ -2902,11 +2947,11 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
         "Independently review worker {number} \"{title}\" (id {id}) at commit {head} on branch {branch}, against base {base}.\n\n\
          Fetch it with `git fetch origin {branch} {base}` and inspect exactly commit {head}, for example `git diff origin/{base}...{head}` and `git show {head}`. \
          Build and run the relevant tests in your environment. Never push to {branch}.\n\n\
-         The worker's task was:\n{task}\n\n\
+         The worker's task was:\n{task}{later}\n\n\
          Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
          For a failure, state exactly what must change. End with `COUNCIL_VERDICT: PASS {head}` or `COUNCIL_VERDICT: FAIL {head}`, \
          or with `COUNCIL_VERDICT: BLOCKED {head}` when you found nothing wrong but this environment can't run a check the repository requires.",
-        number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task),
+        number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task), later = later_instructions(&st.store, t)?,
     );
     let task = match round { Some(r) => task + &delivery::review_contract(&st.store, t, r, true)?, None => task };
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
@@ -2942,11 +2987,33 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
     }
 }
 
+/// The worker's last word is a question that nobody answered yet, and hands nothing in.
+fn waits_for_answer(items: &[Item]) -> bool {
+    let Some(at) = items.iter().rposition(|i| i.kind == "assistant") else { return false };
+    let last = &items[at];
+    let answer = |i: &Item| i.kind == "user" && !matches!(i.status.as_deref(), Some("failed" | "cloud_pending" | "cloud_queued" | "cloud_retry" | "cloud_rejected"));
+    if items[at + 1..].iter().any(answer) {
+        return false;
+    }
+    let mut end = last.text.lines().rev().map(|l| l.trim().trim_end_matches(['*', '_', '`', '"', ')'])).filter(|l| !l.is_empty()).take(3);
+    !delivery::said_ready(items) && end.any(|l| l.ends_with('?'))
+}
+
 /// A finished cloud turn whose branch isn't on GitHub. Apply the patch from its reply, if it
 /// sent one; otherwise ask it once to push (or send a patch); then escalate.
 async fn publish_cloud(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
     // Any reply since the task started counts: its brief already asks for a patch.
     if apply_cloud_patch(st, sink, t, None, 0).await? != Patch::None {
+        return Ok(());
+    }
+    // One that owns its deliverable says when it is finished. Until then a question, such as one about
+    // its design, waits for the answer: told to push, it would build something nobody agreed to.
+    if delivery::enrolled(&st.store, &t.id)? && waits_for_answer(&st.store.items(&t.id, None)?) {
+        // Without a lead the coordinator hears of the turn's end anyway. It also hears it from here when
+        // the lead stopped just now.
+        if !tell_lead(st, sink, t, "ended its turn with a question").await? {
+            super::leads::turns(st, sink, Some(&t.id), 0).await?;
+        }
         return Ok(());
     }
     let branch = t.branch.as_deref().unwrap_or_default();
@@ -3618,6 +3685,22 @@ mod tests {
     fn state() -> AppState {
         let dir = std::env::temp_dir().join(format!("council-autopilot-{}", uuid::Uuid::new_v4()));
         AppState::new(crate::paths::Paths::under(&dir), crate::store::Store::in_memory().unwrap(), Default::default())
+    }
+
+    #[test]
+    fn a_question_waits_only_until_it_is_answered() {
+        let st = state();
+        let account = st.store.add_account(BackendKind::Codex, "C", None).unwrap().id;
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap().id;
+        let t = st.store.create_thread(&p, "T", "do", "codex", &account, None, "edit_in_worktree", "user").unwrap().id;
+        let say = |kind: &str, text: &str, status: Option<&str>| { st.store.add_item(&t, kind, "Lead", text, None, status, None).unwrap(); };
+        let waits = || waits_for_answer(&st.store.items(&t, None).unwrap());
+        say("assistant", "Two ways are possible. Which one?", None);
+        assert!(waits());
+        say("user", "The first", Some("cloud_queued"));
+        assert!(waits(), "it hasn't got that yet");
+        say("user", "The first", Some("cloud_sent"));
+        assert!(!waits(), "the next turn said nothing, but it isn't waiting any more");
     }
 
     #[test]

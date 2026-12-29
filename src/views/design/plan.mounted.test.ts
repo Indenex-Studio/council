@@ -247,3 +247,89 @@ it("opens a card beside the activity list", async () => {
   expect(target.querySelector(".log")).not.toBeNull();
   expect(details()!.querySelector("h2")!.textContent).toBe("Reed baskets");
 });
+
+const draftPlan = () => plan({ docs: [{ id: "d", title: "Baskets", version: 1, author: "You", updated_at: 1, cards: [], behind: null, part: null }] });
+const area = () => target.querySelector("textarea[rows='22']") as HTMLTextAreaElement | null;
+const write = (el: HTMLTextAreaElement | HTMLInputElement, value: string) => type(el as HTMLInputElement, value);
+const go = async (to: object) => { planLink.to = { projectId: "p", ...to }; await settle(); };
+it("keeps a design doc that is being written when a link or another view takes its place", async () => {
+  vi.spyOn(api, "designPlanDoc").mockResolvedValue("Old text");
+  await show(draftPlan());
+  const leave: [string, () => Promise<void>][] = [["a part link", () => go({ part: "marsh" })], ["a card link", () => go({ card: "c1" })], ["a board link", () => go({})],
+    ["a doc link", () => go({ doc: "other" })], ["a view", () => press("Activity")], ["the docs button", () => press("Design docs")],
+    ["another page", async () => { await unmount(shown!); shown = undefined; await show(draftPlan()); }]];
+  for (const [by, away] of leave) {
+    await go({ doc: "d" });
+    if (!area()) await press("Edit");
+    write(area()!, "New text, then " + by);
+    await away();
+    expect(area(), by).toBeNull();
+    expect(button("Design docs").textContent, by).toContain("1 not saved");
+    await press("Design docs");
+    [...target.querySelectorAll("button")].find(b => b.textContent!.includes("Go on writing"))!.click();
+    await settle();
+    expect(area()?.value, by).toBe("New text, then " + by);
+  }
+  await press("Cancel");
+  expect(area()).toBeNull();
+  expect(button("Design docs").textContent).not.toContain("not saved");
+});
+it("keeps a new doc until it is saved, and forgets one that nobody wrote in", async () => {
+  await show(plan());
+  await press("Design docs");
+  await press("New doc");
+  await go({ part: "marsh" });
+  expect(button("Design docs").textContent).not.toContain("not saved");
+  await press("Design docs");
+  await press("New doc");
+  write(target.querySelector<HTMLInputElement>(".edit input")!, "Lanterns");
+  write(area()!, "They glow");
+  await go({ card: "c1" });
+  await press("Design docs");
+  [...target.querySelectorAll("button")].find(b => b.textContent!.includes("Go on writing"))!.click();
+  await settle();
+  const save = vi.spyOn(api, "designPlanDocSave").mockResolvedValue(plan());
+  await press("Save as a new version");
+  expect(save).toHaveBeenCalledWith("p", { id: null, title: "Lanterns", text: "They glow", number: null });
+  expect(button("Design docs").textContent).not.toContain("not saved");
+});
+it("keeps what was written about a part when a link or a view takes its place", async () => {
+  await show(plan());
+  const summary = () => target.querySelector<HTMLTextAreaElement>("aside form textarea");
+  for (const away of [() => go({ part: "marsh" }), () => go({ part: "world" }), () => go({ card: "c1" }), () => press("Board")]) {
+    await go({ part: "marsh" });
+    if (!summary()) await press("Change");
+    write(summary()!, "Reeds and mist");
+    await away();
+    await go({ part: "marsh" });
+    expect(summary()?.value).toBe("Reeds and mist");
+  }
+  await press("Cancel");
+  expect(summary()).toBeNull();
+  await press("Add a part");
+  write(target.querySelector<HTMLInputElement>("aside form input")!, "The mill");
+  await go({ part: "marsh" });
+  expect(summary()).toBeNull();
+  await press("Go on with the new part");
+  expect(target.querySelector<HTMLInputElement>("aside form input")!.value).toBe("The mill");
+  await press("Cancel");
+});
+it("doesn't open a linked part again after it was closed", async () => {
+  await show(plan());
+  await go({ part: "marsh" });
+  const closeSide = [...target.querySelectorAll<HTMLButtonElement>("aside button")].find(b => b.textContent === "Close");
+  closeSide?.click();
+  await settle();
+  await press("Board");
+  await press("Design tree");
+  expect(target.querySelector("aside")).toBeNull();
+});
+it("draws a linked card that is far down its lane, and shows the whole board for a link to it", async () => {
+  await show(plan({ cards: Array.from({ length: 60 }, (_, i) => card(i + 1, "planned", "Card " + (i + 1), null)) }));
+  type(target.querySelector<HTMLInputElement>(".find")!, "nothing");
+  await go({});
+  expect(target.querySelectorAll(".card")).toHaveLength(25);
+  const last = [...Array(60)].map((_, i) => "c" + (i + 1)).find(id => !target.querySelector(`[data-card="${id}"]`))!;
+  await go({ card: last });
+  expect(target.querySelector(`.card[data-card="${last}"]`)).not.toBeNull();
+});

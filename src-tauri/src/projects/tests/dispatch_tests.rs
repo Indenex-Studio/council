@@ -485,7 +485,7 @@ async fn codex_cloud_stop_and_errors_end_a_stubborn_process_group() {
     for (prompt, expected) in [
         ("t273-stop", "cloud_uncertain"), ("t273-cleanup", "cloud_uncertain"),
         // The launcher exits after its result, but a descendant does not.
-        ("t323-held-done", "cloud_sent"),
+        ("t323-held-done", "cloud_sent"), ("stopped-at-done", "cloud_sent"),
     ] {
         let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
         fake_launcher(dir.path());
@@ -503,7 +503,7 @@ async fn codex_cloud_stop_and_errors_end_a_stubborn_process_group() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }).await.unwrap();
-        if prompt == "t273-stop" { stop_and_wait(&st, &t.id).await; }
+        if matches!(prompt, "t273-stop" | "stopped-at-done") { stop_and_wait(&st, &t.id).await; }
         wait_for_delivery(&st, &t.id, prompt, expected).await;
         if expected == "cloud_sent" { stop_and_wait(&st, &t.id).await; }
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -516,6 +516,11 @@ async fn codex_cloud_stop_and_errors_end_a_stubborn_process_group() {
             }
         }).await.expect("the cloud launcher left a process or its seat behind");
         assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap().lines().count(), 1);
+        if expected == "cloud_sent" {
+            // Stopped or not, its result was in, and the page counts it.
+            let end: Option<String> = st.store.conn().query_row("SELECT end FROM codex_turns", [], |r| r.get(0)).unwrap();
+            assert_eq!(end.as_deref(), Some("completed"));
+        }
     }
 }
 
@@ -1484,4 +1489,22 @@ async fn a_worker_started_on_hold_is_held_even_if_its_launch_fails() {
         assert_eq!(left.len(), 1);
         assert_eq!(crate::projects::auto_publish::held(&st, &left[0].id).as_deref(), Some("wait for the event"));
     }
+}
+
+/// A turn whose prompt never went out is no session with Codex, lost or not.
+#[tokio::test]
+async fn a_cloud_turn_that_was_never_sent_is_not_counted() {
+    let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let launch = worker::CloudLaunch {
+        program: "/bin/true".into(), account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+        cwd: dir.path().to_owned(), env: None, model: None,
+    };
+    worker::spawn_cloud(st.clone(), sink, t.id.clone(), t.generation, launch, Some("Go on".into()), false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while st.store.thread(&t.id).unwrap().cloud_monitor.is_none_or(|m| m.state != "unsupported") || is_running(&st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the launcher isn't supported");
+    let turns: i64 = st.store.conn().query_row("SELECT count(*) FROM codex_turns", [], |r| r.get(0)).unwrap();
+    assert_eq!(turns, 0);
 }

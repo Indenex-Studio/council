@@ -245,6 +245,29 @@ async fn finished_cloud_work_that_cant_push_reaches_github_from_its_patch() {
     assert_eq!(git::git(&origin, &["rev-parse", "refs/heads/codex/work"]).unwrap().trim(), pushed);
 }
 
+/// A worker that stopped to ask about its design was told to commit and push at once, before anyone
+/// could answer, and then reported as work that never reached GitHub.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_worker_that_asks_first_is_not_told_to_push() {
+    let (_d, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    enable_handoffs(&st, &t.id);
+    delivery::enrol(&st.store, &t, &json!({"enrol": true})).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    st.workers.lock().await.insert(t.id.clone(), worker::Registration::fixture(t.generation, tx));
+    let told = || texts(&st, &t.id).iter().filter(|x| x.contains("isn't on GitHub") || x.contains("never reached GitHub")).count();
+
+    st.store.add_item(&t.id, "assistant", "Codex", "1. A title\n2. Five lines\n\n**Should it be for users or for developers?**", None, None, None).unwrap();
+    completed_turn(&st, &t);
+    for _ in 0..3 { autopilot::advance(&st, &sink, &t.id).await; }
+    assert_eq!(told(), 0, "{:?}", texts(&st, &t.id));
+
+    // Once it says that it is finished, or just stops, its branch is still asked for.
+    st.store.add_item(&t.id, "assistant", "Codex", "Why not push?\nCOUNCIL_READY: 1111111111111111111111111111111111111111", None, None, None).unwrap();
+    completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!(told(), 1, "{:?}", texts(&st, &t.id));
+}
+
 /// Every start used to wait for a cloud launch's download from GitHub, and a second cloud launch
 /// kept its coordinator waiting too.
 #[tokio::test(flavor = "multi_thread")]

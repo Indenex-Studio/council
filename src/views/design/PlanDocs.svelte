@@ -3,6 +3,7 @@
   import { untrack } from "svelte";
   import Markdown from "../../lib/Markdown.svelte";
   import { api, type Project } from "../../lib/api.svelte";
+  import { docDrafts } from "../../lib/design/drafts.svelte";
   import { ago, flat, treeOf, type Plan, type PlanDoc } from "../../lib/design/plan";
 
   let { plan, project, busy, now, change, open = $bindable(), oncard }: {
@@ -35,24 +36,32 @@
     return () => { gone = true; };
   });
 
-  let editing = $state(false), title = $state(""), draft = $state(""), base = $state(0);
-  $effect(() => { const isNew = fresh; void open; untrack(() => { editing = isNew; title = draft = ""; text = null; if (isNew) title = card(Number(open?.split(":")[1]))?.title ?? ""; }); });
-  function edit() { title = doc!.title; draft = text ?? ""; base = latest; editing = true; }
+  const keyOf = (id: string | null) => project.id + "/" + (id ?? "");
+  /** Its fields are bound with `?.`: they are read once more while the form goes away. */
+  const draft = $derived(open === null ? null : docDrafts.get(keyOf(open)));
+  $effect(() => {
+    const key = keyOf(open), isNew = fresh;
+    untrack(() => { text = null; if (isNew && !docDrafts.get(key)) docDrafts.start(key, { title: card(Number(open?.split(":")[1]))?.title ?? "", text: "", base: 0 }); });
+    return () => docDrafts.leave(key);
+  });
+  function edit() { docDrafts.start(keyOf(open), { title: doc!.title, text: text ?? "", base: latest }); }
+  const unsaved = $derived(docDrafts.unsaved(project.id));
   async function save(e: SubmitEvent) {
     e.preventDefault();
-    const id = fresh ? null : open, number = fresh ? Number(open?.split(":")[1]) || null : null, known = new Set(plan.docs.map(d => d.id));
-    if (!await change(() => api.designPlanDocSave(project.id, { id, title: title.trim(), text: draft, number }))) return;
-    editing = false;
-    if (!id) open = plan.docs.find(d => !known.has(d.id))?.id ?? null;
+    const was = open, d = draft!, id = fresh ? null : open, number = fresh ? Number(open?.split(":")[1]) || null : null, known = new Set(plan.docs.map(d => d.id));
+    if (!await change(() => api.designPlanDocSave(project.id, { id, title: d.title.trim(), text: d.text, number }))) return;
+    docDrafts.drop(keyOf(was));
+    // Something else may have been opened while it was saved.
+    if (!id && open === was) open = plan.docs.find(d => !known.has(d.id))?.id ?? null;
   }
 </script>
 
-{#if editing}
+{#if draft}
   <form class="edit" onsubmit={save}>
-    <label>Title<input type="text" bind:value={title} maxlength="200" /></label>
-    <label>Text, in Markdown<textarea rows="22" bind:value={draft}></textarea></label>
-    {#if !fresh && latest > base}<p class="warn">Version {latest} was written meanwhile. Saving adds yours on top of it, so look at that one first.</p>{/if}
-    <div class="row"><button class="primary" disabled={busy || !title.trim() || !draft.trim()}>Save as a new version</button><button type="button" onclick={() => { editing = false; if (fresh) open = null; }}>Cancel</button></div>
+    <label>Title<input type="text" bind:value={() => draft?.title ?? "", v => { if (draft) draft.title = v; }} maxlength="200" /></label>
+    <label>Text, in Markdown<textarea rows="22" bind:value={() => draft?.text ?? "", v => { if (draft) draft.text = v; }}></textarea></label>
+    {#if !fresh && latest > draft.base}<p class="warn">Version {latest} was written meanwhile. Saving adds yours on top of it, so look at that one first.</p>{/if}
+    <div class="row"><button class="primary" disabled={busy || !draft.title.trim() || !draft.text.trim()}>Save as a new version</button><button type="button" onclick={() => { docDrafts.drop(keyOf(open)); if (fresh) open = null; }}>Cancel</button></div>
   </form>
 {:else if doc}
   <article>
@@ -67,6 +76,8 @@
   </article>
 {:else}
   <div class="row wrap head"><p class="muted grow">The coordinator and its workers write these as features get planned and built, and check them again once the work is completed. You can edit any of them.</p>{#if plan.docs.length > 1}<input class="find" type="text" bind:value={q} placeholder="Find a doc" aria-label="Find a doc" />{/if}<button onclick={() => (open = "new")}>New doc</button></div>
+  {#if unsaved.length}<h3>Not saved yet</h3>
+    <ul>{#each unsaved as [id, d] (id)}<li><button onclick={() => (open = id)}><span class="name"><strong>{d.title.trim() || "New doc"}</strong><small>{id.startsWith("new") ? "A new doc" : "Changes to a doc"}</small></span><span class="warn">Go on writing</span></button></li>{/each}</ul>{/if}
   {#each groups as g (g.id)}
     {#if g.id || g.name}<h3>{g.id ? trail(g.docs[0]) : g.name}</h3>{/if}
     <ul>{#each g.docs as d (d.id)}<li><button onclick={() => (open = d.id)}><span class="name"><strong>{d.title}</strong><small>{d.cards.map(n => card(n)?.title ?? "#" + n).join(", ") || "Not linked to a card"}</small></span>
