@@ -419,14 +419,15 @@ const SIGN_IN_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!
 /// Waits while the user signs in to this account. This is before `hold_sends`, so that the thread can be
 /// marked done or handed on meanwhile, and `send` sees that afterwards.
 async fn signed_in(st: &AppState, sink: &Sink, t: &Thread, account: &Account) -> Result<crate::account_gate::Use> {
+    let end = tokio::time::Instant::now() + SIGN_IN_WAIT;
+    let late = || crate::account_gate::held(account).context(format!("The message wasn't sent: the user is still signing in to {} in Settings. Send it again when that has ended", account.name));
     // Those that wait go on in the order they came.
-    let _line = hold_sends(st, &format!("{}:sign-in", t.id)).await;
+    let _line = tokio::time::timeout_at(end, hold_sends(st, &format!("{}:sign-in", t.id))).await.map_err(|_| late())?;
     if let Some(u) = st.gate.try_enter(&account.id) {
         return Ok(u);
     }
     note(st, sink, &t.id, &format!("The message waits for the sign-in to {} to end.", account.name));
-    tokio::time::timeout(SIGN_IN_WAIT, st.gate.enter(&account.id)).await
-        .map_err(|_| anyhow::anyhow!("The message wasn't sent: the user is still signing in to {} in Settings. Send it again when that has ended", account.name))
+    tokio::time::timeout_at(end, st.gate.enter(&account.id)).await.map_err(|_| late())
 }
 
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {

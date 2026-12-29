@@ -1514,8 +1514,14 @@ async fn a_message_waits_for_a_sign_in_but_not_past_done() {
 
     // It gives up before a tool call would, and says that nothing was sent.
     let closed = st.gate.close(&account).unwrap();
-    let e = start("Too late").await.unwrap().unwrap_err();
-    assert!(format!("{e:#}").contains("wasn't sent"), "{e:#}");
+    // One that waits behind another gets no longer, and Council's own questions count as still to be asked.
+    let began = std::time::Instant::now();
+    for late in [start("Too late"), start("Too late as well")] {
+        let e = late.await.unwrap().unwrap_err();
+        assert!(format!("{e:#}").contains("wasn't sent"), "{e:#}");
+        assert!(crate::account_gate::caused(&e) && e.is::<crate::orchestration::dispatch::Held>());
+    }
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
 
     let waiting = start("After done");
     eventually("the message to be recorded", || texts().iter().any(|t| t == "After done")).await;
