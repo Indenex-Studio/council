@@ -65,7 +65,7 @@
 
   {#if card.number}
     <label class="move">Part of<select value={card.part ?? ""} disabled={busy || !plan.parts.length} onchange={e => { const el = e.currentTarget; void change(() => api.designPlanFile(project.id, { number: card.number! }, el.value || null)).then(ok => { if (!ok) el.value = card.part ?? ""; }); }}>
-      <option value="">{plan.parts.length ? "No part yet" : "The design model has no parts yet"}</option>{#each flat(treeOf(plan)) as n (n.part.id)}<option value={n.part.id}>{"\u2003".repeat(n.path.length)}{n.part.title}</option>{/each}</select></label>
+      <option value="">{plan.parts.length ? "No part yet" : "The design tree has no parts yet"}</option>{#each flat(treeOf(plan)) as n (n.part.id)}<option value={n.part.id}>{"\u2003".repeat(n.path.length)}{n.part.title}</option>{/each}</select></label>
   {/if}
 
   <h3>Kind and tags</h3>

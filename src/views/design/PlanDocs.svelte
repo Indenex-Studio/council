@@ -18,7 +18,7 @@
   const trail = (d: PlanDoc) => { const n = partOf(d); return n ? [...n.path, n.part.id].map(id => plan.parts.find(p => p.id === id)!.title).join(" › ") : ""; };
   const list = $derived([...plan.docs].filter(d => q.toLowerCase().split(/\s+/).every(w => `${d.title} ${trail(d)} ${d.cards.map(n => card(n)?.title).join(" ")}`.toLowerCase().includes(w)))
     .sort((a, b) => Number(b.behind !== null) - Number(a.behind !== null) || b.updated_at - a.updated_at));
-  // Filed like the design model: each part that has docs, in its order.
+  // Filed like the design tree: each part that has docs, in its order.
   const groups = $derived([...nodes.map(n => ({ id: n.part.id, name: "", docs: list.filter(d => d.part === n.part.id) })), { id: "", name: plan.parts.length ? "Not in a part yet" : "", docs: list.filter(d => !partOf(d)) }].filter(g => g.docs.length));
   const card = (n: number) => plan.cards.find(c => c.number === n);
 

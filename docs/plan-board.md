@@ -10,7 +10,7 @@ a GitHub repository and a GitHub project board (Projects v2) in the project's se
 |---|---|
 | Cards, their text, kind, tags and column | GitHub: issues, labels and the board's Status column |
 | Why a card is where it is, cards that GitHub hasn't got yet, the activity list | Council |
-| The design model (the tree of parts) and which part a card or doc belongs to | Council |
+| The design tree (the tree of parts) and which part a card or doc belongs to | Council |
 | Design docs and their versions | Council, as the project's artifacts |
 
 A lane is only a view of what happened. It is never a second state of a task, and it never starts, stops, reviews,
@@ -36,7 +36,7 @@ keep the tree in order and to write the design docs. Its tools are `plan_board`,
 and `write_design_doc`. A worker has only `tag_card`, for its own card, and `write_design_doc`.
 Labels that steer Council or the repository's merging (`claimed`, `cleared`, `hold`, `lane:…`) can't be set as tags.
 
-## Design model and docs
+## Design tree and docs
 
 - Each part has a kind, a sentence on what it is for, and a place in the tree. Its bar counts the completed cards in it and
   in everything inside it. Removing a part moves what is in it up. It removes no card and no doc.

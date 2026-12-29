@@ -71,7 +71,7 @@ it("doesn't ask for a start on a card that has no issue yet", async () => {
 });
 it("moves a part by dragging it, but never into something inside it", async () => {
   await show(plan());
-  await press("Design model");
+  await press("Design tree");
   const save = vi.spyOn(api, "designPlanPartSave").mockResolvedValue(plan());
   expect(await drag(node("The reed country"), node("The marsh"))).toBe(false);
   expect(save).not.toHaveBeenCalled();
@@ -80,16 +80,16 @@ it("moves a part by dragging it, but never into something inside it", async () =
 });
 it("files a card in the part it is dropped on", async () => {
   await show(plan());
-  await press("Design model");
+  await press("Design tree");
   const file = vi.spyOn(api, "designPlanFile").mockResolvedValue(plan({ cards: [card(2, "done", "Reed baskets", "world")] }));
   await drag(target.querySelector(".loose .leaf")!, node("The reed country"));
   expect(file).toHaveBeenCalledWith("p", { number: 2 }, "world");
   expect(target.querySelector(".loose")).toBeNull();
-  expect(node("The reed country").textContent).toContain("1 of 1");
+  expect(node("The reed country").textContent).toContain("All 1 completed");
 });
 it("opens the branches that hold what is looked for, and closes them again after", async () => {
   await show(plan());
-  await press("Design model");
+  await press("Design tree");
   await press("Close The reed country");
   expect(node("The marsh")).toBeUndefined();
   const find = target.querySelector<HTMLInputElement>("[aria-label='Find in the design']")!;
@@ -100,7 +100,7 @@ it("opens the branches that hold what is looked for, and closes them again after
 });
 it("adds a part inside another, and opens it", async () => {
   await show(plan());
-  await press("Design model");
+  await press("Design tree");
   node("The marsh").querySelector<HTMLElement>(".face")!.click();
   await settle();
   await press("Add a part inside");

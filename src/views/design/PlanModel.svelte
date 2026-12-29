@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The design model: the parts of the game as a list or as a map, with the cards and docs of each.
+  // The design tree: the parts of the game as a list or as a map, with the cards and docs of each.
   import { tick } from "svelte";
   import { api, type Project } from "../../lib/api.svelte";
   import { PART_KINDS, fits, flat, found, laneName, treeOf, type Node, type PartChange, type PartKind, type Plan, type PlanCard } from "../../lib/design/plan";
@@ -90,7 +90,7 @@
 <div class="split" class:with={form || current}>
   <div class="main">
     {#if !nodes.length}
-      <div class="empty"><h2>No parts yet</h2><p>The design model shows the game as a tree: its systems, places, characters and chapters, with the cards and docs that belong to each. Council can build it from your docs and cards, and keeps filing new ones.</p></div>
+      <div class="empty"><h2>No parts yet</h2><p>The design tree shows the game as a tree: its systems, places, characters and chapters, with the cards and docs that belong to each. Council can build it from your docs and cards, and keeps filing new ones.</p></div>
     {:else if hits && !hits.size}<p class="muted">Nothing matches.</p>
     {:else}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -160,7 +160,7 @@
   <button class="leaf doc" draggable="true" ondragstart={grab({ kind: "doc", id: d.id }, d.title)} ondragend={let_go} onclick={() => ondoc(d.id)}><i></i><span>{d.title}</span><small class:warn={d.behind !== null}>{d.behind !== null ? "Doc, to be checked" : "Doc"}</small></button>
 {/snippet}
 {#snippet progress(n: Node)}
-  {#if n.total}<span class="progress" title="Completed cards, with everything inside it"><span class="track"><span style:width="{Math.round(n.done / n.total * 100)}%"></span></span><small>{n.done} of {n.total}</small></span>{/if}
+  {#if n.total}<span class="progress" title="Completed cards, with everything inside it"><span class="track"><span style:width="{Math.round(n.done / n.total * 100)}%"></span></span><small>{n.done === n.total ? "✓ All" : Math.round(n.done / n.total * 100) + "% ·"} {n.done === n.total ? n.total : `${n.done} of ${n.total}`} completed</small></span>{/if}
 {/snippet}
 
 <style>
@@ -185,7 +185,7 @@
   .map, .list { padding: 20px; border: 1px solid transparent; border-radius: 16px; background: var(--sidebar); }
   .map { overflow: auto; }
   .map.over, .list.over { border-color: var(--accent); }
-  .canvas { width: max-content; min-width: 100%; }
+  .canvas { width: max-content; min-width: 100%; --link: color-mix(in srgb, var(--muted) 60%, transparent); }
   .list .canvas { width: auto; }
   .branch { list-style: none; margin: 0; padding: 0; }
   .node { position: relative; width: 236px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); --hue: var(--muted); }
@@ -203,9 +203,9 @@
   .face strong { font-weight: 600; overflow-wrap: anywhere; }
   .kind { color: var(--hue, var(--muted)); font-size: 13px; font-weight: 600; }
   .fold { position: absolute; right: 8px; top: 8px; min-width: 26px; min-height: 26px; padding: 0 6px; border-radius: 13px; background: var(--bg); font-size: 13px; line-height: 1; }
-  .progress { display: flex; align-items: center; gap: 8px; margin-top: 4px; color: var(--muted); }
+  .progress { display: grid; gap: 3px; margin-top: 6px; color: var(--muted); }
   .progress small { white-space: nowrap; font-size: 12.5px; }
-  .track { flex: 1; height: 5px; border-radius: 3px; overflow: hidden; background: color-mix(in srgb, var(--muted) 25%, transparent); }
+  .track { height: 7px; border-radius: 4px; overflow: hidden; background: color-mix(in srgb, var(--muted) 25%, transparent); }
   .track span { display: block; height: 100%; background: var(--ok); }
   .leaf { display: flex; align-items: baseline; gap: 8px; width: 236px; min-height: 32px; padding: 5px 11px; text-align: left; font-size: 14px; line-height: 1.35; }
   .leaf span { flex: 1; overflow-wrap: anywhere; }
@@ -221,18 +221,18 @@
   /* The map grows to the right. Every branch hangs on one line from the part it is in. */
   .map .branch { display: grid; gap: 14px; }
   .map .branch li { display: flex; align-items: flex-start; }
-  .map .under { position: relative; display: grid; gap: 14px; margin-left: 28px; padding-left: 28px; border-left: 1.5px solid var(--border); }
-  .map .under::before { content: ""; position: absolute; left: -29px; top: 27px; width: 28px; border-top: 1.5px solid var(--border); }
-  .map .under .node::after, .map .under .leaf::before { content: ""; position: absolute; left: -29px; top: 27px; width: 28px; border-top: 1.5px solid var(--border); }
+  .map .under { position: relative; display: grid; gap: 14px; margin-left: 28px; padding-left: 28px; border-left: 2px solid var(--link); }
+  .map .under::before { content: ""; position: absolute; left: -29px; top: 28px; width: 28px; border-top: 2px solid var(--link); }
+  .map .under .node::after, .map .under .leaf::before { content: ""; position: absolute; left: -29px; top: 27px; width: 28px; border-top: 2px solid var(--link); }
   .map .leaf { position: relative; }
   .map .under .leaf::before { top: 16px; }
 
   .list .branch { display: grid; gap: 8px; }
   .list .node, .list .leaf { width: 100%; }
   .list .face { grid-template-columns: 90px minmax(0, 1fr) 190px; align-items: center; gap: 12px; padding-block: 8px; }
-  .list .progress { margin: 0; }
+  .list .face .progress { margin: 0; gap: 2px; }
   .list .fold { top: 6px; }
-  .list .under { display: grid; gap: 8px; margin: 8px 0 4px 18px; padding-left: 16px; border-left: 1.5px solid var(--border); }
+  .list .under { display: grid; gap: 8px; margin: 8px 0 4px 18px; padding-left: 16px; border-left: 2px solid var(--link); }
 
   .loose { margin-top: 18px; }
   .loose h3 { margin: 0 0 8px; font-size: 15px; }

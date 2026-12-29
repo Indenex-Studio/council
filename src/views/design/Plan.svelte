@@ -36,6 +36,7 @@
       picture = all;
     } catch { /* The cards do without. */ }
   }
+  const partOf = (c: PlanCard) => plan?.parts.find(p => p.id === c.part)?.title;
   const pictureOf = (c: PlanCard) => c.workers.flatMap(w => picture.get(w.id) ?? []).sort((a, b) => b.at - a.at)[0];
   /** One change at a time. An answer that was asked for earlier never replaces a newer one. */
   async function change(what: () => Promise<Plan>): Promise<boolean> {
@@ -144,7 +145,7 @@
     <div class="bar">
       <div class="views" role="group" aria-label="Show">
         <button aria-pressed={view === "board"} onclick={() => (view = "board")}>Board</button>
-        <button aria-pressed={view === "model"} onclick={() => (view = "model")}>Design model</button>
+        <button aria-pressed={view === "model"} onclick={() => (view = "model")}>Design tree</button>
         <button aria-pressed={view === "docs"} onclick={() => { doc = null; view = "docs"; }}>Design docs{#if behind}<span class="mark">{behind} to check</span>{/if}</button>
         <button aria-pressed={view === "activity"} onclick={() => (view = "activity")}>Activity</button>
       </div>
@@ -219,6 +220,7 @@
     ondragstart={e => { dragged = c.id; e.dataTransfer?.setData("text/plain", c.title); }} ondragend={() => (dragged = over = null)} onclick={e => show(c, e.currentTarget)}>
     <span class="top"><span class="kind">{c.category ?? (c.kind === "pull_request" ? "Pull request" : "No kind yet")}</span><span class="muted">{c.number ? "#" + c.number : ""}</span></span>
     <strong>{c.title}</strong>
+    {#if partOf(c) && !rows}<span class="reason">{partOf(c)}</span>{/if}
     {#if pictureOf(c)}<img src={visualUrl(pictureOf(c)!.id)} alt="" loading="lazy" />{/if}
     {#if c.tags.length}<span class="tags">{#each c.tags.slice(0, 4) as t}<span>{t}</span>{/each}{#if c.tags.length > 4}<span>+{c.tags.length - 4}</span>{/if}</span>{/if}
     {#if c.waiting}<span class="reason bad">{c.waiting}</span>
