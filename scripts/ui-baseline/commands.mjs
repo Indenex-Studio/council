@@ -55,7 +55,7 @@ export const LOCAL = words(`
   artifact_create artifact_save artifact_rename project_create project_update project_delete
   file_upload file_delete thread_remove chat_image_add clipboard_image visual_delete visual_upload
   knowledge_save knowledge_update knowledge_delete index_update index_delete
-  parked_add parked_update parked_delete runners_patterns devices_set devices_default backup_configure
+  parked_add parked_update parked_delete parked_move_many parked_delete_many runners_patterns devices_set devices_default backup_configure
   orchestration_set orchestration_archive orchestration_restore
   design_enable design_import design_cancel design_switch design_clear design_entry_save design_entry_delete
   design_plan_drop design_plan_doc_save design_plan_part_save design_plan_part_remove design_plan_file

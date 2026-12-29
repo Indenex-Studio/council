@@ -1539,6 +1539,22 @@ pub fn parked_delete(st: State<'_, Shared>, id: String) -> R<()> {
     Ok(())
 }
 
+/// Move many cards at once. Returns how many changed.
+#[tauri::command]
+pub fn parked_move_many(st: State<'_, Shared>, project_id: String, ids: Vec<String>, status: String) -> R<usize> {
+    let n = st.store.move_parked(&project_id, &ids, &status).map_err(err)?;
+    crate::parking::changed(&st, &project_id);
+    Ok(n)
+}
+
+/// Delete many cards for good. Returns how many were deleted.
+#[tauri::command]
+pub fn parked_delete_many(st: State<'_, Shared>, project_id: String, ids: Vec<String>) -> R<usize> {
+    let n = st.store.delete_parked_many(&project_id, &ids).map_err(err)?;
+    crate::parking::changed(&st, &project_id);
+    Ok(n)
+}
+
 /// Look through the project's recent conversations for side ideas now. Returns how many were added.
 #[tauri::command]
 pub async fn parked_scan(st: State<'_, Shared>, project_id: String) -> R<usize> {

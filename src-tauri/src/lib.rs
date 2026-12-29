@@ -267,6 +267,8 @@ pub fn run() {
             commands::parked_add,
             commands::parked_update,
             commands::parked_delete,
+            commands::parked_move_many,
+            commands::parked_delete_many,
             commands::parked_scan,
             commands::voice_status,
             commands::voice_download,

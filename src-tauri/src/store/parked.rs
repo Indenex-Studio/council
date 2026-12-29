@@ -91,6 +91,41 @@ impl Store {
         self.parked_one(id)
     }
 
+    /// Move many cards at once, all or none. Returns how many changed: cards that are gone, in another
+    /// project or already there don't count, and keep their place on the board.
+    pub fn move_parked(&self, project_id: &str, ids: &[String], status: &str) -> Result<usize> {
+        if !PARK_STATUSES.contains(&status) {
+            bail!("status must be one of {}", PARK_STATUSES.join(", "));
+        }
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let now = now_ms();
+        let mut n = 0;
+        {
+            let mut q = tx.prepare("UPDATE parked SET status = ?3, updated_at = ?4 WHERE id = ?1 AND project_id = ?2 AND status <> ?3")?;
+            for id in ids {
+                n += q.execute(params![id, project_id, status, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Delete many cards for good, all or none. Returns how many were deleted.
+    pub fn delete_parked_many(&self, project_id: &str, ids: &[String]) -> Result<usize> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let mut n = 0;
+        {
+            let mut q = tx.prepare("DELETE FROM parked WHERE id = ?1 AND project_id = ?2")?;
+            for id in ids {
+                n += q.execute(params![id, project_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     pub fn delete_parked(&self, id: &str) -> Result<()> {
         self.conn().execute("DELETE FROM parked WHERE id = ?1", [id])?;
         Ok(())
@@ -125,5 +160,25 @@ mod tests {
         assert_eq!(s.park_scan("t1").unwrap().unwrap().0, 5);
         s.delete_parked(&a.id).unwrap();
         assert!(s.parked(&p.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn many_at_once_stay_in_their_project() {
+        let s = Store::in_memory().unwrap();
+        let project = |name: &str| s.create_project(&crate::store::ProjectInput { name: name.into(), short: name.to_lowercase(), ..Default::default() }).unwrap().id;
+        let (p, other) = (project("P"), project("Q"));
+        let add = |project_id: &str, title: &str| s.add_parked(NewParked { project_id, title, ..Default::default() }).unwrap().unwrap().id;
+        let ids = vec![add(&p, "one"), add(&p, "two"), add(&other, "three"), "gone".to_string()];
+        add(&p, "four");
+
+        assert!(s.move_parked(&p, &ids, "nope").is_err());
+        assert_eq!(s.move_parked(&p, &ids, "dropped").unwrap(), 2);
+        assert_eq!(s.move_parked(&p, &ids, "dropped").unwrap(), 0, "already there");
+        assert_eq!(s.parked(&p).unwrap().iter().filter(|c| c.status == "dropped").count(), 2);
+        assert_eq!(s.parked(&other).unwrap()[0].status, "parked");
+
+        assert_eq!(s.delete_parked_many(&p, &ids).unwrap(), 2);
+        assert_eq!(s.parked(&p).unwrap().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["four"]);
+        assert_eq!(s.parked(&other).unwrap().len(), 1);
     }
 }
