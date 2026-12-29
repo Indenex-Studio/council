@@ -33,9 +33,11 @@ fn a_pass_answers_every_finding_it_may_answer() {
     assert!(pass(&[1]).unwrap_err().0.contains("problem 3"));
     // F2 was found by somebody else at this very commit, so this reviewer can't settle it.
     assert_eq!(pass(&[1, 2, 3]).unwrap().close, [1, 3]);
-    // A failure keeps what it says nothing about.
-    let fail = judge(&known, true, "me", "now", false, "no", &Report { resolved: vec![1], strict: true, ..Default::default() }).unwrap();
-    assert_eq!((fail.close, fail.add.len()), (vec![1], 0));
+    // A failure has to say what it is about, and keeps what it says nothing about.
+    let fail = |still: &[i64]| judge(&known, true, "me", "now", false, "no", &Report { resolved: vec![1], still_open: still.to_vec(), strict: true, ..Default::default() });
+    assert!(fail(&[]).is_err());
+    let left = fail(&[2]).unwrap();
+    assert_eq!((left.close, left.add.len(), left.reopen, left.stands), (vec![1], 0, vec![2], vec![3]));
 }
 
 #[test]
@@ -167,4 +169,35 @@ fn each_account_reads_all_of_critical_work_before_it_rechecks() {
     say(&store, &t, &b, &s2, false, Report { still_open: vec![1], strict: true, ..Default::default() }).unwrap();
     assert_eq!(modes(&s3, &[&a.id, &b.id]), [since("1"), since("2")], "each from what it saw last");
     assert_eq!(modes(&s3, &["somebody"]), [since("2")], "two have read all of it");
+}
+
+#[test]
+fn prose_in_a_failed_recheck_reaches_the_owner() {
+    let (_d, _db, store, t) = worker();
+    let (s1, s2) = ("1".repeat(40), "2".repeat(40));
+    let (a, b) = (reviewer(&store, &t, 1), reviewer(&store, &t, 2));
+    let f = New { problem: "Rounds down".into(), steps: "s".into(), acceptance: "a".into(), ..Default::default() };
+    say(&store, &t, &a, &s1, false, Report { findings: vec![f], strict: true, ..Default::default() }).unwrap();
+    enrol(&store, &b, &json!({"review": {"target": t.id, "sha": s2, "mode": "focused", "since": s1}})).unwrap();
+    let text = "F1 is fixed, but the correction deletes the user's data on save.\nCOUNCIL_VERDICT: FAIL";
+    record(&store, &t, &b, "R", false, text, json!({"passed": false, "commit": s2, "by_thread": b.id, "by_account": b.id}), &Report::from_text(text)).unwrap();
+    let open: Vec<String> = findings(&store, &t.id).unwrap().iter().filter(|f| f.open()).map(Finding::text).collect();
+    assert!(open.iter().any(|p| p.contains("deletes the user's data")), "the owner is sent only: {open:?}");
+    // One with Council's tools is asked for what it left out.
+    let c = reviewer(&store, &t, 3);
+    let e = say(&store, &t, &c, &"3".repeat(40), false, Report { strict: true, ..Default::default() }).unwrap_err();
+    assert!(e.is::<Incomplete>() && format!("{e}").contains("still_open"), "{e:#}");
+}
+
+#[test]
+fn a_repeated_title_keeps_its_new_evidence() {
+    let (_d, _db, store, t) = worker();
+    let (s1, s2, s3) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+    let (a, b, c) = (reviewer(&store, &t, 1), reviewer(&store, &t, 2), reviewer(&store, &t, 3));
+    let f = |steps: &str| New { problem: "The proof fails".into(), steps: steps.into(), acceptance: "a".into(), kind: "regression".into(), ..Default::default() };
+    say(&store, &t, &a, &s1, false, Report { findings: vec![f("types")], strict: true, ..Default::default() }).unwrap();
+    say(&store, &t, &b, &s2, true, Report { resolved: vec![1], strict: true, ..Default::default() }).unwrap();
+    say(&store, &t, &c, &s3, false, Report { findings: vec![f("migration test loses rows")], strict: true, ..Default::default() }).unwrap();
+    let open: Vec<String> = findings(&store, &t.id).unwrap().iter().filter(|f| f.open()).map(Finding::text).collect();
+    assert!(open.iter().any(|p| p.contains("loses rows")), "the owner is sent only: {open:?}");
 }

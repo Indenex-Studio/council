@@ -573,7 +573,7 @@ async fn a_pause_starts_nothing_and_loses_nothing_until_it_is_resumed() {
     let r = owned(2, 1);
     let st = r.st();
     let running = spawn(&r, "Running", "Do it. [hang]", &["a"], json!({})).await;
-    until("it to run", LIMIT, || (r.status(&running) == "working").then_some(())).await;
+    until("it to run", LIMIT, || (r.status(&running) == "working" && r.control().join("launches.log").exists()).then_some(())).await;
     let queued = spawn(&r, "Queued", "Do it.", &["a"], json!({})).await;
     assert_eq!(r.status(&queued), "queued");
     let cloud = {
@@ -908,4 +908,38 @@ async fn an_automatic_review_meets_the_exclusion_when_it_is_started_again() {
     r.st().store.conn().execute("DELETE FROM review_rounds", []).unwrap();
     assert!(launch(&w[0].0.id, &r.reviewers[0]).is_err(), "nor by its origin alone");
     std::fs::write(&w[0].3, "").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_request_finds_the_worker_that_a_restart_stopped() {
+    let r = owned(3, 1);
+    let args = brief_for(&r, "Once", "[hang]", &["a"], json!({}));
+    let first = tool(&r, "spawn_worker", args.clone()).await.unwrap()["id"].as_str().unwrap().to_string();
+    until("it to run", LIMIT, || (r.status(&first) == "working").then_some(())).await;
+    // Its process ends with Council, and startup marks what was running (state.rs, lib.rs).
+    stop(r.st(), &first).await.unwrap();
+    until("it to end", LIMIT, || (r.status(&first) == "stopped").then_some(())).await;
+    r.st().store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&first]).unwrap();
+    assert_eq!(r.st().store.mark_threads_interrupted().unwrap(), [first.clone()]);
+    delivery::restarted(&r.st().store);
+    let again = tool(&r, "spawn_worker", args).await.unwrap();
+    std::fs::write(r.control().join("unhang"), "").unwrap();
+    assert_eq!(again["id"], json!(first), "a second worker: {:?}", r.summary());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_is_not_finished_with_a_part_still_open() {
+    let r = owned(4, 1);
+    let owner = spawn(&r, "Whole", "Build it. writes:src/core.rs", &["src/core.rs"], json!({})).await;
+    let w = next_review(&r, 1).await;
+    let part = tool(&r, "spawn_worker", brief_for(&r, "Icons", "Draw them. [hang] writes:src/icons.rs", &["src/icons.rs"], json!({"part_of": owner, "output": "Icons", "why_parallel": "Saves an hour"}))).await.unwrap()["id"].as_str().unwrap().to_string();
+    until("the part to run", LIMIT, || (r.status(&part) == "working").then_some(())).await;
+    answer(&r, &w[0], json!({})).await.unwrap();
+    beats(&r, 10).await;
+    let (status, p, o) = (r.status(&owner), delivery::part(&r.st().store, &part).unwrap().unwrap(), overview(&r, &owner));
+    std::fs::write(r.control().join("unhang"), "").unwrap();
+    assert_ne!(status, "done", "part {p:?}; publication {} next {}", o["publication"], o["next"]);
+    assert_eq!((&o["publication"], &o["assignment"]), (&json!("not eligible yet"), &json!("open")));
+    finish(&r, "the whole", || r.status(&owner) == "done" && r.status(&part) == "done").await;
+    assert_eq!(delivery::part(&r.st().store, &part).unwrap().unwrap().state, "integrated");
 }

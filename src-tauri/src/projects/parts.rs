@@ -19,6 +19,7 @@ pub(crate) fn check(st: &AppState, project: &str, args: &Value, owner: &Thread) 
     ensure!(args["dependencies"].as_array().is_none_or(Vec::is_empty) || !args["dependencies"].as_array().unwrap().iter().any(|d| d == &json!(owner.id)), "A part can't wait for its own owner to finish");
     ensure!(owner.project_id == project && delivery::enrolled(&st.store, &owner.id)?, "Thread {} doesn't own a deliverable, so nobody would take the part in", owner.number);
     ensure!(owner.status != "done", "Thread {} is already done", owner.number);
+    ensure!(owner.pr_url.is_none(), "Thread {} already has its pull request, which could merge without the part. Give the work to it with message_worker, or start separate work", owner.number);
     ensure!(delivery::part(&st.store, &owner.id)?.is_none(), "Thread {} is a part itself. Give the work to the owner of the whole", owner.number);
     let files = |v: &Value| -> Vec<String> { v["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect() };
     let mine = files(args);

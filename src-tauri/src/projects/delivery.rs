@@ -330,7 +330,7 @@ pub(crate) enum Request {
 
 /// Claim one spawn request. A repeated one finds the first one's worker, also after a restart.
 /// `named` is the caller's own ID and stands for good; otherwise only work that hasn't ended counts
-/// as the same.
+/// as the same. One that stopped hasn't: a restart stops whatever ran, and its files are still there.
 pub(crate) fn request(store: &Store, project: &str, key: &str, named: bool) -> Result<Request> {
     let mut c = store.conn();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -341,7 +341,7 @@ pub(crate) fn request(store: &Store, project: &str, key: &str, named: bool) -> R
         Some((Some(id), _)) => {
             let status: Option<String> = tx.query_row("SELECT status FROM threads WHERE id=?1", [&id], |r| r.get(0)).optional()?;
             match status.as_deref() {
-                Some(s) if named || !matches!(s, "done" | "failed" | "stopped") => Request::Existing(id),
+                Some(s) if named || !matches!(s, "done" | "failed") => Request::Existing(id),
                 _ => Request::Mine,
             }
         }
@@ -706,9 +706,10 @@ fn judge(known: &[Finding], focused: bool, reviewer: &str, sha: &str, passed: bo
         }
         add.push(f);
     }
-    if add.is_empty() && still.is_empty() && left.is_empty() {
+    // Without either, what it wrote may be about something new. An open finding must not hide that.
+    if add.is_empty() && still.is_empty() {
         if r.strict {
-            return incomplete("a failure needs at least one finding, or an open one that is still open".into());
+            return incomplete("a failure needs at least one finding, or `still_open` with each open one that isn't fixed".into());
         }
         add.push(New { problem: summary.chars().take(2000).collect(), kind: if focused { "regression" } else { "review" }.into(), ..Default::default() });
     }
@@ -745,6 +746,10 @@ pub(crate) fn record(store: &Store, t: &Thread, reviewer: &Thread, by: &str, pas
         for f in &change.add {
             if let Some(same) = known.iter().find(|k| same_problem(&k.problem, &f.problem)) {
                 reopen.push(same.number);
+                // The same title can stand for another cause, so what is new is added to what is known.
+                let more = |old: &str, new: &str| if new.is_empty() || old.contains(new) { old.to_string() } else if old.is_empty() { new.to_string() } else { format!("{old}\nAt {}: {new}", &sha[..8.min(sha.len())]) };
+                tx.execute("UPDATE review_findings SET steps=?3,acceptance=?4,evidence=?5 WHERE thread_id=?1 AND number=?2",
+                    params![t.id, same.number, more(&same.steps, &f.steps), more(&same.acceptance, &f.acceptance), more(&same.evidence, &f.evidence)])?;
                 continue;
             }
             next += 1;
@@ -895,10 +900,11 @@ pub(crate) fn overview_of(st: &AppState, t: &Thread, now: i64) -> Result<Value> 
     };
     let run = execution(st, t);
     let hold = super::auto_publish::held(st, &t.id);
+    let waits_for_part = parts.iter().any(Part::open);
     let publication = match (&t.pr_url, &hold, review) {
         (Some(_), ..) => "pull request open",
         (None, Some(_), _) => "on hold",
-        (None, None, "passed") => "ready for a pull request",
+        (None, None, "passed") if !waits_for_part => "ready for a pull request",
         _ => "not eligible yet",
     };
     let waiting = if t.status == "queued" { super::queue::waiting_for(st, t) } else { None };
@@ -915,7 +921,6 @@ pub(crate) fn overview_of(st: &AppState, t: &Thread, now: i64) -> Result<Value> 
     if t.error.is_some() && run == "failed" { blockers.push(t.error.clone().unwrap_or_default()); }
     let escalated = asks.iter().rev().find(|a| a.action == "escalate" && (Some(a.sha.as_str()) == ready.as_deref() || a.sha.is_empty() || Some(&a.sha) == head.as_ref()));
     if let Some(e) = escalated.filter(|_| t.status != "done") { blockers.push(e.detail.clone().unwrap_or_default()); }
-    let waits_for_part = parts.iter().any(Part::open);
     let numbered = |id: &str| store.thread(id).map_or(0, |t| t.number);
     let (who, action) = if t.status == "done" && review != "passed" && own_part.is_none() {
         ("nobody", "Closed without an accepted review".to_string())
@@ -927,7 +932,7 @@ pub(crate) fn overview_of(st: &AppState, t: &Thread, now: i64) -> Result<Value> 
         ("coordinator", "Decide how to go on".into())
     } else if t.status == "queued" {
         ("council", "Start it when it is free to go".into())
-    } else if review == "passed" {
+    } else if review == "passed" && !waits_for_part {
         match (&t.pr_url, &hold) {
             (Some(_), _) => ("you", "Review the pull request".into()),
             (None, Some(why)) => ("you", format!("On hold: {why}")),
@@ -974,7 +979,7 @@ pub(crate) fn overview_of(st: &AppState, t: &Thread, now: i64) -> Result<Value> 
         "id": t.id, "number": t.number, "title": t.title, "backend": t.backend, "account": account, "cloud": t.cloud,
         "branch": t.branch, "head": head, "pr_url": t.pr_url,
         "acceptance": facts["acceptance"],
-        "assignment": if t.status == "done" { "closed" } else if review == "passed" { "accepted" } else { "open" },
+        "assignment": if t.status == "done" { "closed" } else if review == "passed" && !waits_for_part { "accepted" } else { "open" },
         "execution": run,
         "files": {"paths": files, "held": dispatch::holds_files(store, t)?},
         "review": review, "publication": publication,

@@ -29,7 +29,10 @@ Installing this version doesn't choose for you: without a choice any provider ma
 **Pause project** starts nothing new and sends nothing: no worker, message, review, retry, reminder or
 pull request. Local workers stop with their files in place. Council can't stop cloud tasks, so the
 notice lists those that may still run, and keeps what they push. Open approvals stay open, and a worker
-that gets its answer meanwhile stops until the resume. **Resume**
+that gets its answer meanwhile stops until the resume. A launch or a publication that is under way stops
+before its next step and goes on after the resume. One request that is already on its way to GitHub or a
+provider can still arrive. A `cleared` label that arrives this way is taken off again. Only your own click opens a pull
+request in a paused project. **Resume**
 reads branches and verdicts again before anything starts. In Remote there is no button: ask the
 coordinator to pause.
 
@@ -41,9 +44,11 @@ coordinator to pause.
 2. **Parts are the exception.** A second worker needs an owner to integrate it, an output, a reason to
    run in parallel, and files the owner doesn't write. A part gets no review or pull request of its own.
    It is finished when its commit is in the owner's branch. A handover that fails stays open and is
-   tried again.
+   tried again. The owner isn't finished or published while a part is open, also one that was added during
+   its review. Work that has its pull request takes no new parts.
 3. **One request, one worker.** `spawn_worker` claims the request before it starts anything, so a
-   repeated call finds the first worker, also after a restart.
+   repeated call finds the first worker, also when a restart stopped it. To start over, mark that one
+   done first.
 4. **Only finished work is reviewed.** The owner names the exact commit (`ready_for_review`, or
    `COUNCIL_READY: <sha>` as its last line). Other pushes are checkpoints. Council asks at most three
    times, then tells the coordinator.
@@ -52,7 +57,8 @@ coordinator to pause.
    lists at once, also when the second one had to wait. A recheck may fail only for an open finding, something a correction broke, or a safety,
    permission, data or publication fault. Anything else goes to the parking lot once.
 6. **A failure stands.** It takes the same reviewer at that commit, or a review of a new commit, to
-   settle it. A pass must name each open finding as resolved. A missing, blocked, stale or late verdict
+   settle it. A pass must name each open finding as resolved. A failure must name what it is about: a cloud
+   reviewer's plain words become a finding, and the owner also gets the reviewers' own words. A missing, blocked, stale or late verdict
    unlocks nothing, and findings in a late failure are kept.
 7. **Letting files go finishes nothing.** Assignment, session, files, review and publication are
    separate states. A lost cloud task is shown as *may still be running*, never as stopped.

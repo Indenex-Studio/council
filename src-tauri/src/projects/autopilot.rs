@@ -1340,7 +1340,8 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                 return escalate(st, sink, t, &head, "it still has uncommitted changes after being asked to commit them").await;
             }
         }
-        Step::Review { .. } if f.owned && parts::take_in(st, sink, t, &head).await? > 0 => parts::report_missing(st, sink, t, &head)?,
+        // A part can be added, or hand in something newer, while its owner is under review.
+        Step::Review { .. } | Step::Done if f.owned && parts::take_in(st, sink, t, &head).await? > 0 => parts::report_missing(st, sink, t, &head)?,
         Step::Review { count } => start_reviews(st, sink, t, &head, count, f.reviewers, false).await?,
         Step::HandOver => parts::hand_over(st, sink, t, &head).await?,
         Step::AskReady => {
@@ -1398,6 +1399,13 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                     text.push_str(&format!("This is everything the review found. The next one only checks these {} finding(s) and what your corrections touch, so fix the cause of each, show its acceptance test passing, and change nothing else. Hand the corrected commit in the same way as before.\n", numbered.len()));
                     for finding in &numbered {
                         text.push_str(&format!("\n- {}", finding.text()));
+                    }
+                    let words: Vec<_> = findings.iter().filter(|w| !numbered.iter().any(|f| f.problem.contains(w.trim()))).collect();
+                    if !words.is_empty() {
+                        text.push_str("\n\nThe reviewers' own words, in case they say more than the list:\n");
+                        for w in words {
+                            text.push_str(&format!("\n- {w}"));
+                        }
                     }
                 }
                 send_step(st, sink, &t.id, &text, || release(st, &t.id, &head, "correct")).await?;

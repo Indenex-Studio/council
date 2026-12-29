@@ -335,6 +335,8 @@ async fn look(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, bas
         Step::Pass => Ok(true),
         // Its worker is about to push, and a merge would get in the way of that.
         _ if busy(st, &workers)? => Ok(false),
+        // Paused since this pass began.
+        _ if super::pause::is(st, &p.id) => Ok(false),
         Step::Update => {
             if book.updates_since(book.now - PASS)? >= UPDATES {
                 return Ok(false);
@@ -439,6 +441,9 @@ async fn start(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, ro
     }
     if runs.len() >= 3 && runs.iter().take(3).all(|r| r.failed) {
         tell_daily(st, sink, p, book, "failing", format!("The last three passes of {}'s merge robot failed ({}). Cleared pull requests don't merge until that is fixed.", book.repo, runs[0].url)).await?;
+    }
+    if super::pause::is(st, &p.id) {
+        return Ok(());
     }
     book.write(0, "", "pass")?;
     match robot::start(st, book.repo, robot, base).await {

@@ -240,7 +240,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
         if let Err(e) = publish(st, sink, &t, &sha).await {
             eprintln!("council: couldn't publish thread {}: {e:#}", t.number);
             // A failure that may pass is tried again. Any other one is told about, once.
-            if !autopilot::may_pass(&e) && !e.is::<publication::Underway>() && held(st, &t.id).is_none() {
+            if !autopilot::may_pass(&e) && !e.is::<publication::Underway>() && !super::pause::caused(&e) && held(st, &t.id).is_none() {
                 let text = format!(
                     "Council couldn't open or update the pull request of thread {} \"{}\" by itself, though {} passed review: {e:#}. Settle that yourself, with a new review if this one no longer counts, then call open_pr. Don't ask the user to approve that.",
                     t.number, t.title, &sha[..8.min(sha.len())],

@@ -46,6 +46,22 @@ pub(crate) fn is(st: &AppState, project: &str) -> bool {
     get(&st.store, project).map_or(true, |p| p.is_some())
 }
 
+/// Starts the error of work that a pause stopped on its way. It says nothing about the work itself.
+pub(crate) const STOPPED: &str = "The project was paused meanwhile";
+
+/// For work that takes many steps: asked again right before each one that changes something.
+pub(crate) fn going(st: &AppState, project: &str) -> Result<()> {
+    anyhow::ensure!(!is(st, project), "{STOPPED}, so Council stopped here. It goes on after the resume");
+    Ok(())
+}
+
+/// Whether `e` only says that the project is paused.
+pub(crate) fn caused(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<crate::orchestration::dispatch::Held>()).any(|h| h.0 == REASON
+        || serde_json::from_str::<Value>(&h.0).is_ok_and(|v| v.as_array().is_some_and(|a| a.iter().any(|b| b["reason"] == REASON))))
+        || format!("{e:#}").contains(STOPPED)
+}
+
 /// The planner's answer for a worker of a paused project.
 pub(crate) fn plan(t: &Thread) -> Value {
     json!({"ready": [], "assignments": {}, "reviews": [], "briefs": {}, "reason": REASON,
@@ -245,6 +261,9 @@ pub(super) async fn finish(st: &Arc<AppState>, sink: &Sink, project: &str, since
     }
     coordinator::note(st, sink, project, text).await;
     st.store.conn().execute("DELETE FROM project_pauses WHERE project_id=?1 AND since=?2 AND json_extract(body,'$.resuming')=1", params![project, since])?;
+    // What the pause stopped on its way is looked at in the next pass, not half an hour later.
+    let ids: Vec<String> = st.store.threads(Some(project))?.into_iter().map(|t| t.id).collect();
+    st.claude_polls.lock().unwrap_or_else(|p| p.into_inner()).retain(|key, _| !ids.iter().any(|id| key.contains(id.as_str())));
     sink("projects-changed", json!({}));
     let (st2, sink2, id) = (st.clone(), sink.clone(), project.to_string());
     tokio::spawn(async move {

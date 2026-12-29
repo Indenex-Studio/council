@@ -146,6 +146,24 @@ pub(super) fn stop_waiting(st: &AppState) -> bool {
 /// A launch failed with `e`. True when the provider was never asked for anything and the cause can
 /// pass: the worker is back in the cloud queue and starts again after a wait.
 pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &anyhow::Error) -> bool {
+    // Paused before anything was sent: it keeps its place, and that is no failed try.
+    if super::pause::caused(e) {
+        let queue = st.queue_lock.lock().await;
+        if !st.store.requeue_unsent_cloud(t).unwrap_or(false) {
+            return false;
+        }
+        if let Err(e) = crate::optimization::admission::never_launched(st, t) {
+            eprintln!("council: could not return cloud launch {} to the queue: {e:#}", t.number);
+        }
+        let _ = super::queue::stage(st, sink, t);
+        drop(queue);
+        super::note(st, sink, &t.id, "The project was paused before this cloud launch was sent. It starts after the resume.");
+        super::worker::emit(sink, &t.id, "status", serde_json::json!({"status":"queued","generation":t.generation,"project_id":t.project_id}));
+        super::status_changed(st, &t.id, "starting", "queued");
+        // The resume may have come and gone already.
+        super::queue::recheck_after(st.clone(), sink.clone(), 50);
+        return true;
+    }
     // A lock file that a killed git left in the launcher checkout goes away too (`prepare_launcher`).
     if !super::autopilot::may_pass(e) && !format!("{e:#}").contains(".lock': File exists") {
         return false;

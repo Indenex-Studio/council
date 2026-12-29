@@ -384,3 +384,65 @@ async fn a_launch_goes_back_to_the_queue_in_one_step() {
     drop(one);
     until("the launch", || st.store.thread(&t.id).unwrap().status == "cloud_pending").await;
 }
+
+/// Pausing while a cloud worker's checkout is still being prepared: nothing was asked of Claude yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_during_a_cloud_launch_keeps_the_work_queued() {
+    let (_d, st, sink, proj) = web_fixture();
+    let one = st.cloud_start.clone().try_lock_owned().unwrap();
+    let mut req = new(&proj, &st, BackendKind::Claude, "x");
+    req.cloud = true;
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    let claimed = {
+        let _pass = st.queue_lock.lock().await;
+        assert!(crate::optimization::admission::claim(&st, &t).unwrap());
+        claim_cloud_launch(&st, &t).unwrap().unwrap()
+    };
+    pause::pause(&st, &sink, &proj.id, Some("stop")).await.unwrap();
+    let e = run_cloud_launch(&st, &sink, claimed).await;
+    drop(one);
+    let paused = st.store.thread(&t.id).unwrap();
+    pause::resume(&st, &sink, &proj.id).await.unwrap();
+    for _ in 0..20 {
+        heartbeat::tick(&st, &sink, now_ms(), false).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after = st.store.thread(&t.id).unwrap();
+    let notes = format!("{:?}", st.pending_notes.lock().unwrap());
+    assert!(paused.status == "queued" && after.status == "cloud_pending", "paused: {} ({:?}); after the resume: {} ({:?}); launch said {e:?}; coordinator notes {notes}", paused.status, paused.error, after.status, after.error);
+}
+
+/// The same for Codex: before Council registers the launch, and just before its CLI is started.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_during_a_codex_launch_keeps_the_work_queued() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, sink, proj) = web_fixture();
+    let (early, _) = queued_cloud_worker(&st, &proj, "codex/dm-1-early");
+    st.store.conn().execute("UPDATE threads SET cloud_phase='pending',started_at=NULL WHERE id=?1", [&early.id]).unwrap();
+    let claimed = claim_cloud_launch(&st, &early).unwrap().unwrap();
+    pause::pause(&st, &sink, &proj.id, None).await.unwrap();
+    run_cloud_launch(&st, &sink, claimed).await.unwrap();
+    assert_eq!(st.store.thread(&early.id).unwrap().status, "queued", "{:?}", texts(&st, &early.id));
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&early.id]).unwrap();
+    pause::resume(&st, &sink, &proj.id).await.unwrap();
+
+    let (late, codex) = new_cloud_worker(&st, &proj, "codex/dm-2-late");
+    st.store.conn().execute("UPDATE threads SET status='queued' WHERE id=?1", [&late.id]).unwrap();
+    assert!(queue::stage(&st, &sink, &st.store.thread(&late.id).unwrap()).unwrap());
+    st.store.conn().execute("UPDATE threads SET status='starting' WHERE id=?1", [&late.id]).unwrap();
+    let (launcher, slow, log) = (d.path().join("launcher"), d.path().join("codex-slow"), d.path().join("asked"));
+    fake_launcher(&launcher);
+    std::fs::write(&slow, format!("#!/bin/sh\ncase \"$*\" in *build*) echo task >> {0};; *) touch {0}.probe; sleep 1;; esac\nexec \"{1}\" \"$@\"\n", log.display(), fake("fake_codex_cloud.sh"))).unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = worker::CloudLaunch { program: slow, account: codex, cwd: launcher, env: None, model: None };
+    worker::spawn_cloud(st.clone(), sink.clone(), late.id.clone(), late.generation, launch, Some("build the thing".into()), true).await.unwrap();
+    let probe = d.path().join("asked.probe");
+    until("the probe", || probe.exists()).await;
+    pause::pause(&st, &sink, &proj.id, None).await.unwrap();
+    until("the launch to stop", || st.store.thread(&late.id).unwrap().status == "failed").await;
+    until("it to be cleaned up", || st.workers.try_lock().is_ok_and(|w| !w.contains_key(&late.id))).await;
+    cloud_rescue::requeue_refused(&st, &sink).await;
+    assert_eq!(st.store.thread(&late.id).unwrap().status, "queued", "{:?}", texts(&st, &late.id));
+    assert!(!log.exists(), "Codex was asked for a task in a paused project");
+    assert_eq!(cloud_capacity::account_hold(&st, late.account_id.as_deref().unwrap()), None, "no refusal by Codex");
+}

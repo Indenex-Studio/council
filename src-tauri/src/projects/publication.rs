@@ -19,6 +19,8 @@ pub struct Approval {
     on_github: bool,
     /// Council publishes this by itself, so a message to the worker since its review stops it.
     pub(super) unattended: bool,
+    /// The user's own click, which also counts in a paused project.
+    by_user: bool,
 }
 
 /// Somebody else publishes the same work, which says nothing about it.
@@ -79,6 +81,8 @@ fn settled(st: &AppState, t: &Thread, head: &str, review: &Item) -> Result<()> {
     if crate::orchestration::dispatch::critical(&st.store, t)? && super::delivery::enrolled(&st.store, &t.id)? {
         ensure!(super::delivery::whole_readers(&items) >= 2, "Critical work has to be read in full by two accounts, and so far only one did");
     }
+    let parts: Vec<String> = super::delivery::parts_of(&st.store, &t.id)?.into_iter().filter(super::delivery::Part::open).map(|p| p.output).collect();
+    ensure!(parts.is_empty(), "Parts of this work aren't in its branch yet: {}. Take them in, or settle them with settle_part", parts.join("; "));
     let open = super::delivery::open_ids(&st.store, &t.id)?;
     ensure!(open.is_empty(), "Review findings are still open: {}. A review has to confirm each one resolved", open.join(", "));
     Ok(())
@@ -115,6 +119,7 @@ async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
         signoff,
         on_github: false,
         unattended: false,
+        by_user: false,
     };
     approval.check(st, t, None)?;
     Ok(approval)
@@ -126,7 +131,7 @@ pub(super) fn published(st: &AppState, t: &Thread, head: &str) -> Result<Approva
     ensure!(!(t.profile == "read_only" && t.cloud), "Read-only cloud workers are never published");
     let (review, signoff) = evidence_at(st, None, t, head)?;
     let repo = st.store.project(&t.project_id)?.github_repo.context("Set the project's GitHub repo first")?;
-    let approval = Approval { commit: head.to_owned(), repo, review, signoff, on_github: true, unattended: false };
+    let approval = Approval { commit: head.to_owned(), repo, review, signoff, on_github: true, unattended: false, by_user: false };
     approval.check(st, t, None)?;
     Ok(approval)
 }
@@ -294,7 +299,8 @@ pub async fn open_pr(
     super::auto_publish::release(st, thread_id)?;
     let mut t = st.store.thread(thread_id)?;
     github::reservation::verify(st, &mut t).await?;
-    let approved = capture(st, sink, &t).await?;
+    let mut approved = capture(st, sink, &t).await?;
+    approved.by_user = true;
     let destination = Destination::for_worker(st, &t, &approved.repo).await?;
     // This entry point asks nothing, so nobody has seen or approved a new name here.
     if let Some(old) = destination.former() {
@@ -339,7 +345,9 @@ async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sh
             return text;
         }
     }
-    let text = if let Err(e) = github::mark_ready(st, repo, url).await {
+    let text = if let Err(e) = check() {
+        format!("Couldn't clear {url} for merging: {e:#}.")
+    } else if let Err(e) = github::mark_ready(st, repo, url).await {
         format!("Couldn't mark {url} ready for review ({e:#}); it stays a draft.")
     } else {
         let branch = t.branch.as_deref().unwrap_or_default();
@@ -410,6 +418,9 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
     if let Some(why) = super::auto_publish::held(st, &t.id) {
         return Ok(format!("Its pull request is on hold ({why}), so Council didn't clear it."));
     }
+    if super::pause::is(st, &t.project_id) {
+        return Ok("The project is paused, so Council looks at its pull request after the resume.".into());
+    }
     let mut t = t.clone();
     github::reservation::verify(st, &mut t).await?;
     let approved = capture(st, sink, &t).await?;
@@ -430,7 +441,7 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
         return Ok(format!("Thread {} \"{}\" replaces or continues this work, so Council didn't clear {url}. Call open_pr if it should still merge on its own.", next.number, next.title));
     }
     github::verify_pr(st, destination.canonical(), t.branch.as_deref().unwrap_or_default(), t.base.as_deref().unwrap_or_default(), &url, &approved.commit).await?;
-    let check = || super::auto_publish::not_held(st, &t.id).and_then(|_| approved.check(st, &t, None).map(|_| ()));
+    let check = || super::auto_publish::not_held(st, &t.id).and_then(|_| super::pause::going(st, &t.project_id)).and_then(|_| approved.check(st, &t, None).map(|_| ()));
     check()?;
     Ok(clear(st, sink, &t, destination.canonical(), &url, &approved.commit, &check).await)
 }
@@ -588,6 +599,7 @@ pub(crate) async fn publish_reviewed(
     let _publishing = Publishing::start(st, t)?;
     let wanted = || {
         super::auto_publish::not_held(st, &t.id)?;
+        if !approved.by_user { super::pause::going(st, &t.project_id)? }
         if approved.unattended { super::clear_sweep::asked_for_more(st, t) } else { Ok(()) }
     };
     let check = || wanted().and_then(|_| approved.check(st, t, None).map(|_| ()));
@@ -681,8 +693,8 @@ pub(crate) async fn publish_reviewed(
     if let Err(e) = &result {
         // A GitHub that is slow or away says nothing about the review. It keeps counting for its
         // commit, and every check above runs again on the next try.
-        // Neither does a hold or a message that came in meanwhile.
-        if !super::autopilot::may_pass(e) && wanted().is_ok() {
+        // Neither does a hold, a message or a pause that came in meanwhile.
+        if !super::autopilot::may_pass(e) && !super::pause::caused(e) && wanted().is_ok() {
             invalidate(st, sink, &approved.review)?;
         }
         note(
