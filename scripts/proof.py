@@ -19,7 +19,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import socket
@@ -277,15 +276,15 @@ PASSING = ("/proc/", "/sys/", "/dev/", "/run/", "/var/run/", "/var/lock/", "/var
 PRIVATE = (".claude", ".codex")
 # What cargo writes to in its home while it runs, apart from the packages it unpacks there.
 CARGO_WRITES = (".global-cache", ".package-cache", ".package-cache-mutate", "registry/index", "registry/cache", "git/db")
-SHELLS = ("sh", "bash", "dash", "ksh", "zsh")
-# Commands that run what no word of a script names: text put together, or a program in another language.
-HIDES = r"eval|alias|trap|xargs|env|busybox|[gmn]?awk|perl[\d.]*|python[\d.]*|ruby[\d.]*|php[\d.]*|lua[\d.]*|tclsh[\d.]*|node|deno|bun"
+# The only shells whose scripts are read, by the whole path: they load nothing before a script unless they are told to.
+SHELLS = ("/bin/sh", "/usr/bin/sh", "/bin/dash", "/usr/bin/dash", "/bin/bash", "/usr/bin/bash")
+# Commands that take a program's text, or run what they are given in a way of their own.
+HIDES = (r"(ba|da|k|z|c|tc|fi|a)?sh|eval|xargs|env|busybox|toybox|flock|su|sudo|runuser|script|find|parallel|watch|make|cmake|ninja|git|ssh|[gmn]?awk|sed|ed|vim?|"
+         r"perl[\d.]*|python[\d.]*|ruby[\d.]*|php[\d.]*|lua[\d.]*|tclsh[\d.]*|expect|node|deno|bun|npm|npx")
 # Files that another program than a shell reads as code.
 CODE = r"\.(py[a-z]*|pth|[cm]?[jt]sx?|rb|p[lm]|php|lua|cmake|mk|tcl|awk|groovy)$"
-# What a settings file can't hold when it is only values: a way to load another file, a call, or a value put together.
-LOADS = r"[$`\\(]|\b(include|source|require|import|load|extends|exec|eval|preset|plugins?)\b|^\s*\.\s"
-# Variables that a shell sets itself, or a program on the way to a script.
-RESET = r"(?i)(npm_|cargo|rust|node|init_cwd|vitest|tauri|bash|pwd$|oldpwd$|ifs$|random$|[ep]?p?uid$|hostname$|shell|lineno$|seconds$|opt|(mach|os|host)type$|ps\d$|path$|_$|shlvl$)"
+# A text for Claude about its container, which no program reads as a setting.
+PROSE = ("CCR_AUTO_MODE_ENVIRONMENT",)
 ENTRY = r"(import [\w., ]+\s+)*from [\w.]+ import \w+\s+if __name__ == ['\"]__main__['\"]:\s+(sys\.argv\[0\] = [^\n]*\s+|if sys\.argv\[0\]\.endswith[^\n]*\s+(sys\.argv\[0\] = [^\n]*\s+)?|elif [^\n]*\s+)*sys\.exit\(\w+\(\)\)"
 # The options for Node that load no file.
 LOADS_NOTHING = (r"--(max-old-space-size|max-semi-space-size|stack-trace-limit)=\d+|--use-(openssl|bundled|system)-ca"
@@ -505,72 +504,56 @@ def came_with(path):
         return True
     if path.startswith(str((Path.home() / ".claude/rm-guard").resolve()) + "/"):  # hands on to the next `rm` on the PATH
         return True
-    return path.startswith(PACKAGED) and not path.startswith("/usr/local/") and answers(["dpkg-query", "-S", path]) is not None
+    if not path.startswith(PACKAGED) or path.startswith("/usr/local/"):
+        return False
+    package = (answers(["dpkg-query", "-S", path]) or "").split(": ")[0].split(", ")[0]
+    sums = package and answers(["dpkg-query", "--control-show", package, "md5sums"]) or ""
+    return f"{hashlib.md5(Path(path).read_bytes()).hexdigest()}  {path[1:]}" in sums.splitlines()  # and nobody changed it
 
 
-def words(path, text, environ):
-    """What a shell script names: the words of its commands, and the folders it goes to, as the shell itself would read
-    them. Nothing is run to find out. Unknown when a word only comes about when the script runs, or can be anything."""
-    def no(why):
-        raise Unknown(f"{path} {why}")
-    text = re.sub(r"(?m)^\s*#.*$", "", text)
-    if "\\\n" in text and "'" in text or re.search(r"""`|[@!+?*]\(|\w\([^)]|["'\\]#""", text):
-        no("can't be read for certain")
-    lexer = shlex.shlex(text.replace("\\\n", ""), posix=True, punctuation_chars="();<>|&\n")
-    lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t", True, ""
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        no("can't be read for certain")
-    local = set(re.findall(r"([A-Za-z_]\w*)\+?=", text)) | {w for w in tokens if re.fullmatch(r"[A-Za-z_]\w*", w)}
-    found, places, comment, before = [], [str(ROOT), str(ROOT / "src-tauri")], False, "\n"
-    for token in tokens:
-        operator = not token.strip("();<>|&\n")
-        if operator and "\n" in token:
-            comment = False
-        if not operator and "\n" in token:  # also behind a #, where a quote is only a letter
-            no("holds a text of more than one line")
-        if comment or token.startswith("#"):
-            comment = True
+def words(path, text):
+    """What a shell script names, if it is so plain that there is only one way to read it: comments, and commands by their
+    whole path with fixed words behind them. Everything else a shell can do is left unread, and Unknown: variables, folders
+    it goes to, other scripts it loads, escapes, lists of commands, and a word that holds a command of its own."""
+    found = []
+    for line in text.split("\n"):
+        line = line.strip(" \t")
+        if not line or line.startswith("#"):
             continue
-        if operator:
-            if "<" in token or ">(" in token or re.search(r"(?<!\|)\|(?!\|)", token):
-                no("hands on what isn't in its words")
-            before = token
-            continue
-        name, value = re.fullmatch(r"(?:([A-Za-z_]\w*)\+?=)?(.*)", token, re.S).groups()
-        if name in ("IFS", "CDPATH", "GLOBIGNORE"):
-            no(f"sets {name}")
-        if name == "PATH":
-            parts = [part for part in value.split(":") if part not in ("$PATH", "${PATH}")]
-            if any(not part.startswith("/") for part in parts):
-                no("puts something unknown on the PATH")
-            value = ":".join(parts)
-        if value not in ("$@", "$*", "$#", "$?", "$$", "$!") and not re.fullmatch(r"\$[1-9]", value):
-            for used in re.findall(r"\$(?:\{(\w+)\}|(\w+))", value):
-                used = used[0] or used[1]
-                held = environ.get(used)
-                if held is None or used in local or re.match(RESET, used) or re.search(r"[\s*?\[\]{}~$\\]", held):
-                    no(f"uses {used}, which can be anything")
-                value = value.replace("${" + used + "}", held).replace(f"${used}", held)
-            if value.startswith("~/") or value == "~":
-                found.append(value)
-                value = os.path.expanduser(value)
-            if value not in ("[", "]", "[[", "]]", "{", "}") and re.search(r"[$*?\[\]{}~]", value):
-                no("puts a name together when it runs")
-        command = os.path.basename(value)
-        if re.fullmatch(HIDES, command) and not (name or before in ("=", "!=", "==")):
-            no(f"starts {command}")
-        if os.path.basename(before) in SHELLS and value.startswith("-") or before == "set" and not re.fullmatch(r"[-+][a-zA-Z]+", value) or before in (".", "source") and "/" not in value:
-            no("runs what isn't in its words")
-        if before in ("cd", "pushd"):
-            places += [os.path.normpath(os.path.join(place, value)) for place in places]
-            if len(places) > 64:
-                no("goes to too many folders")
-        else:
-            found.append(value)
-        before = token
-    return found, places
+        command = [word for word in re.split(r"[ \t]+", line) if word != '"$@"']
+        plain = [re.fullmatch(r"""(["']?)([A-Za-z0-9_+.,:=%/-]+)\1""", word) for word in command]
+        if not all(plain):
+            raise Unknown(f"{path} does more than name a program")
+        command = [word[2] for word in plain]
+        if command[0] == "exec":
+            command = command[1:]
+        if not command or command[0] not in ("echo", "exit", "true", "false") and not command[0].startswith("/"):
+            raise Unknown(f"{path} starts something without its whole path")
+        for word in command:
+            if "/" in word and (not re.fullmatch(r"(/[\w+.-]+)+/?", word) or "/../" in word + "/" or "/./" in word + "/"):
+                raise Unknown(f"{path} has a path inside another word, or one from a folder that isn't known")
+            if re.fullmatch(HIDES, os.path.basename(word)) or re.search(r"(?i)node[-_]options", word):
+                raise Unknown(f"{path} hands on a command")
+        found += [word for word in command if "/" in word]
+    return found
+
+
+def plain_values(path, text):
+    """The whole paths that a settings file names, when that and plain values are all it holds. Unknown when a word in it
+    can be a file beside it, or can bring in another file: nothing here knows from where its reader would look."""
+    text = re.sub(r"-----BEGIN ([A-Z ]*CERTIFICATE)-----[A-Za-z0-9+/=\s]*-----END \1-----", "", text)
+    ends = r"""(?=["']?\s*([,;\]})]|$))"""
+    found = [m[1] for m in re.finditer(r"""(?m)(?:^|[=:,\[{(]|(?<=[=:,\[{(])[ \t]+)["']?((?:/[\w+.-]+)+/?)""" + ends, text)]
+    rest = re.sub(r"""(?m)(^|[=:,\[{(]|(?<=[=:,\[{(])[ \t]+)(["']?)(?:/[\w+.-]+)+/?""" + ends, r"\1\2", text)
+    if any("/../" in name + "/" or "/./" in name + "/" for name in found) or re.search(r"[/\\$`~*?@%!<>|&]|\.[A-Za-z_.]", rest):
+        raise Unknown(f"{path} names something in a way that can't be followed")
+    if re.search(r"(?i)\b(include|source|require|import|load|extends|exec|eval|preset|plugins?)\b", rest):
+        raise Unknown(f"{path} can load other files")
+    for folder in {os.path.dirname(path), os.path.dirname(os.path.realpath(path)), *filter(os.path.isdir, found)}:
+        for name in os.listdir(folder):
+            if re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", rest):
+                raise Unknown(f"{path} can mean the {name} in {folder}")
+    return found
 
 
 def node_loads(options):
@@ -678,7 +661,7 @@ class Trail:
             if ours:
                 return
             raise Unknown(f"{path} is too long to be read")
-        text = Path(real).read_text(errors="surrogateescape")
+        text = Path(real).read_bytes().decode(errors="surrogateescape")  # with its line ends as they are
         if ("text", real, kind) in self.seen or kind == "program" and not script and ours:
             return
         self.seen.add(("text", real, kind))
@@ -700,37 +683,39 @@ class Trail:
                         self.add(named, "loose")
             return
         interpreter = text.split("\n", 1)[0][2:].split() if first_line else ["/bin/sh"]
-        if interpreter and os.path.basename(interpreter[0]) == "env":
+        if interpreter and interpreter[0] in ("/bin/env", "/usr/bin/env"):
             interpreter = interpreter[1:]
-        if len(interpreter) != 1 and not (len(interpreter) == 2 and re.fullmatch(r"-[a-z]", interpreter[1])):
+        # With an option, a shell can read other files first, such as those for a login.
+        if len(interpreter) != 1:
             raise Unknown(f"{path} is run in a way that can't be followed")
         self.add(interpreter[0], "named")
-        if os.path.basename(interpreter[0]) not in SHELLS or re.search(CODE, path):
+        if interpreter[0] not in SHELLS or re.search(CODE, path):
             body = re.sub(r"(?m)^\s*(#|//).*$", "", text).strip()
             # The ones that Python's installers write for a package do nothing but start it.
             if body and not (re.fullmatch(r"python[\d.]*", os.path.basename(interpreter[0])) and re.fullmatch(ENTRY, body)):
                 raise Unknown(f"{path} isn't a shell script, so what it starts isn't known")
             return
-        found, places = words(path, text, self.environ)
-        gone = places[2:]
-        self.folders |= {place for place in gone if os.path.isdir(place) and os.path.realpath(place) not in self.busy and not Path(place).is_relative_to(ROOT) and not f"{place}/".startswith(PASSING)}
-        for word in found:
-            if re.search(r"(?i)node[-_]options=", word) and node_loads(word.split("=", 1)[1]):
-                raise Unknown(f"{path} makes Node load something first")
-            for named in {os.path.join(place, word) for place in places if "/" in word or gone} | (named_paths(word, *places) if "/" in word else set()):
-                if named.strip("/."):
-                    self.add(named, "named")
+        for named in words(path, text):
+            self.add(named, "named")
 
     def settings(self, path, text, kind, ours):
-        """Follow what a settings file names. Only npm fills in variables in a way that is known here."""
-        for line in text.splitlines():
-            if kind == "npm":
-                line = re.sub(r"\$\{(\w+)\}", lambda m: self.environ.get(m[1], m[0]), line)
+        """Follow what a settings file names. The checkout's own are compared with the commit, and so is what lies beside
+        them. Any other has to be plain, unless it is the container's."""
+        if kind == "npm":
+            lines = []
+            for line in text.splitlines():
                 options = re.search(r"""(?i)node[-_]options["']?\s*[:=]\s*(.*)""", line)
-                if options and node_loads(options[1].strip("\"' ")) or not ours and re.search(r"[$\\]", line):
-                    raise Unknown(f"{path} sets something that can't be followed")
-            elif kind == "setting" and not ours and re.search(LOADS, line):
-                raise Unknown(f"{path} can load other files")
+                if options and node_loads(options[1].strip("\"' ")):
+                    raise Unknown(f"{path} makes Node load something first")
+                # What can't be a file: a comment, options that load none, who signs in where, and a registry.
+                if not options and not re.match(r"\s*([;#]|//[\w./:-]+:(_authToken|_auth|_password|username|email)\s*=)", line):
+                    lines.append(re.sub(r"=\s*https?://[\w.:/-]+\s*$", "=", line))
+            text = "\n".join(lines)
+        if not ours and kind != "own":
+            for named in plain_values(path, text):
+                self.add(named, "setting")
+            return
+        for line in text.splitlines():
             if "/" in line:
                 for named in named_paths(line) | named_paths(line, os.path.dirname(path)):
                     # A name of nothing but slashes is a comment, or a part of a pattern, not the whole disk.
@@ -779,15 +764,13 @@ def surroundings(environ):
         npm = Path(shutil.which("node")).resolve().parents[1]
         for file in own:
             trail.add(file, "own")
-        # Every shell reads these before a script.
-        for name in ("BASH_ENV", "ENV"):
-            if environ.get(name):
-                trail.add(environ[name], "named")
-                named = [v for v in named if v != environ[name]]
-                if not os.path.isabs(environ[name]) or re.search(r"[$`*?\[~]", environ[name]):
-                    return None
+        # A shell reads the first two before a script, and takes the third for commands of a script's own. A value with one
+        # of these signs is a command or a name that somebody still has to put together.
+        if (any(k in ("BASH_ENV", "ENV") and v or k.startswith("BASH_FUNC_") for k, v in settings)
+                or any(re.search(r"[$`\\]", v) for v in [*(v for k, v in settings if k not in PROSE), *(value for _, value in git_settings)])):
+            return None
         trail.npm |= {v for k, v in settings if re.sub("[-_]", "", k.lower()) in ("npmconfiguserconfig", "npmconfigglobalconfig")}
-        for file in [*files[1:], *sorted({path for v in named for path in named_paths(v) | named_paths(v.replace("\\ ", " "))}), npm / "etc/npmrc", npm / "lib/node_modules/npm/npmrc"]:
+        for file in [*files[1:], *sorted({path for v in named for path in named_paths(v)}), npm / "etc/npmrc", npm / "lib/node_modules/npm/npmrc"]:
             trail.add(file, "setting")
         for folder, marked in found:
             if not os.path.realpath(folder).startswith(PACKAGED):

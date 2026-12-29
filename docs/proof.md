@@ -118,12 +118,17 @@ It runs what failed, what belongs with it, and everything the fix can reach. It 
   library outside the system's folders, also one behind a link, counts with all of the folder it was installed in (the one
   above `bin` or `lib`, or the one with its `package.json`) and with the libraries it is linked with. Nothing is run to
   find any of this out, so whatever isn't written down word for word makes every check run:
-  - **A script** may hold only plain words, quoted or not, and variables whose value is known. A variable of its own, a
-    pattern (`*`), `$(...)`, `${x%/*}`, `$0`, `eval`, a pipe, a file it reads in, or a script in another language than the
-    shell's: each can name a program that nobody compared. Scripts that came with the container's image, with a system
-    package or from Claude itself are let off. They are told by the time of their last change, which can't be set.
-  - **A settings file that a variable names** may hold only values. One with a variable, a call, or a word such as
-    `include`, `source` or `import` can load the file beside it. `BASH_ENV` is read like a script.
+  - **A script** for `sh`, `dash` or `bash` may hold only comments and commands that name a program by its whole path,
+    with fixed words behind it and `"$@"`, each on a line of its own. The retry doesn't try to read more shell than that.
+    A variable, `cd`, a script that is loaded, an escape, a pipe, an option for the shell, or a command that is handed to
+    another program such as `flock`, `env` or `sh`: each can lead to a program that nobody compared. So can a script in
+    another language. Scripts that came with the container's image, with a system package or from Claude itself are let
+    off. They are told by the time of their last change, which can't be set, or by the package's own checksum.
+  - **A settings file that a variable names** may hold only whole paths and plain values. A path from its own folder
+    (`parts/driver`), a file name (`driver.txt`), the name of a file beside it, a variable, or a word such as `include`
+    can bring in a file that nobody compared. The same goes for npm's settings.
+  - **What a shell takes up before a script** (`BASH_ENV`, `ENV` and functions handed on to it), and a variable with `$`,
+    a backtick or a backslash in its value.
   - **Options for Node** may only be the few that are known to load no file, in `NODE_OPTIONS`, under any spelling of npm's
     `node-options` and in a script. So `--require`, `--import` and `--loader` always run everything.
   - **A file or folder that can't be compared,** because it is always in use, too long or can't be read.

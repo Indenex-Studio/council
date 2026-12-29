@@ -102,6 +102,10 @@ SYSTEM = ()  # all of /usr takes a second each time, and the tools here are the 
 really_folders = tool_folders
 tool_folders = lambda environ: (found := really_folders(environ)) and [f for f in found if not f.startswith("/usr")]
 root_access = lambda: []
+# The stand-ins for the tools answer as they are told, which no script of anybody else may. They pass for the container's own.
+really_came = came_with
+came_with = lambda path: (Path(path).parent == ROOT.parent.resolve() / "tools/bin" and Path(path).read_bytes().startswith((b'#!/bin/sh\\n[ "$TOOL_FAILS" =', b'#!/bin/sh\\n[ "$1" = ci ]'))
+                          or really_came(path))
 """
 # `npm ci` puts what the registry holds in place of what was there.
 NPM = """#!/bin/sh
@@ -913,8 +917,8 @@ class NoReuse(Repo):
         plugin, program, shell = self.home / "plugin.js", self.home / "program", self.home / "shell"
         wrapper = self.home / "wrapper"
         for file in (plugin, program, shell):
-            file.write_text("one")
-        wrapper.write_text(f"#!/bin/sh\ncd /tmp\nexec {program} \"$@\" 2>/dev/null\n")
+            file.write_text("# one")
+        wrapper.write_text(f"#!/bin/sh\nexec {program} \"$@\"\n")
         self.write("vite.config.ts", f'// a comment\nimport x from "{plugin}";\n')
         self.write("src-tauri/.npmrc", f"script-shell={shell}\n")
         self.commit("settings that name files outside")
@@ -922,7 +926,7 @@ class NoReuse(Repo):
         self.prove(**env)
         for file in (plugin, program, shell):
             self.assertEqual(self.retry(**env)[0], [], file)
-            file.write_text("two")
+            file.write_text("# two")
             self.assertEqual(self.retry(**env)[0], ALL, file)
 
     def reaches(self, files, **env):
@@ -935,7 +939,7 @@ class NoReuse(Repo):
             self.assertEqual(self.retry(**env)[0], ALL, file)
         self.assertEqual(self.retry(**env)[0], [])
 
-    def place(self, path, text="one", mode=0o755):
+    def place(self, path, text="# one\n", mode=0o755):
         file = self.home / path
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(text)
@@ -945,25 +949,98 @@ class NoReuse(Repo):
     def test_what_a_wrapper_on_the_path_starts_counts(self):
         real, other, deep = self.place("real/bin/cc"), self.place("other/linker"), self.place("deep/last")
         middle = self.place("middle/step", f"exec {deep}\n")  # no script by its first line, but it is run like one
-        by_home, spaces, quoted, there = (self.place(f"{name}/tool") for name in ("by-home", "with a space", "it's", "gone/to"))
-        self.place("tools/bin/ar", f"#!/bin/sh\n{self.home}/wrap\\\nped/bin/ld \\\n  -x\n")
-        beside = self.place("wrapped/bin/ld", "#!/bin/sh\n")
+        self.place("tools/bin/ar", f"#!/bin/bash\n\t'{self.home}/wrapped/bin/ld'  -x --mode=fast\nexit 0\n")
+        beside = self.place("wrapped/bin/ld", "#!/usr/bin/env python3\n")
         self.place("tools/bin/cc", f"""#!/bin/sh
-# It's a comment with a $(command) in it.
-[ "$1" = --version ] && {{ echo 1.0; exit; }}
-sh {middle} || exit 1
-"$HOME/by-home/tool" "$1"
-{str(self.home)}/with\\ a\\ space/tool
-"{self.home}"/"it's"/to''ol; (cd {self.home}/gone && ./to/tool "$@" > /dev/null 2>&1)
-PATH={self.home}/first/bin:$PATH
-LD={other} exec {real} "$@"
+# It's a comment with a $(command) in it, and it ends in a \\
+{middle}
+echo "done"
+exec "{real}" -l {other} "$@"
 """)
         self.assertEqual(self.retry_after_pass(), [])
-        self.reaches([real, other, middle, deep, by_home, spaces, quoted, there, beside, self.home / "real/lib/new.so", self.home / "first/bin/ld"])
+        self.reaches([real, other, middle, deep, beside, self.home / "real/lib/new.so"])
 
     def retry_after_pass(self, **env):
         self.prove(**env)
         return self.retry(**env)[0]
+
+    def reuses_nothing_that_fails(self, name, hidden, env, wrapper=None):
+        """A check passes, and then the file that it comes to in the end fails. A fresh proof sees it, and so must a retry."""
+        hidden.write_text("#!/bin/sh\nexit 0\n")
+        hidden.chmod(0o755)
+        self.tell(rust=f"run {wrapper or self.bin / 'wrapper'}")
+        with self.subTest(name):
+            self.prove(**env)
+            hidden.write_text("#!/bin/sh\nexit 7\n")
+            for _ in range(2):
+                self.assertEqual(self.prove("--retry", code=1, **env)[0], ALL)
+            self.prove(code=1, **env)  # the fresh one
+            hidden.write_text("#!/bin/sh\nexit 0\n")
+        self.tell(rust="pass")
+
+    def test_shell_that_could_be_read_in_another_way_runs_everything(self):
+        home = self.home
+        hidden, decoy = self.place("sdk-arm/tool"), self.place("sdk/tool", "#!/bin/sh\nexit 0\n")
+        self.place("sdk_ARCH/tool", "#!/bin/sh\nexit 0\n")
+        self.place("sets", "SDK=sdk-arm\n")
+        spaced = self.place("a b/tool")
+        (home / "a").mkdir()
+        (home / "arm").mkdir()
+        shutil.copy(shutil.which("flock"), home / "arm/flock")
+        lock, line = self.place("lock"), "#!/bin/sh\n"
+        sdk = {"SDK": "sdk", "SDK_ARCH": "sdk-arm"}
+        for name, text, found, env in (
+                ("one variable's name begins another's", f'{line}exec {home}/$SDK/../$SDK_ARCH/tool "$@"\n', hidden, sdk),
+                ("a comment that ends in a backslash", f"{line}echo x # a comment \\\n{hidden} || exit 1\n", hidden, {}),
+                ("a backslash that is escaped", f"{line}echo x\\\\\n{hidden} || exit 1\n", hidden, {}),
+                ("cd without a folder", f"{line}cd\nexec ./sdk-arm/tool\n", hidden, {}),
+                ("a wrapper sets what the next one uses", f"{line}export SDK=sdk-arm\nexec {self.place('next', line + f'exec {home}/$SDK/tool')}\n", hidden, sdk),
+                ("a script that is loaded sets it", f"{line}. {home}/sets\nexec {home}/$SDK/tool\n", hidden, sdk),
+                ("a shell for a login", "#!/bin/sh -l\nexit 0\n", self.home / ".profile", {}),
+                ("text for another shell", f"{line}exec {home}/arm/flock {lock} -c '{home}/a\\ b/tool'\n", spaced, {})):
+            self.place("tools/bin/wrapper", text)
+            self.reuses_nothing_that_fails(name, found, env)
+        # Every other place where such text can be.
+        flags = {"SOME_WRAPPER": f"flock {lock} -c '{home}/a\\ b/tool'"}
+        self.place("tools/bin/wrapper", line)
+        self.assertEqual(self.retry_after_pass(), [])
+        self.assertIsNone(self.around(**flags))
+        self.assertIsNone(self.around(**{"BASH_FUNC_cc%%": "() { true; }"}))
+        for text in (f"timeout 5 {hidden}", f"{hidden} -c 'a b'", f"{hidden} --run={hidden}", f"{hidden} -I{hidden}", f"{home}/sdk/../sdk-arm/tool", f"X=1 {hidden}", f"{hidden}; true", f"{hidden} &", "tool",
+                     f"{hidden} \r", f"/bin/sh {hidden}", f"/usr/bin/env {hidden}", f"/usr/bin/flock {lock} -c true", f"{home}/arm/flock {lock} -c '\"{home}/a b/tool\"'", f"{hidden} $1", f"{hidden} > {lock}", f"{hidden} x/y", "set -e", "if true", "~/tool", f"{hidden} # x"):
+            self.place("tools/bin/wrapper", line + text + "\n")
+            self.assertIsNone(self.around(), text)
+        for first in ("#!/bin/bash -l", "#!/bin/bash --login", "#!/bin/sh -e", "#!/usr/bin/env -S sh -l", f"#!{shutil.copy('/bin/sh', home / 'sh')}", "#!/bin/zsh", "#!"):
+            self.place("tools/bin/wrapper", first + "\nexit 0\n")
+            self.assertIsNone(self.around(), first)
+        # The same tool by its whole path is followed, so it still saves what it can.
+        self.place("tools/bin/wrapper", f'{line}# plain\nexec {hidden} --arch=arm "$@"\n')
+        self.reaches([hidden, self.home / "sdk-arm/part"], **sdk)
+
+    def test_a_setting_that_names_a_file_from_its_own_folder_runs_everything(self):
+        """Whoever reads the settings may look for the name beside them. The stand-in for such a program does."""
+        reader = self.place("tools/bin/reader", "#!/bin/sh\nexit 0\n")
+        hidden = {"parts/driver": self.place("conf/parts/driver"), "driver.txt": self.place("conf/driver.txt"), "driver": self.place("conf/driver")}
+        settings = self.home / "conf/settings"
+        env = {"SOME_SETTINGS": str(settings)}
+        for name, file in hidden.items():
+            settings.write_text(f"tool = {name}\n")
+            # As a check would that has its program read the settings: only what it comes to is told to it.
+            self.reuses_nothing_that_fails(name, file, env, wrapper=file)
+        for text in ("tool = {}\n", 'tool: "{}"\n', '{{"tool": ["{}"]}}\n', "{}\n", "[tools]\nfast = yes, {}\n"):
+            for name, file in hidden.items():
+                settings.write_text(text.format(name))
+                self.assertIsNone(self.around(**env), settings.read_text())
+        (self.home / "folder").mkdir()
+        self.place("folder/other", "x")
+        for text in (f"dir = {self.home}/folder\ntool = other\n", f"tool = {self.home}/a b\n", f"tools = {self.home}/x:{self.home}/y\n", "tool = ../x\n", "tool = ~/x\n", "tool = %h/x\n",
+                     "tool = gone.txt\n", f"tool = {self.home}/conf/../x\n", f"tool = -I{self.home}/x\n", "tool = .hidden\n", '{"tool": "\\u002fx"}\n'):
+            settings.write_text(text)
+            self.assertIsNone(self.around(**env), text)
+        # One with whole paths and plain values is followed.
+        tool = self.place("far/tool", f"#!/bin/sh\nexec {self.place('further/tool')}\n")
+        settings.write_text(f'[tools]\nfast = yes\nlevel = 1.5\ntool = "{tool}"\n')
+        self.reaches([settings, tool, self.home / "further/tool", self.home / "far/new"], **env)
 
     def test_a_wrapper_that_puts_a_name_together_runs_everything(self):
         """Each of these starts the same program, which then fails. A fresh proof sees that, and so must a retry."""
@@ -1027,9 +1104,9 @@ LD={other} exec {real} "$@"
                 self.assertEqual(self.retry_after_pass(**env), ALL)
                 part.write_text(part.read_text() + "#\n")
                 self.assertEqual(self.retry(**env)[0], ALL)
-        # One that says exactly what it loads is followed there, and one that holds only values stays as it was.
-        env = {"BASH_ENV": str(self.place("shell/start", f". {part}\nexport X=1\n")), "SOME_VALUES": str(self.place("values/list", "one=1\ntwo=2\n"))}
-        self.reaches([part, self.home / "values/list"], **env)
+        # One that holds only values stays as it was. What a shell reads first can change all that follows, so it never does.
+        self.reaches([self.home / "values/list"], SOME_VALUES=str(self.place("values/list", "one=1\ntwo=2\n")))
+        self.assertIsNone(self.around(BASH_ENV=str(self.place("shell/start", "# nothing\n"))))
 
     def test_what_lies_beside_a_tool_that_a_link_leads_to_counts(self):
         self.place("one/bin/tool")
@@ -1047,7 +1124,7 @@ LD={other} exec {real} "$@"
 
     def test_a_program_that_a_setting_names_is_followed_like_one_on_the_path(self):
         real, wrapper = self.place("ext/bin/real"), self.place("wrap/bin/sccache")
-        wrapper.write_text(f"#!/bin/sh\nPATH={self.home}/more/bin:$PATH\nexec {real} \"$@\"\n")
+        wrapper.write_text(f"#!/bin/sh\n{self.home}/more/bin/helper\nexec {real} \"$@\"\n")
         deep = self.place("deep/last")
         self.place("more/bin/helper", f"#!/bin/sh\nexec {deep}\n")
         env = {"RUSTC_WRAPPER": str(wrapper)}
@@ -1073,10 +1150,12 @@ LD={other} exec {real} "$@"
     def test_npm_settings_under_any_name_are_read(self):
         shell, more, by_name, shared = self.place("shells/shell"), self.place("more/program"), self.place("named/x"), self.place("shared/ca.pem")
         shell.write_text(f"#!/bin/sh\nexec {more}\n")
-        user, everyone = self.place("settings/mine", f"script-shell={shell}\ncafile=${{HOME}}/shared/ca.pem\n"), self.place("settings/everyone", f"editor={by_name}\n")
+        user, everyone = self.place("settings/mine", f"script-shell={shell}\ncafile={shared}\nregistry=https://registry.example/npm/\n//registry.example/:_authToken=a/b+c\n"), self.place("settings/everyone", f"editor={by_name}\n")
         prefix = self.place("prefix/etc/npmrc", f"git={self.place('git/tool')}\n")
         self.reaches([user, shell, more, shared, everyone, by_name, prefix, self.home / "git/tool"], NPM_CONFIG_USERCONFIG=str(user),
                      npm_config_globalconfig=str(everyone), npm_config_prefix=str(self.home / "prefix"))
+        for line in ("script-shell=shells/shell", "script-shell=${HOME}/shells/shell", "cafile=ca.pem", "globalconfig=everyone"):
+            self.assertIsNone(self.around(NPM_CONFIG_USERCONFIG=str(self.place("settings/other", line + "\n"))), line)
         # npm hands these on to every Node program that it starts.
         user.write_text(f"node-options=--require {self.place('preload.js')}\n")
         for _ in range(2):
