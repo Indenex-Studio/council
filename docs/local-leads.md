@@ -32,10 +32,14 @@ no turn and takes no worker slot.
   run anything that isn't a plain read. It gets none of your own MCP tools or account connectors.
 - **One request, one worker.** Each start carries a name (`request_id`). A lead that was restarted and
   asks again gets the same worker back. Its instructions list the workers it already has.
+- **Its workers run on Claude's web** when the project's Claude workers do, or when there is no Codex
+  account. Otherwise they go to Codex cloud, unless its task names a provider. A web session can't act
+  on a risk, so the work runs on the account's defaults. Critical work is refused there instead.
 
 ## Who hears what
 
-Council does the waiting. A lead ends its turn and costs nothing until Council wakes it.
+Council does the waiting. A lead ends its turn and costs nothing until Council wakes it. If its process
+is gone by then, starting it again waits for a free local worker slot.
 
 | What happens | Who hears it |
 | --- | --- |

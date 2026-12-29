@@ -292,7 +292,8 @@ async fn an_idle_lead_without_a_process_is_started_again_for_a_question() {
     let r = rig();
     let lead = r.lead(json!({})).await;
     let owner = r.owner(&lead.id).await;
-    stop_and_wait(&r.st, &lead.id).await;
+    // On a busy computer its process can take longer to go than `stop_and_wait` waits.
+    super::super::confirm_stopped(&r.st, &lead.id, std::time::Duration::from_secs(60)).await.unwrap();
     wait_status(&r.st, &lead.id, &["stopped"]).await;
     r.st.store.conn().execute("UPDATE threads SET status='idle' WHERE id=?1", [&lead.id]).unwrap();
     // Every slot is taken for now, so it waits its turn.
@@ -300,7 +301,8 @@ async fn an_idle_lead_without_a_process_is_started_again_for_a_question() {
     let busy = r.st.store.create_thread(&r.project.id, "Busy", "-", "claude", "a", None, "read_only", "user").unwrap();
     r.st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&busy.id]).unwrap();
     r.asks(&owner, 0, "CSV or JSON?").await;
-    assert_eq!(r.heard("CSV or JSON?"), 0);
+    let starts = || fs::read_to_string(r.d.path().join("lead-args")).unwrap().lines().count();
+    assert_eq!((starts(), super::super::is_running(&r.st, &lead.id).await), (1, false), "not over the limit");
     r.st.store.conn().execute("UPDATE threads SET status='stopped' WHERE id=?1", [&busy.id]).unwrap();
     r.st.store.conn().execute("UPDATE worker_instructions SET next_at=0", []).unwrap();
     crate::projects::instructions::reconcile(&r.st, &r.sink).await;
@@ -599,4 +601,32 @@ async fn a_web_sessions_answer_to_the_coordinator_is_the_coordinators() {
     r.call(Owner::Coordinator, "planner", "message_worker", json!({"id": owner.id, "text": "Use CSV."})).await.unwrap();
     r.asks(&owner, 1, "With a header row?").await;
     assert_eq!((r.heard("With a header row?"), r.notes("With a header row?")), (0, 1));
+}
+
+/// A real lead left out the provider and named a risk, and was refused for want of a Codex account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leads_worker_needs_no_provider() {
+    for (web, codex) in [(true, true), (true, false), (false, false)] {
+        let r = rig();
+        let mut config = project_input(&r.project);
+        config.worker_tools.claude_cloud_default = web;
+        update_project(&r.st, &r.project.id, config).unwrap();
+        for a in r.st.store.accounts().unwrap().into_iter().filter(|a| a.kind == BackendKind::Codex) {
+            r.st.store.remove_account(&a.id).unwrap();
+        }
+        if codex {
+            r.st.store.add_account(BackendKind::Codex, "Codex", None).unwrap();
+        }
+        let lead = r.lead(json!({})).await;
+        let mut args = owner_args();
+        args.as_object_mut().unwrap().remove("backend");
+        args["risk"] = json!("routine");
+        let row = r.call(Owner::Lead, &lead.id, "spawn_worker", args).await.unwrap();
+        assert_eq!((&row["provider"], &row["cloud"]), (&json!("claude"), &json!(true)), "web {web}, codex {codex}");
+        // Critical work isn't moved to an account's defaults behind the user's back.
+        let lead = r.lead(json!({"title": "Another"})).await;
+        let mut args = owner_args();
+        args["risk"] = json!("critical");
+        r.call(Owner::Lead, &lead.id, "spawn_worker", args).await.unwrap_err();
+    }
 }

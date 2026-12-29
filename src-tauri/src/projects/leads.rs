@@ -124,6 +124,12 @@ pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value
 /// One start at a time, so that two calls at once can't both become the owner.
 pub(crate) static STARTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Whether a lead's workers run on Claude's web unless its task says otherwise: the project asks for
+/// it, or there is no Codex account.
+fn claude_web(st: &AppState, project: &str) -> Result<bool> {
+    Ok(st.store.project(project)?.worker_tools.claude_cloud_default || !st.store.accounts()?.iter().any(|a| a.kind.as_str() == "codex"))
+}
+
 /// Turn a lead's `spawn_worker` into the full request: a cloud worker that owns the deliverable, or
 /// after that one a part for its owner. Hold [`STARTS`] until the worker exists.
 pub(crate) fn request(st: &AppState, g: &Grant, args: &Value) -> Result<Value> {
@@ -142,6 +148,10 @@ pub(crate) fn request(st: &AppState, g: &Grant, args: &Value) -> Result<Value> {
         o.remove("output");
         o.remove("why_parallel");
         return Ok(out);
+    }
+    // Cloud work that names no provider goes to Codex, which this project may not use.
+    if args.get("backend").is_none() && claude_web(st, &g.project_id)? {
+        o.insert("backend".into(), json!("claude"));
     }
     let mine = led(&st.store, &g.thread_id)?;
     ensure!(mine.len() < MAX_WORKERS, "You already started {MAX_WORKERS} workers, which is the most for one lead. Tell the coordinator what is still missing");
@@ -335,7 +345,7 @@ fn tell<'a>(st: &'a Arc<AppState>, sink: &'a Sink, worker: &'a Thread, text: &'a
     Box::pin(async move {
         let Some(lead) = listening(st, worker) else { return false };
         let req = instructions::Request { sender: "Council", text, max_attempts: Some(10), ..Default::default() };
-        match instructions::issue(st, sink, &lead, &req).await {
+        match instructions::issue_in_turn(st, sink, &lead, &req).await {
             Ok((_, i)) => !matches!(i.phase.as_str(), "cancelled" | "failed"),
             Err(e) => {
                 eprintln!("council: couldn't tell lead {} about thread {}: {e:#}", lead.number, worker.number);

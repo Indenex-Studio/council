@@ -706,12 +706,17 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 for key in ["task_kind","risk","complexity","dependencies","files","acceptance","context_tokens","blocking","max_retries","review_of"] {
                     if let Some(v) = args.get(key) { task[key] = v.clone(); }
                 }
+                // Claude's web can't act on a task hint, so a lead's work there runs on the account's
+                // defaults. Critical work never loses its routing.
+                if g.owner == Owner::Lead && args["backend"] == "claude" && !crate::orchestration::dispatch::critical_facts(&task, false)? {
+                    task["routing_fallback"] = json!(true);
+                }
                 let mut options = json!({"task":task});
                 for key in ["effort","speed","pinned","model"] {
                     if let Some(v) = args.get(key) { options[key] = v.clone(); }
                 }
                 let mut account = crate::orchestration::delegate_or_default(st,&project,args,&mut options)?;
-                let defaults = options["task"]["routing_fallback"] == true;
+                let defaults = options["task"]["routing_fallback"] == true && task["routing_fallback"] != true;
                 let task = options["task"].clone();
                 let rerouted = crate::orchestration::rerouted_from(args, &account);
                 if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"]=json!(account.kind.as_str()); }

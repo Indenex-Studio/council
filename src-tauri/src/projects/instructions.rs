@@ -437,8 +437,17 @@ pub fn after_exit(st: Arc<AppState>) {
 
 /// Record and deliver. Returns once the first handoff was tried; failures are retried later.
 pub async fn issue(st: &Arc<AppState>, sink: &Sink, thread: &Thread, req: &Request<'_>) -> Result<(Issued, Instruction)> {
+    issue_and(st, sink, thread, req, true).await
+}
+
+/// [`issue`] for what Council sends by itself: starting the worker again waits for a free slot.
+pub(super) async fn issue_in_turn(st: &Arc<AppState>, sink: &Sink, thread: &Thread, req: &Request<'_>) -> Result<(Issued, Instruction)> {
+    issue_and(st, sink, thread, req, false).await
+}
+
+async fn issue_and(st: &Arc<AppState>, sink: &Sink, thread: &Thread, req: &Request<'_>, start: bool) -> Result<(Issued, Instruction)> {
     let issued = issue_in(&mut st.store.conn(), thread, req, now_ms())?;
-    pump(st, sink, &thread.id, true).await;
+    pump(st, sink, &thread.id, start).await;
     let now = st.store.conn().query_row("SELECT * FROM worker_instructions WHERE id=?1", [&issued.instruction.id], row)?;
     Ok((issued, now))
 }
