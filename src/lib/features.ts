@@ -96,15 +96,12 @@ export function featuresOf(f: Facts): Feature[] {
     // A reviewer that failed is replaced by Council. The worker that failed is only news while nobody took over.
     const failed = !live && !!lead && !reviewers.includes(lead) && !isSavedHistory(lead) && ["failed", "usage_limit"].includes(lead.status);
     const held = !f.paused && deliverable?.next.who === "you" && !(passed && deliverable.pr_url) ? deliverable.next.action : "";
-    const over = card ? card.lane === "done" : !!lead && !live && (!deliverable || deliverable.assignment === "closed") && !failed;
+    // A board that is moved by hand says little about started work: its card often stays in Planned, or in a column without a lane.
+    const over = card?.lane === "done" ? !live : card ? (!card.lane || card.lane === "planned") && workers.length > 0 && workers.every(t => t.status === "done") && !live : !!lead && !live && (!deliverable || deliverable.assignment === "closed") && !failed;
     let section: Section;
     if (waits || (!over && (failed || held))) section = "needs";
     else if (over) section = "done";
-    else if (card?.lane === "planned" || (card && !card.lane)) {
-      // Nobody is on it: it is still a plan, and the board shows it.
-      if (!live) continue;
-      section = "work";
-    } else if (passed || (card?.lane === "testing" && !live && !deliverable && stage !== "review_failed" && stage !== "correcting")) section = "test";
+    else if (!live && (passed || (card?.lane === "testing" && !deliverable && stage !== "review_failed" && stage !== "correcting"))) section = "test";
     else section = "work";
     if (!card && f.plan?.board && (section === "work" || section === "test")) section = "loose";
     out.push({

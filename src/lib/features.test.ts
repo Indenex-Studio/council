@@ -86,3 +86,26 @@ it("puts features under their part, and those without one last", () => {
   const list = build({ plan: plan([card(1, "progress"), card(2, "progress", { part: "fish" }), card(3, "progress", { part: "gone" })]), threads: [] });
   expect(byPart(list).map(g => [g.place?.part.title ?? null, g.list.length])).toEqual([["Fishing", 1], [null, 2]]);
 });
+
+it("keeps started work whose card still stands in Planned or in a column without a lane", () => {
+  const pr = "https://x/pull/9";
+  for (const lane of ["planned", null, "progress"] as const) {
+    const with_ = (status: string, stage: string, over?: Parameters<typeof mockDeliverable>[0]) => build({
+      plan: plan([card(1, lane, { workers: [on(1, stage)] })]), threads: [thread(1, status, { issue: 1, pr_url: over?.pr_url ?? null })],
+      deliverables: over ? [mockDeliverable({ id: "t1", number: 1, ...over })] : [] }).map(f => [f.title, f.section]);
+    expect(with_("idle", "awaiting_review", { review: "waiting for a reviewer", next: { who: "council", action: "Start the review" } }), lane + " waits for review").toEqual([["Card 1", "work"]]);
+    expect(with_("idle", "verified", { review: "passed", pr_url: pr, next: { who: "you", action: "Review the pull request" } }), lane + " passed").toEqual([["Card 1", "test"]]);
+    expect(with_("stopped", "stopped"), lane + " stopped").toEqual([["Card 1", "work"]]);
+    expect(with_("failed", "failed"), lane + " failed").toEqual([["Card 1", "needs"]]);
+    expect(with_("done", "done"), lane + " done").toEqual([["Card 1", lane === "progress" ? "work" : "done"]]);
+  }
+  const p = plan([card(1, "planned"), card(2, "planned", { workers: [on(2)] })]);
+  const list = build({ plan: p, threads: [thread(2, "idle")] });
+  expect([list.length, plannedOn(p, list)]).toEqual([1, 1]);
+});
+
+it("is in progress while anyone still works on it", () => {
+  const passed = mockDeliverable({ id: "t1", number: 1, review: "passed", pr_url: "https://x/pull/9", next: { who: "you", action: "Review the pull request" } });
+  expect(build({ plan: plan([card(1, "progress")]), threads: [thread(1, "idle", { issue: 1 }), thread(2, "working", { issue: 1 })], deliverables: [passed] })[0].section, "one passed").toBe("work");
+  expect(build({ plan: plan([card(1, "done")]), threads: [thread(1, "working", { issue: 1 })] })[0].section, "completed, then taken up again").toBe("work");
+});
