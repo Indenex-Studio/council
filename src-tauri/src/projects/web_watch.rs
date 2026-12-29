@@ -875,7 +875,8 @@ mod tests {
         git::git(d.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]).unwrap();
         git::git(d.path(), &["init", "-q", work.to_str().unwrap()]).unwrap();
         git::git(&work, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
-        let hook = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.claude/hooks/turn_report.py");
+        let hook = d.path().join("turn_report.py");
+        std::fs::write(&hook, include_str!("../../../.claude/hooks/turn_report.py")).unwrap();
         let run_in = |remote: &str, event: Value| {
             use std::io::Write;
             let mut c = std::process::Command::new("python3").arg("-B").arg(&hook).current_dir(&work)
