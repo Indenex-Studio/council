@@ -18,7 +18,8 @@ merges or releases anything.
 
 ## What Council does by itself
 
-Nothing, until you turn it on for the project (**Council keeps this board up to date**). Then, about once a minute:
+Until you turn it on for the project (**Council keeps this board up to date**), only this: a card that you or the
+coordinator asked for is tried again when GitHub couldn't be reached. Once it is on, about once a minute:
 
 - Work that starts without a card gets one. Only the title of the work goes to GitHub.
 - A card moves when what is known about its workers changes: **In progress** when one starts, **Testing** when it waits

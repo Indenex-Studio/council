@@ -194,6 +194,29 @@ async fn an_unanswered_creation_makes_one_issue() {
 }
 
 #[tokio::test]
+async fn what_was_asked_for_is_finished_while_upkeep_is_off() {
+    let f = fix(&FOUR);
+    f.on().await;
+    std::fs::write(f.path().join("fail-issue-create"), "no network").unwrap();
+    let w = f.worker("Mend nets", None, "edit_in_worktree");
+    f.is(&w, "working");
+    f.pass().await;
+    set(&f.st, &f.p, false, Columns::new()).await.unwrap();
+    let card = NewCard { title: "Bees".into(), body: String::new(), category: None, tags: vec![], part: None };
+    assert_eq!(add(&f.st, &f.p, card, "You", "You asked for it").await.unwrap(), None);
+    std::fs::remove_file(f.path().join("fail-issue-create")).unwrap();
+    // The heartbeat itself finds the project, though it is off.
+    f.st.store.conn().execute("UPDATE plan_cards SET retry_at=0", []).unwrap();
+    let Fix { dir, st, p } = f;
+    let st = Arc::new(st);
+    run(&st).await;
+    let gh: Value = serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!((gh["issues"]["41"]["title"].as_str(), gh["board"]["41"].as_str()), (Some("Bees"), Some("Todo")));
+    assert_eq!(gh["issues"].as_object().unwrap().len(), 2, "the worker's own card waits for the switch");
+    assert_eq!(get(&st, &p, false).await.unwrap().cards.iter().filter(|c| c.waiting.is_some()).count(), 1);
+}
+
+#[tokio::test]
 async fn labels_that_fail_come_later() {
     let f = fix(&FOUR);
     f.on().await;
@@ -214,8 +237,12 @@ async fn work_without_a_card_gets_one() {
     let r = f.worker("Look around", None, "read_only");
     f.is(&w, "working");
     f.is(&r, "working");
+    assert_eq!(card_of(&f.st, &f.p, &w).unwrap(), None);
+    // Written before its card has a number.
+    docs::write(&f.st, &f.p, docs::Write { id: None, title: Some("Nets"), text: Some("x"), note: None, cards: vec![], part: None, backend: "claude", by: "T1", thread: Some(&w) }).unwrap();
     f.pass().await;
     f.pass().await;
+    assert_eq!((card_of(&f.st, &f.p, &w).unwrap(), card_of(&f.st, &f.p, &r).unwrap(), f.plan().await.docs[0].cards.clone()), (Some(41), None, vec![41]));
     let gh = f.gh();
     assert_eq!((gh["issues"].as_object().unwrap().len(), gh["issues"]["41"]["title"].as_str(), gh["board"]["41"].as_str()), (2, Some("Mend nets"), Some("In Progress")));
     assert!(!gh["issues"]["41"]["body"].as_str().unwrap().contains("do it"), "the task's text stays here");

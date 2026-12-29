@@ -289,6 +289,15 @@ fn workers(st: &AppState, project: &str, rows: &[Row]) -> Result<HashMap<i64, Ve
     Ok(out)
 }
 
+/// The card a worker is on: the one it was started for, or the one that was made for it.
+pub(crate) fn card_of(st: &AppState, project: &str, thread: &str) -> Result<Option<i64>> {
+    if let Some(n) = st.store.thread(thread)?.issue {
+        return Ok(Some(n));
+    }
+    let Some(repo) = st.store.project(project)?.github_repo else { return Ok(None) };
+    Ok(st.store.conn().query_row("SELECT number FROM plan_cards WHERE project_id=?1 AND repo=?2 AND thread_id=?3 AND number IS NOT NULL", params![project, repo, thread], |r| r.get(0)).optional()?)
+}
+
 fn is_review(t: &crate::store::Thread) -> bool {
     t.created_by == crate::projects::autopilot::ORIGIN || t.created_by == crate::orchestration::review_host::OWNER_REVIEW
 }

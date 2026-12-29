@@ -7,11 +7,12 @@ const MINUTE: i64 = 60_000;
 /// Pull requests asked about in one pass. The rest follow in the next ones.
 const PULLS: usize = 12;
 
-/// One pass of the heartbeat, over every project that has it on.
+/// One pass of the heartbeat, over every project that has it on, or has something that was asked for waiting.
 pub(crate) async fn run(st: &Arc<AppState>) {
     let on: Vec<String> = {
         let c = st.store.conn();
-        let list = c.prepare("SELECT project_id FROM plan_projects WHERE auto=1").and_then(|mut q| q.query_map([], |r| r.get(0))?.collect());
+        let list = c.prepare("SELECT project_id FROM plan_projects WHERE auto=1
+            UNION SELECT project_id FROM plan_cards WHERE by_name<>'' AND thread_id IS NULL AND (number IS NULL OR labelled=0 OR lane IS NULL)").and_then(|mut q| q.query_map([], |r| r.get(0))?.collect());
         list.unwrap_or_default()
     };
     for project in on {
@@ -35,7 +36,15 @@ pub(super) async fn keep(st: &AppState, project: &str) -> Result<()> {
     let one = lock(project);
     let _one = one.lock().await;
     let keep = kept(st, project)?;
-    if !keep.auto || keep.retry_at > now_ms() {
+    if !keep.auto {
+        // What a person or the coordinator asked for still gets its issue. Nothing else is done.
+        let Ok(p) = place(st, project) else { return Ok(()) };
+        if unfinished(st, &p, |r| r.thread_id.is_none()).await? {
+            changed(st, project);
+        }
+        return Ok(());
+    }
+    if keep.retry_at > now_ms() {
         return Ok(());
     }
     let done = pass(st, project, &keep).await;
@@ -59,12 +68,7 @@ async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
     let p = place(st, project)?;
     let threads = st.store.threads(Some(project))?;
     let mut moved = adopt(st, &p, keep, &threads)?;
-    for r in rows(st, project, &p.repo)? {
-        if (r.number.is_none() || !r.labelled || r.lane.is_none()) && !r.by.is_empty() && r.retry_at <= now_ms() {
-            make(st, &p, &r.id).await;
-            moved = true;
-        }
-    }
+    moved |= unfinished(st, &p, |_| true).await?;
     let rows = rows(st, project, &p.repo)?;
     let recent: HashSet<&str> = threads.iter().filter(|t| t.updated_at.or(t.started_at).unwrap_or(0) >= keep.since).map(|t| t.id.as_str()).collect();
     // Cards whose work ended before the switch was turned on stay as they are.
@@ -100,6 +104,18 @@ async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
         }
     }
     Ok(moved)
+}
+
+/// Go on with the cards that aren't fully on GitHub yet and are due for another try.
+async fn unfinished(st: &AppState, p: &Place, which: impl Fn(&Row) -> bool) -> Result<bool> {
+    let mut any = false;
+    for r in rows(st, &p.project.id, &p.repo)? {
+        if (r.number.is_none() || !r.labelled || r.lane.is_none()) && !r.by.is_empty() && r.retry_at <= now_ms() && which(&r) {
+            make(st, p, &r.id).await;
+            any = true;
+        }
+    }
+    Ok(any)
 }
 
 /// Cards for work that started without one. Only its title goes to GitHub.
@@ -153,7 +169,11 @@ async fn steps(st: &AppState, p: &Place, id: &str) -> Result<()> {
                 url.rsplit('/').next().and_then(|n| n.parse().ok()).with_context(|| format!("GitHub answered {url:?} instead of the new issue's address"))?
             }
         };
-        st.store.conn().execute("UPDATE plan_cards SET number=?2 WHERE id=?1", params![id, number])?;
+        let c = st.store.conn();
+        c.execute("UPDATE plan_cards SET number=?2 WHERE id=?1", params![id, number])?;
+        // Docs that its worker wrote before there was a number.
+        c.execute("INSERT OR IGNORE INTO plan_doc_cards(artifact_id,number) SELECT d.artifact_id, ?3 FROM plan_docs d JOIN artifacts a ON a.id=d.artifact_id
+            WHERE d.project_id=?1 AND a.source_kind='thread' AND a.source_id=?2", params![project, r.thread_id, number])?;
     }
     let r = read()?;
     let number = r.number.context("No issue")?;

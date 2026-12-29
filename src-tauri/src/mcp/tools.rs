@@ -1230,7 +1230,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             anyhow::ensure!(text.is_some() != (args["unchanged"] == true), "Give either `content`, or `id` with unchanged=true");
             let mut cards: Vec<i64> = args["cards"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
             if g.owner == Owner::Worker {
-                cards.extend(st.store.thread(&g.thread_id)?.issue);
+                cards.extend(crate::design::plan::card_of(st, &g.project_id, &g.thread_id)?);
             }
             let (id, version) = crate::design::plan::docs::write(st, &g.project_id, crate::design::plan::docs::Write { id, title: args["title"].as_str(), text, note: args["note"].as_str(), cards, part: args["part"].as_str(), backend: &backend, by: &by, thread: Some(&g.thread_id) })?;
             Ok(json!({"id": id, "version": version}).to_string())
@@ -1352,7 +1352,7 @@ fn texts(v: &Value) -> Vec<String> {
 
 /// A worker changes only the card it works on.
 fn own_card(st: &AppState, g: &Grant, number: i64) -> Result<()> {
-    if g.owner == Owner::Worker && st.store.thread(&g.thread_id)?.issue != Some(number) {
+    if g.owner == Owner::Worker && crate::design::plan::card_of(st, &g.project_id, &g.thread_id)? != Some(number) {
         bail!("#{number} isn't the card you are working on");
     }
     Ok(())
