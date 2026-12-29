@@ -306,7 +306,18 @@ async fn coordinator_runs_workers_through_mcp() {
     let (err, _) = h.tool("share_media", json!({"path": home.join("missing.png"), "before": home.join("old.png"), "kind": "progress", "caption": "x"}));
     assert!(err);
     assert_eq!(st.store.visuals(&project.id, None).unwrap().len(), count);
+    // Media already in Council takes a before as well, and a bad one changes nothing.
+    for before in [home.join("missing.png"), home.join("old.webm")] {
+        let (err, _) = h.tool("share_media", json!({"path": vid, "before": before, "kind": "final", "caption": "x"}));
+        assert!(err);
+    }
+    assert_eq!((st.store.visuals(&project.id, None).unwrap().len(), st.store.visual(&vid).unwrap().before_id, in_chat(&vid).len()), (count, None, 2));
+    let (err, out) = h.tool("share_media", json!({"path": vid, "before": old, "kind": "final", "caption": "Bridge, compared"}));
+    assert!(!err && serde_json::from_str::<Value>(&out).unwrap()["before"] == old, "{out}");
+    assert_eq!(st.store.visual(&vid).unwrap().before_id.as_deref(), Some(old));
+    assert_eq!(in_chat(&vid)[2].data.as_ref().unwrap()["before"], old);
     council_lib::visuals::remove(&st, old).unwrap();
+    assert_eq!(st.store.visual(&vid).unwrap().before_id, None);
     assert_eq!(st.store.visual(after).unwrap().before_id, None);
     // A question only takes media of this project, and asks nothing otherwise.
     let (err, out) = h.tool("ask_user", json!({"question": "This one?", "images": ["nope"]}));

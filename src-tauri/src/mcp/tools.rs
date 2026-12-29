@@ -946,19 +946,16 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             };
             let (backend, by) = author(st, g);
             let kind = s(args, "kind")?;
-            let thread = worker.as_ref().map(|w| w.id.clone()).unwrap_or_else(|| g.thread_id.clone());
             let path = s(args, "path")?.to_string();
             // Already shared, usually by a worker into its own thread: show that same media in project chat.
-            if g.owner != Owner::Worker {
-                if let Ok(v) = st.store.visual(path.trim()) {
-                    if v.project_id != g.project_id {
-                        bail!("That media belongs to another project");
-                    }
-                    let caption = args["caption"].as_str().map(str::trim).filter(|c| !c.is_empty()).unwrap_or(&v.caption).chars().take(1000).collect::<String>();
-                    show_in_chat(st, g, &sink, &by, &v, &caption)?;
-                    return Ok(json!({"visual": v.id, "kind": v.kind, "shown_in_project_chat": true}).to_string());
-                }
+            let existing = if g.owner == Owner::Worker { None } else { st.store.visual(path.trim()).ok() };
+            if existing.as_ref().is_some_and(|v| v.project_id != g.project_id) {
+                bail!("That media belongs to another project");
             }
+            // A "before" file for a worker's media comes from that worker, unless the call names another.
+            let owner = existing.as_ref().and_then(|v| v.thread_id.as_deref()).and_then(|id| st.store.thread(id).ok()).filter(|t| t.kind == "worker");
+            let worker = worker.or(owner);
+            let thread = worker.as_ref().map(|w| w.id.clone()).unwrap_or_else(|| g.thread_id.clone());
             let caption = args["caption"].as_str().unwrap_or("");
             // Both files first, so a missing "before" shares nothing.
             let before = match args["before"].as_str().map(str::trim).filter(|b| !b.is_empty()) {
@@ -969,7 +966,11 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 }),
                 None => None,
             };
-            let mut v = match share_file(st, g, worker.as_ref(), &thread, &path, kind, caption, &by, &backend).await {
+            let shared = match &existing {
+                Some(v) => Ok(v.clone()),
+                None => share_file(st, g, worker.as_ref(), &thread, &path, kind, caption, &by, &backend).await,
+            };
+            let mut v = match shared {
                 Ok(v) => v,
                 Err(e) => {
                     // Only a copy made by this call, never media that was already shared.
@@ -983,13 +984,21 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 v = match st.store.pair_visuals(&b.id, &v.id) {
                     Ok(v) => v,
                     Err(e) => {
-                        let _ = crate::visuals::remove(st, &v.id);
+                        if existing.is_none() {
+                            let _ = crate::visuals::remove(st, &v.id);
+                        }
                         if args["before"].as_str().map(str::trim) != Some(b.id.as_str()) {
                             let _ = crate::visuals::remove(st, &b.id);
                         }
                         return Err(e);
                     }
                 };
+            }
+            if existing.is_some() {
+                let caption = Some(caption.trim()).filter(|c| !c.is_empty()).unwrap_or(&v.caption).chars().take(1000).collect::<String>();
+                show_in_chat(st, g, &sink, &by, &v, &caption)?;
+                sink("visual", json!({"visual": v}));
+                return Ok(json!({"visual": v.id, "kind": v.kind, "before": v.before_id, "shown_in_project_chat": true}).to_string());
             }
             let it = st.store.add_item(&thread, "image", &by, &v.caption, Some(&json!({"visual": v.id, "kind": v.kind, "mime": v.mime, "before": v.before_id})), None, None)?;
             emit(&sink, &thread, "item", json!({"item": it}));
