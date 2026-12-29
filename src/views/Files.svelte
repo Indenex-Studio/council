@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
   import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
@@ -41,10 +42,11 @@
     app.rightTab = "file";
   }
   async function remove(name: string) {
-    if (!confirm(`Delete ${name} from this project's files?`)) return;
-    await projects.run(() => api.fileDelete(project.id, name));
-    if (projects.openFile?.name === name) projects.openFile = null;
-    await projects.loadFiles(project.id);
+    const { id } = project;
+    if (!await ask(`Delete ${name} from this project's files?`, { ok: "Delete", danger: true })) return;
+    await projects.run(() => api.fileDelete(id, name));
+    if (projects.openFile?.projectId === id && projects.openFile.name === name) projects.openFile = null;
+    await projects.loadFiles(id);
   }
   const size = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 </script>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../../ask";
   import Icon from "./Icon.svelte";
   import type { Draft, DraftView, Note, Shape } from "./annotations";
   import { formatTime } from "./time";
@@ -21,6 +22,9 @@
     error = "";
     try { change(); } catch (e) { error = e instanceof Error ? e.message : String(e); }
   }
+  async function sure(question: string, ok: string, change: () => void) {
+    if (await ask(question, { ok, danger: true })) act(change);
+  }
   function position(axis: "x" | "y", input: HTMLInputElement) {
     const n = input.valueAsNumber;
     if (editing && Number.isFinite(n) && n >= 0 && n <= 100) editing.shape[axis] = n / 100;
@@ -34,9 +38,9 @@
   <div class="problem" role="alert">
     {problems[view.problem]}
     {#if view.problem === "conflict" || view.problem === "unreadable"}
-      <button onclick={() => confirm("Replace the stored draft with the notes shown here?") && act(() => draft.resolve("mine"))}>Replace stored draft</button>
+      <button onclick={() => sure("Replace the stored draft with the notes shown here?", "Replace", () => draft.resolve("mine"))}>Replace stored draft</button>
       {#if view.problem === "conflict"}
-        <button onclick={() => confirm("Lose unsaved changes and use the stored draft?") && act(() => draft.resolve("stored"))}>Use stored draft</button>
+        <button onclick={() => sure("Lose unsaved changes and use the stored draft?", "Use stored draft", () => draft.resolve("stored"))}>Use stored draft</button>
       {/if}
     {:else}
       <button onclick={() => act(() => draft.retry())}>Retry</button>
@@ -79,7 +83,7 @@
         <button class="ghost" aria-label={"Edit note " + (index + 1)} disabled={!editable || !!editing || note.shape.kind !== "point"}
           onclick={() => jump(note, true)}><Icon name="edit" size={15}/></button>
         <button class="ghost" aria-label={"Remove note " + (index + 1)} disabled={!!editing}
-          onclick={() => confirm("Remove this private note?") && act(() => draft.remove(note.id))}><Icon name="close" size={16}/></button>
+          onclick={() => { const { id } = note; void sure("Remove this private note?", "Remove", () => draft.remove(id)); }}><Icon name="close" size={16}/></button>
       </div>
     </div>
     <p>{note.text}</p>
@@ -93,7 +97,7 @@
 {#if view.canUndo || view.notes.length || !view.saved}
   <div class="line footer">
     <button class="ghost" disabled={!view.canUndo || !!editing} onclick={() => act(() => draft.undo())}><Icon name="undo" size={16}/> Undo</button>
-    <button class="ghost" disabled={!!editing} onclick={() => confirm("Permanently delete all notes and undo history for this revision?") && act(() => draft.discard())}>Discard draft</button>
+    <button class="ghost" disabled={!!editing} onclick={() => sure("Permanently delete all notes and undo history for this revision?", "Delete", () => draft.discard())}>Discard draft</button>
   </div>
 {/if}
 

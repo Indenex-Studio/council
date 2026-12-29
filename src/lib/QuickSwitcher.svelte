@@ -26,10 +26,11 @@
     for (const c of s) if (c === q[i]) i++;
     return i === q.length;
   }
-  function pick(e: Entry | undefined) {
+  async function pick(e: Entry | undefined) {
     if (!e) return;
     // An artifact opens beside the current view, which stays.
-    if (e.artifactId === undefined && app.mayLeave && !app.mayLeave()) {
+    const may = e.artifactId !== undefined || !app.mayLeave || app.mayLeave();
+    if (may !== true && !await may) {
       app.switcherOpen = false;
       return;
     }
@@ -41,7 +42,10 @@
   function onKey(e: KeyboardEvent) {
     if (e.key === "ArrowDown") { index = Math.min(shown.length - 1, index + 1); e.preventDefault(); }
     else if (e.key === "ArrowUp") { index = Math.max(0, index - 1); e.preventDefault(); }
-    else if (e.key === "Enter") pick(shown[index]);
+    else if (e.key === "Enter") {
+      e.preventDefault(); // or the same press would answer a question that opens now
+      void pick(shown[index]);
+    }
   }
   $effect(() => { input?.focus(); });
   $effect(() => { void query; index = 0; });

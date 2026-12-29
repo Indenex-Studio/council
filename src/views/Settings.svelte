@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
   import { openLayer } from "../lib/layers";
   import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
@@ -236,7 +237,7 @@
     }
   }
   async function remove(id: string, name: string) {
-    if (!confirm(`Remove the account "${name}" from Council? Nothing in its folder is touched.`)) return;
+    if (!await ask(`Remove the account "${name}" from Council?`, { ok: "Remove", detail: "Nothing in its folder is touched.", danger: true })) return;
     acctErr = null;
     try {
       await api.accountRemove(id);
