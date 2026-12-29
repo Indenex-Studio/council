@@ -30,6 +30,7 @@ pub mod settings;
 pub mod settings_patch;
 mod selftest;
 pub mod setup;
+pub mod signin;
 pub mod state;
 pub mod store;
 mod dbguard;
@@ -154,6 +155,12 @@ pub fn run() {
             commands::preferences_patch,
             commands::accounts_list,
             commands::account_add,
+            commands::signin_start,
+            commands::signin_wait,
+            commands::signin_cancel,
+            commands::signin_terminal,
+            commands::signin_check,
+            commands::signin_save,
             commands::account_rename,
             commands::account_remove,
             commands::setup_status,
@@ -324,6 +331,7 @@ pub fn run() {
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
                 // Syncing: send what changed since the last sync before quitting.
+                signin::shutdown(&exit_state);
                 projects::lifecycle::shutdown();
                 backup::sync_on_exit(&exit_state);
                 dbguard::on_exit(&exit_state);

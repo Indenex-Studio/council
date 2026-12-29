@@ -5,6 +5,7 @@ use crate::paths;
 use crate::settings::Settings;
 use crate::settings_patch;
 use crate::setup;
+use crate::signin;
 use crate::chats;
 use crate::state::Shared;
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,38 @@ pub fn account_rename(st: State<'_, Shared>, id: String, name: String) -> R<Acco
 #[tauri::command]
 pub fn account_remove(st: State<'_, Shared>, id: String) -> R<()> {
     st.store.remove_account(&id).map_err(err)
+}
+
+/// Starts the CLI's own sign-in for a new account, or for `account_id`. This computer only.
+#[tauri::command]
+pub async fn signin_start(st: State<'_, Shared>, attempt: String, kind: String, account_id: Option<String>) -> R<signin::Started> {
+    let kind = BackendKind::parse(&kind).map_err(err)?;
+    signin::start(st.inner(), &attempt, kind, account_id.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn signin_wait(st: State<'_, Shared>, attempt: String) -> R<signin::Ended> {
+    signin::wait(st.inner(), &attempt).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn signin_cancel(st: State<'_, Shared>, attempt: String) -> R<bool> {
+    signin::cancel(st.inner(), &attempt).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn signin_terminal(st: State<'_, Shared>, attempt: String, unreachable: bool) -> R<Option<String>> {
+    signin::terminal(st.inner(), &attempt, unreachable).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn signin_check(st: State<'_, Shared>, attempt: String) -> R<signin::ProfileCheck> {
+    signin::check(st.inner(), &attempt).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn signin_save(st: State<'_, Shared>, attempt: String, name: String) -> R<signin::Saved> {
+    signin::save(st.inner(), &attempt, &name).await.map_err(err)
 }
 
 #[derive(Serialize)]
