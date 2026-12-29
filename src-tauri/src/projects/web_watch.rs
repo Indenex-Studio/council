@@ -24,6 +24,7 @@ use crate::{backends::{Account, BackendKind}, github, state::AppState, store::{n
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 /// A session that owes an answer is silent after this long without a push or a check-in.
@@ -31,6 +32,11 @@ pub(crate) const SILENT_MS: i64 = 45 * 60_000;
 /// A stopped session is asked this long after its report was read: by then its branch and check-ins
 /// were read again, with everything it pushed before it stopped.
 const STOPPED_MS: i64 = 60_000;
+/// When Council looks once more for the status branches of finished work.
+#[cfg(not(test))]
+const CLEAN_AGAIN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+#[cfg(test)]
+const CLEAN_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
 /// Fresh sessions for one pushed commit before the coordinator decides.
 const RESTARTS: usize = 2;
 /// Launches that never left this computer, tried again this often and this many times.
@@ -105,7 +111,13 @@ fn parse(message: &str, t: &Thread) -> Option<Report> {
 
 /// The branch on which the repository's hook reports the end of each turn.
 fn turns_branch(t: &Thread) -> String {
-    format!("{}-turns", status_branch(t))
+    format!("council-status-{}-turns", &public_id(t)[..12])
+}
+
+/// The thread in a turn report. Anyone may read those, and a reviewer signs its verdict with its
+/// thread's id (`autopilot::read_web_report`), so the id itself is never in one.
+pub(super) fn public_id(t: &Thread) -> String {
+    format!("{:x}", Sha256::digest(t.id.as_bytes()))
 }
 
 /// How the turn that answered message `turn` ended: "finished", "background" (something still runs
@@ -118,7 +130,7 @@ struct TurnEnd {
 }
 
 fn parse_end(message: &str, t: &Thread) -> Option<TurnEnd> {
-    let line = message.lines().next()?.strip_prefix(TURN)?.strip_prefix(": ")?.strip_prefix(t.id.as_str())?;
+    let line = message.lines().next()?.strip_prefix(TURN)?.strip_prefix(": ")?.strip_prefix(public_id(t).as_str())?;
     let (turn, state) = line.strip_prefix(' ')?.split_once(' ')?;
     let kind = |k: &str| (1..=40).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
     let known = matches!(state, "finished" | "background") || state.strip_prefix("failed ").is_some_and(kind);
@@ -773,35 +785,39 @@ pub(crate) async fn dismiss(st: &AppState, t: &Thread) {
 }
 
 /// The worker is done: remove the branches of its check-ins and turn reports, which only Council
-/// and its sessions write.
+/// and its sessions write. A session can still report after its last push was read, so look again.
 pub(super) fn clean_up(st: &Arc<AppState>, t: &Thread) {
     if !claude_cloud::applies(t) {
         return;
     }
-    let seen = |actions: &str| {
-        let c = st.store.conn();
-        autopilot::init(&c).is_ok() && c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id=?1 AND action IN ({actions}))"), [&t.id], |r| r.get(0)).unwrap_or(false)
-    };
-    let branches: Vec<String> = [("'report'", status_branch(t)), ("'turn-end','no-turn-end'", turns_branch(t))]
-        .into_iter().filter(|(actions, _)| seen(actions)).map(|(_, b)| b).collect();
-    if branches.is_empty() {
-        return;
-    }
     let (st, t) = (st.clone(), t.clone());
     tokio::spawn(async move {
-        for b in branches {
-            let removed = async {
-                github::enabled(&st)?;
-                let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
-                github::check_repo(&repo)?;
-                let path = format!("repos/{repo}/git/refs/heads/{b}");
-                github::gh(&st, &["api", &path, "--method", "DELETE"].map(String::from)).await
-            }.await;
-            if let Err(e) = removed {
-                eprintln!("council: couldn't remove branch {b} of thread {}: {e:#}", t.number);
+        for again in [false, true] {
+            if again {
+                tokio::time::sleep(CLEAN_AGAIN).await;
+                // Someone may have sent it on since.
+                if !st.store.thread(&t.id).is_ok_and(|t| t.status == "done") {
+                    return;
+                }
+            }
+            for b in [status_branch(&t), turns_branch(&t)] {
+                if let Err(e) = remove_branch(&st, &t, &b).await {
+                    eprintln!("council: couldn't remove branch {b} of thread {}: {e:#}", t.number);
+                }
             }
         }
     });
+}
+
+async fn remove_branch(st: &AppState, t: &Thread, branch: &str) -> Result<()> {
+    github::enabled(st)?;
+    let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
+    github::check_repo(&repo)?;
+    if github::branch_head(st, &repo, branch).await?.is_some() {
+        let path = format!("repos/{repo}/git/refs/heads/{branch}");
+        github::gh(st, &["api", &path, "--method", "DELETE"].map(String::from)).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -857,11 +873,11 @@ mod tests {
     #[test]
     fn a_turn_report_names_its_message_and_how_it_ended() {
         let t = worker(&Store::in_memory().unwrap());
-        let line = |rest: &str| format!("{TURN}: {} {rest}", t.id);
+        let line = |rest: &str| format!("{TURN}: {} {rest}", public_id(&t));
         let end = |turn, state: &str, uncommitted| Some(TurnEnd { turn, state: state.into(), uncommitted });
         assert_eq!(parse_end(&line("0 finished\n\nUncommitted: yes"), &t), end(0, "finished", true));
         assert_eq!(parse_end(&line("3 failed rate_limit"), &t), end(3, "failed rate_limit", false));
-        for bad in [line("x finished"), line("1 done"), line("1 failed "), line("1 failed <b>"), format!("{TURN}: other 1 finished"), format!("a\n{}", line("1 finished"))] {
+        for bad in [line("x finished"), line("1 done"), line("1 failed "), line("1 failed <b>"), format!("{TURN}: {} 1 finished", t.id), format!("a\n{}", line("1 finished"))] {
             assert_eq!(parse_end(&bad, &t), None, "{bad}");
         }
     }
@@ -892,19 +908,26 @@ mod tests {
         let b = turns_branch(&t);
         let newest = || git::git(&origin, &["log", "-1", "--format=%B", &b]).ok().and_then(|m| parse_end(&m, &t)).map(|e| (e.turn, e.state, e.uncommitted));
 
+        let brief = format!("Council requires org/demo at main. {}", claude_cloud::done_rule(&t, 0));
+
         // Not a session of Council's, or not one in the cloud.
         run(asked("Hello".into()));
         run(stop.clone());
-        run_in("false", asked(claude_cloud::done_rule(&t, 0)));
+        run_in("false", asked(brief.clone()));
+        run(stop.clone());
+        run(asked(format!("Why did nobody see `{}`?", claude_cloud::done_line(&t, 0))));
         run(stop.clone());
         assert!(git::git(&origin, &["for-each-ref"]).unwrap().is_empty());
 
         // A launch says its own line first. The brief may quote another worker's.
-        run(asked(format!("{}\nFix what wrote `Council-Done: 00000000-aaaa 9`.", claude_cloud::done_rule(&t, 0))));
+        run(asked(format!("{brief}\nFix what wrote `Council-Done: 00000000-aaaa 9`.")));
         run(stop.clone());
         assert_eq!(newest(), Some((0, "finished".into(), false)));
         std::fs::write(work.join("wip"), "unfinished").unwrap();
         run(asked(format!("Look at `Council-Done: 00000000-aaaa 9`.\n\n{}", claude_cloud::done_rule(&t, 1))));
+        // Claude's cloud sends it back to work because of that file, and only once.
+        run(stop.clone());
+        assert_eq!(newest(), Some((0, "finished".into(), false)));
         run(json!({"hook_event_name": "Stop", "background_tasks": [{"id": "x"}]}));
         assert_eq!(newest(), Some((1, "background".into(), true)));
         run(json!({"hook_event_name": "StopFailure", "error": "rate_limit"}));
@@ -912,12 +935,13 @@ mod tests {
 
         // A fresh session in its own checkout adds to the same branch.
         std::fs::remove_file(work.join(".git/council-turn")).unwrap();
-        run(asked(claude_cloud::done_rule(&t, 2)));
-        run(stop);
+        run(asked(format!("Council requires org/demo at main. {}", claude_cloud::done_rule(&t, 2))));
+        run(json!({"hook_event_name": "Stop", "stop_hook_active": true}));
         assert_eq!(newest(), Some((2, "finished".into(), true)));
         assert_eq!(git::git(&origin, &["rev-list", "--count", &b]).unwrap().trim(), "4");
         assert!(git::git(&origin, &["ls-tree", "-r", &b]).unwrap().is_empty());
-        assert!(!git::git(&origin, &["log", "--format=%B", &b]).unwrap().contains("SECRET"));
+        let public = git::git(&origin, &["log", "--format=%D %B", &b]).unwrap();
+        assert!(!public.contains("SECRET") && !public.contains(&t.id[..8]), "{public}");
         assert_eq!(git::git(&work, &["status", "--porcelain"]).unwrap().trim(), "?? wip");
     }
 

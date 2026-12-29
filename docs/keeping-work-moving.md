@@ -38,8 +38,9 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
   message `n` was read. `waiting:` carries a question, which goes to the coordinator. Council reads the
   branch with each read of the work branch and deletes it when the worker is done.
 - **Turn reports.** In a repository with Council's hook, Claude Code itself says when a turn ended: an
-  empty commit on `council-status-<id>-turns`, `Council-Turn: <thread id> <n> finished`, `background`
-  (something still runs) or `failed <why>`, for message `n`. Council then asks a session that stopped
+  empty commit on `council-status-<hash>-turns`, `Council-Turn: <hash> <n> finished`, `background`
+  (something still runs) or `failed <why>`, for message `n`. The hash is the thread id's SHA-256, never
+  the id: a reviewer signs its verdict with that. Council then asks a session that stopped
   without a finish line after a minute or two, once for each pushed commit, and a reviewer that stopped
   without a verdict the same way. After that, silence counts as below. A report never counts as a finish
   line or a verdict, and one about an older message or an older session says nothing. A usage limit isn't
@@ -73,7 +74,8 @@ report can't be pushed, everything works by check-ins and silence alone.
 - It needs `python3` and does nothing on the user's computers or in sessions that Council didn't start.
 - Claude Code runs a repository's hooks only in cloud sessions that have exactly that one repository.
   Council's sessions do.
-- A turn that the user interrupts reports nothing.
+- A turn that the user interrupts reports nothing. Neither does one that ends with uncommitted or
+  unpushed work the first time, because Claude's cloud then sends the session back to it once.
 - The commit holds no files and nothing of the reply, because everyone who can see the repository can read it.
 
 ## Files of silent work

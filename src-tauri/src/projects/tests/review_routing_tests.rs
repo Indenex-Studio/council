@@ -207,6 +207,31 @@ async fn a_web_reviewer_without_a_verdict_is_asked_once_then_retired() {
     }
 }
 
+/// An ordinary web review gives its verdict in one turn. Nothing public names what signs it before
+/// then, and no status branch stays behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_reviewers_turn_report_gives_nothing_away_and_goes() {
+    use crate::projects::web_watch::public_id;
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    let (turns, branch) = (d.path().join("turns"), r.branch.clone().unwrap());
+    fs::write(&turns, format!("Council-Turn: {} 0 background", public_id(&r))).unwrap();
+    commit(&d, &branch, &"3".repeat(40), &format!("x\n\nCouncil-Done: {}\nCOUNCIL_VERDICT: PASS {head}", public_id(&r)));
+    autopilot::advance(&st, &st.sink(), &r.id).await;
+    assert!(verdicts(&st, &t).is_empty(), "signed by someone who only read the report");
+    commit(&d, &branch, &"4".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(&r, 0)));
+    fs::write(&turns, format!("Council-Turn: {} 0 finished", public_id(&r))).unwrap();
+    autopilot::advance(&st, &st.sink(), &r.id).await;
+    assert_eq!((verdicts(&st, &t).len(), st.store.thread(&r.id).unwrap().status.as_str()), (1, "done"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while turns.exists() {
+        assert!(std::time::Instant::now() < deadline, "the branch was left behind");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// One whose turn ended without a verdict is asked, and then retired, without hours of silence.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_web_reviewer_that_stopped_is_asked_without_waiting() {
@@ -216,7 +241,7 @@ async fn a_web_reviewer_that_stopped_is_asked_without_waiting() {
     let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
     let asked = || fs::read_to_string(d.path().join("followups")).unwrap_or_default().matches("haven't given a verdict").count();
     for (turn, status) in [(0, "cloud_pending"), (1, "done")] {
-        fs::write(d.path().join("turns"), format!("Council-Turn: {} {turn} finished", r.id)).unwrap();
+        fs::write(d.path().join("turns"), format!("Council-Turn: {} {turn} finished", crate::projects::web_watch::public_id(&r))).unwrap();
         autopilot::advance(&st, &st.sink(), &r.id).await;
         assert_eq!((asked(), st.store.thread(&r.id).unwrap().status.as_str()), (turn, "cloud_pending"));
         super::cloud_autopilot_tests::minutes_pass(&st, &r, 2);

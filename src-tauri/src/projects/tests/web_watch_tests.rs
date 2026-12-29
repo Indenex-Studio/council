@@ -32,7 +32,7 @@ fn check_in(f: &Fixture, turn: i64, text: &str) {
 }
 
 fn turn_ended(f: &Fixture, turn: i64, how: &str) {
-    fs::write(f.0.path().join("turns"), format!("Council-Turn: {} {turn} {how}", f.3.id)).unwrap();
+    fs::write(f.0.path().join("turns"), format!("Council-Turn: {} {turn} {how}", web_watch::public_id(&f.3))).unwrap();
 }
 
 const ENDED: &str = "Your turn ended without Council's finish line";
@@ -480,9 +480,14 @@ async fn a_failed_turn_is_asked_to_go_on_only_when_that_can_help() {
 #[tokio::test(flavor = "multi_thread")]
 async fn both_status_branches_go_when_the_worker_is_done() {
     let f = started().await;
+    let left = || ["report", "turns"].iter().any(|b| f.0.path().join(b).exists());
     check_in(&f, 0, "working: x");
     turn_ended(&f, 0, "finished");
-    after(&f, 0).await;
+    f.1.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&f.3.id]).unwrap();
+    // Neither was ever read.
     web_watch::clean_up(&f.1, &f.3);
-    eventually("the clean-up", || !f.0.path().join("report").exists() && !f.0.path().join("turns").exists()).await;
+    eventually("the clean-up", || !left()).await;
+    // The session's last turn ends only now.
+    turn_ended(&f, 0, "finished");
+    eventually("the second look", || !left()).await;
 }

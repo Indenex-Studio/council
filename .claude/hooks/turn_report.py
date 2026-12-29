@@ -2,12 +2,14 @@
 
 Claude Code runs this when a message arrives and after every turn (see .claude/settings.json). A
 session that Council didn't start has no finish line in its messages, so nothing is pushed for it.
-For the others it adds one commit without files to `council-status-<id>-turns`, which says which
-message the turn answered and how it ended. The reply is never included, because everyone who can
-see the repository can read the commit. Whatever goes wrong here, the turn goes on.
+For the others it adds one commit without files to `council-status-<hash>-turns`, which says which
+message the turn answered and how it ended. Everyone who can see the repository can read that, so the
+reply is never included, and the thread only as a hash: a reviewer signs its verdict with the thread's id.
+Whatever goes wrong here, the turn goes on.
 
 Council reads this in src-tauri/src/projects/web_watch.rs. docs/keeping-work-moving.md explains it.
 """
+import hashlib
 import json
 import os
 import re
@@ -31,7 +33,12 @@ def note(prompt, saved):
     found = LINE.findall(prompt)
     if not found:
         return
-    known = saved.read_text().split()[0] if saved.exists() else found[0][0]
+    if saved.exists():
+        known = saved.read_text().split()[0]
+    elif "Council requires " in prompt[:200]:
+        known = found[0][0]
+    else:  # Someone's own session that only quotes a finish line.
+        return
     turns = [int(n or 0) for thread, n in found if thread == known]
     if turns:
         saved.write_text(f"{known} {max(turns)}")
@@ -47,16 +54,22 @@ def report(event, saved):
     else:
         # Whatever still runs, or is scheduled, wakes the session again.
         state = "background" if event.get("background_tasks") or event.get("session_crons") else "finished"
+    left = git("status", "--porcelain")
+    if state == "finished" and not event.get("stop_hook_active"):
+        # Claude's cloud sends a session back to work once for this, so the turn isn't over yet.
+        if left or git("rev-list", "-n", "1", "HEAD", "--not", "--remotes", check=False):
+            return
+    thread = hashlib.sha256(thread.encode()).hexdigest()
     message = f"Council-Turn: {thread} {turn} {state}"
-    if git("status", "--porcelain"):
+    if left:
         message += "\n\nUncommitted: yes"
-    branch = "council-status-" + re.sub("[^A-Za-z0-9]", "", thread)[:12] + "-turns"
+    branch = f"council-status-{thread[:12]}-turns"
     tree = git("mktree")
     for last_try in (False, True):
         # Another session of the same worker may have reported here before.
         tip = git("ls-remote", "origin", f"refs/heads/{branch}").split()
         if tip:
-            git("fetch", "-q", "--depth", "1", "origin", tip[0])
+            git("fetch", "-q", "origin", tip[0])
         commit = git("commit-tree", tree, *(["-p", tip[0]] if tip else []), "-m", message)
         try:
             git("push", "-q", "origin", f"{commit}:refs/heads/{branch}")
