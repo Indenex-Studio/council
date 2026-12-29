@@ -15,6 +15,8 @@ interface Options {
 }
 /** These use the pointer themselves. data-drags marks one that is no form control. */
 const CONTROLS = "button, input, select, label, a, video[controls], [data-drags]";
+/** A button over the picture, marked data-pans: a click is its own, a drag or pinch still moves the picture. */
+const PANS = "[data-pans]";
 /** Wheel events closer together than this are one scroll. */
 const PAUSE = 400;
 
@@ -84,11 +86,11 @@ export class Zoomer {
     };
 
     const fingers = new Map<number, { x: number; y: number }>();
-    let start = { x: 0, y: 0 }, moved = false, pressed = false, clicked = -Infinity;
+    let start = { x: 0, y: 0 }, moved = false, panned = false, pressed = false, clicked = -Infinity;
     const down = (e: PointerEvent) => {
-      if (!on() || e.button || (e.target as Element).closest(CONTROLS)) return;
+      if (!on() || e.button || (e.target as Element).closest(CONTROLS) && !(e.target as Element).closest(PANS)) return;
       pressed = true;
-      if (!fingers.size) { start = { x: e.clientX, y: e.clientY }; moved = false; }
+      if (!fingers.size) { panned = false; start = { x: e.clientX, y: e.clientY }; moved = false; }
       else moved = true;
       fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     };
@@ -99,7 +101,7 @@ export class Zoomer {
       if (!moved && Math.hypot(now.x - start.x, now.y - start.y) < 5) return;
       moved = true;
       if (this.zoomed || fingers.size > 1) {
-        this.dragging = true;
+        this.dragging = panned = true;
         if (!box.hasPointerCapture?.(e.pointerId)) box.setPointerCapture?.(e.pointerId);
       }
       if (fingers.size === 2) {
@@ -113,6 +115,12 @@ export class Zoomer {
     };
     const up = (e: PointerEvent) => { fingers.delete(e.pointerId); if (!fingers.size) this.dragging = false; };
     const click = (e: MouseEvent) => {
+      if ((e.target as Element).closest(PANS)) {
+        // The end of a drag is no click on the button.
+        if (panned && e.detail) { e.preventDefault(); e.stopPropagation(); }
+        pressed = moved = panned = false;
+        return;
+      }
       // Only a press that began on the picture counts, not one on a control or a dragged line.
       const mine = pressed && !moved;
       pressed = moved = false;

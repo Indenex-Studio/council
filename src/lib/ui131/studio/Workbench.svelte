@@ -385,8 +385,11 @@
       {:else}This project has no other {video ? "videos" : "images"} to compare.{/if}
     </div>
   {/if}
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
   <div class="stage" class:failed={!!failure} bind:this={stage} bind:clientWidth={width} bind:clientHeight={height}
     class:flipped class:zoomable={!model && !failure} class:zoomed={zoom.zoomed} class:dragging={zoom.dragging} {@attach zoom.stage}
+    role="group" tabindex={model || failure ? undefined : 0} aria-label={model || failure ? undefined : "Picture. Plus and minus zoom, zero shows all of it, arrow keys move it."}
+    onkeydown={e => { if (e.target === e.currentTarget && !model && !failure) zoom.key(e); }}
     style:--zoom={zoom.transform} style:--split={split + "%"} style:--ratio={size ? size.width + "/" + size.height : "16/9"}>
     {#if failure || !b}
       <div class="notice" role="status">
@@ -426,7 +429,7 @@
         </div>
       {/if}
       {#if editing && editable}
-        <button class="placement" bind:this={placement} aria-label="Place pin. Arrow keys move, Enter edits, Escape cancels."
+        <button class="placement" data-pans bind:this={placement} aria-label="Place pin. Arrow keys move, Enter edits, Escape cancels."
           onkeydown={movePin} onclick={clickPin}></button>
       {/if}
       {#if marker}
@@ -513,6 +516,7 @@
   .pick { margin: 0 0 15px; }
   .stage { position: relative; isolation: isolate; overflow: hidden; border-radius: 14px; background: var(--surface); width: 100%; aspect-ratio: var(--ratio); max-height: max(300px, 100dvh - 405px); }
   .zoomable { cursor: zoom-in; user-select: none; touch-action: pan-y; }
+  .stage:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
   .zoomed { cursor: grab; touch-action: none; }
   .dragging { cursor: grabbing; }
   .stage > :global(:is(img, video)), .clip > :global(:is(img, video)) { transform: var(--zoom); }
