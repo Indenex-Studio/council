@@ -30,6 +30,7 @@
   import Knowledge from "./views/Knowledge.svelte";
   import ReviewDashboard from "./views/ReviewDashboard.svelte";
   import WorkspaceTimeline from "./views/WorkspaceTimeline.svelte";
+  import DesignStudio from "./views/design/DesignStudio.svelte";
   import ParkingLot from "./views/ParkingLot.svelte";
   import IndexView from "./views/IndexView.svelte";
   import { isRemote, remoteState } from "./lib/api.svelte";
@@ -235,6 +236,7 @@
           {:else if app.view.section === "artifacts"}<Artifacts projectId={currentProject.id} />
           {:else if app.view.section === "map"}<Workspace projectId={currentProject.id} initial="Map" />
           {:else if app.view.section === "review"}<ReviewDashboard project={currentProject} />
+          {:else if app.view.section === "design"}<DesignStudio project={currentProject} />
           {:else if app.view.section === "timeline"}<WorkspaceTimeline project={currentProject} />
           {:else if app.view.section === "inbox"}<WorkspaceTimeline project={currentProject} tab="inbox" />
           {:else}<ProjectChat project={currentProject} />{/if}
