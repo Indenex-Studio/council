@@ -152,6 +152,9 @@
     if (showSeats) return openLayer({ close: () => (showSeats = false), opener: seatsButton, within: seatsButton, leave: inSelect });
   });
   $effect(() => {
+    if (draft.reply) return openLayer({ close: cancelReply, opener: composer, within: composer });
+  });
+  $effect(() => {
     if (menuOpen) return openLayer({ close: () => (menuOpen = false), opener: moreButton, within: moreButton });
   });
   $effect(() => {
@@ -298,10 +301,6 @@
     if (isSend(e)) {
       e.preventDefault();
       void send();
-    } else if (e.key === "Escape" && draft.reply && !e.isComposing) {
-      // Used here, so the shell doesn't leave Focus as well.
-      e.preventDefault();
-      cancelReply();
     }
   }
   let savedItems = $state<Record<string, boolean>>({});

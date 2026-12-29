@@ -5,6 +5,9 @@
   import { app } from "../../state.svelte";
   import { projects } from "../../projects.svelte";
   import ModelViewer from "../../ModelViewer.svelte";
+  import { contain, zoomBox } from "../../zoom";
+  import { Zoomer } from "../../zoomer.svelte";
+  import ZoomControls from "../../ZoomControls.svelte";
   import Icon from "./Icon.svelte";
   import Picture from "./Picture.svelte";
   import Transport from "./Transport.svelte";
@@ -89,6 +92,8 @@
   let width = $state(0);
   let height = $state(0);
   let onScreen = $state(true);
+  const zoom = new Zoomer({ natural: () => size, shown: box => contain(size, box), enabled: () => !model && !failure && !!size });
+  $effect(() => { void width; void height; untrack(() => zoom.pan(0, 0)); });
   const failure = $derived(messages[mediaStatus] || error);
   const pair = $derived(!!a && !!b && comparable(a, b) && !compareError && !failure);
   // Infinity for streamed files until they have played through. They can play before then, but
@@ -224,7 +229,7 @@
   const editable = $derived(!!draft && !!view && usable && timed && !outdated && !unconfirmed && view.problem !== "unreadable");
   const displayed = $derived(editing ?? current);
   const marker = $derived(displayed && size && !playing && !seeking && editable
-    ? annotations?.toView(displayed.shape, { x: 0, y: 0, width, height }, size) : null);
+    ? annotations?.toView(displayed.shape, zoomBox(zoom.z, { x: 0, y: 0, width, height }), size) : null);
   const number = $derived((view?.notes.findIndex(n => n.id === (editing?.id ?? selected)) ?? -1) + 1 || (view?.notes.length ?? 0) + 1);
 
   // Subscribe even when the record is missing, so existing notes remain readable.
@@ -252,9 +257,12 @@
   });
 
   function reveal(shape: Shape) {
-    if (!reference || !annotations || !size) return;
-    const box = annotations.toView(shape, { x: 0, y: 0, width, height }, size);
+    if (!annotations || !size) return;
+    const look = () => annotations!.toView(shape, zoomBox(zoom.z, { x: 0, y: 0, width, height }), size!);
+    let box = look();
     if (!box || !width) return;
+    if (box.x < 0 || box.y < 0 || box.x > width || box.y > height) { zoom.reset(); box = look()!; }
+    if (!reference) return;
     const x = box.x * 100 / width;
     if (flipped ? x > 90 : x < 10) mode(false);
     else split = flipped ? Math.max(split, x + 5) : Math.min(split, x - 5);
@@ -295,7 +303,7 @@
   function clickPin(e: MouseEvent) {
     if (!editing || !size || !stage || !editable) return;
     if (!e.detail) { textField?.focus(); return; }
-    const point = annotations?.toMedia({ x: e.clientX, y: e.clientY }, stage.getBoundingClientRect(), size);
+    const point = annotations?.toMedia({ x: e.clientX, y: e.clientY }, zoomBox(zoom.z, stage.getBoundingClientRect()), size);
     if (!point) { message = "Choose a point inside the picture."; return; }
     editing.shape = { kind: "point", ...point };
     reveal(editing.shape);
@@ -337,6 +345,7 @@
 <svelte:window onpagehide={pause} />
 
 {#snippet actions()}
+  {#if !model}<ZoomControls {zoom} disabled={!size} />{/if}
   <button class="ghost expand" aria-label={expanded ? "Exit full size" : "Full size"} onclick={() => expanded = !expanded}><Icon name="expand" size={21}/></button>
   {#if editable && !expanded}
     <button class="primary addNote" disabled={!!editing || seeking} onclick={begin}>
@@ -376,8 +385,12 @@
       {:else}This project has no other {video ? "videos" : "images"} to compare.{/if}
     </div>
   {/if}
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
   <div class="stage" class:failed={!!failure} bind:this={stage} bind:clientWidth={width} bind:clientHeight={height}
-    class:flipped style:--split={split + "%"} style:--ratio={size ? size.width + "/" + size.height : "16/9"}>
+    class:flipped class:zoomable={!model && !failure} class:zoomed={zoom.zoomed} class:dragging={zoom.dragging} {@attach zoom.stage}
+    role="group" tabindex={model || failure ? undefined : 0} aria-label={model || failure ? undefined : "Picture. Plus and minus zoom, zero shows all of it, arrow keys move it."}
+    onkeydown={e => { if (e.target === e.currentTarget && !model && !failure) zoom.key(e); }}
+    style:--zoom={zoom.transform} style:--split={split + "%"} style:--ratio={size ? size.width + "/" + size.height : "16/9"}>
     {#if failure || !b}
       <div class="notice" role="status">
         <h2>{mediaStatus === "stale" ? "Stale revision" : mediaStatus === "unsupported" ? "Unsupported media" : "Media unavailable"}</h2>
@@ -416,7 +429,7 @@
         </div>
       {/if}
       {#if editing && editable}
-        <button class="placement" bind:this={placement} aria-label="Place pin. Arrow keys move, Enter edits, Escape cancels."
+        <button class="placement" data-pans bind:this={placement} aria-label="Place pin. Arrow keys move, Enter edits, Escape cancels."
           onkeydown={movePin} onclick={clickPin}></button>
       {/if}
       {#if marker}
@@ -432,7 +445,7 @@
         notes={outdated ? [] : editing && !editing.id ? [...(view?.notes ?? []), {id:"new", time:editing.time}] : view?.notes ?? []} disabled={!usable || !!editing}
         onplay={play} onmute={() => muted = !muted} onseek={seek}
         onselect={id => { const note = view?.notes.find(n => n.id === id); if (note) jump(note, false); }} />
-    {:else if !expanded}
+    {:else if !model || !expanded}
       <div class="still">{@render actions()}</div>
     {/if}
     {#if editing}
@@ -502,6 +515,11 @@
   .mode button[aria-pressed=true] { color: var(--accent-text); background: var(--accent); }
   .pick { margin: 0 0 15px; }
   .stage { position: relative; isolation: isolate; overflow: hidden; border-radius: 14px; background: var(--surface); width: 100%; aspect-ratio: var(--ratio); max-height: max(300px, 100dvh - 405px); }
+  .zoomable { cursor: zoom-in; user-select: none; touch-action: pan-y; }
+  .stage:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .zoomed { cursor: grab; touch-action: none; }
+  .dragging { cursor: grabbing; }
+  .stage > :global(:is(img, video)), .clip > :global(:is(img, video)) { transform: var(--zoom); }
   .clip, .placement, .notice { position: absolute; inset: 0; width: 100%; height: 100%; }
   .clip { background: var(--surface); clip-path: inset(0 calc(100% - var(--split)) 0 0); }
   .flipped .clip { clip-path: inset(0 0 0 var(--split)); }
@@ -516,7 +534,9 @@
   .source b { background: var(--accent); color: var(--accent-text); }
   .divider { position: absolute; height: 100%; width: 3px; background: white; top: 0; left: var(--split); transform: translateX(-50%); display: grid; place-content: center; }
   .divider span, .pin span { display: grid; place-items: center; border-radius: 50%; width: 40px; height: 40px; background: white; color: #251e22; box-shadow: 0 2px 6px #211b1d66; }
-  .split { appearance: none; position: absolute; top: 50%; left: 0; transform: translateY(-50%); height: 50%; width: 100%; padding: 0; margin: 0; border: none; background: transparent; cursor: ew-resize; opacity: 0; }
+  .split { appearance: none; position: absolute; top: 50%; left: 0; transform: translateY(-50%); height: 50%; width: 100%; padding: 0; margin: 0; border: none; background: transparent; cursor: ew-resize; opacity: 0;
+    /* Only the line takes the pointer. The rest of the picture is for zooming and moving. */
+    clip-path: inset(0 calc(100% - var(--split) - 26px) 0 calc(var(--split) - 26px)); }
   .stage:has(.split:focus-visible) .divider span { outline: 3px solid var(--accent); box-shadow: 0 0 0 6px white; }
   .stage .placement, .stage .placement:hover { cursor: crosshair; background: transparent; border: none; }
   .placement:focus-visible { outline: 3px solid white; outline-offset: -5px; box-shadow: inset 0 0 0 7px var(--accent); }

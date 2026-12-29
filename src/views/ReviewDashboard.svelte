@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import ZoomImage from "../lib/ZoomImage.svelte";
   import { onEvent, visualUrl, type Item, type Project, type ThreadEvent, type Decision } from "../lib/api.svelte";
   import { app } from "../lib/state.svelte";
   import { readQueue, readEvidence, stillOpen, type Queue, type SharedReview } from "./reviewEvidence";
@@ -227,7 +228,7 @@
               {@const d = e.decision}
               <div class="picture">
                 {#if e.preview && !broken}
-                  <img src={visualUrl(e.preview.id)} alt={e.preview.caption || "Visual for review"} onerror={() => broken = true}/>
+                  <ZoomImage src={visualUrl(e.preview.id)} alt={e.preview.caption || "Visual for review"} onerror={() => broken = true}/>
                 {:else}<span class="meta">Preview unavailable</span>{/if}
                 <div>
                   <div class="label">{d.asked_by} · {d.images.length} {d.images.length === 1 ? "visual" : "visuals"}</div>
@@ -299,7 +300,8 @@
   .wait, [role="alert"] { color: var(--warn); }
   section { border: 1px solid var(--border); background: var(--surface); padding: 1.2em; border-radius: 14px; }
   p { white-space: pre-wrap; margin: .45em 0; }
-  img { width: min(100%, 200px); border-radius: 8px; max-height: 14em; object-fit: contain; }
+  .picture > :global(.zoomable) { width: min(100%, 200px); }
+  .picture :global(.zoomable img) { width: 100%; border-radius: 8px; max-height: 14em; object-fit: contain; }
   .picture div { flex: 1 1 15em; min-width: 0; }
   .link { color: var(--accent); font-weight: 650; background: transparent; border: none; padding: .45em 0; white-space: normal; text-align: left; }
   svg { vertical-align: middle; }
@@ -311,7 +313,7 @@
     .checks { display: block; padding: .5em 0; }
     .checks div, .checks div + div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .3em; padding: .45em 0; border: none; }
     section { padding: 1em; }
-    img { width: 100%; }
+    .picture > :global(.zoomable) { width: 100%; }
     button, select, summary { min-height: 44px; }
   }
 </style>

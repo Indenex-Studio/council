@@ -9,6 +9,8 @@ The proof uses stand-ins for GitHub, Claude and Codex. Check the first real case
 
 - A silent Claude web session being replaced, and its check-ins being read (v0.1.66). Sessions started before that version
   were never told to check in, so one in a very long step can be replaced after about 90 minutes.
+- Turn reports from Claude web sessions. The hook's push was tried in one real session, and its message numbers and
+  failed turns only with the real CLI on a stand-in API.
 - A review by a Claude web session (v0.1.62), and the replacement of a lost Codex review (v0.1.64).
 - `cleared` being added and taken off (v0.1.65), and the merge robot upkeep (v0.1.68).
 - Council opening pull requests by itself, and going on after a real network drop (v0.1.67).

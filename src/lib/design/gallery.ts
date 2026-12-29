@@ -1,4 +1,4 @@
-// Browsing pictures: which belong together, zooming, and stepping through a video.
+// Browsing pictures: which belong together, and stepping through a video.
 import { isOutdated, SCOPES, VERDICTS, type PictureState } from "./decisions";
 import type { DesignRecord, Media, Snapshot, Verdict } from "./types";
 
@@ -46,22 +46,6 @@ export function versions(media: Media, all: Media[]): Media[] {
 export function beside(record: DesignRecord, media: Media[], used: Map<string, DesignRecord[]>) {
   const own = media.filter(m => used.get(m.id)?.includes(record));
   return { concept: own.filter(m => !isGame(m)), game: own.filter(isGame) };
-}
-
-// ---- zoom. `x` and `y` move the picture in stage pixels from its centred position.
-export interface Zoom { scale: number; x: number; y: number }
-export const FIT: Zoom = { scale: 1, x: 0, y: 0 };
-export const MAX_ZOOM = 12;
-/** Keeps the picture on the stage. */
-export function clampZoom(z: Zoom, width: number, height: number): Zoom {
-  const scale = Math.min(MAX_ZOOM, Math.max(1, z.scale)), mx = width * (scale - 1) / 2, my = height * (scale - 1) / 2;
-  const within = (v: number, m: number) => Math.min(m, Math.max(-m, v)) || 0;
-  return { scale, x: within(z.x, mx), y: within(z.y, my) };
-}
-/** Zooms so that the point under the pointer (from the stage's centre) stays there. */
-export function zoomAt(z: Zoom, factor: number, px: number, py: number, width: number, height: number): Zoom {
-  const scale = Math.min(MAX_ZOOM, Math.max(1, z.scale * factor)), k = scale / z.scale;
-  return clampZoom({ scale, x: px - (px - z.x) * k, y: py - (py - z.y) * k }, width, height);
 }
 
 // ---- video
