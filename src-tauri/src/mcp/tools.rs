@@ -1485,10 +1485,12 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let repo = repo_of(st, g)?;
             let n = args["number"].as_i64().context("`number` is required")?;
             let ch: crate::github::IssueChange = serde_json::from_value(args.clone())?;
+            board_rests(st, g)?;
             if !confirm(st, g, &ch.describe(n)).await? {
                 return Ok("The user declined this change; nothing was changed on GitHub.".into());
             }
             crate::github::update_issue_checked(st, &repo, n, &ch, &|| {
+                board_rests(st, g)?;
                 anyhow::ensure!(repo_of(st, g)? == repo, "Project repository changed during confirmation");
                 Ok(())
             }).await?;
@@ -1498,11 +1500,13 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let repo = repo_of(st, g)?;
             let title = s(args, "title")?;
             let status = args["status"].as_str().filter(|x| !x.is_empty());
+            board_rests(st, g)?;
             let what = format!("Create issue “{title}” in {repo}{}", status.map(|s| format!(" (board: {s})")).unwrap_or_default());
             if !confirm(st, g, &what).await? {
                 return Ok("The user declined; no issue was created.".into());
             }
             anyhow::ensure!(repo_of(st, g)? == repo, "Project repository changed during confirmation");
+            board_rests(st, g)?;
             let url = crate::github::create_issue(st, &repo, title, args["body"].as_str().unwrap_or("")).await?;
             let mut on_board = String::new();
             if st.store.project(&g.project_id)?.board.is_some() {
@@ -1519,12 +1523,14 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "plan_board" => crate::design::plan::view(st, &g.project_id).await,
         "plan_feature" => {
             let title = s(args, "title")?;
+            board_rests(st, g)?;
             if !crate::design::plan::auto(st, &g.project_id) && !confirm(st, g, &format!("Create issue “{title}” in {} and put it on the board", repo_of(st, g)?)).await? {
                 return Ok("The user declined; nothing was planned.".into());
             }
             let card = crate::design::plan::NewCard { title: title.into(), body: args["description"].as_str().unwrap_or("").into(), category: args["kind"].as_str().map(Into::into), tags: texts(&args["tags"]), part: args["part"].as_str().map(Into::into) };
             match crate::design::plan::add(st, &g.project_id, card, "Coordinator", "Planned by the coordinator").await? {
                 Some(n) => Ok(format!("Planned as #{n}. Pass issue: {n} to spawn_worker for the workers you start for it.")),
+                None if projects::pause::is(st, &g.project_id) => Ok("The card is saved, but the project was paused meanwhile, so it isn't finished on GitHub. Council finishes it by itself after the resume: don't plan it a second time.".into()),
                 None => Ok("The card is saved, but GitHub couldn't be reached, so it has no number yet. Council tries again by itself: don't plan it a second time. Read plan_board in a few minutes for its number before you start a worker for it.".into()),
             }
         }
@@ -1541,6 +1547,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "tag_card" => {
             let n = args["number"].as_i64().context("`number` is required")?;
             own_card(st, g, n)?;
+            board_rests(st, g)?;
             let tags = texts(&args["tags"]);
             if let Some(part) = args["part"].as_str() {
                 crate::design::plan::parts::file_card(st, &g.project_id, n, part)?;
@@ -1579,11 +1586,13 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "board_set_status" => {
             let n = args["number"].as_i64().context("`number` is required")?;
             let status = s(args, "status")?;
+            board_rests(st, g)?;
             let b = board_of(st, g, false).await?;
             let card = b.cards.iter().find(|c| c.number == Some(n)).with_context(|| format!("Issue #{n} isn't on the board"))?;
             if !confirm(st, g, &format!("Move #{n} “{}” to {status} on the board", card.title)).await? {
                 return Ok("The user declined; the card wasn't moved.".into());
             }
+            board_rests(st, g)?;
             crate::github::board::set_status(st, &b, &card.id, status).await?;
             let _ = board_of(st, g, true).await;
             Ok(format!("Moved #{n} to {status}."))
@@ -1766,6 +1775,11 @@ async fn ask_allow(st: &Arc<AppState>, g: &Grant, question: &str) -> Result<bool
     let saved = st.store.decision(&id)?;
     Ok(saved.project_id == g.project_id && saved.thread_id == g.thread_id
         && saved.question == question && saved.answer.as_deref() == Some("Allow"))
+}
+
+/// Asked before the question to the user, and again once it is answered.
+fn board_rests(st: &AppState, g: &Grant) -> Result<()> {
+    projects::pause::board_rests(st, &g.project_id)
 }
 
 async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
