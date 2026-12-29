@@ -7,7 +7,7 @@ use crate::store::{now_ms, CloudDisconnect, CloudDisconnectCause as Cause, Store
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 /// A turn's end when a local session lost its connection. Cloud turns use their own cause.
 const LOCAL: &str = "connection";
@@ -27,7 +27,9 @@ fn init(c: &Connection) -> Result<()> {
             turn TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL, cloud INTEGER NOT NULL,
             version TEXT NOT NULL, codex TEXT, started_at INTEGER NOT NULL, ended_at INTEGER,
             end TEXT, cause TEXT, exit_code INTEGER, silent_ms INTEGER, answered_at INTEGER);
-         CREATE INDEX IF NOT EXISTS codex_turns_thread ON codex_turns(thread_id)",
+         CREATE INDEX IF NOT EXISTS codex_turns_thread ON codex_turns(thread_id);
+         -- The page is read every few seconds, and a timeline can be long.
+         CREATE INDEX IF NOT EXISTS timeline_disconnects ON thread_items(thread_id) WHERE kind='system' AND ref LIKE 'disconnect-%'",
     )?;
     Ok(())
 }
@@ -120,8 +122,9 @@ pub(super) async fn codex_version(launch: &super::worker::CloudLaunch) -> Option
     }
     let mut c = tokio::process::Command::new(&launch.program);
     c.arg("--version").stdin(std::process::Stdio::null()).kill_on_drop(true);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(5), c.output()).await.ok()?.ok()?;
-    let v = version_in(&String::from_utf8_lossy(&out.stdout));
+    // One that doesn't answer isn't asked again for a while either.
+    let out = tokio::time::timeout(std::time::Duration::from_secs(2), c.output()).await.ok().and_then(Result::ok);
+    let v = out.and_then(|out| version_in(&String::from_utf8_lossy(&out.stdout)));
     *SEEN.lock().ok()? = Some((launch.program.clone(), now, v.clone()));
     v
 }
@@ -203,7 +206,8 @@ pub(crate) fn read(store: &Store) -> Result<Health> {
         let g = g?;
         groups.insert((g.version.clone(), g.codex.clone(), g.role.clone(), g.cloud), g);
     }
-    let known: HashSet<String> = c.prepare("SELECT DISTINCT thread_id FROM codex_turns")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    // When each session's first kept turn began. What came before it is counted from its timeline.
+    let kept: HashMap<String, i64> = c.prepare("SELECT thread_id,min(started_at) FROM codex_turns GROUP BY thread_id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
 
     let mut recent = Vec::new();
     let mut q = c.prepare(
@@ -218,18 +222,24 @@ pub(crate) fn read(store: &Store) -> Result<Health> {
 
     // Cloud sessions from before: Council wrote each loss into the thread's timeline, with its cause.
     let mut losses: HashMap<String, Vec<(i64, i64, CloudDisconnect)>> = HashMap::new();
-    let mut q = c.prepare("SELECT thread_id,rowid,created_at,data FROM thread_items WHERE kind='system' AND ref LIKE 'disconnect-%' ORDER BY rowid")?;
+    let mut q = c.prepare("SELECT thread_id,rowid,created_at,data FROM thread_items INDEXED BY timeline_disconnects WHERE kind='system' AND ref LIKE 'disconnect-%' ORDER BY thread_id,rowid")?;
     for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get::<_, Option<String>>(3)?)))? {
         let (thread, id, at, data) = row?;
         let Some(d) = data.and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok()).and_then(|v| serde_json::from_value(v["disconnect"].clone()).ok()) else { continue };
-        losses.entry(thread).or_default().push((id, at, d));
+        if kept.get(&thread).is_none_or(|first| at < *first) {
+            losses.entry(thread).or_default().push((id, at, d));
+        }
     }
     let mut q = c.prepare(
         "SELECT t.id,t.project_id,t.number,t.profile FROM threads t
          WHERE t.kind='worker' AND t.backend='codex' AND t.cloud=1 AND t.session_id IS NOT NULL")?;
     let old = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut later = c.prepare("SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND rowid>?2 AND kind='assistant')")?;
-    for (id, project_id, number, profile) in old.into_iter().filter(|t| !known.contains(&t.0)) {
+    let mut before = c.prepare("SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='assistant' AND created_at<?2)")?;
+    for (id, project_id, number, profile) in old {
+        if let Some(first) = kept.get(&id).filter(|_| !losses.contains_key(&id)) {
+            if !before.query_row(params![id, first], |r| r.get::<_, bool>(0))? { continue; }
+        }
         let role = if profile == "read_only" { "reviewer" } else { "worker" };
         let g = groups.entry((None, None, role.into(), true)).or_insert_with(|| Group { role: role.into(), cloud: true, ..Default::default() });
         g.sessions += 1;

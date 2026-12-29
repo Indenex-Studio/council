@@ -521,13 +521,13 @@ impl Ctx {
         if !self.st.store.set_turn_status(&self.thread_id, self.generation, s, error, turn).unwrap_or(false) {
             return;
         }
-        self.status_committed(s, error);
+        self.status_committed(s, error, completed);
     }
 
     // A cloud terminal has already committed its exact turn, FIFO row and
     // journal outcome. Publish the normal supervisor signal once, without
     // another status write.
-    fn status_committed(&mut self, s: &str, error: Option<&str>) {
+    fn status_committed(&mut self, s: &str, error: Option<&str>, completed: bool) {
         let old = std::mem::replace(&mut self.status, s.to_string());
         // Cloud turns are counted where their stream is read.
         let counted = self.kind == BackendKind::Codex && !self.cloud;
@@ -535,8 +535,10 @@ impl Ctx {
             let (store, turn) = (&self.st.store, &self.stream_turn);
             match s {
                 "failed" if error.is_some_and(crate::backends::connection_lost) => codex_health::lost_here(store, turn),
-                "idle" => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Completed),
-                "stopped" => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Stopped),
+                "idle" if completed => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Completed),
+                // A session that only opened, without a turn.
+                "idle" if !self.interrupting => codex_health::never_began(store, turn),
+                "idle" | "stopped" => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Stopped),
                 _ => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Failed),
             }
         }
@@ -1591,11 +1593,14 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_health::began(&st.store, &thread_id, &turn, true, version.as_deref());
         let result = match cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await {
             Ok(Some(result)) => result,
-            // Nothing was sent, or it was stopped after its result was in, which `publish_terminal` kept.
-            other => {
+            // Stopped before anything was sent, or after its result was in, which `publish_terminal` kept.
+            Ok(None) => {
                 codex_health::never_began(&st.store, &turn);
-                other?;
                 break;
+            }
+            Err(e) => {
+                codex_health::ended(&st.store, &thread_id, &turn, codex_health::End::Failed);
+                return Err(e);
             }
         };
         match &result {
@@ -1747,7 +1752,7 @@ fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Ite
             }
             let end = if error.is_some() { codex_health::End::Failed } else { codex_health::End::Completed };
             codex_health::ended(&ctx.st.store, &ctx.thread_id, &ctx.stream_turn, end);
-            ctx.status_committed(if error.is_some() { "failed" } else { "idle" }, error);
+            ctx.status_committed(if error.is_some() { "failed" } else { "idle" }, error, error.is_none());
             Ok(true)
         }
         Err(e) => {

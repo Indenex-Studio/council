@@ -2992,8 +2992,11 @@ async fn publish_cloud(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()
     // One that owns its deliverable says when it is finished. Until then a question, such as one about
     // its design, waits for the answer: told to push, it would build something nobody agreed to.
     if delivery::enrolled(&st.store, &t.id)? && waits_for_answer(&st.store.items(&t.id, None)?) {
-        // Without a lead the coordinator hears of the turn's end anyway.
-        tell_lead(st, sink, t, "ended its turn with a question").await?;
+        // Without a lead the coordinator hears of the turn's end anyway. It also hears it from here when
+        // the lead stopped just now.
+        if !tell_lead(st, sink, t, "ended its turn with a question").await? {
+            super::leads::turns(st, sink, Some(&t.id), 0).await?;
+        }
         return Ok(());
     }
     let branch = t.branch.as_deref().unwrap_or_default();

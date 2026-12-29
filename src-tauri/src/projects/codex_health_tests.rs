@@ -86,6 +86,13 @@ fn work_from_before_is_read_from_its_timeline() {
     began(&s, &fine, "new", true, None);
     let h = read(&s).unwrap();
     assert_eq!(h.groups.iter().map(|g| g.sessions).collect::<Vec<_>>(), [1, 2]);
+
+    // One that was lost before stays in the old count when it goes on, or that count would improve by itself.
+    s.conn().execute("UPDATE thread_items SET created_at=created_at-1000", []).unwrap();
+    began(&s, &silent, "again", true, None);
+    let h = read(&s).unwrap();
+    assert_eq!(h.groups.iter().map(|g| (g.sessions, g.lost)).collect::<Vec<_>>(), [(2, 0), (2, 2)]);
+    assert_eq!(h.recent.len(), 2);
 }
 
 #[test]
@@ -113,4 +120,38 @@ async fn a_session_on_this_computer_is_counted_too() {
     let turn: String = st.store.conn().query_row("SELECT turn FROM codex_turns", [], |r| r.get(0)).unwrap();
     lost_here(&st.store, &turn);
     assert_eq!(read(&st.store).unwrap().recent[0].why, "The connection was lost");
+}
+
+/// Opening a session again without a message, or interrupting its turn, answers nothing.
+#[tokio::test]
+async fn only_a_completed_turn_answers_an_earlier_loss() {
+    use crate::projects::{interrupt, is_running, resume, start_thread, stop, tests::{new, setup, wait_status}};
+    let (_dir, st, sink, _, project) = setup(true);
+    let start = |task: &str| {
+        let mut n = new(&project, &st, BackendKind::Codex, "Fix");
+        n.task = task.into();
+        start_thread(st.clone(), sink.clone(), n)
+    };
+    let nap = || tokio::time::sleep(std::time::Duration::from_millis(20));
+
+    let t = start("Fix").await.unwrap();
+    wait_status(&st, &t.id, &["waiting_for_you"]).await;
+    let turn: String = st.store.conn().query_row("SELECT turn FROM codex_turns", [], |r| r.get(0)).unwrap();
+    lost_here(&st.store, &turn);
+    stop(&st, &t.id).await.unwrap();
+    wait_status(&st, &t.id, &["stopped"]).await;
+    while is_running(&st, &t.id).await { nap().await; }
+    resume(st.clone(), sink.clone(), &t.id, None).await.unwrap();
+    wait_status(&st, &t.id, &["idle"]).await;
+    assert!(!read(&st.store).unwrap().recent[0].answered);
+    stop(&st, &t.id).await.unwrap();
+
+    let t = start("steer-me").await.unwrap();
+    wait_status(&st, &t.id, &["working"]).await;
+    while !st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "tool") { nap().await; }
+    interrupt(&st, &t.id).await.unwrap();
+    wait_status(&st, &t.id, &["idle"]).await;
+    let ends: Vec<Option<String>> = st.store.conn().prepare("SELECT end FROM codex_turns ORDER BY rowid").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(ends, [Some("lost".into()), Some("stopped".into())]);
+    stop(&st, &t.id).await.unwrap();
 }
