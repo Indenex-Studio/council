@@ -429,6 +429,9 @@ fn ensure_image_schema(conn: &Connection) -> Result<()> {
     if !has_column(&tx, "messages", "prompt_id")? {
         tx.execute_batch("ALTER TABLE messages ADD COLUMN prompt_id TEXT;")?;
     }
+    if !has_column(&tx, "visuals", "before_id")? {
+        tx.execute_batch("ALTER TABLE visuals ADD COLUMN before_id TEXT;")?;
+    }
     tx.execute_batch("
         CREATE TABLE IF NOT EXISTS send_routes(id TEXT PRIMARY KEY, binding BLOB NOT NULL);
         CREATE UNIQUE INDEX IF NOT EXISTS delivery_receipt ON thread_items(ref, thread_id)

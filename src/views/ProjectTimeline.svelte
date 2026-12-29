@@ -25,6 +25,7 @@
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import ThreadText from "../lib/ThreadText.svelte";
+  import SharedMedia from "../lib/SharedMedia.svelte";
   import ChatDecisions from "./chat/ChatDecisions.svelte";
   import RoutingDialog from "../lib/RoutingDialog.svelte";
   import ChatIndex from "../lib/ChatIndex.svelte";
@@ -304,6 +305,7 @@
       cancelReply();
     }
   }
+  const sharedLine = (i: Item) => `${i.label} shared ${i.data?.kind === "concept" ? "concept art" : i.data?.kind === "final" ? "the final result" : "a progress update"}${i.data?.worker ? ` from T${i.data.worker}` : ""}`;
   let savedItems = $state<Record<string, boolean>>({});
   let parkedItems = $state<Record<string, boolean>>({});
   async function parkItem(i: Item) {
@@ -551,6 +553,12 @@
             {#if opts.length}<div class="picks">{#each opts as o (o)}<button disabled={!timeline.canAct} class="pick" onclick={() => pickOption(o)}>{o}</button>{/each}<span class="small muted">or type your own answer below</span></div>{/if}
           {/if}
         </div>
+      {:else if i.kind === "image"}
+        <div class="card shared" data-item={i.id}>
+          <div class="small muted"><ThreadText text={sharedLine(i)} projectId={project.id} /></div>
+          <SharedMedia id={String(i.data?.visual)} before={i.data?.before ?? null} mime={i.data?.mime ?? null} caption={i.text} size={420} />
+          {#if i.text}<div class="small"><ThreadText text={i.text} projectId={project.id} /></div>{/if}
+        </div>
       {:else if i.kind === "note"}
         <div class="note small muted" data-item={i.id}><ThreadText text={i.text.replace(/^\[Council\]\s*/, "")} projectId={project.id} /></div>
       {:else if i.kind === "tool"}
@@ -729,6 +737,7 @@
   .scroll :global(.run .head) { flex-wrap: wrap; }
   .scroll :global(.run .sum) { flex: 0 1 auto; min-width: 0; }
   .scroll :global(.run .io), .io, .appr pre { white-space: pre-wrap; overflow: auto; max-height: 45cqh; }
+  .shared { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 10px 12px; }
   .note { border-left: 3px solid var(--border); padding: 2px 10px; }
   .tool { border: 1px solid var(--border); text-align: left; }
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -529,6 +529,8 @@ export interface Visual {
   status: "new" | "approved" | "changes";
   feedback: string | null;
   created_at: number;
+  /** The media this one is the "after" of. */
+  before_id?: string | null;
 }
 
 /** Where the window loads a shared image from (a placeholder drawing in the browser dev mock). */

@@ -517,3 +517,20 @@ it("replies to one message, shows what a sent reply answers, and keeps the reply
   expect(send.mock.calls).toEqual([args, args]);
   expect(send.mock.calls[1][4]).toBe(send.mock.calls[0][4]);
 });
+
+it("shows shared images in the chat, and a before and after as two that open for comparison", async () => {
+  const image = (id: string, text: string, data: object): Item =>
+    ({ ...question, id, kind: "image", label: "Coordinator", text, data: { visual: id, kind: "progress", mime: "image/png", before: null, ...data } });
+  vi.spyOn(api, "projectChat").mockResolvedValue({ ...snapshot(), items: [question, image("menu", "The new menu", { worker: 12 }), image("after", "Railing", { before: "old" })] });
+  const get = vi.spyOn(api, "visualGet").mockImplementation(async id => ({ id, project_id: project.id, mime: "image/png", before_id: "old" }) as Awaited<ReturnType<typeof api.visualGet>>);
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const single = target.querySelector('[data-item="menu"]')!;
+  expect(single.textContent).toContain("Coordinator shared a progress update from T12");
+  expect([...single.querySelectorAll("img")].map(i => i.src)).toEqual([expect.stringContaining("menu")]);
+  const pair = target.querySelector('[data-item="after"]')!;
+  expect([...pair.querySelectorAll("img")].map(i => i.src)).toEqual([expect.stringContaining("old"), expect.stringContaining("after")]);
+  expect(get.mock.calls.map(([id]) => id)).toEqual(["after"]);
+  button("Compare before and after")!.click();
+  expect(app.view).toEqual({ kind: "project", id: project.id, section: "visuals", visual: "after" });
+});

@@ -273,8 +273,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
     }
     t.push(tool(
         "share_media",
-        "Show the user media in Council: concept art, a progress screenshot or render, a turntable or gameplay video, an animation, or a 3D model. Give the file's absolute path under the home folder (e.g. in your worktree or ~/TripoAssets): images PNG/JPEG/WebP/GIF (≤50 MB), videos WebM (best) or MP4/MOV (≤500 MB), 3D models GLB or binary FBX (≤300 MB; animations in the file can be played). For a cloud worker (coordinator, with its id), give the file's path in its repository instead, e.g. .council/visuals/concept.png: Council reads it from the worker's pushed branch at its current head (≤64 MB). It appears in the worker's timeline and the project's Visuals.",
-        json!({"path": {"type": "string"}, "kind": {"type": "string", "enum": ["concept", "progress", "final"]}, "caption": {"type": "string", "description": "What it shows and what changed"}, "id": {"type": "string", "description": "Coordinator only: the worker this image belongs to"}}),
+        "Show the user media in Council: concept art, a progress screenshot or render, a turntable or gameplay video, an animation, or a 3D model. Give the file's absolute path under the home folder (e.g. in your worktree or ~/TripoAssets): images PNG/JPEG/WebP/GIF (≤50 MB), videos WebM (best) or MP4/MOV (≤500 MB), 3D models GLB or binary FBX (≤300 MB; animations in the file can be played). For a cloud worker (coordinator, with its id), give the file's path in its repository instead, e.g. .council/visuals/concept.png: Council reads it from the worker's pushed branch at its current head (≤64 MB). For a before and after, never join them into one image: capture the same view at the same size twice and give the earlier file as `before`, and Council shows the two as a pair the user can compare. It appears in the project's Visuals and in the sharer's own timeline: the project chat for the coordinator and second seat, the worker's thread for a worker. With a worker's id, the coordinator's share appears in both. To show media in project chat that a worker already shared, the coordinator gives its visual ID as the path. The result's shown_in_project_chat says whether the user sees it in project chat.",
+        json!({"path": {"type": "string", "description": "The file's path. Coordinator and second seat: or the visual ID of media already shared in this project"}, "kind": {"type": "string", "enum": ["concept", "progress", "final"]}, "caption": {"type": "string", "description": "What it shows and what changed"}, "before": {"type": "string", "description": "For an after image or video: the separate file of how it looked before (given like path), or the visual ID if it was already shared"}, "id": {"type": "string", "description": "Coordinator only: the worker this image belongs to"}}),
         &["path", "kind", "caption"],
     ));
     if owner != Owner::Reviewer {
@@ -287,8 +287,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
     }
     t.push(tool(
         "ask_user",
-        "Ask the user a question and wait for the answer. Use for design choices and decisions. Give 2 to 4 short options when you can, and mark one as recommended.",
-        json!({"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 4}, "recommended": {"type": "integer", "description": "Index (0-based) of the recommended option"}}),
+        "Ask the user a question and wait for the answer. Use for design choices and decisions. Give 2 to 4 short options when you can, and mark one as recommended. When the question is about images, videos or models, share them with share_media first and pass their visual IDs in images, so the card shows them.",
+        json!({"question": {"type": "string"}, "images": {"type": "array", "items": {"type": "string"}, "maxItems": 10, "description": "Visual IDs from share_media that this question is about"}, "options": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 4}, "recommended": {"type": "integer", "description": "Index (0-based) of the recommended option"}}),
         &["question"],
     ));
     t.push(tool(
@@ -948,34 +948,55 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let kind = s(args, "kind")?;
             let thread = worker.as_ref().map(|w| w.id.clone()).unwrap_or_else(|| g.thread_id.clone());
             let path = s(args, "path")?.to_string();
-            // A worker on another computer: fetch the file from there first.
-            let device = st.store.thread(&thread).ok().and_then(|t| t.worktree_path).and_then(|w| crate::devices::split(&w).map(|(d, _)| d.to_string()));
-            // A cloud worker's image: read it from its pushed branch on GitHub, at its head.
-            let cloud_worker = worker.as_ref().filter(|w| w.cloud && w.kind == "worker").cloned();
-            let v = match (device, cloud_worker) {
-                (_, Some(w)) => {
-                    let bytes = projects::autopilot::file_at_cloud_head(st, &w, &path).await?;
-                    let ext = std::path::Path::new(&path).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-                    let tmp = st.paths.data.join(format!("incoming-{}.{ext}", uuid::Uuid::new_v4()));
-                    std::fs::write(&tmp, &bytes)?;
-                    let r = crate::visuals::share(st, &g.project_id, Some(&thread), &tmp, kind, args["caption"].as_str().unwrap_or(""), &by, &backend);
-                    let _ = std::fs::remove_file(&tmp);
-                    r?
+            // Already shared, usually by a worker into its own thread: show that same media in project chat.
+            if g.owner != Owner::Worker {
+                if let Ok(v) = st.store.visual(path.trim()) {
+                    if v.project_id != g.project_id {
+                        bail!("That media belongs to another project");
+                    }
+                    let caption = args["caption"].as_str().map(str::trim).filter(|c| !c.is_empty()).unwrap_or(&v.caption).chars().take(1000).collect::<String>();
+                    show_in_chat(st, g, &sink, &by, &v, &caption)?;
+                    return Ok(json!({"visual": v.id, "kind": v.kind, "shown_in_project_chat": true}).to_string());
                 }
-                (Some(dev), None) => {
-                    let p2 = path.clone();
-                    let bytes = tokio::task::spawn_blocking(move || crate::devices::read_file(&dev, &p2)).await??;
-                    let ext = std::path::Path::new(&path).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-                    let tmp = st.paths.data.join(format!("incoming-{}.{ext}", uuid::Uuid::new_v4()));
-                    std::fs::write(&tmp, &bytes)?;
-                    let r = crate::visuals::share(st, &g.project_id, Some(&thread), &tmp, kind, args["caption"].as_str().unwrap_or(""), &by, &backend);
-                    let _ = std::fs::remove_file(&tmp);
-                    r?
-                }
-                (None, None) => crate::visuals::share(st, &g.project_id, Some(&thread), std::path::Path::new(&path), kind, args["caption"].as_str().unwrap_or(""), &by, &backend)?,
+            }
+            let caption = args["caption"].as_str().unwrap_or("");
+            // Both files first, so a missing "before" shares nothing.
+            let before = match args["before"].as_str().map(str::trim).filter(|b| !b.is_empty()) {
+                Some(b) => Some(match st.store.visual(b) {
+                    Ok(v) if v.project_id == g.project_id => v,
+                    Ok(_) => bail!("That media belongs to another project"),
+                    Err(_) => share_file(st, g, worker.as_ref(), &thread, b, kind, &format!("Before: {caption}"), &by, &backend).await.context("Nothing was shared: the before file couldn't be read")?,
+                }),
+                None => None,
             };
-            let it = st.store.add_item(&thread, "image", &by, &v.caption, Some(&json!({"visual": v.id, "kind": v.kind, "mime": v.mime})), None, None)?;
+            let mut v = match share_file(st, g, worker.as_ref(), &thread, &path, kind, caption, &by, &backend).await {
+                Ok(v) => v,
+                Err(e) => {
+                    // Only a copy made by this call, never media that was already shared.
+                    if let Some(b) = before.as_ref().filter(|b| args["before"].as_str().map(str::trim) != Some(b.id.as_str())) {
+                        let _ = crate::visuals::remove(st, &b.id);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(b) = &before {
+                v = match st.store.pair_visuals(&b.id, &v.id) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = crate::visuals::remove(st, &v.id);
+                        if args["before"].as_str().map(str::trim) != Some(b.id.as_str()) {
+                            let _ = crate::visuals::remove(st, &b.id);
+                        }
+                        return Err(e);
+                    }
+                };
+            }
+            let it = st.store.add_item(&thread, "image", &by, &v.caption, Some(&json!({"visual": v.id, "kind": v.kind, "mime": v.mime, "before": v.before_id})), None, None)?;
             emit(&sink, &thread, "item", json!({"item": it}));
+            // Shared for a worker: the user reads the project chat, so it belongs there too.
+            if g.owner != Owner::Worker && thread != g.thread_id {
+                show_in_chat(st, g, &sink, &by, &v, &v.caption)?;
+            }
             sink("visual", json!({"visual": v}));
             let what = match kind { "concept" => "New concept art", "final" => "Final visuals", _ => "Progress update" };
             projects::coordinator::notify_desktop(st, &format!("{what} from {by}"), &v.caption);
@@ -983,7 +1004,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let t = st.store.thread(&g.thread_id)?;
                 projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] Thread {} \"{}\" shared {} image {}: {}", t.number, t.title, v.kind, v.id, v.caption)).await;
             }
-            Ok(json!({"visual": v.id, "kind": v.kind}).to_string())
+            Ok(json!({"visual": v.id, "kind": v.kind, "before": v.before_id, "shown_in_project_chat": g.owner != Owner::Worker}).to_string())
         }
         "request_visual_signoff" => {
             let mut t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
@@ -997,6 +1018,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 serde_json::from_value(ids.clone()).context("Expected an array of visual IDs")?
             } else {
                 let mut images: Vec<String> = st.store.visuals(&g.project_id, Some(&t.id))?.into_iter().filter(|v| v.status == "new" && (!scratch || v.kind == "concept")).map(|v| v.id).collect();
+                // How it looked before is shown beside its after, not put up for approval.
+                let befores: Vec<String> = st.store.visuals(&g.project_id, Some(&t.id))?.into_iter().filter_map(|v| v.before_id).collect();
+                images.retain(|id| !befores.contains(id));
                 images.reverse();
                 images
             };
@@ -1327,6 +1351,35 @@ async fn confirm_publication(st: &Arc<AppState>, g: &Grant, destination: &crate:
     ask_allow(st, g, &format!("{who} wants to change GitHub. {what}")).await
 }
 
+/// Copy one file into the project's visuals: from this computer, the worker's device, or a cloud worker's pushed branch.
+#[allow(clippy::too_many_arguments)]
+async fn share_file(st: &Arc<AppState>, g: &Grant, worker: Option<&Thread>, thread: &str, path: &str, kind: &str, caption: &str, by: &str, backend: &str) -> Result<crate::store::Visual> {
+    let bytes = if let Some(w) = worker.filter(|w| w.cloud && w.kind == "worker") {
+        // Read from its pushed branch on GitHub, at its head.
+        projects::autopilot::file_at_cloud_head(st, w, path).await?
+    } else if let Some(dev) = st.store.thread(thread).ok().and_then(|t| t.worktree_path).and_then(|w| crate::devices::split(&w).map(|(d, _)| d.to_string())) {
+        // A worker on another computer: fetch the file from there first.
+        let p2 = path.to_string();
+        tokio::task::spawn_blocking(move || crate::devices::read_file(&dev, &p2)).await??
+    } else {
+        return crate::visuals::share(st, &g.project_id, Some(thread), std::path::Path::new(path), kind, caption, by, backend);
+    };
+    let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = st.paths.data.join(format!("incoming-{}.{ext}", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, &bytes)?;
+    let r = crate::visuals::share(st, &g.project_id, Some(thread), &tmp, kind, caption, by, backend);
+    let _ = std::fs::remove_file(&tmp);
+    r
+}
+
+/// Put shared media in the calling seat's timeline, which is what the project chat shows.
+fn show_in_chat(st: &AppState, g: &Grant, sink: &crate::chats::Sink, by: &str, v: &crate::store::Visual, caption: &str) -> Result<()> {
+    let worker = v.thread_id.as_deref().filter(|id| *id != g.thread_id).and_then(|id| st.store.thread(id).ok()).filter(|t| t.kind == "worker").map(|t| t.number);
+    let it = st.store.add_item(&g.thread_id, "image", by, caption, Some(&json!({"visual": v.id, "kind": v.kind, "mime": v.mime, "before": v.before_id, "worker": worker})), None, None)?;
+    emit(sink, &g.thread_id, "item", json!({"item": it}));
+    Ok(())
+}
+
 async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String> {
     let question = s(args, "question")?.chars().take(2000).collect::<String>();
     let options: Vec<String> = args["options"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.chars().take(300).collect())).collect()).unwrap_or_default();
@@ -1334,8 +1387,20 @@ async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String>
         bail!("Give 2 to 4 options, or none for a free answer");
     }
     let recommended = args["recommended"].as_i64().filter(|r| (*r as usize) < options.len());
+    let images: Vec<String> = match args.get("images") {
+        None | Some(Value::Null) => vec![],
+        Some(ids) => serde_json::from_value(ids.clone()).context("Expected an array of visual IDs")?,
+    };
+    if images.len() > 10 {
+        bail!("At most 10 images per question");
+    }
+    for (i, id) in images.iter().enumerate() {
+        if images[..i].contains(id) || !st.store.visual(id).is_ok_and(|v| v.project_id == g.project_id) {
+            bail!("{id:?} isn't a distinct visual of this project. Nothing was asked. Share the file with share_media first and pass the visual ID it returns");
+        }
+    }
     let (_, label) = author(st, g);
-    let d = st.store.add_decision(&g.project_id, &g.thread_id, &label, &question, &options, recommended)?;
+    let d = st.store.add_decision_with_images(&g.project_id, &g.thread_id, &label, &question, &options, recommended, &images)?;
     wait_decision(st, g, d, &question).await
 }
 
