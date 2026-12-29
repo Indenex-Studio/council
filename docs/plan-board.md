@@ -51,6 +51,7 @@ Code links in with `openPlan` in `src/lib/design/openPlan.svelte.ts`. With the D
 - Each part has a kind, a sentence on what it is for, and a place in the tree. Its bar counts the completed cards in it and
   in everything inside it. Removing a part moves what is in it up. It removes no card and no doc.
 - Drag parts, cards and docs on the map or in the list, or use **Change**. The board can show a row for each part.
+- Click a card to open its details beside the tree or the activity list. **Part of** files it there. **Show on the board** goes to its lane.
 - When a card is completed, its design docs are marked as to be checked, until someone saves them or says they are still right.
   While Council keeps the board up to date, the coordinator is asked to check them.
 - A worker can change only design docs and what it wrote itself, not other artifacts.

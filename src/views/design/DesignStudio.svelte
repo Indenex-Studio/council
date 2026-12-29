@@ -2,7 +2,8 @@
   // The Design Studio of one project: tabs, search, the reading panel and the inspector.
   import { onMount, tick, untrack } from "svelte";
   import type { Project } from "../../lib/api.svelte";
-  import { FREE, Studio, TABS, type Tab } from "../../lib/design/studio.svelte";
+  import { Studio, type Tab } from "../../lib/design/studio.svelte";
+  import DesignNav from "./DesignNav.svelte";
   import { planLink } from "../../lib/design/openPlan.svelte";
   import SearchBox from "./SearchBox.svelte";
   import Home from "./Home.svelte";
@@ -24,7 +25,6 @@
   const studio = new Studio(project.id);
   let importing = $state(false);
   let inspector = $state(studio.recall("inspector", true));
-  let strip = $state<HTMLElement>();
   let reading = $state<HTMLElement>();
   let body = $state<HTMLElement>();
   // In a narrow window the reading panel and the details scroll together.
@@ -32,9 +32,6 @@
   const tab = $derived(studio.place.tab);
   const VIEWS = { home: Home, plan: Plan, library: Library, encyclopedia: Encyclopedia, progression: Progression, economy: Economy, visuals: Gallery, quests: Quests, decisions: Decisions, delivery: Delivery };
   const View = $derived(VIEWS[tab]);
-  // Without imported files only the plan has something to show.
-  const tabs = $derived(TABS.filter(([t]) => studio.snapshot || FREE.includes(t)));
-  const current = (t: Tab) => t === tab || (t === "home" && !studio.snapshot && !FREE.includes(tab));
   const shows = $derived(!!studio.snapshot || (tab === "plan" && !studio.loading));
 
   // A link from the feature list. The Plan opens the card or part itself.
@@ -56,34 +53,16 @@
     const t = tab, top = scroller()?.scrollTop ?? 0;
     if (!studio.place.subject) saving = setTimeout(() => studio.remember(at(t), top), 250);
   }
-  function arrows(e: KeyboardEvent) {
-    const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-    if (!step) return;
-    e.preventDefault();
-    const i = tabs.findIndex(([t]) => t === tab);
-    studio.go({ tab: tabs[(i + step + tabs.length) % tabs.length][0] });
-    void tick().then(() => strip?.querySelector<HTMLElement>('[aria-current]')?.focus());
-  }
-  $effect(() => { void tab; strip?.querySelector('[aria-current]')?.scrollIntoView?.({ inline: "nearest", block: "nearest" }); });
 </script>
 
 <section class="studio" aria-label="Design Studio">
   <header>
-    <div class="top">
-      <h1>{studio.snapshot?.project ?? project.name}<span>Design</span></h1>
-      {#if studio.snapshot}<SearchBox {studio} />{/if}
-      <button onclick={() => (importing = true)}>{studio.snapshot ? "Update" : "Import"}</button>
-      <!-- Without something open there is nothing to detail, and the page gets the whole width. -->
-      {#if studio.snapshot && studio.place.subject}<button aria-pressed={inspector} onclick={() => { inspector = !inspector; studio.remember("inspector", inspector); }}>Details</button>{/if}
-    </div>
-    {#if studio.snapshot || !studio.loading}
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <nav aria-label="Design" bind:this={strip} onkeydown={arrows}>
-        {#each tabs as [id, name]}
-          <button class:active={current(id)} aria-current={current(id) ? "page" : undefined} onclick={() => studio.go({ tab: id })}>{name}</button>
-        {/each}
-      </nav>
-    {/if}
+    <h1>{studio.snapshot?.project ?? project.name} Design</h1>
+    {#if studio.snapshot || !studio.loading}<DesignNav {studio} />{/if}
+    {#if studio.snapshot}<SearchBox {studio} />{/if}
+    <!-- Without something open there is nothing to detail, and the page gets the whole width. -->
+    {#if studio.snapshot && studio.place.subject}<button class="ghost" aria-pressed={inspector} onclick={() => { inspector = !inspector; studio.remember("inspector", inspector); }}>Details</button>{/if}
+    <button class="ghost" title={studio.snapshot ? "Bring in the folder's changes, or open an earlier version" : undefined} onclick={() => (importing = true)}>{studio.snapshot ? "Update" : "Import"}</button>
   </header>
   {#if studio.error}<div class="error-box">{studio.error} <button class="ghost" onclick={() => studio.load()}>Try again</button></div>{/if}
   {#if importing}<ImportPanel {studio} {project} onclose={() => (importing = false)} />{/if}
@@ -104,25 +83,24 @@
 
 <style>
   .studio { height: 100%; display: flex; flex-direction: column; min-height: 0; container-type: inline-size; }
-  header { flex: none; background: var(--sidebar); border-bottom: 1px solid var(--border); }
-  .top { display: flex; align-items: center; gap: 10px; padding: 12px 24px 8px; flex-wrap: wrap; }
-  h1 { font-size: 21px; margin: 0 auto 0 0; }
-  h1 span { color: var(--muted); font-weight: 400; margin-left: 10px; }
-  nav { display: flex; gap: 6px; overflow-x: auto; padding: 4px 24px 12px; scrollbar-width: thin; }
-  nav button { flex: none; border: none; border-radius: 12px; min-height: 38px; padding: 0 16px; background: var(--nav-tab); font-weight: 550; }
-  nav button.active { background: var(--nav-active); color: var(--nav-active-text); }
+  header { flex: none; display: flex; align-items: center; gap: 8px; padding: 0 24px; background: var(--sidebar); border-bottom: 1px solid var(--border); }
+  header > button { flex: none; }
+  /* The bar above already names the project and Design. */
+  h1 { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
   button[aria-pressed="true"] { background: var(--selected); }
   .body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-flow: column; grid-auto-columns: 320px; }
   .reading { overflow: auto; min-width: 0; padding: 24px 28px 64px; }
   aside { overflow: auto; border-left: 1px solid var(--border); background: var(--surface); padding: 20px; }
   .empty { max-width: 560px; margin: 12vh auto 0; padding: 0 24px; }
   .error-box { margin: 12px 24px 0; }
+  /* Search gets a row of its own before the places run out of room. */
+  @container (max-width: 1020px) {
+    header { flex-wrap: wrap; padding: 0 14px; row-gap: 0; }
+    header > button { margin-bottom: 10px; }
+  }
   @container (max-width: 860px) {
     .body { display: block; overflow: auto; }
     .reading { overflow: visible; padding: 16px 14px 32px; }
     aside { border-left: none; border-top: 1px solid var(--border); }
-    h1 { font-size: 18px; }
-    .top > button { padding: 5px 10px; }
-    .top, nav { padding-left: 14px; padding-right: 14px; }
   }
 </style>

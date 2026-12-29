@@ -151,3 +151,99 @@ it("goes to the card or the part that a link names, once", async () => {
   expect(target.textContent).toContain("#2");
   expect(button("Close")).toBeTruthy();
 });
+
+const details = () => target.querySelector<HTMLElement>("aside[aria-label=Card]");
+const leaf = (title: string) => [...target.querySelectorAll<HTMLButtonElement>(".leaf")].find(l => l.querySelector("span")!.textContent === title)!;
+
+it("opens a card beside the design tree, and files it there", async () => {
+  const file = vi.spyOn(api, "designPlanFile").mockResolvedValue(plan({ cards: [card(1, "planned", "Rain sounds", "marsh"), card(2, "done", "Reed baskets", "marsh")] }));
+  await show(plan());
+  await press("Design tree");
+  leaf("Reed baskets").click();
+  await settle();
+  expect(target.querySelector(".map")).not.toBeNull();
+  expect(details()!.querySelector("h2")!.textContent).toBe("Reed baskets");
+  expect(document.activeElement).toBe(details()!.querySelector("h2"));
+  const part = [...details()!.querySelectorAll("select")].at(-1)!;
+  part.value = "marsh";
+  part.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  expect(file).toHaveBeenCalledWith("p", { number: 2 }, "marsh");
+  expect(target.querySelector(".loose")).toBeNull();
+  expect(details()).not.toBeNull();
+  [...details()!.querySelectorAll("button")].find(b => b.textContent === "Close")!.click();
+  await settle();
+  expect(details()).toBeNull();
+  // It is drawn again in its part, and the focus goes there.
+  expect(document.activeElement).toBe(leaf("Reed baskets"));
+});
+it("keeps a card open beside the tree after a link to a part, when the tree is drawn again", async () => {
+  planLink.to = { projectId: "p", part: "marsh" };
+  await show(plan());
+  leaf("Reed baskets").click();
+  await settle();
+  expect(target.querySelectorAll("aside")).toHaveLength(1);
+  await press("Show on the board");
+  await press("Design tree");
+  expect(details()!.querySelector("h2")!.textContent).toBe("Reed baskets");
+  [...details()!.querySelectorAll("button")].find(b => b.textContent === "Close")!.click();
+  await settle();
+  expect(target.querySelector("aside[aria-label=Part] h2")!.textContent).toBe("The marsh");
+});
+it("comes back to the part that a card was opened from", async () => {
+  await show(plan());
+  await press("Design tree");
+  node("The marsh").querySelector<HTMLButtonElement>(".face")!.click();
+  await settle();
+  target.querySelector<HTMLButtonElement>("aside[aria-label=Part] ul button")!.click();
+  await settle();
+  expect(target.querySelectorAll("aside")).toHaveLength(1);
+  expect(details()!.querySelector("h2")!.textContent).toBe("Rain sounds");
+  details()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await settle();
+  expect(target.querySelector("aside[aria-label=Part] h2")!.textContent).toBe("The marsh");
+  leaf("Rain sounds").click();
+  await settle();
+  node("The reed country").querySelector<HTMLButtonElement>(".face")!.click();
+  await settle();
+  expect([...target.querySelectorAll("aside h2")].map(h => h.textContent)).toEqual(["The reed country"]);
+});
+it("shows a card on the board from the tree, however far down it is and whatever is filtered", async () => {
+  await show(plan({ cards: Array.from({ length: 60 }, (_, i) => card(i + 1, "planned", "Card " + (i + 1), null)) }));
+  type(target.querySelector<HTMLInputElement>(".find")!, "Card 1");
+  await press("Design tree");
+  leaf("Card 58").click();
+  await settle();
+  await press("Show on the board");
+  expect(target.querySelector(".card.selected strong")!.textContent).toBe("Card 58");
+  expect(target.querySelector<HTMLInputElement>(".find")!.value).toBe("");
+  expect(details()).not.toBeNull();
+  expect(document.activeElement).toBe(target.querySelector(".card.selected"));
+});
+it("keeps the focus on the page when the closed card isn't drawn any more", async () => {
+  await show(plan());
+  await press("Design tree");
+  leaf("Rain sounds").click();
+  await settle();
+  await press("Close all");
+  details()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await settle();
+  expect(document.activeElement).toBe(button("Design tree"));
+});
+it("keeps the focus on the page when a waiting card is given up", async () => {
+  vi.spyOn(api, "designPlanDrop").mockResolvedValue(plan());
+  await show(plan({ cards: [{ ...card(9, "planned", "Lanterns", null), kind: "waiting", waiting: "GitHub can't be reached" }] }));
+  target.querySelector<HTMLButtonElement>(".card")!.click();
+  await settle();
+  await press("Don't add it");
+  expect(details()).toBeNull();
+  expect(document.activeElement).toBe(button("Board"));
+});
+it("opens a card beside the activity list", async () => {
+  await show(plan({ log: [{ id: 1, number: 2, title: "Reed baskets", text: "Testing → Completed", why: "", by: "Council", at: 1 }] }));
+  await press("Activity");
+  target.querySelector<HTMLButtonElement>(".log .link")!.click();
+  await settle();
+  expect(target.querySelector(".log")).not.toBeNull();
+  expect(details()!.querySelector("h2")!.textContent).toBe("Reed baskets");
+});
