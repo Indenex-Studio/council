@@ -28,6 +28,12 @@ The proof uses stand-ins for GitHub, Claude and Codex. Check the first real case
 - **A "passed" check on GitHub for cloud proofs.** Not started, and not decided. It needs a GitHub App with write access to
   checks and commit statuses, plus key storage, sign-in, posting and proof intake in Council. Local workers run as the user, so they
   must not reach the key. Each merge makes a commit that needs its own proof.
+- **A Rust test of lost connections fails now and then**, seen on December 28 on the Rust code of `afa015e`.
+  `projects::autopilot_failure_tests::a_worker_that_is_about_to_go_on_gets_no_second_message` stops at
+  `autopilot_failure_tests.rs:746`, because a dropped connection was also recorded as a `crash:`. The proof runs it in
+  two checks, "Rust, coordinator and worker, and device tests" and "Orchestration without the desktop". It failed in
+  both in one proof and passed in both in the next, on the same commit. Alone it passed 5 of 5 times; 8 copies at a
+  time failed 20 of 240. The cause isn't known yet, nor whether Council itself can do this outside the test.
 - **Combined recovery tests.** Nine extra tests of lost connections, restarts and reviewers passed on PR 92 with two
   updated expectations. They were left out of `main` to avoid another proof run.
 
