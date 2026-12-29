@@ -25,7 +25,7 @@
     {@const h = app.accountHealth(a.id)}
     {@const l = chat.limits[a.id]}
     {@const pct = l?.used_pct}
-    <button class="acct row ghost" title="{a.name}: {label[h]}{pct != null ? ` · ${Math.round(pct)}% of usage used${resets(l?.usage_resets_at)}${ago(l?.checked_at)}` : ' · usage shows after its next reply'}" onclick={() => (app.view = { kind: "setup" })}>
+    <button class="acct row ghost" title="{a.name}: {label[h]}{pct != null ? ` · ${Math.round(pct)}% of usage used${resets(l?.usage_resets_at)}${ago(l?.checked_at)}` : ' · usage shows after its next reply'}" onclick={() => (app.view = { kind: "settings", section: "accounts" })}>
       <BackendMark kind={a.kind} size={14} />
       <span class="grow name">{a.name}</span>
       {#if pct != null}<span class="pct" class:mid={pct >= 70} class:high={pct >= 90}>{Math.round(pct)}%</span>{/if}

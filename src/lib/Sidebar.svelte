@@ -31,10 +31,9 @@
 
   const project = $derived(projects.list.find(p => p.id === openProject));
   const groups = $derived(groupThreads(projects.listed(openProject ?? "")));
-  const globalLinks = [["artifacts", "Artifacts"], ["setup", "Check setup"], ["settings", "Settings"]] as const;
   const shortcuts = [
     ["board", "▦", "Board"], ["knowledge", "✦", "Knowledge"],
-    ["files", "▱", "Files"], ["artifacts", "◫", "Artifacts"], ["settings", "⚙", "Project settings"],
+    ["files", "▱", "Files"], ["settings", "⚙", "Project settings"],
   ] as const;
   let threads = $state<HTMLDivElement>();
   let menu = $state<HTMLDivElement>();
@@ -141,11 +140,6 @@
   {:else}
     <div class="spacer"></div>
   {/if}
-  <div class="bar footer">
-    {#each globalLinks as [kind, label]}
-      <button class:active={app.view.kind === kind} onclick={() => (app.view = { kind })}>{label}</button>
-    {/each}
-  </div>
   <AccountStrip />
 </nav>
 
@@ -179,8 +173,7 @@
   button:focus-visible { outline-offset: -2px; }
   button.active, button.active:hover { background: var(--selected); font-weight: 600; }
   .bar { display: flex; justify-content: space-between; position: relative; }
-  .footer, .shortcuts { border-top: 1px solid var(--border); padding-top: 5px; }
-  .footer button { font-size: 12px; padding-inline: 4px; }
+  .shortcuts { border-top: 1px solid var(--border); padding-top: 5px; }
   input { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; width: 100%; font-size: 12px; padding: 4px 8px; margin-block: 5px; }
   .heading { font-size: 11px; text-transform: uppercase; color: var(--muted); font-weight: 600; padding: 3px 0 3px 6px; gap: 5px; }
   .heading .t { color: var(--text); }

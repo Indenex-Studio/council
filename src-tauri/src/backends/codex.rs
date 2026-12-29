@@ -93,7 +93,7 @@ fn shared_overrides(m: &crate::settings::McpServer) -> Vec<String> {
         (None, Some(u)) => v.extend(["-c".into(), format!("mcp_servers.{n}.url={}", toml_str(u))]),
         _ => return v,
     }
-    // As for Claude workers: shared tools are used without asking (see Settings → Shared tools).
+    // As for Claude workers: shared tools are used without asking (see Settings → Rules and tools).
     v.extend(["-c".into(), format!("mcp_servers.{n}.default_tools_approval_mode=\"approve\"")]);
     v
 }

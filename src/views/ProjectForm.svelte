@@ -160,7 +160,7 @@
       {#each app.settings?.mcp_servers.filter((m) => m.enabled) ?? [] as m (m.name)}
         <label class="check"><input type="checkbox" checked={!f.worker_tools.mcp_off.includes(m.name)} onchange={() => toggleTool(m.name)} /> {m.name}</label>
       {:else}
-        <span class="small muted">No shared tools yet. Add your MCP servers (Blender, Gaea…) in Settings → Shared tools.</span>
+        <span class="small muted">No shared tools yet. Add your MCP servers (Blender, Gaea…) in Settings → Rules and tools.</span>
       {/each}
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.claude_cloud_default} /> <span>Claude workers run on Claude Code on the web by default <span class="small muted block">Requires GitHub features, a linked repo and a signed-in Claude account with cloud access. The task, project instructions and house rules go to Claude. Council follows pushes and check-ins, and replaces a session that goes silent. Choose local for reviews or graphical work.</span></span></label>
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.cloud_default} /> <span>Codex workers run in the cloud by default <span class="small muted block">Codex cloud tasks build and test on OpenAI's machines, not this computer, and push their branch; Council reviews it and opens the PR. Needs the project's GitHub repo and a Codex cloud environment for it (chatgpt.com/codex). Graphical work and anything needing your local apps stays on this computer.</span></span></label>

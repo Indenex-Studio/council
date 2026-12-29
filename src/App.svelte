@@ -8,7 +8,6 @@
   import QuickSwitcher from "./lib/QuickSwitcher.svelte";
   import Ask from "./views/Ask.svelte";
   import Settings from "./views/Settings.svelte";
-  import CheckSetup from "./views/CheckSetup.svelte";
   import Artifacts from "./views/Artifacts.svelte";
   import ArtifactPreview from "./lib/ArtifactPreview.svelte";
   import SandboxSelfTest from "./lib/SandboxSelfTest.svelte";
@@ -187,7 +186,7 @@
   <div class="unpaired">
     <h1>Pair this device</h1>
     <p>This browser can reach Council, but it isn't paired yet (or it was removed).</p>
-    <p>On your computer, open Council → Settings → Council Remote → <b>Pair a device</b>, then scan the QR code with this device or open the link on it.</p>
+    <p>On your computer, open Council → Settings → Devices → Council Remote → <b>Pair a device</b>, then scan the QR code with this device or open the link on it.</p>
   </div>
 {:else}
 {#if selftest}<SandboxSelfTest control={selftest === "sandbox-control"} />{/if}
@@ -210,8 +209,6 @@
         <Ask />
       {:else if app.view.kind === "settings"}
         <Settings />
-      {:else if app.view.kind === "setup"}
-        <CheckSetup />
       {:else if app.view.kind === "artifacts"}
         <Artifacts />
       {:else if app.view.kind === "index"}

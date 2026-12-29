@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { app } from "../lib/state.svelte";
   import { autoClear } from "../lib/flash.svelte";
   import { artifacts, kindLabel } from "../lib/artifacts.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
@@ -50,7 +51,8 @@
       <h1>Artifacts</h1>
       <p class="muted small">{projectId ? "This project's artifacts. Workers and the coordinator add to these from milestone 6." : "Pages, documents, code, diagrams and tables saved from chats, with every version kept."}</p>
     </div>
-    {#if !projectId}<button class="primary" onclick={() => (creating = !creating)}>{creating ? "Cancel" : "New artifact"}</button>{/if}
+    {#if projectId}<button onclick={() => (app.view = { kind: "artifacts" })}>All artifacts</button>
+    {:else}<button class="primary" onclick={() => (creating = !creating)}>{creating ? "Cancel" : "New artifact"}</button>{/if}
   </div>
 
   {#if creating}
