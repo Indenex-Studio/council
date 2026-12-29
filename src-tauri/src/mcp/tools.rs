@@ -619,9 +619,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     if let projects::delivery::Request::Existing(id) = projects::delivery::request(&st.store, &g.project_id, &key, named)? {
                         let t = st.store.thread(&id)?;
                         projects::delivery::log(&st.store, &t.id, "duplicate", None, json!({}));
-                        let note = if t.status == "stopped" { "You already started this worker, so no second one was started. It is stopped, with its work kept: continue it with restart_worker or message_worker. To start over instead, call mark_worker_done for it first." }
-                            else if projects::delivery::unconfirmed(&st.store, &t.id)? { "You already started this worker, so no second one was started. Its cloud launch was never confirmed, so its task may be running. Check it on the provider's site. If it isn't there, call mark_worker_done for this one, then ask again." }
-                            else { "You already started this worker, so no second one was started." };
+                        let note = format!("You already started this worker, so no second one was started.{}", existing_note(st, &t)?);
                         return Ok(with_cloud_progress(&t, json!({"existing": true, "note": note, "id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "cloud": t.cloud})).to_string());
                     }
                     record["request"] = json!(key);
@@ -1548,6 +1546,18 @@ fn own_or_named(st: &AppState, g: &Grant, args: &Value) -> Result<Thread> {
     }
 }
 
+/// What to do about a worker that was asked for again but doesn't run.
+fn existing_note(st: &AppState, t: &Thread) -> Result<String> {
+    let again = "To start over, call mark_worker_done for it first, then ask again, with a new request_id if you gave one.";
+    Ok(match t.status.as_str() {
+        "stopped" => format!(" It is stopped, with its work kept: continue it with restart_worker or message_worker. {again}"),
+        "failed" if projects::cloud_capacity::never_created(t.error.as_deref()) => format!(" Codex refused its cloud task, so nothing is running. Council tries it again by itself, and says so when it gives up. {again}"),
+        "failed" if projects::delivery::unconfirmed(&st.store, &t.id)? => format!(" Its cloud launch was never confirmed, so its task may be running: check the provider's site. If it isn't there: {again}"),
+        "done" => " It is done. For new work, use a new request_id.".into(),
+        _ => String::new(),
+    })
+}
+
 /// Two spawn requests are the same when every argument is, as when an answer was lost and the
 /// request is made again.
 fn request_key(args: &Value) -> String {
@@ -1704,6 +1714,25 @@ mod spawn_failure_tests {
         assert!(text.starts_with("This worker didn't start: Set this project's repo folder on laptop first"));
         assert!(text.contains("Nothing was launched") && text.contains("Keep starting the other independent and required workers"));
         assert!(text.contains("cloud=true") && text.contains("only about work that can't run anywhere"));
+    }
+
+    #[test]
+    fn a_repeated_request_says_what_became_of_the_worker() {
+        let d = tempfile::tempdir().unwrap();
+        let (st, _) = crate::github::fake_gh_tests::state_with_fake_gh(d.path());
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let t = st.store.create_thread(&p.id, "T", "x", "codex", "a", None, "edit_in_worktree", "coordinator").unwrap();
+        let note = |set: &str| {
+            st.store.conn().execute(&format!("UPDATE threads SET cloud=1,cloud_phase='sent',session_id=NULL,{set} WHERE id=?1"), [&t.id]).unwrap();
+            existing_note(&st, &st.store.thread(&t.id).unwrap()).unwrap()
+        };
+        assert_eq!(note("status='working',error=NULL"), "");
+        assert!(note("status='stopped'").contains("restart_worker"));
+        let refused = note("status='failed',error='Codex did not accept the cloud task: busy'");
+        assert!(refused.contains("nothing is running") && !refused.contains("may be running"), "{refused}");
+        let lost = note("status='failed',error='Cloud launch interrupted.'");
+        assert!(lost.contains("may be running") && lost.contains("new request_id"), "{lost}");
+        assert_eq!(note("status='failed',error='No prompt sent.'"), "");
     }
 
     #[test]

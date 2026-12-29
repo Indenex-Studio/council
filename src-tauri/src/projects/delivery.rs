@@ -329,7 +329,7 @@ pub(crate) enum Request {
 }
 
 /// A failed cloud launch that the provider was asked for and never confirmed.
-const UNCONFIRMED: &str = "(status='failed' AND cloud=1 AND cloud_phase='sent' AND coalesce(trim(session_id),'')='')";
+const UNCONFIRMED: &str = "(status='failed' AND cloud=1 AND cloud_phase='sent' AND coalesce(trim(session_id),'')='' AND coalesce(error,'') NOT LIKE '%No prompt sent.%')";
 
 pub(crate) fn unconfirmed(store: &Store, thread: &str) -> Result<bool> {
     Ok(store.conn().query_row(&format!("SELECT {UNCONFIRMED} FROM threads WHERE id=?1"), [thread], |r| r.get(0))?)
