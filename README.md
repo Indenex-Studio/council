@@ -141,7 +141,8 @@ Pick the coordinator's account at the top of a project's chat and tell it what y
 work into tasks, starts a worker per task (`spawn_worker`), and keeps you updated; it is read-only and
 doesn't do the work itself. It hears from Council when workers finish, fail or need you, asks you
 decisions as cards with options, and can save artifacts. Add a **second seat** (e.g. Codex next to a
-Claude coordinator) that answers when you write `@reviewer` or turn on "both reply". At most *Workers at
+Claude coordinator) that answers when you write `@reviewer`, reply to one of its messages
+or turn on "both reply". The reply arrow on a message quotes it above your answer, so the coordinator knows which one you mean. At most *Workers at
 once* (Settings) run; the rest queue. The coordinator's prompt is editable per project.
 
 Council's tools reach the CLIs through `council mcp`, a relay started by the CLI that talks to the app

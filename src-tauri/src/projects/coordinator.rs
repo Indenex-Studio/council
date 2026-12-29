@@ -254,13 +254,43 @@ fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
     t.contains("@reviewer") || reviewer_name.map(|n| t.contains(&format!("@{}", n.to_lowercase()))).unwrap_or(false)
 }
 
+/// How much of the message being replied to a seat reads again, and how much the timeline keeps to show.
+const REPLY_PROMPT: usize = 4000;
+const REPLY_SHOWN: usize = 300;
+
+/// The chat message a reply points at. It must be one the user can see in this project's chat.
+fn replied_to(st: &AppState, project_id: &str, id: &str) -> Result<(Item, Thread)> {
+    let found = st.store.item(id).ok().and_then(|i| st.store.thread(&i.thread_id).ok().map(|t| (i, t)));
+    found.filter(|(i, t)| t.project_id == project_id && matches!(t.kind.as_str(), "coordinator" | "reviewer")
+            && matches!(i.kind.as_str(), "user" | "assistant"))
+        .context("The message you're replying to isn't in this chat any more. Remove the reply and send again.")
+}
+
+/// The quote a seat reads above the user's reply. A session may have been compacted or started again
+/// since, so it carries the text itself. Every quoted line is marked, to keep it apart from the reply.
+fn reply_quote(item: &Item, from: &Thread, to: &Thread) -> String {
+    let whose = match (item.kind.as_str(), from.kind.as_str()) {
+        ("user", _) => "their own earlier message",
+        _ if from.id == to.id => "your earlier message",
+        (_, "reviewer") => "the second seat's earlier message",
+        _ => "the coordinator's earlier message",
+    };
+    let mut text: String = item.text.trim().chars().take(REPLY_PROMPT).collect();
+    if item.text.trim().chars().count() > REPLY_PROMPT { text.push_str("\n[cut off here]"); }
+    if text.is_empty() { text.push_str("[only pictures, no text]"); }
+    let quoted: Vec<String> = text.lines().map(|l| format!("> {l}")).collect();
+    format!("[Council] The user is replying to {whose} of {}:\n{}\n\nTheir reply:", crate::backup::chrono_like(item.created_at), quoted.join("\n"))
+}
+
 /// A message from the user in the project chat.
 pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str) -> Result<()> {
-    chat_send_with(st, sink, project_id, text, &[], None, None).await
+    chat_send_with(st, sink, project_id, text, &[], None, None, None).await
 }
 
 /// A message from the user in the project chat, with pasted images (ids from `add_chat_image`).
-pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<&str>) -> Result<()> {
+/// `reply_to` is the timeline item it answers. Answering the second seat goes to the second seat, as `@reviewer` does.
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<&str>, reply_to: Option<&str>) -> Result<()> {
     let prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
     let project = st.store.project(project_id)?;
     if let Some((lead, second, both)) = expected_seats {
@@ -269,8 +299,11 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
         }
     }
     let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
-    let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || mentions_reviewer(text, reviewer_name.as_deref()));
-    let to_coordinator = project.both_reply || !to_reviewer || !mentions_reviewer(text, reviewer_name.as_deref());
+    let reply = reply_to.map(|id| replied_to(&st, project_id, id)).transpose()?;
+    let for_reviewer = mentions_reviewer(text, reviewer_name.as_deref())
+        || reply.as_ref().is_some_and(|(i, t)| i.kind == "assistant" && t.kind == "reviewer");
+    let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || for_reviewer);
+    let to_coordinator = project.both_reply || !to_reviewer;
     let attempt = crate::outgoing::Attempt::begin(send_id)?;
     let mut seats = vec![];
     for (role, selected) in [("coordinator", to_coordinator), ("reviewer", to_reviewer)] {
@@ -281,10 +314,19 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
         }
     }
     let route: Vec<_> = seats.iter().map(|t| (&t.kind, &t.id, &t.account_id, &t.model)).collect();
-    attempt.bind(&st.store.conn(), ("project", project_id, text, images, route,
-        &project.coordinator_account_id, &project.reviewer_account_id, project.both_reply))?;
+    let payload = ("project", project_id, text, images, route,
+        &project.coordinator_account_id, &project.reviewer_account_id, project.both_reply);
+    // An ordinary message binds as it did before replies, so a retry survives the update.
+    match reply_to {
+        Some(id) => attempt.bind(&st.store.conn(), (payload, id))?,
+        None => attempt.bind(&st.store.conn(), payload)?,
+    };
     let mut chat = json!({"chat": attempt.id, "delivery": {}});
     if !images.is_empty() { chat["images"] = json!(images); }
+    if let Some((i, t)) = &reply {
+        let from = match (i.kind.as_str(), t.kind.as_str()) { ("user", _) => i.label.as_str(), (_, "reviewer") => "Reviewer", _ => "Coordinator" };
+        chat["reply_to"] = json!({"id": i.id, "from": from, "text": i.text.trim().chars().take(REPLY_SHOWN).collect::<String>()});
+    }
     for t in &seats { chat["delivery"][&t.kind] = json!("not_attempted"); }
     let me = st.settings().user_name;
     for t in &seats {
@@ -295,9 +337,10 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
         }
         attempt.deliver(&st.store, &sink, &t.id, &me, text, Some(&chat), async {
             let mut sent = prompt.clone();
+            if let Some((i, from)) = &reply { sent.text = format!("{}\n{text}", reply_quote(i, from, t)); }
             if t.kind == "coordinator" {
                 let mut notes = PendingNotes { st: &st, project: project_id, lines: take_notes(&st, project_id) };
-                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{text}", joined(&notes.lines)); }
+                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{}", joined(&notes.lines), sent.text); }
                 enqueue(&st, &sink, t, sent).await?;
                 let taken = std::mem::take(&mut notes.lines);
                 delivered(&st, project_id, &taken);
@@ -314,7 +357,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
                         context.push_str(&format!("[Coordinator said]: {}\n\n", i.text.chars().take(4000).collect::<String>()));
                     }
                 }
-                sent.text = format!("{context}[{me}]: {text}");
+                sent.text = format!("{context}[{me}]: {}", sent.text);
                 enqueue(&st, &sink, t, sent).await?;
             }
             Ok(())
