@@ -218,6 +218,15 @@ describe("retry, reconnect and late answers", () => {
     expect(run(again, verified(), save("Ignored"))).toMatchObject({ phase: "saving", name: "Second", attempt: { target } });
   });
 
+  it("asks again before a retry replaces an existing account's sign-in", () => {
+    const again = run(fresh, { type: "reconnect_chosen", account: { id: "c2", kind: "codex", name: "Second" } }, start);
+    for (const result of [run(again, cancel(), stopped()), run(again, check({ result: "unchanged" })), run(again, { type: "start_failed", attemptId: A1, reason: "port_busy" })]) {
+      const asked = run(result, retry());
+      expect(asked).toMatchObject({ phase: "choosing", target: { mode: "reconnect", accountId: "c2" }, attempts: 1 });
+      expect(run(asked, start)).toMatchObject({ phase: "starting", attempt: { id: A2, target: { accountId: "c2" } } });
+    }
+  });
+
   it("can choose another provider after a result, without starting it", () => {
     for (const s of [unconfirmed, done])
       expect(run(s, { type: "provider_chosen", kind: "codex" })).toMatchObject({ phase: "choosing", target: { kind: "codex" }, attempts: 1 });

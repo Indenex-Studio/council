@@ -215,7 +215,9 @@ function onUser(s: SignInState, e: SignInUserEvent): SignInState {
         ? to(s, { phase: "terminal", attempt, command: s.command, checking: true, note: null })
         : s;
     case "retry_requested":
-      return s.phase === "ended" ? begin(s, attempt.target) : s;
+      if (s.phase !== "ended") return s;
+      // Starting again can end the sign-in the account still has, so the user confirms that each time.
+      return attempt.target.mode === "reconnect" ? choose(s, attempt.target) : begin(s, attempt.target);
     case "save_requested": {
       const name = attempt.target.mode === "reconnect" ? attempt.target.name : e.name.trim();
       return s.phase === "review" && name

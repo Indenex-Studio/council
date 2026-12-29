@@ -94,6 +94,20 @@ it("cancels, and can try again", async () => {
   expect(vi.mocked(api.signinStart).mock.calls[0][0]).not.toBe(vi.mocked(api.signinStart).mock.calls[1][0]);
 });
 
+it("asks again before Try again replaces an account's sign-in", async () => {
+  signIn.reconnect(work);
+  await settle();
+  await click("Sign in again");
+  await click("Cancel sign-in");
+  expect(text()).toContain("Sign-in cancelled");
+  await click("Try again");
+  expect(text()).toContain("Sign in to Work again?");
+  expect(api.signinStart).toHaveBeenCalledTimes(1);
+  await click("Keep the current one");
+  expect(api.signinStart).toHaveBeenCalledTimes(1);
+  expect(button("Continue with Claude")).toBeTruthy();
+});
+
 it("doesn't ask again by itself when stopping can't be confirmed", async () => {
   vi.mocked(api.signinCancel).mockResolvedValueOnce({ gone: false, left: null });
   await click("Continue with Claude");
