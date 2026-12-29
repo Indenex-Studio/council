@@ -17,6 +17,8 @@ use crate::chats::Sink;
 use crate::state::AppState;
 use crate::store::{now_ms, CloudDisconnectCause as Cause, CloudMonitor, Item, ReceiptBinding, Thread};
 use disconnect::Lost;
+pub(super) use disconnect::phrase as loss_phrase;
+use super::codex_health;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -527,9 +529,24 @@ impl Ctx {
     // another status write.
     fn status_committed(&mut self, s: &str, error: Option<&str>) {
         let old = std::mem::replace(&mut self.status, s.to_string());
+        // Cloud turns are counted where their stream is read.
+        let counted = self.kind == BackendKind::Codex && !self.cloud;
+        if counted && status::RUNNING.contains(&old.as_str()) && !status::RUNNING.contains(&s) {
+            let (store, turn) = (&self.st.store, &self.stream_turn);
+            match s {
+                "failed" if error.is_some_and(crate::backends::connection_lost) => codex_health::lost_here(store, turn),
+                "idle" => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Completed),
+                "stopped" => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Stopped),
+                _ => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Failed),
+            }
+        }
         if starts_stream_turn(&old, s) {
             self.stream_turn = uuid::Uuid::new_v4().to_string();
             self.stream_message = None;
+        }
+        // Not at "starting": a process can start without a turn.
+        if counted && s == "working" && matches!(old.as_str(), "starting" | "idle" | "failed" | "stopped" | "usage_limit" | "queued") {
+            codex_health::began(&self.st.store, &self.thread_id, &self.stream_turn, false, None);
         }
         if s == "idle" && self.turns_due > 0 {
             // The temp folder may already hold the next turn's files. A later idle or the exit cleans it.
@@ -1569,9 +1586,25 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         monitor.state = "connecting".into();
         publish(&ctx, &monitor)?;
         let creating = ctx.codex_thread.is_none();
-        let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await? else {
-            break;
+        let version = codex_health::codex_version(&launch).await;
+        let turn = ctx.stream_turn.clone();
+        codex_health::began(&st.store, &thread_id, &turn, true, version.as_deref());
+        let result = match cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await {
+            Ok(Some(result)) => result,
+            // Nothing was sent, or it was stopped after its result was in: that is already recorded.
+            other => {
+                codex_health::never_began(&st.store, &turn);
+                other?;
+                break;
+            }
         };
+        match &result {
+            CloudTurn::Busy | CloudTurn::Expired | CloudTurn::Refused(_) => codex_health::never_began(&st.store, &turn),
+            CloudTurn::Done => codex_health::ended(&st.store, &thread_id, &turn, codex_health::End::Completed),
+            CloudTurn::Failed(_) => codex_health::ended(&st.store, &thread_id, &turn, codex_health::End::Failed),
+            CloudTurn::Stopped => codex_health::ended(&st.store, &thread_id, &turn, codex_health::End::Stopped),
+            CloudTurn::Dropped(_) => {} // `detached` has the cause.
+        }
         if let CloudTurn::Refused(refusal) = result {
             // Nothing was created in Codex. The account cools down, and the queue's next pass puts
             // this worker back in the cloud queue (cloud_rescue) to launch again after it.
@@ -1746,6 +1779,9 @@ fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, lost: Option<Lost>, item: Opt
             ctx.codex_thread.as_deref());
     }
     monitor.detach(now);
+    if let Some(d) = monitor.disconnect.as_ref().filter(|d| d.turn.as_deref() == Some(ctx.stream_turn.as_str())) {
+        codex_health::lost(&ctx.st.store, &ctx.stream_turn, d);
+    }
     publish(ctx, monitor)?;
     if let Some(lost) = lost {
         announce(ctx, monitor)?;

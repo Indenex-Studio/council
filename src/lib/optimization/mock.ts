@@ -23,5 +23,17 @@ export function mockOverview(now: number): Overview {
       { id: "a1", name: "Claude", kind: "claude", running: 2, models: [{ name: "claude-opus-5-6", workers: 2, confirmed: true }], limited: false, limited_until: null, short_used_pct: 18, short_resets_at: now + 3 * h, weekly_used_pct: 41, weekly_resets_at: now + 90 * h, usage_read_at: now - m },
       { id: "a2", name: "Claude 2", kind: "claude", running: 3, models: [{ name: "claude-opus-5-6", workers: 3, confirmed: false }], limited: false, limited_until: null, short_used_pct: null, short_resets_at: null, weekly_used_pct: null, weekly_resets_at: null, usage_read_at: null },
     ],
+    codex: {
+      groups: [
+        { version: "0.3.1", codex: "0.180.0", role: "reviewer", cloud: true, sessions: 24, lost: 3, answered: 2 },
+        { version: "0.3.1", codex: "0.180.0", role: "worker", cloud: true, sessions: 9, lost: 0, answered: 0 },
+        { version: null, codex: null, role: "reviewer", cloud: true, sessions: 422, lost: 111, answered: 38 },
+        { version: null, codex: null, role: "worker", cloud: true, sessions: 108, lost: 3, answered: 1 },
+      ],
+      recent: [
+        { project_id: "p1", thread_id: "t440", number: 440, role: "reviewer", at: now - 2 * h, why: "Codex reported that its stream was lost", ran_ms: 14 * m, silent_ms: 11 * m, answered: false },
+        { project_id: "p1", thread_id: "t431", number: 431, role: "reviewer", at: now - 5 * h, why: "The Codex launcher exited with code 1 before a result", ran_ms: null, silent_ms: null, answered: true },
+      ],
+    },
   };
 }

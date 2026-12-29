@@ -379,7 +379,7 @@ pub(super) fn new_turn(monitor: &mut CloudMonitor, turn: &str) {
 }
 
 /// Fixed wording per cause, plus at most an exit code.
-pub(super) fn phrase(cause: Cause, exit_code: Option<i32>) -> Option<String> {
+pub(in crate::projects) fn phrase(cause: Cause, exit_code: Option<i32>) -> Option<String> {
     Some(match (cause, exit_code) {
         (Cause::StreamError, _) => "Codex reported that its stream was lost".into(),
         (Cause::EofWithoutTerminal, _) => "the stream closed without a result".into(),

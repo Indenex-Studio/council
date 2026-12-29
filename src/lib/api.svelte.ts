@@ -969,6 +969,13 @@ export interface Overview {
   };
   devices: { name: string; running: number }[];
   accounts: OverviewAccount[];
+  codex: CodexHealth;
+}
+/** How often the connection to Codex is lost. Counted in sessions. */
+export interface CodexHealth {
+  /** Newest version first. `version` is null for work from before Council kept this. */
+  groups: { version: string | null; codex: string | null; role: "lead" | "worker" | "reviewer"; cloud: boolean; sessions: number; lost: number; answered: number }[];
+  recent: { project_id: string; thread_id: string; number: number; role: "lead" | "worker" | "reviewer"; at: number; why: string; ran_ms: number | null; silent_ms: number | null; answered: boolean }[];
 }
 export interface OverviewProject {
   id: string; name: string; local: number; cloud: number; needs_you: number; quiet: number; queued: number;

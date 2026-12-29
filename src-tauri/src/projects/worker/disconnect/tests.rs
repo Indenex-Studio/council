@@ -160,6 +160,10 @@ async fn each_stream_loss_records_its_own_cause_time_and_turn_without_cli_text()
         let d = m.disconnect.clone().unwrap_or_else(|| panic!("{prompt}: no cause"));
         assert_eq!((d.cause, d.exit_code), (cause, exit_code), "{prompt}");
         assert!(d.at >= before && d.at <= now_ms(), "{prompt}");
+        // The Optimization page counts the same loss.
+        let h = crate::projects::codex_health::read(&f.st.store).unwrap();
+        assert_eq!((h.groups.len(), h.groups[0].sessions, h.groups[0].lost, h.groups[0].answered), (1, 1, 1, 0), "{prompt}");
+        assert_eq!(h.recent[0].why.to_lowercase(), phrase.to_lowercase(), "{prompt}");
         // The same turn, row and task that the monitor itself is bound to.
         assert_eq!(d.item, Some(f.user_item(prompt).id), "{prompt}");
         assert_eq!(d.task.as_deref(), Some("cloud-thread-1"), "{prompt}");
@@ -215,6 +219,7 @@ async fn user_stop_provider_failure_and_busy_record_no_disconnect() {
     f.until("failed", |f| f.thread().status == "failed").await;
     let m = f.thread().cloud_monitor.unwrap();
     assert_eq!((m.state.as_str(), m.disconnect, m.transport_error), ("failed", None, None));
+    assert_eq!(crate::projects::codex_health::read(&f.st.store).unwrap().groups[0].lost, 0);
     assert!(f.notices().is_empty());
     f.assert_redacted("failed");
     f.stop().await;
@@ -259,6 +264,8 @@ async fn late_terminal_settles_the_turn_and_clears_the_cause() {
     let t = f.thread();
     let m = t.cloud_monitor.clone().unwrap();
     assert_eq!((m.state.as_str(), m.disconnect.clone()), ("completed", None));
+    let g = &crate::projects::codex_health::read(&f.st.store).unwrap().groups[0];
+    assert_eq!((g.lost, g.answered), (1, 1), "lost for a while, and answered after all");
     assert!(json!(t)["cloud_monitor"].get("disconnect").is_none());
     // The time of the loss stays, as before this change.
     assert!(m.transport_error.is_some_and(|at| at >= lost.at));

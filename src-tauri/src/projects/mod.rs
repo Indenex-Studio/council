@@ -14,6 +14,7 @@ mod cloud_failure;
 pub mod claude_cloud;
 pub(crate) mod auto_publish;
 mod clear_sweep;
+pub(crate) mod codex_health;
 mod codex_progress;
 pub mod coordinator;
 pub(crate) mod delivery;
@@ -2601,7 +2602,7 @@ done
         stop_and_wait(&st, &t.id).await;
     }
 
-    async fn wait_status(st: &AppState, id: &str, want: &[&str]) -> String {
+    pub(super) async fn wait_status(st: &AppState, id: &str, want: &[&str]) -> String {
         for _ in 0..200 {
             let s = st.store.thread(id).unwrap().status;
             if want.contains(&s.as_str()) {
@@ -3459,7 +3460,7 @@ done
         assert!(changes(&st, &th.id).unwrap_err().to_string().contains("cloud worker"));
     }
 
-    fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
+    pub(super) fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
         NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
     }

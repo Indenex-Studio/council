@@ -2942,11 +2942,25 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
     }
 }
 
+/// The worker's last word is a question and hands nothing in.
+fn waits_for_answer(items: &[Item]) -> bool {
+    let Some(last) = items.iter().rev().find(|i| i.kind == "assistant") else { return false };
+    let mut end = last.text.lines().rev().map(|l| l.trim().trim_end_matches(['*', '_', '`', '"', ')'])).filter(|l| !l.is_empty()).take(3);
+    !delivery::said_ready(items) && end.any(|l| l.ends_with('?'))
+}
+
 /// A finished cloud turn whose branch isn't on GitHub. Apply the patch from its reply, if it
 /// sent one; otherwise ask it once to push (or send a patch); then escalate.
 async fn publish_cloud(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
     // Any reply since the task started counts: its brief already asks for a patch.
     if apply_cloud_patch(st, sink, t, None, 0).await? != Patch::None {
+        return Ok(());
+    }
+    // One that owns its deliverable says when it is finished. Until then a question, such as one about
+    // its design, waits for the answer: told to push, it would build something nobody agreed to.
+    if delivery::enrolled(&st.store, &t.id)? && waits_for_answer(&st.store.items(&t.id, None)?) {
+        // Without a lead the coordinator hears of the turn's end anyway.
+        tell_lead(st, sink, t, "ended its turn with a question").await?;
         return Ok(());
     }
     let branch = t.branch.as_deref().unwrap_or_default();
