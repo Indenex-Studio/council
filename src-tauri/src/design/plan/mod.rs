@@ -241,6 +241,11 @@ struct Place {
 }
 
 impl Place {
+    /// A person's own change goes on in a paused project, an agent's doesn't.
+    fn for_(self, by: &str) -> Place {
+        Place { own: by != "You", ..self }
+    }
+
     /// Asked right before each change on GitHub.
     fn going(&self, st: &AppState) -> Result<()> {
         if self.own { crate::projects::pause::going(st, &self.project.id) } else { Ok(()) }
@@ -458,9 +463,12 @@ pub async fn add(st: &AppState, project: &str, card: NewCard, by: &str, why: &st
     ensure!(card.body.len() <= 20_000, "The description is too long");
     let labels = labels(card.category.as_deref(), &card.tags)?;
     let part = card.part.as_deref().filter(|p| !p.trim().is_empty()).map(|n| parts::find(&parts::all(st, project)?, n)).transpose()?;
-    let p = place(st, project)?;
+    let p = place(st, project)?.for_(by);
     let one = lock(project);
     let _one = one.lock().await;
+    if p.own {
+        crate::projects::pause::board_rests(st, project)?;
+    }
     let (id, now) = (uuid::Uuid::new_v4().to_string(), now_ms());
     st.store.conn().execute("INSERT INTO plan_cards(id,project_id,repo,title,body,labels,labelled,by_name,why,created_at,updated_at,part_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?11)",
         params![id, project, p.repo, title, card.body.trim(), serde_json::to_string(&labels)?, labels.is_empty(), by, why, now, part])?;
@@ -508,7 +516,7 @@ pub async fn move_to(st: &AppState, project: &str, id: &str, lane: &str, by: &st
 /// the page does, where a person sees them all.
 pub async fn tag(st: &AppState, project: &str, pick: impl Fn(&Card) -> bool, category: Option<&str>, tags: &[String], drop: Option<&[String]>, by: &str) -> Result<()> {
     let want = labels(category, tags)?;
-    let p = place(st, project)?;
+    let p = place(st, project)?.for_(by);
     let one = lock(project);
     let _one = one.lock().await;
     let mut b = board_of(st, &p, 120_000).await?;
@@ -523,7 +531,7 @@ pub async fn tag(st: &AppState, project: &str, pick: impl Fn(&Card) -> bool, cat
     if change.add_labels.is_empty() && change.remove_labels.is_empty() {
         return Ok(());
     }
-    github::update_issue(st, &p.repo, number, &change).await?;
+    github::update_issue_checked(st, &p.repo, number, &change, &|| if p.own { crate::projects::pause::board_rests(st, project) } else { Ok(()) }).await?;
     c.labels.retain(|l| !has(&change.remove_labels, l));
     c.labels.extend(change.add_labels.iter().cloned());
     let (title, card) = (c.title.clone(), c.clone());

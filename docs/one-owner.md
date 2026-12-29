@@ -31,7 +31,8 @@ pull request. Local workers stop with their files in place. Council can't stop c
 notice lists those that may still run, and keeps what they push. Open approvals stay open, and a worker
 that gets its answer meanwhile stops until the resume. A launch or a publication that is under way stops
 before its next step and goes on after the resume. One request that is already on its way to GitHub or a
-provider can still arrive. A `cleared` label that arrives this way is taken off again. The plan board stays as it is, except for what you change on it yourself. Only your own click opens a pull
+provider can still arrive. A `cleared` label that arrives this way is taken off again. The plan board and its
+issues stay as they are, except for what you change yourself: the coordinator's tools refuse to change them. Only your own click opens a pull
 request in a paused project. **Resume**
 reads branches and verdicts again before anything starts. In Remote there is no button: ask the
 coordinator to pause.
