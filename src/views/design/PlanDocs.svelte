@@ -48,15 +48,15 @@
   const unsaved = $derived(docDrafts.unsaved(project.id));
   async function save(e: SubmitEvent) {
     e.preventDefault();
-    const was = open, d = { ...draft! }, id = fresh ? null : open, number = fresh ? Number(open?.split(":")[1]) || null : null, known = new Set(plan.docs.map(d => d.id));
+    const was = open, held = draft!, d = { ...held }, id = fresh ? null : open, number = fresh ? Number(open?.split(":")[1]) || null : null, known = new Set(plan.docs.map(d => d.id));
     const of = project.id;
     let after: Plan | undefined;
     if (!await change(async () => (after = await api.designPlanDocSave(of, { id, title: d.title.trim(), text: d.text, number })))) return;
     // After the wait this page may show another project, or be gone. So neither `project` nor `plan` is read from here on.
     const made = after?.docs.find(d => id ? d.id === id : !known.has(d.id));
-    docDrafts.saved(keyOf(was, of), d, keyOf(made?.id ?? was, of), made && { base: made.version });
+    const own = docDrafts.saved(keyOf(was, of), held, d, keyOf(made?.id ?? was, of), made && { base: made.version });
     // Something else may have been opened while it was saved.
-    if (!id && open === was) open = made?.id ?? null;
+    if (own && !id && open === was) open = made?.id ?? null;
   }
 </script>
 
