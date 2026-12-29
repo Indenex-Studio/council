@@ -10,12 +10,25 @@
     id: string; before?: string | null; mime?: string | null; caption?: string; size?: number;
   } = $props();
   let media = $state.raw<Visual | null>(null);
+  let problem = $state<"" | "failed" | "gone">("");
+  let attempt = $state(0);
   // The pair as it is now: either one may have been removed since.
   $effect(() => {
+    void attempt;
     media = null;
+    problem = "";
     if (before === null) return;
+    const recorded = before;
     let active = true;
-    api.visualGet(id).then(v => { if (active) media = v; }).catch(() => {});
+    void (async () => {
+      const [after, found] = await Promise.all([api.visualGet(id), recorded ? api.visualGet(recorded).catch(() => null) : null]);
+      // The list tells a removed "before" from one that couldn't be read: an older Council leaves the link behind.
+      const old = after.before_id;
+      const here = !old || found?.id === old || (await api.visualsList(after.project_id)).some(v => v.id === old);
+      if (!active) return;
+      media = here ? after : { ...after, before_id: null };
+      if (recorded && !media.before_id) problem = "gone";
+    })().catch(() => { if (active && recorded) problem = "failed"; });
     return () => { active = false; };
   });
   const pair = $derived(media?.id === id && media.before_id ? { before: media.before_id, project: media.project_id } : null);
@@ -29,6 +42,12 @@
   <button class="compare" onclick={() => (app.view = { kind: "project", id: pair.project, section: "visuals", visual: id })}>Compare before and after</button>
 {:else}
   <VisualThumb {id} mime={mime ?? media?.mime ?? null} {caption} {size} />
+  {#if problem}
+    <div class="small muted" role="status">
+      {problem === "gone" ? "The before image was removed from Council." : "The before image couldn't be loaded."}
+      {#if problem === "failed"}<button class="small" onclick={() => attempt++}>Retry</button>{/if}
+    </div>
+  {/if}
 {/if}
 
 <style>

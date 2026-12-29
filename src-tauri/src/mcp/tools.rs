@@ -1011,7 +1011,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             projects::coordinator::notify_desktop(st, &format!("{what} from {by}"), &v.caption);
             if g.owner == Owner::Worker {
                 let t = st.store.thread(&g.thread_id)?;
-                projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] Thread {} \"{}\" shared {} image {}: {}", t.number, t.title, v.kind, v.id, v.caption)).await;
+                projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] Thread {} \"{}\" shared {} image {}: {}\nIt is in that thread, not in project chat. To show it here, call share_media with that ID as the path.", t.number, t.title, v.kind, v.id, v.caption)).await;
             }
             Ok(json!({"visual": v.id, "kind": v.kind, "before": v.before_id, "shown_in_project_chat": g.owner != Owner::Worker}).to_string())
         }

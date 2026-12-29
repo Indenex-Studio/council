@@ -530,7 +530,30 @@ it("shows shared images in the chat, and a before and after as two that open for
   expect([...single.querySelectorAll("img")].map(i => i.src)).toEqual([expect.stringContaining("menu")]);
   const pair = target.querySelector('[data-item="after"]')!;
   expect([...pair.querySelectorAll("img")].map(i => i.src)).toEqual([expect.stringContaining("old"), expect.stringContaining("after")]);
-  expect(get.mock.calls.map(([id]) => id)).toEqual(["after"]);
+  expect(get.mock.calls.map(([id]) => id)).toEqual(["after", "old"]);
   button("Compare before and after")!.click();
   expect(app.view).toEqual({ kind: "project", id: project.id, section: "visuals", visual: "after" });
+});
+
+it("says when a before can't be loaded or was removed, instead of showing the after alone", async () => {
+  const after: Item = { ...question, id: "after", kind: "image", label: "Coordinator", text: "Railing", data: { visual: "after", kind: "progress", mime: "image/png", before: "old" } };
+  vi.spyOn(api, "projectChat").mockResolvedValue({ ...snapshot(), items: [question, after] });
+  const get = vi.spyOn(api, "visualGet").mockRejectedValue(new Error("offline"));
+  // An older Council deletes the before but keeps the link to it.
+  const list = vi.spyOn(api, "visualsList").mockResolvedValue([]);
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const row = target.querySelector('[data-item="after"]')!;
+  expect(row.querySelectorAll("img")).toHaveLength(1);
+  expect(row.textContent).toContain("couldn't be loaded");
+  get.mockImplementation(async id => {
+    if (id === "old") throw new Error("no visual old");
+    return { id, project_id: project.id, mime: "image/png", before_id: "old" } as Awaited<ReturnType<typeof api.visualGet>>;
+  });
+  button("Retry")!.click();
+  await settle();
+  expect(list).toHaveBeenCalledOnce();
+  expect(row.textContent).toContain("was removed");
+  expect(row.querySelectorAll("img")).toHaveLength(1);
+  expect(button("Compare before and after")).toBeUndefined();
 });
