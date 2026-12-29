@@ -1,10 +1,8 @@
 <script lang="ts">
-  import { openLayer } from "../lib/layers";
-  import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
   import Appearance, { type AppearanceEdits } from "./Appearance.svelte";
-  import { api, backendLabel, inTauri, isRemote, type BackendKind, type McpServer, type Settings } from "../lib/api.svelte";
-  import BackendMark from "../lib/BackendMark.svelte";
+  import { api, isRemote, type McpServer, type Settings } from "../lib/api.svelte";
+  import AccountSettings from "../lib/AccountSettings.svelte";
   import { updates } from "../lib/updates.svelte";
   import RemoteSettings from "../lib/RemoteSettings.svelte";
   import BackupSettings from "../lib/BackupSettings.svelte";
@@ -105,27 +103,29 @@
     { id: "accounts", label: "Accounts", icon: "◉" },
     { id: "workers", label: "Workers", icon: "⚒" },
     { id: "routing", label: "Model routing", icon: "⇄" },
-    ...(!isRemote ? [{ id: "optimization", label: "Optimization", icon: "▥" }] as const : []),
-    { id: "rules", label: "Rules", icon: "§" },
-    { id: "tools", label: "Shared tools", icon: "⛭" },
-    { id: "github", label: "Git and GitHub", icon: "⑂" },
-    { id: "backup", label: "Backup", icon: "⛁" },
+    { id: "rules", label: "Rules and tools", icon: "§" },
+    { id: "github", label: "GitHub and backup", icon: "⑂" },
     { id: "devices", label: "Devices", icon: "🖥" },
-    { id: "voice", label: "Voice to text", icon: "🎙" },
-    { id: "remote", label: "Council Remote", icon: "📱" },
-    { id: "updates", label: "Updates and privacy", icon: "↻" },
+    ...(!isRemote ? [{ id: "optimization", label: "Optimization", icon: "▥" }] as const : []),
   ] as const;
   type Tab = (typeof TABS)[number]["id"];
-  /** Sections edited through the Save bar (the others save as you go). */
-  const DRAFT_TABS: string[] = ["general", "workers", "rules", "tools", "github", "updates"];
+  /** Sections with fields that are edited through the Save bar (the rest saves as you go). */
+  const DRAFT_TABS: string[] = ["general", "accounts", "workers", "rules", "github"];
+  /** Where sections that used to stand on their own are now. */
+  const MOVED: Record<string, Tab> = { voice: "general", updates: "general", tools: "rules", backup: "github", remote: "devices" };
   const stored = (() => {
     try {
-      return localStorage.getItem("council.settingsTab");
+      const t = localStorage.getItem("council.settingsTab") ?? "";
+      return MOVED[t] ?? t;
     } catch {
       return null;
     }
   })();
   let tab = $state<Tab>(TABS.some((t) => t.id === stored) ? (stored as Tab) : "general");
+  // A link to one section opens it, also without changing the saved tab.
+  $effect(() => {
+    if (app.view.kind === "settings" && app.view.section) tab = app.view.section;
+  });
   // A shell shortcut targets the existing editor without changing the saved settings tab.
   $effect(() => {
     const target = app.view.kind === "settings" && app.view.appearance;
@@ -137,7 +137,7 @@
     return () => cancelAnimationFrame(frame);
   });
   function pick(t: Tab) {
-    if (app.view.kind === "settings" && app.view.appearance) app.view = { kind: "settings" };
+    if (app.view.kind === "settings" && (app.view.appearance || app.view.section)) app.view = { kind: "settings" };
     tab = t;
     saveMsg = saveErr = null;
     try {
@@ -172,6 +172,9 @@
     [discarded, next, mark] = [true, null, marked()];
   }
 
+  type Toggle = "notifications" | "chunked_replies" | "resume_after_restart" | "autonomous_handoffs" | "single_owner" | "local_leads" | "cloud_first" | "cloud_overflow"
+    | "coordinator_delegates" | "web_research" | "adaptive_routing" | "index_auto" | "parking_auto";
+
   // ---- shared tools (MCP servers) ----
   let candidates = $state<McpServer[] | null>(null);
   let toolErr = $state<string | null>(null);
@@ -200,52 +203,21 @@
     newTool = { name: "", where: "" };
   }
 
-  // ---- accounts ----
-  let newKind = $state<BackendKind>("claude");
-  let newName = $state("");
-  let newFolder = $state("");
-  let acctErr = $state<string | null>(null);
-  autoClear(() => acctErr, () => (acctErr = null));
-  let editing = $state<string | null>(null);
-  let editName = $state("");
-  const renameButtons = $state<Record<string, HTMLButtonElement | null>>({});
-  /** Escape cancels a rename in its turn: dictation started in the field ends first. */
-  const renaming = (field: HTMLElement, id: string) => ({
-    destroy: openLayer({ close: () => (editing = null), opener: () => renameButtons[id], within: field }),
-  });
-
-  async function addAccount() {
-    acctErr = null;
-    try {
-      await api.accountAdd(newKind, newName, newFolder);
-      newName = newFolder = "";
-      await app.refreshAccounts();
-      void app.refreshStatus();
-    } catch (e) {
-      acctErr = String(e);
-    }
-  }
-  async function rename(id: string) {
-    acctErr = null;
-    try {
-      await api.accountRename(id, editName);
-      editing = null;
-      await app.refreshAccounts();
-    } catch (e) {
-      acctErr = String(e);
-    }
-  }
-  async function remove(id: string, name: string) {
-    if (!confirm(`Remove the account "${name}" from Council? Nothing in its folder is touched.`)) return;
-    acctErr = null;
-    try {
-      await api.accountRemove(id);
-      await app.refreshAccounts();
-    } catch (e) {
-      acctErr = String(e);
-    }
-  }
 </script>
+
+{#snippet more(text: string)}
+  <details class="more"><summary>Details</summary><p>{text}</p></details>
+{/snippet}
+{#snippet toggle(key: Toggle, label: string, about: string, details = "", disabled = false)}
+  <div class="toggle">
+    <input id="set-{key}" type="checkbox" bind:checked={draft![key]} {disabled} aria-describedby="set-{key}-about" />
+    <div>
+      <label for="set-{key}">{label}</label>
+      <div id="set-{key}-about" class="small muted">{about}</div>
+      {#if details}{@render more(details)}{/if}
+    </div>
+  </div>
+{/snippet}
 
 <div class="page settings">
   <div class="cq">
@@ -260,46 +232,15 @@
       {#if tab !== "optimization" && tab !== "appearance"}
         <h2 class="title">{TABS.find((t) => t.id === tab)?.label}</h2>
       {/if}
-      {#if tab === "accounts"}
-  <p class="small muted">
-    Each account is one CLI config folder. Leave the folder empty for the CLI’s default
-    (<span class="mono">~/.claude</span> or <span class="mono">~/.codex</span>). To add a second Claude account, sign in once in a terminal with
-    <code>CLAUDE_CONFIG_DIR=~/.claude-new claude</code>, then add <span class="mono">~/.claude-new</span> here.
-  </p>
-  <div class="list">
-    {#each app.accounts as a (a.id)}
-      <div class="card row">
-        <BackendMark kind={a.kind} size={20} />
-        {#if editing === a.id}
-          <input type="text" class="grow" bind:value={editName} aria-label="Account name" use:renaming={a.id}
-            onkeydown={(e) => { if (e.key === "Enter") rename(a.id); }} />
-          <button class="primary" onclick={() => rename(a.id)}>Save</button>
-          <button onclick={() => (editing = null)}>Cancel</button>
-        {:else}
-          <div class="grow">
-            <strong>{a.name}</strong>
-            <div class="small muted">{backendLabel(a.kind)} · <span class="mono">{a.folder ?? "default folder"}</span></div>
-          </div>
-          <button bind:this={renameButtons[a.id]} class="ghost" onclick={() => { editing = a.id; editName = a.name; }}>Rename</button>
-          <button class="ghost danger" onclick={() => remove(a.id, a.name)}>Remove</button>
-        {/if}
-      </div>
-    {/each}
-  </div>
-  <div class="card add">
-    <div class="row wrap">
-      <select bind:value={newKind} aria-label="Kind" class="kind">
-        <option value="claude">Claude</option>
-        <option value="codex">ChatGPT (Codex)</option>
-      </select>
-      <input type="text" class="grow" placeholder="Name, e.g. Claude work" bind:value={newName} aria-label="Name" />
-      <input type="text" class="grow" placeholder="Folder (empty = default), e.g. ~/.claude-new" bind:value={newFolder} aria-label="Folder" />
-      <button class="primary" onclick={addAccount} disabled={!newName.trim()}>Add account</button>
-    </div>
-  </div>
-  {#if acctErr}<div class="error-box small">{acctErr}</div>{/if}
-
-      {:else if tab === "remote"}
+      {#if tab === "optimization" && !isRemote}
+        <OptimizationSettings />
+      {:else if tab === "routing"}
+        <RoutingPanel settings={!isRemote} />
+      {:else if tab === "appearance"}
+        <Appearance bind:edits={appearanceEdits} />
+      {:else if tab === "devices"}
+        <DeviceSettings />
+        <div class="part">
   {#if isRemote}
     <p class="small muted">You're on a paired device. Turn Council Remote on or off, pair devices and remove them in Council on your computer.</p>
     {#if notify.supported}
@@ -313,32 +254,11 @@
   {:else}
     <RemoteSettings />
   {/if}
-
-      {:else if tab === "optimization" && !isRemote}
-        <OptimizationSettings />
-      {:else if tab === "routing"}
-        <RoutingPanel settings={!isRemote} />
-      {:else if tab === "voice"}
-        <VoiceSettings />
-      {:else if tab === "backup"}
-        <BackupSettings />
-      {:else if tab === "devices"}
-        <DeviceSettings />
-      {:else if tab === "appearance"}
-        <Appearance bind:edits={appearanceEdits} />
-      {:else if draft}
-        {#if tab === "general"}
-    <div class="grid">
-      <label for="un">Your name<span class="small muted block">Labels your messages in worker histories.</span></label>
-      <input id="un" type="text" bind:value={draft.user_name} />
-      <span>Notifications</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.notifications} /> Desktop notification when a worker needs me or finishes</label>
-      <span>Appearance</span>
-      <button onclick={() => pick("appearance")}>Theme, typography and zoom</button>
-      <span>Replies</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.chunked_replies} /> Ask models for short, skimmable replies: the answer first, then small sections, bullets and bold key points</label>
-    </div>
-          <h3>Programs</h3>
+        </div>
+      {:else if tab === "accounts"}
+        <AccountSettings />
+        {#if draft}
+          <h3>Paths and models</h3>
     <div class="grid">
       <label for="cp">Claude Code path</label>
       <input id="cp" type="text" placeholder="Empty = find claude on PATH" bind:value={draft.claude_path} />
@@ -349,34 +269,82 @@
       <label for="xm">Codex model</label>
       <input id="xm" type="text" placeholder="Empty = Codex’s default" bind:value={draft.codex_model} />
     </div>
-
+        {/if}
+      {:else if draft}
+        {#if tab === "general"}
+    <div class="grid">
+      <label for="un">Your name<span class="small muted block">Labels your messages in worker histories.</span></label>
+      <input id="un" type="text" bind:value={draft.user_name} />
+    </div>
+    {@render toggle("notifications", "Desktop notifications", "When a worker needs you or finishes.")}
+    {@render toggle("chunked_replies", "Short, skimmable replies", "Ask models for the answer first, then small sections, bullets and bold key points.")}
+          <h3>Voice to text</h3>
+          <VoiceSettings />
+          <h3>Updates</h3>
+    <div class="grid">
+      <span>Version</span>
+      <div class="small">
+        Council {updates.status?.current ?? ""}
+        {#if updates.status?.ready} · <b>{updates.status.ready} installed, starts next launch</b>{:else if updates.status?.available} · <b>{updates.status.available.version} is available</b>{:else if updates.status?.checked_at} · up to date{/if}
+        {#if updates.status?.checked_at}<span class="muted"> (checked {new Date(updates.status.checked_at).toLocaleString()})</span>{/if}
+      </div>
+      <span>Automatic</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.auto_update} /> <span>Update automatically<span class="small muted block">Checks GitHub when Council opens and every 6 hours. A new version starts at launch, or the next time if a worker is running.</span></span></label>
+      <span></span>
+      <div class="row small">
+        {#if updates.status?.supported}
+          <button onclick={() => updates.checkNow()} disabled={updates.busy}>{updates.busy ? "Checking…" : "Check now"}</button>
+          {#if updates.status?.ready}<button class="primary" onclick={() => updates.install()} disabled={updates.busy}>Restart now</button>{:else if updates.status?.available}<button class="primary" onclick={() => updates.install()} disabled={updates.busy}>Update and restart</button>{/if}
+        {:else}
+          <span class="muted">This copy was built from source, so it can't update itself. The installed Council (scripts/install.sh) can.</span>
+        {/if}
+      </div>
+      {#if updates.error || updates.status?.error}<span></span><div class="error-box small">{updates.error ?? updates.status?.error}</div>{/if}
+    </div>
+    <details class="more">
+      <summary>Privacy: what Council sends over the network</summary>
+      <p>Council's only network calls of its own are the update check above (switch it off there) and, when you set one up, backups to your private GitHub repo through <code>gh</code>, plus the one-time voice model download. Dictation is transcribed on this computer; audio never leaves it. Council Remote, when you turn it on, only listens on this computer for Tailscale to pass on; it never calls out. No telemetry, analytics or crash reports. Otherwise only the <code>claude</code> and <code>codex</code> programs (and <code>git</code>/<code>gh</code> when GitHub features are on) talk to the internet.</p>
+    </details>
         {:else if tab === "workers"}
+    <h3>Running</h3>
     <div class="grid">
       <label for="mw">Workers at once</label>
       <input id="mw" type="number" min="1" max="64" bind:value={draft.max_workers} class="narrow" />
-      <label for="hb">Check on workers every<span class="small muted block">Council itself looks for stalled workers, work that isn't on GitHub, and follow-ups the coordinator scheduled, and wakes the coordinator only when there's something to act on. 0 = off.</span></label>
-      <div class="row small"><input id="hb" type="number" min="0" max="1440" bind:value={draft.heartbeat_minutes} class="narrow" /> minutes · stalled after <input type="number" min="5" max="1440" bind:value={draft.stall_minutes} class="narrow" /> minutes without progress</div>
-      <span>After a restart</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
-      <span>Handoffs</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.autonomous_handoffs} /> Hand off finished work by itself: an independent read-only reviewer checks each finished commit, failed reviews go back to the worker to fix (up to 2 times, or the task's retry limit), and passed work is marked done so the work waiting on it starts. Council asks the coordinator and you only when it runs out of corrections or reviewers. Local and Codex cloud workers (cloud work is reviewed on this computer); approvals, publishing and visual sign-offs are unchanged</label>
-      <span>One owner</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.single_owner} /> One worker owns each deliverable, from the design to its pull request. It says when a commit is ready, so checkpoints start no reviews. The first review lists every blocker, and later ones check only those and what the corrections touch. Off: new workers go the older way, one per task and a review after each finished turn. Work already under way keeps the way it started</label>
-      <span>Local leads</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.local_leads} disabled={!draft.single_owner || !draft.autonomous_handoffs || !draft.github_enabled} /> Let the coordinator start leads. A lead is a session on this computer that starts the cloud workers for one deliverable, answers their questions and reports. It only reads: the cloud workers write, build and test. It waits without using anything, but each of its turns counts toward your usage. Needs One owner, Handoffs and GitHub features. It also needs Cloud first, or a project whose own workers run in the cloud</label>
-      <span>Cloud first</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.cloud_first} /> Run the coordinator's new work as Codex cloud tasks. Work stays on this computer only when it needs it: a GPU, artwork or graphical work, desktop-only apps or hardware (Blender, Gaea, Xcode, a USB device…), reviews, or when the coordinator asks for this computer, a model or a device. When every Codex account is at the limit below, work runs here</label>
-      <span>Cloud overflow</span>
+      <label for="hb">Check on workers every</label>
       <div class="col">
-        <label class="check"><input type="checkbox" bind:checked={draft.cloud_overflow} /> When every worker slot on this computer is busy, move waiting work to a Codex cloud task instead of letting it wait. Only new, writable work in a project on GitHub moves (not reviews, graphical work, work with a chosen model or another computer); it keeps its branch and is reviewed and handed off like any cloud worker</label>
-        <div class="row small">At most <input type="number" min="1" max="32" bind:value={draft.cloud_overflow_limit} class="narrow" disabled={!draft.cloud_overflow && !draft.cloud_first} /> cloud tasks at once per Codex account</div>
-        <div class="row small">Start a new Codex cloud task only while fewer than <input type="number" min="1" max="64" bind:value={draft.cloud_task_limit} class="narrow" /> run on its account; the rest wait their turn. When Codex refuses one anyway, it stays in the cloud queue and Council tries it again after a cooldown (up to 12 times, then it waits for you). Work never moves to this computer for this</div>
+        <div class="row small wrap"><input id="hb" type="number" min="0" max="1440" bind:value={draft.heartbeat_minutes} class="narrow" /> minutes (0 = off) · stalled after <input type="number" min="5" max="1440" bind:value={draft.stall_minutes} class="narrow" aria-label="Stalled after, in minutes" /> minutes without progress</div>
+        {@render more("Council itself looks for stalled workers, work that isn't on GitHub, and follow-ups the coordinator scheduled, and wakes the coordinator only when there's something to act on.")}
       </div>
-      <span>Model choice</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.adaptive_routing} /> Learn from finished work: for routed tasks, prefer the model and effort that have needed the fewest corrections in this project (after three finished tasks each)</label>
-      <span>Coordinator</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.coordinator_delegates} /> The coordinator delegates: decline its own requests to change files or run commands (it starts a worker for that) instead of asking me</label>
-      <label for="aa">Approve by itself<span class="small muted block">Requests from a worker's CLI that Council answers without asking you. "Read-only" and "routine" judge the command's text and try to leave pushes, deletions, network use and sudo to you. That is a best-effort check, not a sandbox: it can miss things, including secrets a command reads, and it doesn't look inside the scripts, builds or tests a command runs. What the CLI allows or refuses by itself never comes to Council for approval.</span></label>
+    </div>
+    {@render toggle("resume_after_restart", "Resume workers after a restart", "Otherwise they wait for you to press Resume.")}
+
+    <h3>Reviews and handoffs</h3>
+    {@render toggle("autonomous_handoffs", "Hand off finished work by itself", "A read-only reviewer checks each finished commit, and passed work starts what was waiting on it.",
+      "Failed reviews go back to the worker to fix (up to 2 times, or the task's retry limit). Council asks the coordinator and you only when it runs out of corrections or reviewers. This covers local and Codex cloud workers (cloud work is reviewed on this computer). Approvals, publishing and visual sign-offs are unchanged.")}
+    {@render toggle("single_owner", "One owner per deliverable", "One worker takes it from the design to its pull request.",
+      "It says when a commit is ready, so checkpoints start no reviews. The first review lists every blocker, and later ones check only those and what the corrections touch. Off: new workers go the older way, one per task and a review after each finished turn. Work already under way keeps the way it started.")}
+    {@render toggle("local_leads", "Local leads", "The coordinator can start a lead: a session here that runs the cloud workers for one deliverable.",
+      "A lead starts the cloud workers, answers their questions and reports. It only reads: the cloud workers write, build and test. It waits without using anything, but each of its turns counts toward your usage. Needs the two settings above and GitHub features (under GitHub and backup). It also needs Cloud first, or a project whose own workers run in the cloud.",
+      !draft.single_owner || !draft.autonomous_handoffs || !draft.github_enabled)}
+
+    <h3>Cloud</h3>
+    {@render toggle("cloud_first", "Cloud first", "Run the coordinator's new work as Codex cloud tasks unless it needs this computer.",
+      "Work stays on this computer when it needs it: a GPU, artwork or graphical work, desktop-only apps or hardware (Blender, Gaea, Xcode, a USB device…), reviews, or when the coordinator asks for this computer, a model or a device. When every Codex account is at the limit below, work runs here.")}
+    {@render toggle("cloud_overflow", "Cloud overflow", "When every worker slot here is busy, move waiting work to a Codex cloud task.",
+      "Only new, writable work in a project on GitHub moves (not reviews, graphical work, work with a chosen model or another computer). It keeps its branch and is reviewed and handed off like any cloud worker.")}
+    <div class="grid limits">
+      <label for="col">Cloud tasks at once<span class="small muted block">Per Codex account, for the two above.</span></label>
+      <input id="col" type="number" min="1" max="32" bind:value={draft.cloud_overflow_limit} class="narrow" disabled={!draft.cloud_overflow && !draft.cloud_first} />
+      <label for="ctl">Most tasks on an account<span class="small muted block">New Codex cloud tasks wait while this many run.</span></label>
+      <div class="col">
+        <input id="ctl" type="number" min="1" max="64" bind:value={draft.cloud_task_limit} class="narrow" />
+        {@render more("When Codex refuses a task anyway, it stays in the cloud queue and Council tries it again after a cooldown (up to 12 times, then it waits for you). Work never moves to this computer for this.")}
+      </div>
+    </div>
+
+    <h3>Permissions</h3>
+    <div class="grid">
+      <label for="aa">Approve by itself<span class="small muted block">Requests from a worker's CLI that Council answers without asking you.</span></label>
       <div class="col">
         <select id="aa" bind:value={draft.auto_approve}>
           <option value="reads">Read-only commands (find, ls, grep, cat, git log…)</option>
@@ -384,22 +352,33 @@
           <option value="all">Everything: approve every request a worker's CLI raises</option>
           <option value="off">Nothing: Council approves none by itself</option>
         </select>
-        {#if draft.auto_approve === "all"}<span class="small warn-text">Risky: Council approves every request unchecked, which can include pushing, deleting, using the network, reading secrets and changing files outside the worktree. Requests already waiting are approved when you save. The CLI can still refuse some actions itself. Visual sign-offs, questions and GitHub confirmations (if on) still come to you, and requests you already answered stay as they are.</span>{/if}
+        {#if draft.auto_approve === "all"}<span class="small warn-text">Risky: Council approves every request unchecked, which can include pushing, deleting, using the network, reading secrets and changing files outside the worktree. Requests already waiting are approved when you save. The CLI can still refuse some actions itself. Visual sign-offs, questions and GitHub confirmations (if on) still come to you, and requests you already answered stay as they are.</span>
+        {:else if draft.auto_approve !== "off"}<span class="small muted">A best-effort check of the command's text, not a sandbox: it can miss things.</span>{/if}
+        {@render more("\"Read-only\" and \"routine\" judge the command's text and try to leave pushes, deletions, network use and sudo to you. That can miss things, including secrets a command reads, and it doesn't look inside the scripts, builds or tests a command runs. What the CLI allows or refuses by itself never comes to Council for approval.")}
       </div>
-      <span>Web research</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.web_research} /> The coordinator and read-only workers can search the web and read pages (the model's own web search; workers that change files don't get this and use Allowed websites instead)</label>
-      <span>Index</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.index_auto} /> Index conversations: a one-line summary, category and tags for each question, so you can find it again (a short model call after a conversation turn, shared with the parking lot's)</label>
-      <span>Parking lot</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.parking_auto} /> Catch side ideas automatically: after a conversation turn, a short model call on the coordinator's account picks out tangents and "later"s for the project's parking lot</label>
-      <label for="al">Allowed commands<span class="small muted block">Claude workers that can edit may run commands starting with these without asking. One per line. Entries starting with git push, curl, wget, ssh, scp, nc or sudo are refused, but Council doesn't check what an allowed script or build does.</span></label>
-      <textarea id="al" rows="8" class="mono" bind:value={allowText}></textarea>
-      <label for="ws">Allowed websites<span class="small muted block">Workers may read these sites without asking (Claude's web fetch, Codex's commands like curl). One per line; a site includes its subdomains. For other sites the CLI may raise a request (answered as set in Approve by itself) or refuse.</span></label>
-      <textarea id="ws" rows="5" class="mono" bind:value={sitesText} placeholder={"docs.godotengine.org\ngithub.com\nblender.org"}></textarea>
+      <label for="al">Allowed commands<span class="small muted block">Claude workers that can edit may run commands starting with these without asking. One per line.</span></label>
+      <div class="col">
+        <textarea id="al" rows="5" class="mono" bind:value={allowText}></textarea>
+        {@render more("Entries starting with git push, curl, wget, ssh, scp, nc or sudo are refused, but Council doesn't check what an allowed script or build does.")}
+      </div>
+      <label for="ws">Allowed websites<span class="small muted block">Workers may read these without asking. One per line; subdomains are included.</span></label>
+      <div class="col">
+        <textarea id="ws" rows="4" class="mono" bind:value={sitesText} placeholder={"docs.godotengine.org\ngithub.com\nblender.org"}></textarea>
+        {@render more("This covers Claude's web fetch and Codex's commands like curl. For other sites the CLI may raise a request (answered as set in Approve by itself) or refuse.")}
+      </div>
     </div>
-    <DispatchHolds />
 
+    <h3>Coordinator</h3>
+    {@render toggle("coordinator_delegates", "The coordinator delegates", "It starts a worker to change files or run commands, instead of asking you to let it do so itself.")}
+    {@render toggle("web_research", "Web research", "The coordinator and read-only workers can search the web and read pages.",
+      "This is the model's own web search. Workers that change files don't get it and use Allowed websites instead.")}
+    {@render toggle("adaptive_routing", "Learn from finished work", "Prefer the model and effort that needed the fewest corrections in this project.", "For routed tasks, after three finished tasks each.")}
+    {@render toggle("index_auto", "Index conversations", "A summary, category and tags for each question, so you can find it again.",
+      "A short model call after a conversation turn, shared with the parking lot's.")}
+    {@render toggle("parking_auto", "Catch side ideas", "Put tangents and “later”s in the project's parking lot.", "A short model call on the coordinator's account after a conversation turn.")}
+    <DispatchHolds />
         {:else if tab === "rules"}
+          <h3>Rules</h3>
           <p class="small muted">Rules added to what each role is told, whatever the provider, account or project. Projects add their own on top (Project → Settings).</p>
     <div class="grid">
       <label for="hr">House rules<span class="small muted block">Every worker gets these, whatever the provider, account, project or role (before the project's instructions and its task).</span></label>
@@ -411,7 +390,7 @@
       <label for="crg">Coordinator rules<span class="small muted block">Rules every project's coordinator follows, added to its prompt. Each project can add its own in its settings. Workers don't see these.</span></label>
       <textarea id="crg" rows="5" bind:value={draft.coordinator_rules} placeholder="e.g. Prefer cloud workers for coding. Summarize what every worker did when it finishes."></textarea>
     </div>
-        {:else if tab === "tools"}
+          <h3>Shared tools</h3>
     <p class="small muted">
       MCP servers every worker gets, on any account and either CLI (projects can switch some off). Claude workers may use their
       tools without asking. Ask and group-chat seats never get tools. Saved in settings.toml, environment values included.
@@ -446,8 +425,8 @@
       </div>
     {/if}
     {#if toolErr}<div class="small muted">{toolErr}</div>{/if}
-
         {:else if tab === "github"}
+          <h3>Git and GitHub</h3>
     <div class="grid">
       <label for="cb">Claude branch pattern</label>
       <input id="cb" type="text" class="mono" bind:value={draft.claude_branch_pattern} />
@@ -460,31 +439,8 @@
       <label for="ghp">gh path</label>
       <input id="ghp" type="text" placeholder="Empty = find gh on PATH" bind:value={draft.gh_path} />
     </div>
-
-        {:else if tab === "updates"}
-    <div class="grid">
-      <span>Version</span>
-      <div class="small">
-        Council {updates.status?.current ?? ""}
-        {#if updates.status?.ready} · <b>{updates.status.ready} installed, starts next launch</b>{:else if updates.status?.available} · <b>{updates.status.available.version} is available</b>{:else if updates.status?.checked_at} · up to date{/if}
-        {#if updates.status?.checked_at}<span class="muted"> (checked {new Date(updates.status.checked_at).toLocaleString()})</span>{/if}
-      </div>
-      <span>Automatic</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.auto_update} /> Update automatically. Council checks GitHub when it opens and every 6 hours, and installs signed updates by itself. At launch it restarts into the new version straight away (unless a worker is running); otherwise the new version starts next time.</label>
-      <span></span>
-      <div class="row small">
-        {#if updates.status?.supported}
-          <button onclick={() => updates.checkNow()} disabled={updates.busy}>{updates.busy ? "Checking…" : "Check now"}</button>
-          {#if updates.status?.ready}<button class="primary" onclick={() => updates.install()} disabled={updates.busy}>Restart now</button>{:else if updates.status?.available}<button class="primary" onclick={() => updates.install()} disabled={updates.busy}>Update and restart</button>{/if}
-        {:else}
-          <span class="muted">This copy was built from source, so it can't update itself. The installed Council (scripts/install.sh) can.</span>
-        {/if}
-      </div>
-      {#if updates.error || updates.status?.error}<span></span><div class="error-box small">{updates.error ?? updates.status?.error}</div>{/if}
-    </div>
-
-          <h3>Privacy</h3>
-  <p class="small muted">Council's only network calls of its own are the update check above (switch it off there) and, when you set one up, backups to your private GitHub repo through <code>gh</code>, plus the one-time voice model download. Dictation is transcribed on this computer; audio never leaves it. Council Remote, when you turn it on, only listens on this computer for Tailscale to pass on; it never calls out. No telemetry, analytics or crash reports. Otherwise only the <code>claude</code> and <code>codex</code> programs (and <code>git</code>/<code>gh</code> when GitHub features are on) talk to the internet.</p>
+          <h3>Backup</h3>
+          <BackupSettings />
         {/if}
       {/if}
       {#if draft && DRAFT_TABS.includes(tab) && (dirty || saveMsg || saveErr)}
@@ -508,21 +464,29 @@
   .ic { width: 1.2em; text-align: center; opacity: 0.8; }
   .body { min-width: 0; }
   .title { margin-top: 0; }
-  h3 { margin: 24px 0 8px; font-size: 14px; }
+  h3 { margin: 28px 0 10px; padding-top: 16px; border-top: 1px solid var(--border); font-size: 15px; }
+  .title + h3 { margin-top: 0; padding-top: 0; border-top: 0; }
+  .part { margin-top: 28px; border-top: 1px solid var(--border); }
+  .toggle { display: flex; gap: 10px; padding: 7px 0; }
+  .toggle input { flex: none; margin-top: 4px; }
+  .toggle label { font-weight: 550; }
+  .limits { margin-top: 8px; }
+  .more { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .more summary { cursor: pointer; width: fit-content; }
+  .more p { margin: 4px 0 6px; line-height: 1.5; }
   .savebar { position: sticky; bottom: 0; margin-top: 20px; display: flex; gap: 8px; align-items: center; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 -2px 10px rgb(0 0 0 / 0.08); }
   .savebar.dirty { border-color: var(--accent); }
   .bad-text { color: var(--bad); }
   @container (max-width: 760px) {
     .layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
-    .tabs { flex-direction: row; overflow-x: auto; position: static; padding-bottom: 4px; }
-    .tab { white-space: nowrap; }
+    .tabs { flex-flow: row wrap; position: static; }
+    .tab { white-space: nowrap; padding: 6px 9px; }
+    .ic { display: none; }
     .grid { grid-template-columns: minmax(0, 1fr) !important; }
   }
 
   .list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
-  .add { padding: 10px; }
   .wrap { flex-wrap: wrap; }
-  .kind { width: auto; }
   .grid { display: grid; grid-template-columns: 210px 1fr; gap: 10px 16px; align-items: start; }
   .grid > label, .grid > span { padding-top: 6px; }
   .block { display: block; }

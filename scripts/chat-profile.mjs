@@ -70,7 +70,7 @@ async function run(browser, b, viewName, chat, phase, measured) {
   const metrics = async () => Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics.map(m => [m.name, m.value]));
   const phone = viewName === "phone";
   const nav = async name => {
-    if (phone && !await page.evaluate(() => document.querySelector(".shell").classList.contains("nav-open"))) await page.getByRole("button", { name: "Threads and settings", exact: true }).click();
+    if (phone && !await page.evaluate(() => document.querySelector(".shell").classList.contains("nav-open"))) await page.getByRole("button", { name: "Threads", exact: true }).click();
     if (name === "worker") await page.locator(".sidebar .thr", { hasText: "Write save-system docs" }).click();
     else await page.locator(".sidebar button.chat").click();
   };

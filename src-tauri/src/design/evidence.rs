@@ -174,7 +174,7 @@ fn failure(e: &anyhow::Error) -> Failure {
     let (access, message, all) = if has(&["rate limit", "http 429", "abuse detection"]) {
         (Access::Limited, "GitHub's request limit is used up for now. Try again later.", true)
     } else if has(&["github features are off"]) {
-        (Access::Denied, "GitHub features are off. Turn them on in Settings, under Git and GitHub.", true)
+        (Access::Denied, "GitHub features are off. Turn them on in Settings, under GitHub and backup.", true)
     } else if has(&["was not found on path", "is not an executable file", "program path must be absolute"]) {
         (Access::Denied, "GitHub's own program, gh, isn't set up on this computer.", true)
     } else if has(&["http 401", "bad credentials", "gh auth login", "not logged in"]) {

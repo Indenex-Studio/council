@@ -11,7 +11,7 @@
   // Projects, threads and artifacts join this list as they arrive (milestones 4 and 5).
   const entries = $derived<Entry[]>([
     { label: "Ask", hint: "New chat", view: { kind: "ask" }, chatId: null },
-    { label: "Check setup", hint: "CLIs and accounts", view: { kind: "setup" } },
+    { label: "Check setup", hint: "CLIs and accounts", view: { kind: "settings", section: "accounts" } },
     { label: "Settings", hint: "Accounts, paths, limits", view: { kind: "settings" } },
     { label: "Artifacts", hint: "All artifacts", view: { kind: "artifacts" } },
     ...chat.recent.map((c) => ({ label: c.title || "Untitled", hint: c.kind === "group" ? "Group chat" : "Chat", view: { kind: "ask" } as View, chatId: c.id })),

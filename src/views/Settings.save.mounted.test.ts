@@ -380,3 +380,37 @@ it.each(["during", "after"])("refuses to undo a change made elsewhere to what wa
   await click("Discard");
   expect([value("#mw"), value("#al")]).toEqual(["1", "cargo test"]);
 });
+
+it.each([["voice", "General"], ["updates", "General"], ["tools", "Rules and tools"], ["backup", "GitHub and backup"], ["remote", "Devices"]])("opens the section that %s moved to", async (old, now) => {
+  await unmount(view);
+  localStorage.setItem("council.settingsTab", old);
+  view = mount(Settings, { target: document.body });
+  await tick();
+  expect($(".tabs [aria-current]").textContent).toContain(now);
+});
+
+it("saves a program path from Accounts", async () => {
+  await tab("Accounts");
+  await type("#cp", "/opt/claude");
+  await save();
+  expect(await store()).toEqual({ ...opened, claude_path: "/opt/claude" });
+});
+
+it("allows local leads only with one owner, handoffs and GitHub features", async () => {
+  await reopen({ single_owner: true, autonomous_handoffs: true, local_leads: true, github_enabled: false });
+  await tab("Workers");
+  expect($<HTMLInputElement>("#set-local_leads").disabled).toBe(true);
+  vi.restoreAllMocks(); // reopen records saves again, which must not wrap itself
+  await reopen({ github_enabled: true });
+  await tab("Workers");
+  expect($<HTMLInputElement>("#set-local_leads").disabled).toBe(false);
+  $("#set-single_owner").click();
+  await tick();
+  expect($<HTMLInputElement>("#set-local_leads").disabled).toBe(true);
+  $("#set-single_owner").click();
+  await tick();
+  $("#set-local_leads").click();
+  await tick();
+  await save();
+  expect(await store()).toEqual({ ...opened, local_leads: false });
+});

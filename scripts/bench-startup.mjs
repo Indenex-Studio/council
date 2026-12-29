@@ -138,7 +138,12 @@ function driver(last) {
       ]);
       return { text, colour };
     };
-    button("nav.sidebar", "Files").click();
+    // In the Library menu; at the foot of the rail in older versions.
+    if (!button("nav.sidebar", "Files")) {
+      button("header nav", "Library").click();
+      await when(() => button("header nav .menu", "Files"));
+    }
+    (button("nav.sidebar", "Files") ?? button("header nav .menu", "Files")).click();
     const first = await show();
     button(".pane", "Workers").click();
     await when(() => !document.querySelector(".pane .code"));

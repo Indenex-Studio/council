@@ -1,6 +1,5 @@
 <script lang="ts">
   import { app } from "./state.svelte";
-  import AccountStrip from "./AccountStrip.svelte";
   import { chat } from "./chat.svelte";
   import { projects, workerStatus, cloudListDetail } from "./projects.svelte";
   import { groupThreads, titleIn } from "./threadGroups";
@@ -16,8 +15,6 @@
     if (openProject) void projects.loadGroupChats(openProject, true);
   });
 
-  let indexQ = $state("");
-
   // Which thread groups are open (remembered on this computer).
   let open = $state<Record<string, boolean>>((() => { try { return JSON.parse(localStorage.getItem("council.threadGroups") ?? "{}"); } catch { return {}; } })());
   function toggle(k: string, was: boolean) {
@@ -31,11 +28,6 @@
 
   const project = $derived(projects.list.find(p => p.id === openProject));
   const groups = $derived(groupThreads(projects.listed(openProject ?? "")));
-  const globalLinks = [["artifacts", "Artifacts"], ["setup", "Check setup"], ["settings", "Settings"]] as const;
-  const shortcuts = [
-    ["board", "▦", "Board"], ["knowledge", "✦", "Knowledge"],
-    ["files", "▱", "Files"], ["artifacts", "◫", "Artifacts"], ["settings", "⚙", "Project settings"],
-  ] as const;
   let threads = $state<HTMLDivElement>();
   let menu = $state<HTMLDivElement>();
   let panel = $state<"recent" | "groups" | null>(null);
@@ -78,17 +70,14 @@
       </div>
     {/if}
   </div>
-  <form onsubmit={(e) => { e.preventDefault(); app.view = { kind: "index", q: indexQ }; indexQ = ""; }}>
-    <input type="search" bind:value={indexQ} placeholder="Find a question or topic…" aria-label="Search the index" />
-  </form>
-
   {#if project}
     {@const p = project}
     <button class="chat" class:active={sec === "chat"} onclick={() => (app.view = { kind: "project", id: p.id, section: "chat" })}>
       <span class="icon" aria-hidden="true">◫</span> Project chat
     </button>
     <div class="heading row">
-      <span class="t">{p.name}</span><span class="grow">/ Threads</span>
+      <span class="t grow">{p.name}</span>
+      <button class="gear" class:active={sec === "settings"} onclick={() => (app.view = { kind: "project", id: p.id, section: "settings" })} aria-label="Project settings" title="Project settings">⚙</button>
       <button onclick={() => (app.view = { kind: "project", id: p.id, section: "new_thread" })} aria-label="New thread">+ New</button>
     </div>
     {#key p.id}
@@ -100,7 +89,7 @@
           {@const summary = `T${t.number} ${t.title}: ${status?.label}` + (codexCloud ? " · " + cloudListDetail(t, chat.now) : "")}
           <button class="thr" class:inner aria-current={app.view.kind === "thread" && app.view.id === t.id ? "page" : undefined} class:active={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: p.id })} title={summary} aria-label={codexCloud ? summary : undefined}>
             <span class="dot {status?.dot}"></span><span class="num">T{t.number}</span><span class="t">{review ? reviewTitle(t.title) : titleIn(t.title, prefix)}</span>
-            <span class="status {status?.dot}">{review ? "Review · " : ""}{status?.label ?? t.status}</span>
+            <span class="status {status?.dot}" class:quiet={!["warn", "bad"].includes(status?.dot ?? "")}>{review ? "Review · " : ""}{status?.label ?? t.status}</span>
           </button>
         {/snippet}
         {#each groups.active as t (t.id)}{@render thr(t, false)}{/each}
@@ -113,40 +102,25 @@
           </button>
           {#if isOpen}{#each g.threads as t (t.id)}{@render thr(t, true, g.key.startsWith("p:") ? g.label : "")}{/each}{/if}
         {/each}
+        <button class="grp" aria-expanded={panel === "groups"} onclick={e => togglePanel("groups", e.currentTarget)}>
+          <span aria-hidden="true">{panel === "groups" ? "▾" : "▸"}</span><span class="t grow">Group chats</span><span class="count small">{(projects.groupChats[p.id] ?? []).length || ""}</span>
+        </button>
+        {#if panel === "groups"}
+          <div bind:this={menu}>
+            {#each projects.groupChats[p.id] ?? [] as g (g.id)}
+              <button class="inner" class:active={app.view.kind === "project" && app.view.section === "group" && app.view.chat === g.id}
+                onclick={() => (app.view = { kind: "project", id: p.id, section: "group", chat: g.id })} title={g.title}>
+                <span class="t">{g.title.replace(/^.*?: /, "") || "Group chat"}</span>
+              </button>
+            {:else}<span class="small muted inner">No group chats</span>{/each}
+          </div>
+        {/if}
         {#if !groups.active.length && !groups.groups.length}<span class="small muted">No threads yet.</span>{/if}
       </div>
     {/key}
-    <div class="shortcuts">
-      <button class:active={sec === "group"} aria-expanded={panel === "groups"} onclick={e => togglePanel("groups", e.currentTarget)}>
-        <span class="icon" aria-hidden="true">⁂</span> Group chats
-      </button>
-      {#if panel === "groups"}
-        <div class="menu" bind:this={menu}>
-          {#each projects.groupChats[p.id] ?? [] as g (g.id)}
-            <button class:active={app.view.kind === "project" && app.view.section === "group" && app.view.chat === g.id}
-              onclick={() => (app.view = { kind: "project", id: p.id, section: "group", chat: g.id })} title={g.title}>
-              <span class="t">{g.title.replace(/^.*?: /, "") || "Group chat"}</span>
-            </button>
-          {:else}<span class="small muted">No group chats</span>{/each}
-        </div>
-      {/if}
-      {#each shortcuts as [section, icon, name]}
-        {#if section !== "board" || p.board}
-          <button class:active={sec === section} onclick={() => (app.view = { kind: "project", id: p.id, section })}>
-            <span class="icon" aria-hidden="true">{icon}</span>{name}
-          </button>
-        {/if}
-      {/each}
-    </div>
   {:else}
     <div class="spacer"></div>
   {/if}
-  <div class="bar footer">
-    {#each globalLinks as [kind, label]}
-      <button class:active={app.view.kind === kind} onclick={() => (app.view = { kind })}>{label}</button>
-    {/each}
-  </div>
-  <AccountStrip />
 </nav>
 
 <style>
@@ -161,9 +135,6 @@
     overflow: auto;
   }
   .sidebar > * { flex: none; }
-  .sidebar :global(.strip) { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); max-height: 66px; overflow: auto; margin-top: 4px; }
-  .sidebar :global(.acct) { padding: 3px; gap: 3px; font-size: 12px; }
-  .sidebar :global(.pct) { margin: 0; }
   button {
     display: flex;
     align-items: center;
@@ -179,12 +150,10 @@
   button:focus-visible { outline-offset: -2px; }
   button.active, button.active:hover { background: var(--selected); font-weight: 600; }
   .bar { display: flex; justify-content: space-between; position: relative; }
-  .footer, .shortcuts { border-top: 1px solid var(--border); padding-top: 5px; }
-  .footer button { font-size: 12px; padding-inline: 4px; }
-  input { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; width: 100%; font-size: 12px; padding: 4px 8px; margin-block: 5px; }
   .heading { font-size: 11px; text-transform: uppercase; color: var(--muted); font-weight: 600; padding: 3px 0 3px 6px; gap: 5px; }
   .heading .t { color: var(--text); }
-  .heading .grow { flex: 1 0 auto; }
+  .heading .grow { flex: 1; }
+  .heading .gear { color: var(--muted); font-size: 14px; }
   .heading button { color: var(--accent); font-size: 12px; flex: none; }
   .threads, .menu { overflow-y: auto; scrollbar-width: thin; overscroll-behavior: contain; }
   .icon { width: 15px; text-align: center; flex: none; color: var(--muted); }
@@ -194,9 +163,12 @@
   .threads { min-height: 75px; }
   .threads button, .menu button { width: 100%; }
   .threads button.active { box-shadow: inset 3px 0 var(--accent); }
-  .thr.inner { padding-left: 18px; }
-  /* The title gets the full width and a second line, so long names stay tellable apart; the state goes below. */
-  .thr { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 0 6px; padding-block: 8px; }
+  .thr.inner, .inner { padding-left: 18px; }
+  /* The title gets the full width and a second line, so long names stay tellable apart. The dot shows the state;
+     only one that needs a look is also written out below. The others are there for screen readers and the tooltip. */
+  /* Positioned, so that its hidden state text scrolls with the list and adds no height to the rail. */
+  .thr { position: relative; display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 0 6px; padding-block: 5px; }
+  .status.quiet { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .thr .dot { align-self: start; margin-top: 7px; }
   .thr .num { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   .thr .t { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; line-height: 1.3; }
@@ -209,12 +181,5 @@
   .status.work { color: color-mix(in srgb, var(--accent) 68%, var(--text)); }
   .status.ok { color: color-mix(in srgb, var(--ok) 68%, var(--text)); }
   .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-  .shortcuts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); position: relative; padding-bottom: 5px; }
-  .shortcuts > button { padding-inline: 3px; gap: 4px; font-size: 12px; overflow-wrap: anywhere; }
-  @media (max-width: 270px) {
-    .shortcuts .icon { display: none; }
-    .bar button { font-size: 11px; padding-inline: 2px; }
-  }
   .menu { position: absolute; inset: 100% 0 auto; z-index: 2; max-height: 40vh; padding: 5px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 6px 20px #0003; }
-  .shortcuts .menu { top: auto; bottom: 100%; }
 </style>
