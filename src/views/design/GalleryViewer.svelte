@@ -6,7 +6,11 @@
   import { untrack } from "svelte";
   import Picture from "../../lib/design/Picture.svelte";
   import Transport from "../../lib/ui131/studio/Transport.svelte";
-  import { FIT, FRAME_GUESS, frameLength, ROLES, shortHash, stepFrame, zoomAt, clampZoom, MAX_ZOOM, type Zoom } from "../../lib/design/gallery";
+  import { FRAME_GUESS, frameLength, ROLES, shortHash, stepFrame } from "../../lib/design/gallery";
+  import { contain } from "../../lib/zoom";
+  import { Zoomer } from "../../lib/zoomer.svelte";
+  import ImageViewer from "../../lib/ImageViewer.svelte";
+  import ZoomControls from "../../lib/ZoomControls.svelte";
   import type { Studio } from "../../lib/design/studio.svelte";
   import type { Media } from "../../lib/design/types";
 
@@ -21,7 +25,6 @@
   const pair = $derived(mode !== "one" && other ? other : undefined);
   const sliding = $derived(mode === "slide" && pair?.kind === media.kind);
   let stage = $state<HTMLElement>();
-  let zoom = $state.raw<Zoom>(FIT);
   let split = $state(50);
   let element = $state.raw<HTMLImageElement | HTMLVideoElement>();
   let second = $state.raw<HTMLImageElement | HTMLVideoElement>();
@@ -31,60 +34,25 @@
 
   // ---- zoom and position
   const panes = $derived(pair && !sliding ? 2 : 1);
-  /** The visible area of one pane, and the pointer from its centre. */
-  function area(e?: MouseEvent) {
-    const box = (e?.target instanceof Element ? e.target.closest(".half") : null) ?? stage?.querySelector(".half");
-    const r = box?.getBoundingClientRect();
-    return { w: r?.width ?? 0, h: r?.height ?? 0, x: r && e ? e.clientX - r.left - r.width / 2 : 0, y: r && e ? e.clientY - r.top - r.height / 2 : 0 };
-  }
-  function by(factor: number, e?: MouseEvent) { const a = area(e); zoom = zoomAt(zoom, factor, a.x, a.y, a.w, a.h); }
-  function pan(dx: number, dy: number) { const a = area(); zoom = clampZoom({ ...zoom, x: zoom.x + dx, y: zoom.y + dy }, a.w, a.h); }
-  $effect(() => { void panes; zoom = FIT; });
-
-  // The page keeps its wheel until the picture has the focus. A trackpad pinch arrives as Ctrl and wheel.
-  $effect(() => {
-    if (!stage) return;
-    const box = stage;
-    const wheel = (e: WheelEvent) => {
-      if (!e.ctrlKey && !box.contains(document.activeElement)) return;
-      if (!e.ctrlKey && zoom.scale === 1 && e.deltaY > 0) return; // Nothing left to zoom out: let the page scroll.
-      e.preventDefault();
-      by(Math.exp(-Math.max(-60, Math.min(60, e.deltaY)) * (e.ctrlKey ? 0.01 : 0.004)), e);
-    };
-    box.addEventListener("wheel", wheel, { passive: false });
-    return () => box.removeEventListener("wheel", wheel);
+  const own = (e: typeof element) => !e ? undefined : asVideo(e) ? { width: (e as HTMLVideoElement).videoWidth, height: (e as HTMLVideoElement).videoHeight }
+    : { width: (e as HTMLImageElement).naturalWidth, height: (e as HTMLImageElement).naturalHeight };
+  const zoom = new Zoomer({
+    natural: () => own(element),
+    // Two pictures move together, so each side may reach as far as the larger one.
+    shown: box => {
+      const a = contain(own(element), box), b = pair ? contain(own(second), box) : a;
+      return { width: Math.max(a.width, b.width), height: Math.max(a.height, b.height) };
+    },
+    pane: at => at?.closest(".half")?.querySelector(".layer") ?? stage?.querySelector(".layer"),
   });
-  const fingers = new Map<number, { x: number; y: number }>();
-  let dragging = $state(false);
-  function down(e: PointerEvent) {
-    if (e.button || (e.target as Element).closest("button, input")) return;
-    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (zoom.scale > 1 || fingers.size > 1) { dragging = true; stage?.setPointerCapture?.(e.pointerId); }
-  }
-  function move(e: PointerEvent) {
-    const old = fingers.get(e.pointerId);
-    if (!old) return;
-    const now = { x: e.clientX, y: e.clientY };
-    if (fingers.size === 2) {
-      const still = [...fingers].find(([id]) => id !== e.pointerId)![1];
-      const reach = (p: { x: number; y: number }) => Math.max(1, Math.hypot(p.x - still.x, p.y - still.y));
-      pan((now.x - old.x) / 2, (now.y - old.y) / 2);
-      const a = area(), r = stage!.querySelector(".half")!.getBoundingClientRect();
-      zoom = zoomAt(zoom, reach(now) / reach(old), (now.x + still.x) / 2 - r.left - r.width / 2, (now.y + still.y) / 2 - r.top - r.height / 2, a.w, a.h);
-    } else if (zoom.scale > 1) pan(now.x - old.x, now.y - old.y);
-    fingers.set(e.pointerId, now);
-  }
-  function up(e: PointerEvent) { fingers.delete(e.pointerId); if (!fingers.size) dragging = false; }
+  $effect(() => { void panes; zoom.reset(); });
+  let whole = $state(false);
+  let opener = $state<HTMLButtonElement>();
 
   function key(e: KeyboardEvent) {
     if (e.target !== stage || e.ctrlKey || e.metaKey || e.altKey) return;
-    const arrows: Record<string, [number, number]> = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
-    const arrow = arrows[e.key];
-    if (e.key === "+" || e.key === "=") by(1.4);
-    else if (e.key === "-") by(1 / 1.4);
-    else if (e.key === "0") zoom = FIT;
-    else if (arrow && zoom.scale > 1) pan(arrow[0] * 60, arrow[1] * 60);
-    else if (arrow?.[0] && onstep) onstep(arrow[0] < 0 ? 1 : -1);
+    if (zoom.key(e)) return;
+    if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && onstep) onstep(e.key === "ArrowRight" ? 1 : -1);
     else if (video && e.key === " ") toggle();
     else if (video && (e.key === "." || e.key === ",")) frame(e.key === "." ? 1 : -1);
     else return;
@@ -138,24 +106,22 @@
   const frame = (by: 1 | -1) => { if (video) seek(stepFrame(video.currentTime, frameStart, by, frameTime, duration || Infinity)); };
 
   const caption = (m: Media) => `${m.title} · ${ROLES[m.role]} · ${shortHash(m.sha256)}`;
-  const move3d = $derived(`translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`);
 </script>
 
 <div class="picture-viewer">
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-  <div class="stage" class:two={panes === 2} class:zoomed={zoom.scale > 1} class:dragging bind:this={stage} tabindex="0" role="group"
-    aria-label="{media.title}. Plus and minus zoom, arrow keys move." onkeydown={key} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up}
-    ondblclick={e => { if (!(e.target as Element).closest("button, input")) { if (zoom.scale > 1) zoom = FIT; else by(2.5, e); } }}>
+  <div class="stage" class:two={panes === 2} class:zoomed={zoom.zoomed} class:dragging={zoom.dragging} bind:this={stage} {@attach zoom.stage} tabindex="0" role="group"
+    aria-label="{media.title}. Plus and minus zoom, arrow keys move." onkeydown={key}>
     {#if pair && !sliding}
-      <figure class="half" class:last={flipped}><div class="layer"><div class="move" style:transform={move3d}><Picture {studio} media={pair} fit="contain" controls={media.kind === "image"} bind:element={second} /></div></div><figcaption>{caption(pair)}</figcaption></figure>
-      <figure class="half"><div class="layer"><div class="move" style:transform={move3d}><Picture {studio} {media} fit="contain" bind:element /></div></div><figcaption>{caption(media)}</figcaption></figure>
+      <figure class="half" class:last={flipped}><div class="layer"><div class="move" style:transform={zoom.transform}><Picture {studio} media={pair} fit="contain" controls={media.kind === "image"} bind:element={second} /></div></div><figcaption>{caption(pair)}</figcaption></figure>
+      <figure class="half"><div class="layer"><div class="move" style:transform={zoom.transform}><Picture {studio} {media} fit="contain" bind:element /></div></div><figcaption>{caption(media)}</figcaption></figure>
     {:else}
       <div class="half">
-        <div class="layer"><div class="move" style:transform={move3d}><Picture {studio} {media} fit="contain" bind:element /></div></div>
+        <div class="layer"><div class="move" style:transform={zoom.transform}><Picture {studio} {media} fit="contain" bind:element /></div></div>
         {#if pair}
-          <div class="layer" style:clip-path={flipped ? `inset(0 0 0 ${split}%)` : `inset(0 ${100 - split}% 0 0)`}><div class="move" style:transform={move3d}><Picture {studio} media={pair} fit="contain" bind:element={second} /></div></div>
+          <div class="layer" style:clip-path={flipped ? `inset(0 0 0 ${split}%)` : `inset(0 ${100 - split}% 0 0)`}><div class="move" style:transform={zoom.transform}><Picture {studio} media={pair} fit="contain" bind:element={second} /></div></div>
           <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="line" style:left="{split}%" onpointerdown={e => { sliderDrag = true; e.currentTarget.setPointerCapture(e.pointerId); e.stopPropagation(); e.preventDefault(); }}
+          <div class="line" data-drags style:left="{split}%" onpointerdown={e => { sliderDrag = true; e.currentTarget.setPointerCapture(e.pointerId); e.stopPropagation(); e.preventDefault(); }}
             onpointermove={slide} onpointerup={() => (sliderDrag = false)} onpointercancel={() => (sliderDrag = false)}><span aria-hidden="true">↔</span></div>
           <span class="tag left">Before</span><span class="tag right">After</span>
         {/if}
@@ -170,12 +136,12 @@
   {/if}
 
   <div class="tools">
-    <button aria-label="Zoom out" title="Zoom out (−)" disabled={zoom.scale <= 1} onclick={() => by(1 / 1.4)}>−</button>
-    <span class="level" aria-live="polite">{Math.round(zoom.scale * 100)}%</span>
-    <button aria-label="Zoom in" title="Zoom in (+)" disabled={zoom.scale >= MAX_ZOOM} onclick={() => by(1.4)}>+</button>
-    <button disabled={zoom.scale === 1} onclick={() => (zoom = FIT)}>Whole picture</button>
-    <span class="muted hint">Click the picture, then scroll to zoom and drag to move.</span>
+    <ZoomControls {zoom} />
+    {#if media.kind === "image" && !pair}<button bind:this={opener} disabled={!element} onclick={() => (whole = true)}>Full size</button>{/if}
+    <span class="muted hint">Click or scroll to zoom. Drag to move.</span>
   </div>
+
+  {#if whole && element}<ImageViewer src={(element as HTMLImageElement).src} alt={media.title} caption={media.title} {opener} close={() => (whole = false)} />{/if}
 
   {#if media.kind === "video"}
     <Transport {time} {duration} {playing} {muted} notes={marks} selected={marked} disabled={!video} onplay={toggle}
@@ -193,7 +159,7 @@
 </div>
 
 <style>
-  .stage { width: 100%; aspect-ratio: 3 / 2; max-height: 66vh; min-height: 240px; border-radius: 14px; border: 1px solid var(--border); background: var(--code-bg); overflow: hidden; display: grid; gap: 1px; touch-action: pan-y; user-select: none; }
+  .stage { width: 100%; aspect-ratio: 3 / 2; max-height: 66vh; min-height: 240px; border-radius: 14px; border: 1px solid var(--border); background: var(--code-bg); overflow: hidden; display: grid; gap: 1px; cursor: zoom-in; touch-action: pan-y; user-select: none; }
   .stage.zoomed { cursor: grab; touch-action: none; }
   .stage.dragging { cursor: grabbing; }
   .stage:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -201,7 +167,7 @@
   .two { aspect-ratio: 2 / 1; grid-template-columns: 1fr 1fr; background: var(--border); }
   .half { position: relative; min-width: 0; min-height: 0; margin: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; background: var(--code-bg); }
   .half > .layer { grid-area: 1 / 1; min-height: 0; overflow: hidden; position: relative; }
-  .move { position: absolute; inset: 0; will-change: transform; }
+  .move { position: absolute; inset: 0; }
   figcaption { padding: 8px 12px; font-size: 13px; color: var(--muted); background: var(--surface); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; position: relative; }
   .line { position: absolute; top: 0; bottom: 0; width: 36px; margin-left: -18px; cursor: ew-resize; touch-action: none; display: grid; place-items: center; }
   .line::before { content: ""; position: absolute; top: 0; bottom: 0; left: 17px; width: 2px; background: var(--accent); }
@@ -214,7 +180,6 @@
   .slider input { width: 100%; accent-color: var(--accent); }
   .tools { display: flex; align-items: center; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
   .tools button { min-height: 34px; min-width: 36px; }
-  .level { min-width: 48px; text-align: center; font-variant-numeric: tabular-nums; }
   .hint { font-size: 13px; margin-left: auto; }
   .frames { display: flex; gap: 6px; flex-wrap: wrap; }
   .frames button { min-height: 34px; }

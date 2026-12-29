@@ -2,14 +2,15 @@
   // A shared image, video or 3D model: a thumbnail that opens full size (models open in the viewer).
   import { api, visualUrl } from "./api.svelte";
   import { videoProblem } from "./videoProblem";
+  import ImageViewer from "./ImageViewer.svelte";
   import ModelViewer from "./ModelViewer.svelte";
   import { openLayer } from "./layers";
 
   let { id, caption = "", size = 160, mime = null, onopen }: { id: string; caption?: string; size?: number; mime?: string | null; onopen?: () => void } = $props();
   let open = $state(false);
-  let thumb: HTMLButtonElement;
+  let thumb = $state<HTMLButtonElement>();
   $effect(() => {
-    if (open) return openLayer({ close: () => (open = false), opener: thumb, covers: true });
+    if (open && kind !== "image") return openLayer({ close: () => (open = false), opener: thumb, covers: true });
   });
   let type = $state<string | null>(null);
   $effect(() => {
@@ -61,7 +62,9 @@
     <img src={visualUrl(id)} alt={caption || "Shared image"} loading="lazy" />
   {/if}
 </button>
-{#if open}
+{#if open && kind === "image"}
+  <ImageViewer src={visualUrl(id)} alt={caption || "Shared image"} {caption} opener={thumb} close={() => (open = false)} />
+{:else if open}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div class="lightbox" onclick={(e) => e.target === e.currentTarget && (open = false)}>
     <button class="close" onclick={() => (open = false)} aria-label="Close">×</button>
@@ -71,10 +74,8 @@
         <video bind:this={player} src={videoUrl} controls playsinline onerror={() => (videoErr = videoProblem(type))}></video>
       {:else if !videoErr}<div class="cap">Loading video…</div>{/if}
       {#if videoErr}<div class="cap">{videoErr}</div>{/if}
-    {:else if kind === "model"}
-      <div class="model-box"><ModelViewer url={visualUrl(id)} mime={type ?? "model/gltf-binary"} /></div>
     {:else}
-      <img src={visualUrl(id)} alt={caption || "Shared image"} />
+      <div class="model-box"><ModelViewer url={visualUrl(id)} mime={type ?? "model/gltf-binary"} /></div>
     {/if}
     {#if caption}<div class="cap">{caption}</div>{/if}
   </div>
@@ -88,7 +89,7 @@
   .ph.model { font-size: calc(var(--s) * 0.3); color: var(--muted, #888); background: #2a2b2e; }
   .badge { position: absolute; left: 6px; bottom: 6px; background: rgb(0 0 0 / 0.65); color: #fff; font-size: 11px; border-radius: 4px; padding: 1px 6px; }
   .lightbox { position: fixed; inset: 0; z-index: 100; background: rgb(0 0 0 / 0.88); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; }
-  .lightbox img, .lightbox video { max-width: 100%; max-height: calc(100% - 60px); object-fit: contain; }
+  .lightbox video { max-width: 100%; max-height: calc(100% - 60px); object-fit: contain; }
   .model-box { width: min(1200px, 100%); height: calc(100% - 60px); }
   .close { position: absolute; top: 12px; right: 16px; font-size: 22px; background: none; border: none; color: #fff; }
   .cap { color: #eee; font-size: 14px; max-width: 900px; text-align: center; }
