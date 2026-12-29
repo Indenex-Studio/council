@@ -96,3 +96,75 @@ fn ready_means_this_commit_and_no_other() {
     assert!(!is_ready(&store, &t, &items, &two).unwrap());
     assert_eq!(ready_sha(&store, &t.id).unwrap(), Some(one));
 }
+
+fn reviewer(store: &Store, t: &Thread, n: u32) -> Thread {
+    store.create_thread(&t.project_id, &format!("R{n}"), "x", "claude", t.account_id.as_deref().unwrap(), None, "read_only", "coordinator").unwrap()
+}
+
+fn say(store: &Store, t: &Thread, r: &Thread, sha: &str, passed: bool, rep: Report) -> Result<(String, Vec<String>)> {
+    record(store, t, r, "R", passed, "summary", json!({"passed": passed, "commit": sha, "by_thread": r.id, "by_account": r.id}), &rep)
+}
+
+#[test]
+fn someone_elses_pass_keeps_a_finding_that_was_confirmed_at_this_commit() {
+    let (_d, _db, store, t) = worker();
+    let (s1, s2) = ("1".repeat(40), "2".repeat(40));
+    let (a, b, c) = (reviewer(&store, &t, 1), reviewer(&store, &t, 2), reviewer(&store, &t, 3));
+    let f = New { problem: "Rounds down".into(), steps: "s".into(), acceptance: "a".into(), ..Default::default() };
+    say(&store, &t, &a, &s1, false, Report { findings: vec![f], strict: true, ..Default::default() }).unwrap();
+    // At the corrected commit B checks it: still there. C passes the same commit and calls it fixed.
+    assert_eq!(say(&store, &t, &b, &s2, false, Report { still_open: vec![1], strict: true, ..Default::default() }).unwrap().1, ["F1"]);
+    let _ = say(&store, &t, &c, &s2, true, Report { resolved: vec![1], strict: true, ..Default::default() });
+    assert_eq!(open_ids(&store, &t.id).unwrap(), ["F1"], "B's failure at this commit stands");
+}
+
+#[test]
+fn a_cloud_recheck_does_not_turn_unrelated_work_into_a_blocker() {
+    let (_d, _db, store, t) = worker();
+    let (s1, s2) = ("1".repeat(40), "2".repeat(40));
+    let (a, b) = (reviewer(&store, &t, 1), reviewer(&store, &t, 2));
+    let f = New { problem: "Rounds down".into(), steps: "s".into(), acceptance: "a".into(), ..Default::default() };
+    say(&store, &t, &a, &s1, false, Report { findings: vec![f], strict: true, ..Default::default() }).unwrap();
+    enrol(&store, &b, &json!({"review": {"target": t.id, "sha": s2, "mode": "focused", "since": s1}})).unwrap();
+    let rep = Report::from_text("COUNCIL_FINDING: {\"problem\":\"The menu is misaligned\",\"steps\":\"s\",\"acceptance\":\"a\",\"kind\":\"review\"}\nCOUNCIL_RESOLVED: F1\nCOUNCIL_VERDICT: FAIL");
+    let _ = say(&store, &t, &b, &s2, false, rep);
+    let open: Vec<String> = findings(&store, &t.id).unwrap().into_iter().filter(|f| f.open()).map(|f| f.problem).collect();
+    assert!(!open.iter().any(|p| p.contains("menu")), "{open:?}");
+}
+
+#[test]
+fn a_failure_keeps_what_it_leaves_unmentioned_and_a_late_one_moves_nothing() {
+    let (_d, _db, store, t) = worker();
+    let (s1, s2) = ("1".repeat(40), "2".repeat(40));
+    let (a, b, c) = (reviewer(&store, &t, 1), reviewer(&store, &t, 2), reviewer(&store, &t, 3));
+    let f = |p: &str| New { problem: p.into(), steps: "s".into(), acceptance: "a".into(), kind: "regression".into(), ..Default::default() };
+    say(&store, &t, &a, &s1, false, Report { findings: vec![f("Rounds down")], strict: true, ..Default::default() }).unwrap();
+    // B fails the next commit for something else and says nothing about F1.
+    say(&store, &t, &b, &s2, false, Report { findings: vec![f("Leaks")], strict: true, ..Default::default() }).unwrap();
+    // A's late word about the first commit doesn't hand F1 back to whoever comes next.
+    let late = json!({"passed": false, "commit": s1, "by_thread": a.id, "by_account": a.id, "late": true});
+    record(&store, &t, &a, "R", false, "late", late, &Report { still_open: vec![1], strict: true, ..Default::default() }).unwrap();
+    let _ = say(&store, &t, &c, &s2, true, Report { resolved: vec![1, 2], strict: true, ..Default::default() });
+    assert_eq!(open_ids(&store, &t.id).unwrap(), ["F1", "F2"]);
+    // B itself, or anybody at a new commit, can settle them.
+    let s3 = "3".repeat(40);
+    assert!(say(&store, &t, &c, &s3, true, Report { resolved: vec![1, 2], strict: true, ..Default::default() }).unwrap().1.is_empty());
+}
+
+#[test]
+fn each_account_reads_all_of_critical_work_before_it_rechecks() {
+    let (_d, _db, store, t) = worker();
+    let (s1, s2, s3) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+    let (a, b) = (reviewer(&store, &t, 1), reviewer(&store, &t, 2));
+    let modes = |sha: &str, who: &[&str]| plan_rounds(&store, &t, sha, 2, who).unwrap().iter().map(|r| (r["mode"].as_str().unwrap().to_string(), r["since"].as_str().map(|s| s[..1].to_string()))).collect::<Vec<_>>();
+    let (full, since) = (("full".to_string(), None), |s: &str| ("focused".to_string(), Some(s.to_string())));
+    assert_eq!(modes(&s1, &[&a.id, &b.id]), [full.clone(), full.clone()]);
+    let f = New { problem: "Rounds down".into(), steps: "s".into(), acceptance: "a".into(), ..Default::default() };
+    say(&store, &t, &a, &s1, false, Report { findings: vec![f], strict: true, ..Default::default() }).unwrap();
+    // Whichever is named first: A did its whole review, B still owes one.
+    assert_eq!(modes(&s2, &[&a.id, &b.id]), [since("1"), full.clone()]);
+    assert_eq!(modes(&s2, &[&b.id, &a.id]), [full, since("1")]);
+    say(&store, &t, &b, &s2, false, Report { still_open: vec![1], strict: true, ..Default::default() }).unwrap();
+    assert_eq!(modes(&s3, &[&a.id, &b.id]), [since("1"), since("2")], "each from what it saw last");
+    assert_eq!(modes(&s3, &["somebody"]), [since("2")], "two have read all of it");
+}

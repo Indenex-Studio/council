@@ -28,7 +28,8 @@ Installing this version doesn't choose for you: without a choice any provider ma
 
 **Pause project** starts nothing new and sends nothing: no worker, message, review, retry, reminder or
 pull request. Local workers stop with their files in place. Council can't stop cloud tasks, so the
-notice lists those that may still run, and keeps what they push. Open approvals stay open. **Resume**
+notice lists those that may still run, and keeps what they push. Open approvals stay open, and a worker
+that gets its answer meanwhile stops until the resume. **Resume**
 reads branches and verdicts again before anything starts. In Remote there is no button: ask the
 coordinator to pause.
 
@@ -48,14 +49,15 @@ coordinator to pause.
    times, then tells the coordinator.
 5. **One whole review, then rechecks.** The first review lists every blocker with steps and an
    acceptance test. Critical work gets a whole review from each of two accounts, and the owner gets both
-   lists at once. A recheck may fail only for an open finding, something a correction broke, or a safety,
+   lists at once, also when the second one had to wait. A recheck may fail only for an open finding, something a correction broke, or a safety,
    permission, data or publication fault. Anything else goes to the parking lot once.
 6. **A failure stands.** It takes the same reviewer at that commit, or a review of a new commit, to
    settle it. A pass must name each open finding as resolved. A missing, blocked, stale or late verdict
    unlocks nothing, and findings in a late failure are kept.
 7. **Letting files go finishes nothing.** Assignment, session, files, review and publication are
    separate states. A lost cloud task is shown as *may still be running*, never as stopped.
-8. **Evidence names its commit.** Checks of another tree are refused. Packaging is kept apart from tests.
+8. **Evidence names its commit.** For work on this computer, a check of another branch or tree is refused.
+   Council can't verify the commit that a cloud worker names. Packaging is kept apart from tests.
 
 ## Before and after
 
@@ -78,11 +80,11 @@ separate parts. That is what parts are for.
 
 ## Existing projects, recovery and rollback
 
-- **Upgrade** adds eight tables and changes none. Existing workers, reviews, holds, decisions and
+- **Upgrade** adds nine tables and changes none. Existing workers, reviews, holds, decisions and
   settings stay as they are, and work that already runs isn't enrolled.
 - **Restart, lost context or a replaced session**: the worker's instructions are built again from the
   saved record, with its criteria, your answers, open findings, commit, checks and next step.
-- **A start that was cut off** counts as made until Council restarts. Then it may be asked for again.
+- **A start that was cut off** counts as made for 10 minutes, or until Council restarts. Then it may be asked for again.
 - **Something is stuck**: read *who acts next* on the card. The coordinator can restart the worker, add
   files, settle a part (`settle_part`) or close the work. None of these removes a finding.
 - **Turn it off** in Settings. To go back to an older version, resume paused projects first: it doesn't

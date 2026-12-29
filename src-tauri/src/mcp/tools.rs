@@ -610,7 +610,11 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if projects::delivery::on(st) {
                     let (key, named) = match args["request_id"].as_str().map(str::trim).filter(|k| !k.is_empty()) {
                         Some(id) => (format!("id:{id}"), true),
-                        None => (request_key(args), false),
+                        // A review asked for again after the branch moved is another review.
+                        None => match args["review_of"].as_str() {
+                            Some(id) => (format!("{}:{}", request_key(args), projects::current_head(st, &worker_of(st, g, id)?).await.unwrap_or_default()), false),
+                            None => (request_key(args), false),
+                        },
                     };
                     if let projects::delivery::Request::Existing(id) = projects::delivery::request(&st.store, &g.project_id, &key, named)? {
                         let t = st.store.thread(&id)?;
@@ -730,7 +734,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                             bail!("No review was started for thread {}: {why}", target.number);
                         }
                         let need = if crate::orchestration::dispatch::critical(&st.store, &target)? { 2 } else { 1 };
-                        let round = projects::delivery::plan_rounds(&st.store, &target, &head, need, 1)?.pop().unwrap_or_default();
+                        let round = projects::delivery::plan_rounds(&st.store, &target, &head, need, &[&account.id])?.pop().unwrap_or_default();
                         contract = projects::delivery::review_contract(&st.store, &target, &round, cloud)?;
                         record["review"] = round;
                         if !cloud && local_review.is_none() {
@@ -1268,6 +1272,11 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     }
                     if t.base.as_deref().is_some_and(|b| is_in(commit, &format!("origin/{b}")) || is_in(commit, b)) {
                         bail!("{commit} is the unchanged base, so a check of it is no evidence for this work");
+                    }
+                    if let Some(tree) = args["tree"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                        if projects::git::git(wt, &["rev-parse", &format!("{commit}^{{tree}}")])?.trim() != tree {
+                            bail!("{tree} isn't the tree of {commit}, so that check ran on something else");
+                        }
                     }
                 }
             }

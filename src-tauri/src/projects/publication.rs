@@ -76,6 +76,9 @@ fn settled(st: &AppState, t: &Thread, head: &str, review: &Item) -> Result<()> {
     ensure!(items.iter().rev().find(|i| i.kind == "review").is_none_or(|i| i.id == review.id),
         "Review or visual sign-off changed during publication. Confirm again.");
     standing(&items, head)?;
+    if crate::orchestration::dispatch::critical(&st.store, t)? && super::delivery::enrolled(&st.store, &t.id)? {
+        ensure!(super::delivery::whole_readers(&items) >= 2, "Critical work has to be read in full by two accounts, and so far only one did");
+    }
     let open = super::delivery::open_ids(&st.store, &t.id)?;
     ensure!(open.is_empty(), "Review findings are still open: {}. A review has to confirm each one resolved", open.join(", "));
     Ok(())

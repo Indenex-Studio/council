@@ -503,25 +503,39 @@ pub(crate) fn reviewers_at(store: &Store, thread: &str, sha: &str) -> Result<Vec
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Plan the next `count` reviews of `head`. A focused one needs as many whole reviews behind it as
-/// the work requires accounts, so critical work is always read in full by two of them.
-pub(crate) fn plan_rounds(store: &Store, t: &Thread, head: &str, required: usize, count: usize) -> Result<Vec<Value>> {
-    let items = store.items(&t.id, None)?;
-    let mut full = std::collections::HashSet::new();
-    let mut since = None;
-    for i in items.iter().filter(|i| i.kind == "review") {
-        let Some(d) = i.data.as_ref().filter(|d| d["mode"].is_string()) else { continue };
-        since = d["commit"].as_str().map(String::from);
-        if d["mode"] == "full" {
-            full.insert(d["by_account"].as_str().or(d["by_thread"].as_str()).unwrap_or_default().to_string());
-        }
+/// The accounts that gave a verdict on this work, with the last commit each one looked at, and
+/// whether it has read all of it once.
+fn readers(items: &[Item]) -> Vec<(String, String, bool)> {
+    let mut out: Vec<(String, String, bool)> = vec![];
+    for d in items.iter().filter(|i| i.kind == "review").filter_map(|i| i.data.as_ref()).filter(|d| d["mode"].is_string()) {
+        let who = d["by_account"].as_str().or(d["by_thread"].as_str()).unwrap_or_default();
+        let whole = d["mode"] == "full" || out.iter().any(|(a, _, whole)| a == who && *whole);
+        out.retain(|(a, ..)| a != who);
+        out.push((who.into(), d["commit"].as_str().unwrap_or_default().into(), whole));
     }
-    // Still being read in full by somebody else counts too, or a second reviewer would be focused
-    // on findings that don't exist yet.
-    let missing = required.saturating_sub(full.len());
-    Ok((0..count).map(|n| {
-        let focused = n >= missing && since.as_deref().is_some_and(|s| s != head);
-        json!({"target": t.id, "sha": head, "mode": if focused { "focused" } else { "full" }, "since": if focused { since.clone() } else { None }})
+    out
+}
+
+/// How many accounts have read all of this work.
+pub(crate) fn whole_readers(items: &[Item]) -> usize {
+    readers(items).iter().filter(|r| r.2).count()
+}
+
+/// Plan a review of `head` by each of these accounts. As many accounts as the work requires read all
+/// of it, so an account is asked for a recheck only once it did that itself or enough others have.
+pub(crate) fn plan_rounds(store: &Store, t: &Thread, head: &str, required: usize, accounts: &[&str]) -> Result<Vec<Value>> {
+    let read = readers(&store.items(&t.id, None)?);
+    let mut missing = required.saturating_sub(read.iter().filter(|r| r.2).count());
+    Ok(accounts.iter().map(|account| {
+        let own = read.iter().find(|r| r.0 == *account);
+        let whole = own.is_some_and(|r| r.2);
+        // From the last commit it saw itself, or else the last one anybody did.
+        let since = own.or(read.last()).map(|r| r.1.clone()).filter(|s| s != head);
+        let focused = since.is_some() && (whole || missing == 0);
+        if !focused && !whole {
+            missing = missing.saturating_sub(1);
+        }
+        json!({"target": t.id, "sha": head, "mode": if focused { "focused" } else { "full" }, "since": if focused { since } else { None }})
     }).collect())
 }
 
@@ -638,6 +652,8 @@ struct Change {
     add: Vec<New>,
     close: Vec<i64>,
     reopen: Vec<i64>,
+    /// Open ones that a failure says nothing about.
+    stands: Vec<i64>,
 }
 
 /// Judge a verdict against the findings. A pass has to answer every open one it may answer: what
@@ -681,6 +697,10 @@ fn judge(known: &[Finding], focused: bool, reviewer: &str, sha: &str, passed: bo
                 return incomplete("a gate finding needs the reason in `why`".into());
             }
         }
+        // A cloud reviewer can be asked again too. What it wrote in some other form stays a finding.
+        if !r.strict && focused && f.kind == "review" && !f.steps.is_empty() {
+            return incomplete(format!("this is a recheck, so \"{:.80}\" can't fail it: if a correction caused it, set kind to regression; if it must not ship for security, permissions, data integrity or publication, set kind to gate and say why; otherwise report it as unrelated", f.problem));
+        }
         if !f.why.is_empty() {
             f.evidence = format!("{} {}", f.evidence, f.why).trim().to_string();
         }
@@ -692,7 +712,7 @@ fn judge(known: &[Finding], focused: bool, reviewer: &str, sha: &str, passed: bo
         }
         add.push(New { problem: summary.chars().take(2000).collect(), kind: if focused { "regression" } else { "review" }.into(), ..Default::default() });
     }
-    Ok(Change { add, close, reopen: still })
+    Ok(Change { add, close, reopen: still, stands: left })
 }
 
 fn same_problem(a: &str, b: &str) -> bool {
@@ -736,6 +756,13 @@ pub(crate) fn record(store: &Store, t: &Thread, reviewer: &Thread, by: &str, pas
         }
         for n in &reopen {
             tx.execute("UPDATE review_findings SET status='open',closed_sha=NULL,closed_by=NULL,closed_at=NULL WHERE thread_id=?1 AND number=?2 AND status<>'open'", params![t.id, n])?;
+        }
+        // Seen again at this commit, or not answered for: only this reviewer or a new commit settles
+        // it now. A late failure is about a commit that the work has left, so it moves nothing.
+        if data["late"] != true {
+            for n in reopen.iter().chain(&change.stands) {
+                tx.execute("UPDATE review_findings SET sha=?3,reviewer=?4 WHERE thread_id=?1 AND number=?2 AND status='open'", params![t.id, n, sha, reviewer.id])?;
+            }
         }
         data["mode"] = json!(if focused { "focused" } else { "full" });
         data["findings"] = json!(added);

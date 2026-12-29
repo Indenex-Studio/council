@@ -1516,7 +1516,8 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
     }
     let mut slots = (1..).map(|n| format!("review:{n}")).filter(|a| !taken.contains(a));
     let owned = delivery::enrolled(&st.store, &t.id)?;
-    let mut rounds = if owned { delivery::plan_rounds(&st.store, t, head, required(st, t), count)?.into_iter() } else { vec![].into_iter() };
+    let picked: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
+    let mut rounds = if owned { delivery::plan_rounds(&st.store, t, head, required(st, t), &picked)?.into_iter() } else { vec![].into_iter() };
     for account in accounts {
         let round = rounds.next();
         let action = slots.next().context("No review slot")?;
@@ -1653,7 +1654,10 @@ pub(crate) fn stale_review(st: &AppState, r: &Thread) -> Result<Option<&'static 
     let Some(round) = delivery::round(&st.store, &r.id)? else { return Ok(None) };
     let t = st.store.thread(&round.target)?;
     let given = verdicts(&st.store.items(&t.id, None)?);
-    if settled_by(&given, &round.sha, required(st, &t)) {
+    // Critical work gets every verdict it needs, also after the first one failed it: its owner then has
+    // all the findings at once, and both accounts have read all of it.
+    let answered: std::collections::HashSet<&str> = given.iter().filter(|v| v.sha == round.sha).map(|v| v.by_account.as_deref().unwrap_or(&v.by_thread)).collect();
+    if answered.len() >= required(st, &t) {
         return Ok(Some("the commit it was to review already has its verdict"));
     }
     if t.status == "done" && r.created_by == ORIGIN {

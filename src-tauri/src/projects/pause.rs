@@ -106,9 +106,22 @@ pub(crate) async fn pause(st: &Arc<AppState>, sink: &Sink, project: &str, reason
             let rows = q.query_map([project], |r| Ok(json!({"id": r.get::<_, String>(0)?, "note": r.get::<_, String>(1)?, "due_at": r.get::<_, i64>(2)?})))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        let new = tx.execute("INSERT OR IGNORE INTO project_pauses VALUES(?1,?2,?3,?4)", params![project, now_ms(),
-            reason.map(|r| r.trim().chars().take(300).collect::<String>()).filter(|r| !r.is_empty()),
-            json!({"project": project, "reminders": reminders, "stopped": []}).to_string()])? == 1;
+        let earlier: Option<(i64, String)> = tx.query_row("SELECT since,body FROM project_pauses WHERE project_id=?1", [project], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let mut body = json!({"project": project, "reminders": reminders, "stopped": []});
+        // A resume that is still under way gives way to this pause. What it hasn't continued yet stays
+        // on the list, and `finish` sees by the new time that the pause isn't the one it is ending.
+        let since = match &earlier {
+            Some((since, old)) => {
+                let old: Value = serde_json::from_str(old).unwrap_or_default();
+                body["stopped"] = json!(strings(&old["stopped"]));
+                body["reminders"] = json!(old["reminders"].as_array().into_iter().flatten().chain(&reminders).collect::<Vec<_>>());
+                now_ms().max(since + 1)
+            }
+            None => now_ms(),
+        };
+        let new = tx.execute("INSERT INTO project_pauses VALUES(?1,?2,?3,?4) ON CONFLICT(project_id) DO UPDATE SET since=excluded.since, reason=excluded.reason, body=excluded.body
+            WHERE json_extract(project_pauses.body,'$.resuming') IS NOT NULL", params![project, since,
+            reason.map(|r| r.trim().chars().take(300).collect::<String>()).filter(|r| !r.is_empty()), body.to_string()])? == 1;
         if new {
             for f in &reminders {
                 tx.execute("DELETE FROM followups WHERE id=?1", [f["id"].as_str()])?;
@@ -121,14 +134,33 @@ pub(crate) async fn pause(st: &Arc<AppState>, sink: &Sink, project: &str, reason
         if t.kind != "worker" || t.cloud || !matches!(t.status.as_str(), "working" | "starting") || !super::is_running(st, &t.id).await {
             continue;
         }
-        remember(&st.store, project, &t.id)?;
-        let _ = super::stop(st, &t.id).await;
-        if super::wait_stopped(st, &t.id, super::STOP_CONFIRM).await.is_ok() {
-            note(st, sink, &t.id, "Stopped because the project was paused. Its files stay as they are, and it goes on when the project is resumed.");
-        }
+        hold_worker(st, sink, &t).await?;
     }
     sink("projects-changed", json!({}));
     Ok(get(&st.store, project)?.map(|p| view(st, &p)).unwrap_or_default())
+}
+
+async fn hold_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+    remember(&st.store, &t.project_id, &t.id)?;
+    let _ = super::stop(st, &t.id).await;
+    if super::wait_stopped(st, &t.id, super::STOP_CONFIRM).await.is_ok() {
+        note(st, sink, &t.id, "Stopped because the project was paused. Its files stay as they are, and it goes on when the project is resumed.");
+    }
+    Ok(())
+}
+
+/// A worker that waited for the user goes on in a paused project, because it was answered or its
+/// question ran out. The answer is saved, so it stops here and gets it with the resume.
+pub(crate) fn answered(st: &Arc<AppState>, sink: &Sink, t: &Thread, old: &str, new: &str) {
+    if t.kind != "worker" || t.cloud || old != "waiting_for_you" || new != "working" || !is(st, &t.project_id) {
+        return;
+    }
+    let (st, sink, t) = (st.clone(), sink.clone(), t.clone());
+    tokio::spawn(async move {
+        if let Err(e) = hold_worker(&st, &sink, &t).await {
+            eprintln!("council: couldn't stop thread {} for the pause: {e:#}", t.number);
+        }
+    });
 }
 
 /// The user lets a project go on. Its state is read again before anything is sent.
@@ -148,27 +180,34 @@ pub(crate) async fn resume(st: &Arc<AppState>, sink: &Sink, project: &str) -> Re
     if st.store.conn().execute("UPDATE project_pauses SET body=json_set(body,'$.resuming',1) WHERE project_id=?1 AND json_extract(body,'$.resuming') IS NULL", [project])? != 1 {
         return Ok(json!({"resumed": false}));
     }
-    finish(st, sink, project, &p.body, going_on).await
+    finish(st, sink, project, p.since, &p.body, going_on).await
 }
 
 /// Resumes that an exit cut off.
 pub(crate) async fn finish_resumes(st: &Arc<AppState>) {
-    let rows: Vec<(String, String)> = {
+    let rows: Vec<(String, i64, String)> = {
         let c = st.store.conn();
-        let Ok(mut q) = c.prepare("SELECT project_id,body FROM project_pauses WHERE json_extract(body,'$.resuming')=1") else { return };
-        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|r| r.flatten().collect()).unwrap_or_default()
+        let Ok(mut q) = c.prepare("SELECT project_id,since,body FROM project_pauses WHERE json_extract(body,'$.resuming')=1") else { return };
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|r| r.flatten().collect()).unwrap_or_default()
     };
-    for (project, body) in rows {
+    for (project, since, body) in rows {
         let going_on = remote(st, &project);
-        if let Err(e) = finish(st, &st.sink(), &project, &serde_json::from_str(&body).unwrap_or_default(), going_on).await {
+        if let Err(e) = finish(st, &st.sink(), &project, since, &serde_json::from_str(&body).unwrap_or_default(), going_on).await {
             eprintln!("council: couldn't finish resuming project {project}: {e:#}");
         }
     }
 }
 
-async fn finish(st: &Arc<AppState>, sink: &Sink, project: &str, body: &Value, going_on: Vec<Value>) -> Result<Value> {
-    let mut again = vec![];
+pub(super) async fn finish(st: &Arc<AppState>, sink: &Sink, project: &str, since: i64, body: &Value, going_on: Vec<Value>) -> Result<Value> {
+    let mine = || -> Result<bool> {
+        Ok(st.store.conn().query_row("SELECT EXISTS(SELECT 1 FROM project_pauses WHERE project_id=?1 AND since=?2 AND json_extract(body,'$.resuming')=1)", params![project, since], |r| r.get(0))?)
+    };
+    let (mut again, mut failed) = (vec![], vec![]);
     for id in strings(&body["stopped"]) {
+        // Paused once more: the rest stays stopped.
+        if !mine()? {
+            break;
+        }
         let Ok(t) = st.store.thread(&id) else { continue };
         if t.status != "stopped" {
             continue;
@@ -176,12 +215,22 @@ async fn finish(st: &Arc<AppState>, sink: &Sink, project: &str, body: &Value, go
         let text = "The project was paused while you were working, and is on again now. Continue where you left off; check `git status` first.";
         match super::resume(st.clone(), sink.clone(), &id, Some(text.into())).await {
             Ok(()) => again.push(t.number),
-            Err(e) => note(st, sink, &id, &format!("Council couldn't continue this after the pause: {e:#}")),
+            Err(e) if mine()? => {
+                note(st, sink, &id, &format!("Council couldn't continue this after the pause: {e:#}"));
+                failed.push(format!("thread {} ({e:#})", t.number));
+            }
+            Err(_) => break,
         }
+    }
+    if !mine()? {
+        return Ok(json!({"resumed": false, "paused_again": true, "continued": again}));
     }
     let mut text = String::from("[Council] The user resumed this project. Check where the work stands (list_workers) before you start anything.");
     if !again.is_empty() {
         text.push_str(&format!(" Continued: thread {}.", again.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")));
+    }
+    if !failed.is_empty() {
+        text.push_str(&format!(" Couldn't continue, so decide what happens with them: {}.", failed.join("; ")));
     }
     if !going_on.is_empty() {
         text.push_str(&format!(" Cloud tasks that may have gone on meanwhile: thread {}.", going_on.iter().map(|t| t["number"].to_string()).collect::<Vec<_>>().join(", ")));
@@ -191,7 +240,7 @@ async fn finish(st: &Arc<AppState>, sink: &Sink, project: &str, body: &Value, go
         text.push_str(&format!(" The pause cancelled your reminders. Schedule again only those that still matter:\n- {}", reminders.join("\n- ")));
     }
     coordinator::note(st, sink, project, text).await;
-    st.store.conn().execute("DELETE FROM project_pauses WHERE project_id=?1 AND json_extract(body,'$.resuming')=1", [project])?;
+    st.store.conn().execute("DELETE FROM project_pauses WHERE project_id=?1 AND since=?2 AND json_extract(body,'$.resuming')=1", params![project, since])?;
     sink("projects-changed", json!({}));
     let (st2, sink2, id) = (st.clone(), sink.clone(), project.to_string());
     tokio::spawn(async move {

@@ -42,10 +42,19 @@ fn local_here(t: &Thread) -> bool {
 pub(super) async fn hand_over(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str) -> Result<()> {
     let part = delivery::part(&st.store, &t.id)?.context("Not a part")?;
     if !part.open() {
-        if part.state == "integrated" && part.sha.as_deref() == Some(head) {
-            super::mark_done_if(st, sink, t).await?;
+        if part.sha.as_deref() == Some(head) {
+            if part.state == "integrated" {
+                super::mark_done_if(st, sink, t).await?;
+            }
+            return Ok(());
         }
-        return Ok(());
+        // Settled by hand before it handed anything in, or dropped: nobody wants more of it unless the
+        // coordinator says so. Newer work of a part that is in goes to the owner like the first did.
+        if part.state != "integrated" || part.sha.is_none() {
+            let text = format!("Thread {} handed in {} for its part ({}), which was already settled as {}. Nobody takes that commit in. If it is needed, start a worker for it. Otherwise mark the thread done.", t.number, &head[..8], part.output, part.state);
+            autopilot::report_once(st, sink, t, head, "part-settled", &text)?;
+            return Ok(());
+        }
     }
     let owner = st.store.thread(&part.owner_id)?;
     if owner.status == "done" {

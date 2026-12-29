@@ -126,6 +126,14 @@ pub fn review_providers(store: &Store, project: Option<&str>) -> Result<Option<V
     Ok(allowed)
 }
 
+/// Whether this worker was started to review another one. Council's own reviewers have no task facts
+/// when routing had no evidence to go by, so where they came from counts as well.
+pub fn reviews(store: &Store, id: &str) -> Result<bool> {
+    Ok(facts(store, id)?["review_of"].is_string()
+        || crate::projects::delivery::round(store, id)?.is_some()
+        || store.thread(id).is_ok_and(|t| t.kind == "worker" && matches!(t.created_by.as_str(), crate::projects::autopilot::ORIGIN | "cloud-review")))
+}
+
 /// Refuse a reviewer of a provider that the user excluded from reviews.
 pub fn may_review(store: &Store, project: Option<&str>, provider: &str) -> Result<()> {
     if let Some(allowed) = review_providers(store, project)? {

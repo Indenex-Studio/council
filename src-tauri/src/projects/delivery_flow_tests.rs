@@ -704,7 +704,7 @@ async fn the_same_feature_takes_fewer_workers_reviews_and_handoffs_than_before()
     assert!(after.launches < before.launches && after.waited_for_review < before.waited_for_review);
 }
 
-const TABLES: [&str; 8] = ["deliveries", "delivery_log", "review_findings", "review_rounds", "delivery_parts", "delivery_scope", "spawn_requests", "project_pauses"];
+const TABLES: [&str; 9] = ["review_choices", "deliveries", "delivery_log", "review_findings", "review_rounds", "delivery_parts", "delivery_scope", "spawn_requests", "project_pauses"];
 
 /// Everything an older Council reads, as text.
 fn dump(db: &Path) -> Vec<String> {
@@ -724,10 +724,11 @@ async fn existing_work_survives_the_upgrade_and_the_way_back() {
     let r = owned(3, 1);
     let st = r.st();
     let db = r._root.path().join("council.db");
-    only(&r, &["claude"]);
     // Work, a decision and a policy from before: nothing of the new tables.
+    crate::orchestration::save(&st.store, &json!({"scope": "project", "project_id": r.project.id, "policy": {"max_retries": 2}})).unwrap();
     st.settings.write().unwrap().single_owner = false;
     let old = spawn(&r, "Older", "Do it. [hang]", &["a"], json!({"hold_pr": "the user holds it"})).await;
+    until("it to run", LIMIT, || (r.status(&old) == "working").then_some(())).await;
     let ask = st.store.add_decision(&r.project.id, &old, "Claude", "Which colour?", &["Red".into(), "Blue".into()], None).unwrap();
     {
         let c = st.store.conn();
@@ -739,6 +740,7 @@ async fn existing_work_survives_the_upgrade_and_the_way_back() {
     drop(Store::open(&db).unwrap());
     assert_eq!(dump(&db), before, "the upgrade changes no row that was there");
     assert!(!delivery::enrolled(&st.store, &old).unwrap(), "work under way keeps the way it started");
+    crate::orchestration::save(&st.store, &json!({"scope": "project", "project_id": r.project.id, "policy": {"max_retries": 2, "review_providers": ["claude"]}})).unwrap();
 
     // New work after the upgrade, then the setting goes off again while it is in review.
     st.settings.write().unwrap().single_owner = true;
@@ -764,9 +766,135 @@ async fn existing_work_survives_the_upgrade_and_the_way_back() {
     let verdicts: Vec<bool> = items.iter().filter(|i| i.kind == "review").map(|i| i.data.as_ref().unwrap()["passed"] == true).collect();
     assert_eq!(verdicts, [false, true], "every verdict is in the timeline that older versions read");
     assert_eq!(dispatch_policy(&r), json!(["claude"]));
+    // It refuses every launch over a policy field it doesn't know, so it may find none.
+    let bodies: Vec<String> = st.store.conn().prepare("SELECT body FROM orchestration_policy").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert!(bodies.contains(&r#"{"max_retries":2}"#.to_string()) && !bodies.iter().any(|b| b.contains("review_providers")), "{bodies:?}");
+    let read = crate::orchestration::get(&st.store, &json!({"scope": "project", "project_id": r.project.id})).unwrap();
+    assert_eq!(read["policy"], json!({"max_retries": 2, "review_providers": ["claude"]}), "and this version shows both as one");
     r.assert_everything_kept();
 }
 
 fn dispatch_policy(r: &Rig) -> Value {
     json!(crate::orchestration::dispatch::review_providers(&r.st().store, Some(&r.project.id)).unwrap().unwrap())
+}
+
+fn modes(r: &Rig, id: &str) -> Vec<(String, String, bool, String)> {
+    r.st().store.items(id, None).unwrap().into_iter().filter(|i| i.kind == "review").filter_map(|i| i.data)
+        .map(|d| (d["by_account"].as_str().unwrap_or("").to_string(), d["mode"].as_str().unwrap_or("").to_string(), d["passed"] == true, d["commit"].as_str().unwrap()[..6].to_string())).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn critical_work_is_read_whole_by_two_accounts() {
+    let r = owned(2, 2);
+    for a in r.reviewers.iter().chain([&r.author]) { cover(&r, a); }
+    let rival = spawn(&r, "Rival", "[hang]", &["z"], json!({})).await;
+    until("rival", LIMIT, || (r.status(&rival) == "working").then_some(())).await;
+    let id = spawn(&r, "Payments", "Do it.", &["a"], json!({"risk": "critical"})).await;
+    // One slot: the second whole review waits in the queue when the first one fails.
+    let w = next_review(&r, 1).await;
+    beats(&r, 2).await;
+    answer(&r, &w[0], json!({"passed": false, "summary": "Rounds.", "findings": [finding("Rounds down")]})).await.unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while r.status(&id) != "done" {
+        for w in waiting(&r) { let open = delivery::open_ids(&r.st().store, &id).unwrap(); let _ = answer(&r, &w, json!({"resolved": open})).await; }
+        heartbeat::tick(r.st(), &r.st().sink(), now_ms(), false).await;
+        assert!(Instant::now() < deadline, "{:?} {:?}", r.summary(), modes(&r, &id));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let m = modes(&r, &id);
+    let whole: std::collections::HashSet<_> = m.iter().filter(|m| m.1 == "full").map(|m| m.0.clone()).collect();
+    std::fs::write(r.control().join("unhang"), "").unwrap();
+    assert_eq!(whole.len(), 2, "done, with these verdicts (account, mode, passed, commit): {m:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn newer_work_of_an_integrated_part_is_not_lost() {
+    let r = owned(4, 1);
+    let owner = spawn(&r, "Whole", "Build it. [hang] writes:src/core.rs", &["src/core.rs"], json!({})).await;
+    let id = tool(&r, "spawn_worker", brief_for(&r, "Icons", "Draw them. writes:src/icons.rs", &["src/icons.rs"], json!({"part_of": owner, "output": "Icons", "why_parallel": "Saves an hour"}))).await.unwrap()["id"].as_str().unwrap().to_string();
+    until("handed", LIMIT, || (delivery::part(&r.st().store, &id).unwrap().unwrap().state == "handed").then_some(())).await;
+    // What `settle` leaves when the part is at work on something newer (mark_done_if is false).
+    let first = head(&r, &id);
+    delivery::set_part(&r.st().store, &id, "integrated", Some(&first)).unwrap();
+    let wt = thread(&r, &id).worktree_path.unwrap();
+    std::fs::write(Path::new(&wt).join("src/icons.rs"), "newer\n").unwrap();
+    git::git(Path::new(&wt), &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-aqm", "newer"]).unwrap();
+    as_worker(&r, &id, "ready_for_review", json!({})).await.unwrap();
+    beats(&r, 6).await;
+    let p = delivery::part(&r.st().store, &id).unwrap().unwrap();
+    let told = r.actions(&id);
+    std::fs::write(r.control().join("unhang"), "").unwrap();
+    assert!(p.sha.as_deref() == Some(&head(&r, &id)) || told.iter().any(|a| a.starts_with("part-")), "nobody hears of it: part {p:?}, status {}, steps {told:?}", r.status(&id));
+}
+
+/// The reviewer's own finding: pausing while a resume is still at work was ignored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_during_a_resume_holds() {
+    let r = owned(2, 1);
+    let (st, p) = (r.st(), &r.project.id);
+    let running = spawn(&r, "Running", "Do it. [hang]", &["a"], json!({})).await;
+    until("it to run", LIMIT, || (r.status(&running) == "working").then_some(())).await;
+    pause::pause(st, &st.sink(), p, None).await.unwrap();
+    // The resume has only begun when the user pauses again. It then finishes.
+    st.store.conn().execute("UPDATE project_pauses SET body=json_set(body,'$.resuming',1)", []).unwrap();
+    assert!(!pause::is(st, p));
+    let (since, body): (i64, String) = st.store.conn().query_row("SELECT since,body FROM project_pauses", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    pause::pause(st, &st.sink(), p, Some("the user said stop")).await.unwrap();
+    assert!(pause::is(st, p));
+    let ended = pause::finish(st, &st.sink(), p, since, &serde_json::from_str(&body).unwrap(), vec![]).await.unwrap();
+    assert_eq!(ended["paused_again"], true, "{ended}");
+    pause::finish_resumes(st).await;
+    let now = pause::get(&st.store, p).unwrap().expect("still paused");
+    assert_eq!((now.reason.as_deref(), &now.body["stopped"]), (Some("the user said stop"), &json!([running])));
+    assert_eq!(r.status(&running), "stopped");
+    std::fs::write(r.control().join("unhang"), "").unwrap();
+    assert_eq!(pause::resume(st, &st.sink(), p).await.unwrap()["resumed"], true);
+    finish(&r, "it to finish", || r.status(&running) == "done").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_and_a_push_during_a_pause_wait_for_the_resume() {
+    let r = owned(3, 1);
+    let st = r.st();
+    let asking = spawn(&r, "Asking", "Do it. [hang]", &["a"], json!({})).await;
+    let checkpoint = spawn(&r, "Pushing", "Do it. [question]", &["b"], json!({})).await;
+    until("both to get there", LIMIT, || (r.status(&asking) == "working" && r.status(&checkpoint) == "idle").then_some(())).await;
+    let set = |s: &str| st.store.conn().execute("UPDATE threads SET status=?2 WHERE id=?1", [asking.as_str(), s]).unwrap();
+    set("waiting_for_you");
+    pause::pause(st, &st.sink(), &r.project.id, None).await.unwrap();
+    assert_eq!(r.status(&asking), "waiting_for_you", "its question stays open");
+    set("working");
+    pause::answered(st, &st.sink(), &thread(&r, &asking), "waiting_for_you", "working");
+    until("it to stop", LIMIT, || (r.status(&asking) == "stopped").then_some(())).await;
+
+    let wt = thread(&r, &checkpoint).worktree_path.unwrap();
+    git::git(Path::new(&wt), &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "--allow-empty", "-qm", "late"]).unwrap();
+    let late = head(&r, &checkpoint);
+    as_worker(&r, &checkpoint, "ready_for_review", json!({})).await.unwrap();
+    beats(&r, 4).await;
+    assert!(r.reviewers_of(&checkpoint).is_empty(), "{:?}", r.summary());
+    assert_eq!(head(&r, &checkpoint), late);
+    std::fs::write(r.control().join("unhang"), "").unwrap();
+    pause::resume(st, &st.sink(), &r.project.id).await.unwrap();
+    let w = next_review(&r, 1).await;
+    assert!(w.iter().any(|w| w.2 == late), "the late commit is what gets reviewed");
+    finish(&r, "both", || r.status(&asking) == "done" && r.status(&checkpoint) == "done").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_automatic_review_meets_the_exclusion_when_it_is_started_again() {
+    let r = owned(3, 1);
+    let id = spawn(&r, "Work", "Do it.", &["a"], json!({})).await;
+    let w = next_review(&r, 1).await;
+    // Without evidence for routing, Council's own reviewers start without task facts.
+    save_facts(r.st(), &w[0].0.id, &json!({}));
+    let launch = |id: &str, a: &crate::backends::Account| crate::orchestration::launch(&r.st().store, &r.st().settings(), a, Some(&r.project.id), Some(id), None, None);
+    launch(&w[0].0.id, &r.reviewers[0]).unwrap();
+    only(&r, &["codex"]);
+    let why = launch(&w[0].0.id, &r.reviewers[0]).err().expect("excluded").to_string();
+    assert!(why.contains("review policy"), "{why}");
+    launch(&id, &r.author).expect("the author isn't a reviewer");
+    r.st().store.conn().execute("DELETE FROM review_rounds", []).unwrap();
+    assert!(launch(&w[0].0.id, &r.reviewers[0]).is_err(), "nor by its origin alone");
+    std::fs::write(&w[0].3, "").unwrap();
 }
