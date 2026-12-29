@@ -215,12 +215,16 @@ async fn the_terminal_needs_proof_of_a_new_sign_in() {
     d.set("login", "unreachable");
     d.begin("a", BackendKind::Claude, Some(&id)).await;
     let command = terminal(&d.st, "a", true).await.unwrap().unwrap();
-    assert!(command.starts_with("env CLAUDE_CONFIG_DIR=") && command.ends_with("claude-cli auth login"), "{command}");
+    assert!(command.starts_with("env -u ") && command.contains(" CLAUDE_CONFIG_DIR=") && command.ends_with("claude-cli auth login"), "{command}");
     assert_eq!(check(&d.st, "a").await.unwrap(), ProfileCheck::Unchanged, "the earlier sign-in isn't a new one");
     assert!(save(&d.st, "a", "x").await.is_err());
     d.set("login", "success");
-    let out = std::process::Command::new("sh").args(["-c", &command]).output().unwrap();
+    // A terminal whose shell sets what Council removes for its own sign-in.
+    let mut shell = std::process::Command::new("sh");
+    shell.args(["-c", &command]).envs(CLAUDE_VARS.iter().map(|v| (*v, "1"))).env("ANTHROPIC_CONFIG_DIR", "/elsewhere");
+    let out = shell.output().unwrap();
     assert!(out.status.success(), "{out:?}");
+    assert_eq!(d.calls().last().unwrap()["credential_vars"], serde_json::json!([]));
     assert!(matches!(check(&d.st, "a").await.unwrap(), ProfileCheck::Fresh { .. }));
     assert!(matches!(save(&d.st, "a", "x").await.unwrap(), Saved::Saved { .. }));
 }

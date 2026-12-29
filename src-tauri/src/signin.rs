@@ -624,6 +624,14 @@ fn terminal_command(a: &Attempt, unreachable: bool) -> String {
         words.extend(["distrobox", "enter", &name, "--"].map(quote));
     }
     words.push("env".into());
+    // The user's shell can set these too, and `env -u` works in every shell.
+    let shared = ["ANTHROPIC_CONFIG_DIR"].iter().filter(|_| kind == BackendKind::Claude);
+    for v in credential_vars(kind).iter().chain(shared) {
+        words.extend(["-u".to_string(), v.to_string()]);
+    }
+    if a.account.folder.is_some() {
+        words.extend(["-u".to_string(), "CODEX_SQLITE_HOME".to_string()]);
+    }
     match &a.account.folder {
         Some(f) => words.push(format!("{}={}", kind.account_env(), quote(&f.to_string_lossy()))),
         None => words.extend(["-u".into(), kind.account_env().into()]),
