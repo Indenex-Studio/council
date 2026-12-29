@@ -129,6 +129,7 @@
           <dl>
             <dt>Owner</dt><dd><button class="link" onclick={() => open(d.id)}>T{d.number}</button> · {d.backend === "claude" ? "Claude" : "Codex"}{d.cloud ? " in the cloud" : ""}{d.account ? ` · ${d.account}` : ""}</dd>
             {#if d.part_of}<dt>Part of</dt><dd>T{d.part_of}</dd>{/if}
+            {#if d.led_by}<dt>Lead</dt><dd>T{d.led_by}, on a computer</dd>{/if}
             {#if d.acceptance}<dt>Done when</dt><dd>{d.acceptance}</dd>{/if}
             <dt>Session</dt><dd>{execution[d.execution]}</dd>
             <dt>Branch</dt><dd>{d.branch ?? "none yet"}{d.head ? ` at ${short(d.head)}` : ""}</dd>

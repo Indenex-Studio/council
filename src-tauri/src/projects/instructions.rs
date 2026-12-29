@@ -292,7 +292,13 @@ async fn deliverable(st: &AppState, t: &Thread, i: &Instruction, start: bool) ->
     }
     // In the background Council never restarts a worker someone stopped. After a crash it does,
     // within the local worker limit.
-    Ok(i.attempts > 0 && t.status == "failed"
+    // A lead ends its turns to wait for these, so an idle one is started again too.
+    let again = match t.status.as_str() {
+        "failed" => i.attempts > 0,
+        "idle" => super::leads::is_lead(&st.store, &t.id).unwrap_or(false),
+        _ => false,
+    };
+    Ok(again
         && super::coordinator::running_workers(st, Some(&t.id)) < st.settings().max_workers as usize)
 }
 
@@ -401,6 +407,10 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
         let step = format!("instructions:{thread_id}");
         super::steps::run(st, sink, step, std::time::Duration::from_secs(60), |st, sink| Box::pin(async move { pump(&st, &sink, &thread_id, false).await })).await;
     }
+    super::leads::mind(st, sink, None);
+    if let Err(e) = super::leads::turns(st, sink, None, 2 * 60_000).await {
+        eprintln!("council: couldn't pass on what a lead's workers said: {e:#}");
+    }
 }
 
 fn due_page(st: &AppState, now: i64, after: &str) -> Vec<String> {
@@ -408,6 +418,13 @@ fn due_page(st: &AppState, now: i64, after: &str) -> Vec<String> {
     let Ok(mut q) = c.prepare("SELECT DISTINCT thread_id FROM worker_instructions WHERE phase='pending' AND next_at<=?1
                                AND thread_id>?2 ORDER BY thread_id LIMIT ?3") else { return vec![] };
     q.query_map(params![now, after, PAGE], |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
+}
+
+/// Whether something for this worker still has to be read.
+pub(crate) fn underway(store: &crate::store::Store, thread_id: &str) -> Result<bool> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM worker_instructions WHERE thread_id=?1 AND phase IN ('pending','handed'))", [thread_id], |r| r.get(0))?)
 }
 
 /// Called when a local worker process has ended and been unregistered.
@@ -420,8 +437,17 @@ pub fn after_exit(st: Arc<AppState>) {
 
 /// Record and deliver. Returns once the first handoff was tried; failures are retried later.
 pub async fn issue(st: &Arc<AppState>, sink: &Sink, thread: &Thread, req: &Request<'_>) -> Result<(Issued, Instruction)> {
+    issue_and(st, sink, thread, req, true).await
+}
+
+/// [`issue`] for what Council sends by itself: starting the worker again waits for a free slot.
+pub(super) async fn issue_in_turn(st: &Arc<AppState>, sink: &Sink, thread: &Thread, req: &Request<'_>) -> Result<(Issued, Instruction)> {
+    issue_and(st, sink, thread, req, false).await
+}
+
+async fn issue_and(st: &Arc<AppState>, sink: &Sink, thread: &Thread, req: &Request<'_>, start: bool) -> Result<(Issued, Instruction)> {
     let issued = issue_in(&mut st.store.conn(), thread, req, now_ms())?;
-    pump(st, sink, &thread.id, true).await;
+    pump(st, sink, &thread.id, start).await;
     let now = st.store.conn().query_row("SELECT * FROM worker_instructions WHERE id=?1", [&issued.instruction.id], row)?;
     Ok((issued, now))
 }
