@@ -6,6 +6,7 @@
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
   import { api, type ParkStatus, type Parked, type Project } from "../lib/api.svelte";
+  import { ask } from "../lib/ask";
   import { openLayer } from "../lib/layers";
   import { ago } from "../lib/knowledge";
   import MicButton from "../lib/MicButton.svelte";
@@ -50,7 +51,7 @@
   let busy = $state(false);
   let selectButton = $state<HTMLButtonElement>();
   /** What the last bulk change did, and where its cards were before. */
-  let last = $state.raw<{ text: string; undo: Map<ParkStatus, string[]> } | null>(null);
+  let last = $state.raw<{ text: string; to?: ParkStatus; undo: Map<ParkStatus, string[]> } | null>(null);
   /** Every thread of the project, seats included. Undefined until it is read. */
   let threadIds = $state.raw<Set<string>>();
 
@@ -165,19 +166,23 @@
     for (const c of list) undo.set(c.status, [...(undo.get(c.status) ?? []), c.id]);
     await bulk(async () => {
       const n = await api.parkedMoveMany(project.id, list.map((c) => c.id), to);
-      return { text: to === "dropped" ? `Dropped ${ideas(n)}.` : `Moved ${ideas(n)} to ${COLS.find((c) => c.id === to)!.label}.`, undo };
+      return { text: to === "dropped" ? `Dropped ${ideas(n)}.` : `Moved ${ideas(n)} to ${COLS.find((c) => c.id === to)!.label}.`, to, undo };
     });
   }
   async function undoLast() {
-    const undo = last?.undo;
-    if (!undo) return;
+    if (!last) return;
+    const { to, undo } = last;
     await bulk(async () => {
-      for (const [status, ids] of undo) await api.parkedMoveMany(project.id, ids, status);
+      // An idea that has been moved again since then stays where it was put.
+      const still = new Set((await api.parkedList(project.id)).filter((c) => c.status === to).map((c) => c.id));
+      for (const [status, ids] of undo) await api.parkedMoveMany(project.id, ids.filter((id) => still.has(id)), status);
       return null;
     });
   }
   async function removeMany(list: Parked[]) {
-    if (!list.length || !confirm(`Delete ${ideas(list.length)} for good? This can't be undone. (Drop keeps them out of the way but recoverable.)`)) return;
+    if (!list.length) return;
+    const what = list.length === 1 ? `“${list[0].title}”` : ideas(list.length);
+    if (!await ask(`Delete ${what} for good?`, { ok: "Delete", danger: true, detail: "This can't be undone. Drop keeps ideas out of the way, and you can restore them later." })) return;
     await bulk(async () => {
       const n = await api.parkedDeleteMany(project.id, list.map((c) => c.id));
       return { text: `Deleted ${ideas(n)}.`, undo: new Map() };
@@ -227,11 +232,6 @@
     await tick();
     card(id, ".more")?.focus({ preventScroll: true });
   }
-  async function remove(c: Parked) {
-    if (!confirm(`Delete “${c.title}”? (Drop keeps it out of the way but recoverable.)`)) return;
-    await run(() => api.parkedDelete(c.id));
-  }
-
   /** Hand the idea to the coordinator and move it to Doing. */
   async function pickUp(c: Parked) {
     menu = null;
@@ -384,7 +384,7 @@
         </div>
         <ul aria-label="Dropped">
           {#each dropped.slice(0, limits.dropped ?? PAGE) as k (k.id)}
-            <li>{#if selecting}<input type="checkbox" checked={picked.has(k.id)} onchange={(e) => pick([k], e.currentTarget.checked)} aria-label="Select {k.title}" />{/if}<span>{k.title}</span><button class="ghost" onclick={() => move(k, "parked")}>Restore</button><button class="ghost danger" onclick={() => remove(k)}>Delete</button></li>
+            <li>{#if selecting}<input type="checkbox" checked={picked.has(k.id)} onchange={(e) => pick([k], e.currentTarget.checked)} aria-label="Select {k.title}" />{/if}<span>{k.title}</span><button class="ghost" onclick={() => move(k, "parked")}>Restore</button><button class="ghost danger" onclick={() => removeMany([k])}>Delete</button></li>
           {/each}
         </ul>
         {@render more("dropped", dropped.length)}

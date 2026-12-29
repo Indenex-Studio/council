@@ -37,7 +37,6 @@ beforeEach(async () => {
   vi.spyOn(api, "parkedList").mockImplementation(async () => cards.map(c => ({ ...c })));
   vi.spyOn(api, "parkedUpdate").mockImplementation(async (id, title, detail, status) => Object.assign(cards.find(c => c.id === id)!, { title, detail, status }));
   vi.spyOn(api, "parkedAdd").mockImplementation(async (_, title, detail) => { cards.unshift(idea("new", { title, detail })); return cards[0]; });
-  vi.spyOn(api, "parkedDelete").mockImplementation(async id => { cards = cards.filter(c => c.id !== id); });
   vi.spyOn(api, "parkedMoveMany").mockImplementation(async (_, ids, status) => { const some = cards.filter(c => ids.includes(c.id)); some.forEach(c => (c.status = status)); return some.length; });
   vi.spyOn(api, "parkedDeleteMany").mockImplementation(async (_, ids) => { const n = cards.length; cards = cards.filter(c => !ids.includes(c.id)); return n - cards.length; });
   vi.spyOn(api, "projectChatSend").mockResolvedValue(undefined as never);
@@ -122,10 +121,10 @@ it("adds, edits, picks up, drops, restores and deletes", async () => {
   const rows = () => [...root.querySelectorAll("li")];
   await click("Restore", rows().find(r => r.textContent!.includes("Planting"))!);
   expect(card("new")).toBeTruthy();
-  vi.stubGlobal("confirm", () => true);
   await click("Delete", rows()[0]);
-  vi.unstubAllGlobals();
-  expect(api.parkedDelete).toHaveBeenCalledWith("old");
+  expect(question().textContent).toContain("Delete “Idea old” for good?");
+  await click("Delete", question());
+  expect(api.parkedDeleteMany).toHaveBeenCalledWith("p", ["old"]);
 
   await click("More", card("new"));
   await click("Pick up", card("new"));
@@ -142,6 +141,7 @@ const search = async (text: string) => {
   f.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
 };
+const question = () => document.querySelector<HTMLElement>("dialog.ask")!;
 const bar = () => root.querySelector<HTMLElement>(".bulk")!;
 
 it("finds ideas by words, sender and age", async () => {
@@ -183,16 +183,44 @@ it("never touches a selected idea that the filters or the closed dropped list hi
   await click("Select all 4", bar());
   await search("caught");
   expect(bar().textContent).toContain("1 selected");
-  const ask = vi.fn(() => false);
-  vi.stubGlobal("confirm", ask);
   await click("Delete", bar());
-  expect(ask).toHaveBeenCalledWith(expect.stringContaining("Delete 1 idea for good?"));
-  expect(api.parkedDeleteMany).not.toHaveBeenCalled();
-  ask.mockReturnValue(true);
-  await click("Delete", bar());
-  vi.unstubAllGlobals();
+  expect(question().textContent).toContain("Delete “Idea caught” for good?");
+  await click("Delete", question());
   expect(api.parkedDeleteMany).toHaveBeenCalledWith("p", ["caught"]);
   expect(cards.map(c => c.id)).toEqual(["mine", "seat", "moved", "old"]);
+});
+
+it("deletes nothing until its own question is answered, whatever window.confirm does", async () => {
+  // What Tauri puts in its place in the desktop app.
+  const native = vi.fn(async () => true);
+  vi.stubGlobal("confirm", native);
+  await click("Select");
+  await click("Select all 4", bar());
+  await click("Delete", bar());
+  expect(question().textContent).toContain("Delete 4 ideas for good?");
+  expect(api.parkedDeleteMany).not.toHaveBeenCalled();
+  await click("Cancel", question());
+  expect(question()).toBeNull();
+  expect(document.activeElement).toBe(find("Delete", bar()));
+  expect(api.parkedDeleteMany).not.toHaveBeenCalled();
+  expect(bar().textContent).toContain("4 selected");
+  await click("Show dropped");
+  await click("Delete all 1 for good");
+  expect(api.parkedDeleteMany).not.toHaveBeenCalled();
+  await click("Delete", question());
+  expect(api.parkedDeleteMany).toHaveBeenCalledExactlyOnceWith("p", ["old"]);
+  expect(native).not.toHaveBeenCalled();
+  vi.unstubAllGlobals();
+});
+
+it("leaves an idea that was moved again since where it is on Undo", async () => {
+  await click("Select");
+  await tickBox("Select Idea mine");
+  await tickBox("Select Idea seat");
+  await click("Drop", bar());
+  cards.find(c => c.id === "mine")!.status = "done";
+  await click("Undo");
+  expect(cards.filter(c => c.id === "mine" || c.id === "seat").map(c => c.status)).toEqual(["done", "next"]);
 });
 
 it("keeps the selection when a bulk change fails, and Escape ends selecting", async () => {
