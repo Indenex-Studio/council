@@ -43,6 +43,7 @@ Council does the waiting. A lead ends its turn and costs nothing until Council w
 | A review fails | The owner gets the findings, as always |
 | The deliverable passes review | The coordinator, as always, and the lead, which then reports |
 | A launch fails, a session goes silent, a review is lost | The coordinator: only it has the tools to settle that |
+| A Codex task answers something you or the coordinator wrote to it | The coordinator |
 | The lead ends its turn to wait | Nobody |
 | The lead needs something (`FOR_COORDINATOR:` line), or leaves a question unanswered | The coordinator |
 

@@ -381,8 +381,22 @@ async fn a_codex_workers_question_reaches_the_lead_once_per_turn() {
         delivery::mark_ready(&r.st.store, &worker, &head, "its finish line").unwrap();
         r.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'review:test',1,1)", [&worker.id, &head]).unwrap();
         r.st.store.add_item(&worker.id, "user", leads::SENDER, "Quote every field.", None, None, None).unwrap();
-        turn("Even the numbers?");
+        turn(&format!("{}Even the numbers?", "I quoted the text fields. ".repeat(80)));
         heard_once("Even the numbers?").await;
+
+        // The answer to the coordinator or the user is theirs, once it has their message.
+        for from in ["Coordinator", "You"] {
+            let quiet = || leads::quiet(&r.st.store.conn(), &worker.id).unwrap();
+            assert!(quiet());
+            let asked = r.st.store.add_item(&worker.id, "user", from, "Which version?", None, Some("cloud_queued"), None).unwrap();
+            assert!(quiet(), "it hasn't read it yet");
+            r.st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE id=?1", [&asked.id]).unwrap();
+            turn("Version 2.");
+            assert!(!quiet(), "{from}");
+            autopilot::advance(&r.st, &r.sink, &worker.id).await;
+            assert_eq!(r.heard("Version 2."), 0, "{from}");
+            r.st.store.add_item(&worker.id, "user", leads::SENDER, "Go on.", None, None, None).unwrap();
+        }
 
         // Without a lead to hear it, the coordinator gets the end of the turn as before.
         super::super::stop(&r.st, &lead.id).await.unwrap();
@@ -433,7 +447,7 @@ async fn what_a_lead_needs_outlives_its_next_turn() {
     let lead = r.lead(json!({})).await;
     r.owner(&lead.id).await;
     let wake = |text: &'static str| super::super::send(r.st.clone(), r.sink.clone(), &lead.id, text, "Council");
-    fs::write(r.d.path().join("says"), "Started.\n- **FOR_COORDINATOR:** which format?").unwrap();
+    fs::write(r.d.path().join("says"), format!("{}\n- **FOR_COORDINATOR:** which format?", "The worker is busy. ".repeat(100))).unwrap();
     wake("One").await.unwrap();
     eventually("the first turn", || r.heard("One") == 1).await;
     fs::remove_file(r.d.path().join("says")).unwrap();

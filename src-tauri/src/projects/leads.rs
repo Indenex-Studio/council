@@ -28,6 +28,9 @@ pub(crate) const REPORT: &str = "FOR_COORDINATOR:";
 /// Every worker a lead ever started counts, so a confused one can't keep starting more.
 const MAX_WORKERS: usize = 6;
 
+/// How many characters of a message are passed on.
+const QUOTED: usize = 1500;
+
 pub(crate) fn init(c: &Connection) -> Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS leads(
@@ -169,7 +172,8 @@ pub(crate) fn request(st: &AppState, g: &Grant, args: &Value) -> Result<Value> {
 /// because it is also asked inside a transaction.
 ///
 /// For a worker of a lead that hears about it, it never is: Council reads what the worker handed in,
-/// and its questions go to the lead. For a lead it isn't while it only waits for its workers, unless
+/// and its questions go to the lead. Unless the coordinator or the user wrote to it: then its answer
+/// is theirs. For a lead it isn't while it only waits for its workers, unless
 /// one of them waits for an answer that the lead didn't give. What the lead says it needs is a note
 /// of its own ([`mind`]). Once all its workers are done, [`close`] passes on what it said.
 ///
@@ -183,7 +187,7 @@ pub(crate) fn quiet(c: &Connection, thread: &str) -> Result<bool> {
         "SELECT EXISTS(SELECT 1 FROM lead_workers w JOIN threads l ON l.id=w.lead_id WHERE w.thread_id=?1 AND l.status IN ('idle','starting','working','waiting_for_you'))",
         [thread], |r| r.get(0))?;
     if heard {
-        return Ok(true);
+        return Ok(!others_turn(c, thread)?);
     }
     let (all, open, asked): (i64, i64, i64) = c.query_row(
         "SELECT count(*),count(*) FILTER (WHERE t.status<>'done'),count(w.asked_at) FILTER (WHERE t.status<>'done')
@@ -192,9 +196,41 @@ pub(crate) fn quiet(c: &Connection, thread: &str) -> Result<bool> {
     Ok(all > 0 && (open == 0 || asked == 0 || last_words(c, thread)?.is_some_and(|s| reports(&s))))
 }
 
-fn reports(said: &str) -> bool {
+/// Whether a led worker's latest turn answers the coordinator or the user, rather than its lead,
+/// Council or its task. Messages that didn't reach it yet don't count.
+pub(super) fn others_turn(c: &Connection, worker: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT label NOT IN (?2,'Council') AND id<>(SELECT id FROM thread_items WHERE thread_id=?1 AND kind='user' ORDER BY created_at,rowid LIMIT 1)
+         FROM thread_items WHERE thread_id=?1 AND kind='user' AND (status IS NULL OR status NOT IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain'))
+         ORDER BY created_at DESC,rowid DESC LIMIT 1",
+        params![worker, SENDER], |r| r.get(0)).optional()?.unwrap_or(false))
+}
+
+/// What a lead says it needs: its message from the line that says so.
+fn needs(said: &str) -> Option<String> {
+    let lines: Vec<&str> = said.lines().collect();
     // Also in bold, in a list or in a quote.
-    said.lines().any(|l| l.replace(['*', '`'], "").trim_start_matches(['-', '>', ' ', '\t']).starts_with(REPORT))
+    let at = lines.iter().position(|l| l.replace(['*', '`'], "").trim_start_matches(['-', '>', ' ', '\t']).starts_with(REPORT))?;
+    Some(cut(&lines[at..].join("\n")))
+}
+
+fn reports(said: &str) -> bool {
+    needs(said).is_some()
+}
+
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(QUOTED) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.into(),
+    }
+}
+
+/// The end of a long message, where a question usually is.
+pub(super) fn cut_front(text: &str) -> String {
+    match text.char_indices().rev().nth(QUOTED - 1) {
+        Some((start, _)) if start > 0 => format!("…{}", &text[start..]),
+        _ => text.into(),
+    }
 }
 
 fn last_words(c: &Connection, thread: &str) -> Result<Option<String>> {
@@ -287,10 +323,9 @@ fn pass_on_needs(st: &AppState, sink: &Sink, lead: &Thread) -> Result<()> {
         let rows = q.query_map([&lead.id, REPORT.trim_end_matches(':')], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    for (id, text) in said.iter().filter(|(_, text)| reports(text)) {
-        let short: String = text.chars().take(1500).collect();
+    for (id, needs) in said.iter().filter_map(|(id, text)| Some((id, needs(text)?))) {
         super::autopilot::report_once(st, sink, lead, "", &format!("said:{id}"), &format!(
-            "Lead {} \"{}\" needs something from you while its workers go on. Answer it with message_worker. It said: {short}", lead.number, lead.title))?;
+            "Lead {} \"{}\" needs something from you while its workers go on. Answer it with message_worker. It said: {needs}", lead.number, lead.title))?;
     }
     Ok(())
 }
@@ -341,7 +376,10 @@ pub(super) fn close<'a>(st: &'a Arc<AppState>, sink: &'a Sink, lead: &'a str) ->
                     let done = led(&st.store, lead).unwrap_or_default().iter().any(|w| accepted(&st.store, &w.id).unwrap_or(false));
                     // Somebody closed its work, and it had nothing to add.
                     if done || reports(&said) {
-                        let short: String = said.chars().take(1500).collect();
+                        let mut short = cut(&said);
+                        if let Some(needs) = needs(&said).filter(|n| !short.contains(n.as_str())) {
+                            short = format!("{short}\n{needs}");
+                        }
                         coordinator::note(st, sink, &t.project_id, format!("[Council] Lead {} \"{}\" is done, with all its workers. Its report: {short}", t.number, t.title)).await;
                     }
                 }

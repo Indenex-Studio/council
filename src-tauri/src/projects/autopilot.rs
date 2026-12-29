@@ -2497,9 +2497,10 @@ fn replied_to_lead(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
 /// A Codex task's turn ended and no step of Council's follows from it. It may have asked something,
 /// and unlike a web session it has no check-ins to say so, while the coordinator doesn't hear of a
 /// led worker's turns (`leads::quiet`). Tell its lead what it said, once per turn.
-/// False when no lead hears about this worker.
+/// False when no lead hears about this worker, or when the turn answered the coordinator or the
+/// user: the coordinator then gets the end of the turn as ordinary news.
 async fn tell_lead(st: &Arc<AppState>, sink: &Sink, t: &Thread, what: &str) -> Result<bool> {
-    if !codex_cloud(t) || super::leads::listening(st, t).is_none() {
+    if !codex_cloud(t) || super::leads::listening(st, t).is_none() || super::leads::others_turn(&st.store.conn(), &t.id)? {
         return Ok(false);
     }
     let Some((turn, said)) = latest_turn(st, t)? else { return Ok(false) };
@@ -2507,7 +2508,7 @@ async fn tell_lead(st: &Arc<AppState>, sink: &Sink, t: &Thread, what: &str) -> R
     if !claim(st, &t.id, "", &step, None)? {
         return Ok(true);
     }
-    let said: String = said.unwrap_or_default().chars().take(1500).collect();
+    let said = super::leads::cut_front(&said.unwrap_or_default());
     let said = if said.trim().is_empty() { "It said nothing.".to_string() } else { format!("It said: {said}") };
     let text = format!("Thread {} \"{}\" {what}. {said}", t.number, t.title);
     if !super::leads::question(st, sink, t, &text).await {
