@@ -1,14 +1,20 @@
+<script module lang="ts">
+  interface PartForm { id?: string; title: string; kind: PartKind; summary: string; parent: string }
+  const drafts = new Drafts<PartForm>();
+</script>
 <script lang="ts">
   // The design tree: the parts of the game as a list or as a map, with the cards and docs of each.
   import { tick, untrack } from "svelte";
   import { api, type Project } from "../../lib/api.svelte";
+  import { Drafts } from "../../lib/design/drafts.svelte";
   import { PART_KINDS, fits, flat, found, laneName, treeOf, type Node, type PartChange, type PartKind, type Plan, type PlanCard } from "../../lib/design/plan";
   import type { Studio } from "../../lib/design/studio.svelte";
 
   let { plan, studio, project, busy, change, card, oncard, onpart, ondoc, onrows, start = null }: {
     /** The part to open first. */
     start?: { id: string } | null; plan: Plan; studio: Studio; project: Project; busy: boolean; change: (what: () => Promise<Plan>) => Promise<boolean>;
-    /** The card whose details are open beside the tree. They take the place of the part's until they are closed. */
+    /** The card whose details are open beside the tree. They take the place of the part's until they are closed.
+        `onpart`: the reader opened another part or closed this one. */
     card: string | null; oncard: (c: PlanCard, from: HTMLElement) => void; onpart: () => void; ondoc: (id: string) => void; onrows: () => void;
   } = $props();
   // svelte-ignore state_referenced_locally
@@ -26,12 +32,19 @@
   const loose = $derived({ cards: plan.cards.filter(c => c.number && !nodes.some(n => n.part.id === c.part)), docs: plan.docs.filter(d => !nodes.some(n => n.part.id === d.part)) });
 
   // ---- one part, open at the side
-  let open = $state<string | null>(null), form = $state<{ id?: string; title: string; kind: PartKind; summary: string; parent: string } | null>(null), removing = $state(false);
+  let open = $state<string | null>(null), writing = $state<string | null>(null), removing = $state(false);
   const current = $derived(nodes.find(n => n.part.id === open) ?? null);
   let side = $state<HTMLElement>();
+  /** The part whose form is open, or `new`. */
+  const keyOf = (id: string) => project.id + "/" + id;
+  const form = $derived(writing === null ? null : drafts.get(keyOf(writing)));
+  $effect(() => { const id = writing; if (id !== null) { const key = keyOf(id); return () => drafts.leave(key); } });
+  function write(f: PartForm) { const id = f.id ?? "new"; if (!drafts.changed(keyOf(id))) drafts.start(keyOf(id), f); writing = id; }
+  /** What was written about a part and not saved opens again with it. */
+  const back = (id: string) => { writing = drafts.changed(keyOf(id)) ? id : null; };
   const aside = $derived(!plan.cards.some(c => c.id === card) && !!(form || current));
-  function look(id: string) { onpart(); open = id; form = null; removing = false; void tick().then(() => side?.focus()); }
-  function add(parent: string | null) { onpart(); removing = false; form = { title: "", kind: "System", summary: "", parent: parent ?? "" }; void tick().then(() => side?.querySelector("input")?.focus()); }
+  function look(id: string) { onpart(); open = id; back(id); removing = false; void tick().then(() => side?.focus()); }
+  function add(parent: string | null) { onpart(); removing = false; write({ title: "", kind: "System", summary: "", parent: parent ?? "" }); void tick().then(() => side?.querySelector("input")?.focus()); }
   $effect(() => {
     const id = start?.id;
     if (!id) return;
@@ -43,18 +56,21 @@
       if (n.path.some(p => closed.has(p))) closed = new Set([...closed].filter(p => !n.path.includes(p)));
       // Not look(): a card that is open keeps its place beside the tree.
       open = id;
-      form = null;
+      back(id);
       removing = false;
       void tick().then(() => { side?.focus(); map?.querySelector(".node.open")?.scrollIntoView?.({ block: "center", inline: "center" }); });
     });
   });
-  function edit(n: Node) { form = { id: n.part.id, title: n.part.title, kind: n.part.kind, summary: n.part.summary, parent: n.part.parent ?? "" }; }
-  function shutSide() { form = null; open = null; removing = false; }
+  function edit(n: Node) { write({ id: n.part.id, title: n.part.title, kind: n.part.kind, summary: n.part.summary, parent: n.part.parent ?? "" }); }
+  function shutSide() { onpart(); writing = null; open = null; removing = false; }
   async function save(e: SubmitEvent) {
     e.preventDefault();
     const f = form!, before = new Set(plan.parts.map(p => p.id));
     if (!await change(() => api.designPlanPartSave(project.id, { ...f } satisfies PartChange))) return;
-    form = null;
+    drafts.drop(keyOf(f.id ?? "new"));
+    // Something else may have been opened while it was saved.
+    if (writing !== (f.id ?? "new")) return;
+    writing = null;
     open = f.id ?? plan.parts.find(p => !before.has(p.id))?.id ?? null;
   }
   async function remove(n: Node) { if (await change(() => api.designPlanPartRemove(project.id, n.part.id))) shutSide(); }
@@ -102,7 +118,7 @@
   {/if}
   <span class="grow"></span>
   {#if asked === "done"}<span class="ok" role="status">The coordinator is on it. Its answer comes in the project chat.</span>{:else}<button disabled={!!asked} onclick={arrange}>{nodes.length ? "Ask Council to tidy it" : "Ask Council to build it"}</button>{/if}
-  <button onclick={() => add(null)}>Add a part</button>
+  <button onclick={() => add(null)}>{drafts.changed(keyOf("new")) && writing !== "new" ? "Go on with the new part" : "Add a part"}</button>
 </div>
 {#if failed}<p class="bad" role="alert">The coordinator couldn't be asked: {failed}</p>{/if}
 
@@ -129,11 +145,11 @@
         {@const own = form.id}
         <form onsubmit={save}>
           <h2>{own ? "Change this part" : "Add a part"}</h2>
-          <label>Title<input type="text" bind:value={form.title} maxlength="120" /></label>
-          <label>Kind<select bind:value={form.kind}>{#each PART_KINDS as k}<option>{k}</option>{/each}</select></label>
-          <label>What it is for<textarea rows="4" bind:value={form.summary} maxlength="2000"></textarea></label>
-          <label>Inside<select bind:value={form.parent}><option value="">Nothing, it is at the top</option>{#each nodes.filter(n => !own || fits(tree, own, n.part.id)) as n (n.part.id)}<option value={n.part.id}>{"\u2003".repeat(n.path.length)}{n.part.title}</option>{/each}</select></label>
-          <div class="row"><button class="primary" disabled={busy || !form.title.trim()}>Save</button><button type="button" onclick={() => { form = null; }}>Cancel</button></div>
+          <label>Title<input type="text" bind:value={() => form?.title ?? "", v => { if (form) form.title = v; }} maxlength="120" /></label>
+          <label>Kind<select bind:value={() => form?.kind ?? "System", v => { if (form) form.kind = v; }}>{#each PART_KINDS as k}<option>{k}</option>{/each}</select></label>
+          <label>What it is for<textarea rows="4" bind:value={() => form?.summary ?? "", v => { if (form) form.summary = v; }} maxlength="2000"></textarea></label>
+          <label>Inside<select bind:value={() => form?.parent ?? "", v => { if (form) form.parent = v; }}><option value="">Nothing, it is at the top</option>{#each nodes.filter(n => !own || fits(tree, own, n.part.id)) as n (n.part.id)}<option value={n.part.id}>{"\u2003".repeat(n.path.length)}{n.part.title}</option>{/each}</select></label>
+          <div class="row"><button class="primary" disabled={busy || !form.title.trim()}>Save</button><button type="button" onclick={() => { drafts.drop(keyOf(writing!)); writing = null; }}>Cancel</button></div>
         </form>
       {:else if current}
         <div class="row"><span class="kind grow" data-kind={current.part.kind}>{current.part.kind}</span><button class="ghost" onclick={() => edit(current)}>Change</button><button class="ghost" onclick={shutSide}>Close</button></div>

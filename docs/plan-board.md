@@ -46,6 +46,10 @@ The rail beside every conversation lists the cards that are worked on under thei
 here on the design tree, "#n on the board" above a conversation opens its card, and a card's **Open its chat** goes back.
 Code links in with `openPlan` in `src/lib/design/openPlan.svelte.ts`. With the Design tab off, a card opens on GitHub.
 
+Text that isn't saved stays when a link, another view or another page takes the place of its form
+(`src/lib/design/drafts.svelte.ts`). An unsaved design doc is listed first under Design docs, and an unsaved part opens
+again with its form. Saving and Cancel end it, and so does closing or reloading Council.
+
 ## Design tree and docs
 
 - Each part has a kind, a sentence on what it is for, and a place in the tree. Its bar counts the completed cards in it and

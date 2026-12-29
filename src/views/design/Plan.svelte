@@ -3,6 +3,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { api, onEvent, visualUrl, type Project } from "../../lib/api.svelte";
   import { CATEGORIES, ago, lanesOf, rowsOf, stageOf, tagCounts, tagsOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
+  import { docDrafts } from "../../lib/design/drafts.svelte";
   import { planLink } from "../../lib/design/openPlan.svelte";
   import type { Studio } from "../../lib/design/studio.svelte";
   import PlanDetails from "./PlanDetails.svelte";
@@ -118,21 +119,24 @@
     // gone, or in a part that is closed.
     void tick().then(() => (from?.isConnected ? from : root?.querySelector<HTMLElement>(`[data-card="${CSS.escape(id ?? "")}"], aside`) ?? root?.querySelector<HTMLElement>(".bar .views [aria-pressed=true]"))?.focus());
   }
+  function clear() { q = ""; category = tag = null; }
   /** On the board, whatever is filtered away or further down its lane. */
-  async function showOnBoard(c: PlanCard) {
-    q = "";
-    category = tag = null;
+  function reveal(c: PlanCard) {
+    clear();
     view = "board";
     const lane = lanesOf(cards, { q: "", category: null, tag: null }).find(l => l.cards.some(x => x.id === c.id));
     if (lane) more[lane.name] = Math.max(more[lane.name] ?? 0, Math.floor(lane.cards.findIndex(x => x.id === c.id) / PAGE));
     from = null;
+  }
+  async function showOnBoard(c: PlanCard) {
+    reveal(c);
     await tick();
     const el = root?.querySelector<HTMLElement>(".card.selected");
     el?.focus({ preventScroll: true });
     el?.scrollIntoView?.({ block: "center" });
   }
   function readDoc(id: string) { open = null; doc = id; view = "docs"; }
-  function openCard(number: number) { const c = cards.find(x => x.number === number); if (c) { from = null; view = "board"; open = c.id; } }
+  function openCard(number: number) { const c = cards.find(x => x.number === number); if (c) { reveal(c); open = c.id; } }
 
   // ---- a link from elsewhere in Council
   let part = $state.raw<{ id: string } | null>(null);
@@ -146,10 +150,12 @@
       view = part ? "model" : doc ? "docs" : "board";
       from = null;
       open = to.card ?? null;
-      // A filter that was left on would hide the card.
-      if (to.card) { q = ""; category = tag = null; }
+      // A filter that was left on would hide the card, or empty the board.
+      const c = cards.find(x => x.id === to.card);
+      if (c) reveal(c); else if (view === "board") clear();
     });
   });
+  const unsaved = $derived(docDrafts.unsaved(project.id).length);
 </script>
 
 <div class="plan" bind:this={root}>
@@ -183,7 +189,7 @@
       <div class="views" role="group" aria-label="Show">
         <button aria-pressed={view === "board"} onclick={() => (view = "board")}>Board</button>
         <button aria-pressed={view === "model"} onclick={() => (view = "model")}>Design tree</button>
-        <button aria-pressed={view === "docs"} onclick={() => { doc = null; view = "docs"; }}>Design docs{#if behind}<span class="mark">{behind} to check</span>{/if}</button>
+        <button aria-pressed={view === "docs"} onclick={() => { doc = null; view = "docs"; }}>Design docs{#if behind}<span class="mark">{behind} to check</span>{/if}{#if unsaved}<span class="mark">{unsaved} not saved</span>{/if}</button>
         <button aria-pressed={view === "activity"} onclick={() => (view = "activity")}>Activity</button>
       </div>
       {#if view === "board"}
@@ -191,7 +197,7 @@
         <select bind:value={category} aria-label="Kind"><option value={null}>Every kind</option>{#each CATEGORIES as c}<option>{c}</option>{/each}</select>
         {#if tags.length}<select bind:value={tag} aria-label="Tag"><option value={null}>Every tag</option>{#each tags as [t, n]}<option value={t}>{t} ({n})</option>{/each}</select>{/if}
         {#if plan.parts.length}<label class="rows"><input type="checkbox" bind:checked={rows} /> A row for each part</label>{/if}
-        {#if filtered}<button class="ghost" onclick={() => { q = ""; category = tag = null; }}>Clear</button>{/if}
+        {#if filtered}<button class="ghost" onclick={clear}>Clear</button>{/if}
       {/if}
       <span class="grow"></span>
       {#if plan.board}
@@ -232,7 +238,7 @@
             {/each}
           </div>{/if}
         {:else if view === "model"}
-          <PlanModel start={part} {plan} {studio} {project} {busy} {change} card={open} oncard={show} onpart={() => (open = null)} ondoc={readDoc} onrows={() => { rows = true; view = "board"; }} />
+          <PlanModel start={part} {plan} {studio} {project} {busy} {change} card={open} oncard={show} onpart={() => { open = null; part = null; }} ondoc={readDoc} onrows={() => { rows = true; view = "board"; }} />
         {:else if view === "docs"}
           <PlanDocs {plan} {project} {busy} {now} {change} bind:open={doc} oncard={openCard} />
         {:else if view === "activity"}
