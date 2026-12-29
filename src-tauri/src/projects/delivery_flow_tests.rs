@@ -736,9 +736,13 @@ async fn existing_work_survives_the_upgrade_and_the_way_back() {
             c.execute_batch(&format!("PRAGMA foreign_keys=OFF; DROP TABLE {t}; PRAGMA foreign_keys=ON;")).unwrap();
         }
     }
-    let before = dump(&db);
+    // On a copy: the running worker goes on writing to the original.
+    let copy = r._root.path().join("before-the-upgrade.db");
+    st.store.conn().execute("VACUUM INTO ?1", [copy.to_str().unwrap()]).unwrap();
+    let before = dump(&copy);
+    drop(Store::open(&copy).unwrap());
     drop(Store::open(&db).unwrap());
-    assert_eq!(dump(&db), before, "the upgrade changes no row that was there");
+    assert_eq!(dump(&copy), before, "the upgrade changes no row that was there");
     assert!(!delivery::enrolled(&st.store, &old).unwrap(), "work under way keeps the way it started");
     crate::orchestration::save(&st.store, &json!({"scope": "project", "project_id": r.project.id, "policy": {"max_retries": 2, "review_providers": ["claude"]}})).unwrap();
 
