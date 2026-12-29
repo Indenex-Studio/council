@@ -158,13 +158,11 @@ their timelines and shown as "Earlier". Losses from before Council wrote such no
 "Lost" says nothing about the task, which may have finished at Codex. Sessions on this computer count as
 lost when their turn failed on a lost connection.
 
-In trials with codex-cli 0.178, Codex's cloud ended the stream about four minutes into a single command,
-also when the task wrote messages meanwhile. A task that ran a new command every minute kept it. Each was
-one run, so this is the likely cause and not a proven one. Codex cloud workers and reviewers are therefore
-told to start long checks on their own and look at them with short commands (`LONG_CHECKS` in
-`projects/cloud.rs`).
+In trials with codex-cli 0.178.0, 7 of 8 long Codex cloud turns lost their connection 4 to 5 minutes in,
+while the task went on. Writing messages meanwhile didn't prevent it, nor did splitting a long command into
+short ones. The cause is unknown.
 
-A reviewer is also given what the worker was told after its task (`later_instructions` in
+A reviewer is given what the worker was told after its task (`later_instructions` in
 `projects/autopilot.rs`), so that it doesn't fail work that a later message asked for.
 
 A Codex cloud worker that ends its turn with a question, without `COUNCIL_READY:`, isn't told to push.

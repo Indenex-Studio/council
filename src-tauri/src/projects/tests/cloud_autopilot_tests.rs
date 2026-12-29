@@ -1103,9 +1103,10 @@ impl LostReview {
     /// One pass, until whatever it sent has been answered, refused or held.
     async fn pass(&self) {
         autopilot::reconcile(&self.st, &self.sink).await;
-        // The worker saves its monitor once more after a refusal or a notice. `quiet` must come later.
+        // The worker saves its monitor once more after a refusal or a notice, and after a lost stream's
+        // message is marked uncertain, when it still says `live`. `quiet` must come later.
         let saved = || self.d.path().join("attached").exists() || self.reviewer().cloud_monitor.is_none_or(|m| {
-            !matches!(m.state.as_str(), "busy" | "connecting") && m.disconnect.as_ref().is_none_or(|x| x.noticed)
+            !matches!(m.state.as_str(), "busy" | "connecting" | "live") && m.disconnect.as_ref().is_none_or(|x| x.noticed)
         });
         eventually("the message to settle", || {
             !matches!(self.waiting().as_deref(), Some("cloud_queued" | "cloud_sending" | "cloud_retry")) && saved()
