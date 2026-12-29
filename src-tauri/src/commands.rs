@@ -1899,6 +1899,44 @@ pub async fn design_plan_tag(st: State<'_, Shared>, project_id: String, id: Stri
     crate::design::plan::get(&st, &project_id, false).await.map_err(err)
 }
 
+/// Add or change a part of the design model.
+#[tauri::command]
+pub async fn design_plan_part_save(st: State<'_, Shared>, project_id: String, part: crate::design::plan::parts::Change) -> R<crate::design::plan::Plan> {
+    let project = project_id.clone();
+    design_run(&st, move |st| crate::design::plan::parts::save(st, &project, part, "You")).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Take a part out. Its cards, docs and inner parts move up.
+#[tauri::command]
+pub async fn design_plan_part_remove(st: State<'_, Shared>, project_id: String, id: String) -> R<crate::design::plan::Plan> {
+    let project = project_id.clone();
+    design_run(&st, move |st| crate::design::plan::parts::remove(st, &project, &id)).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Say which part a card (by issue number) or a doc (by ID) belongs to. No part: none.
+#[tauri::command]
+pub async fn design_plan_file(st: State<'_, Shared>, project_id: String, number: Option<i64>, doc: Option<String>, part: Option<String>) -> R<crate::design::plan::Plan> {
+    use crate::design::plan::parts;
+    let project = project_id.clone();
+    design_run(&st, move |st| {
+        let part = part.unwrap_or_default();
+        match (number, doc) {
+            (Some(n), None) => parts::file_card(st, &project, n, &part),
+            (None, Some(d)) => parts::file_doc(st, &project, &d, &part),
+            _ => anyhow::bail!("Give a card or a doc"),
+        }
+    }).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Ask the coordinator to make or tidy the design model.
+#[tauri::command]
+pub async fn design_plan_arrange(st: State<'_, Shared>, project_id: String) -> R<()> {
+    projects::coordinator::chat_send(st.inner().clone(), st.sink(), &project_id, crate::design::plan::ARRANGE).await.map_err(err)
+}
+
 #[tauri::command]
 pub async fn design_plan_doc(st: State<'_, Shared>, project_id: String, id: String, version: i64) -> R<String> {
     design_run(&st, move |st| crate::design::plan::docs::read(st, &project_id, &id, version)).await
@@ -1908,7 +1946,7 @@ pub async fn design_plan_doc(st: State<'_, Shared>, project_id: String, id: Stri
 pub async fn design_plan_doc_save(st: State<'_, Shared>, project_id: String, id: Option<String>, title: String, text: String, number: Option<i64>) -> R<crate::design::plan::Plan> {
     use crate::design::plan::docs::{write, Write};
     let project = project_id.clone();
-    design_run(&st, move |st| write(st, &project, Write { id: id.as_deref(), title: Some(&title), text: Some(&text), note: None, cards: number.into_iter().collect(), backend: "user", by: "You", thread: None })).await?;
+    design_run(&st, move |st| write(st, &project, Write { id: id.as_deref(), title: Some(&title), text: Some(&text), note: None, cards: number.into_iter().collect(), part: None, backend: "user", by: "You", thread: None })).await?;
     crate::design::plan::get(&st, &project_id, false).await.map_err(err)
 }
 

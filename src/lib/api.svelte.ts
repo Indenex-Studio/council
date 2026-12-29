@@ -1,6 +1,6 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
 import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
-import type { Category, Lane, NewCard, Plan } from "./design/plan";
+import type { Category, Lane, NewCard, PartChange, Plan } from "./design/plan";
 import type { DesignState, Entry as DesignEntry, EntryDataOf, EntryKind, Evidence, ImportPreview, StoredFile } from "./design/types";
 import { forgetHistory } from "./historyCache";
 import { readGroupList } from "./groupLists";
@@ -1198,6 +1198,14 @@ export const api = {
   designPlanDoc: (projectId: string, id: string, version: number) => invoke<string>("design_plan_doc", { projectId, id, version }),
   /** A new version, or a new doc without `id`. `number` links it to a card. */
   designPlanDocSave: (projectId: string, doc: { id: string | null; title: string; text: string; number: number | null }) => invoke<Plan>("design_plan_doc_save", { projectId, ...doc }),
+  /** Adds a part to the design model, or changes one. */
+  designPlanPartSave: (projectId: string, part: PartChange) => invoke<Plan>("design_plan_part_save", { projectId, part }),
+  /** Takes a part out. What is in it moves up. */
+  designPlanPartRemove: (projectId: string, id: string) => invoke<Plan>("design_plan_part_remove", { projectId, id }),
+  /** Says which part a card (by issue number) or a doc (by ID) belongs to. */
+  designPlanFile: (projectId: string, what: { number: number } | { doc: string }, part: string | null) => invoke<Plan>("design_plan_file", { projectId, number: null, doc: null, ...what, part }),
+  /** Asks the coordinator to build or tidy the design model. */
+  designPlanArrange: (projectId: string) => invoke<void>("design_plan_arrange", { projectId }),
   /** What GitHub says about links in the project's own repository. Read-only. */
   designEvidence: (projectId: string, urls: string[], refresh = false) => invoke<Evidence[]>("design_evidence", { projectId, urls, refresh }),
   selftestMode: () => invoke<string | null>("selftest_mode"),

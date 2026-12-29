@@ -377,6 +377,18 @@ const MIGRATIONS: &[&str] = &[
         error TEXT,
         retry_at INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS plan_parts(
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        parent TEXT REFERENCES plan_parts(id) ON DELETE SET NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        by_name TEXT NOT NULL,
+        place INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS plan_parts_project ON plan_parts(project_id);
     CREATE TABLE IF NOT EXISTS plan_cards(
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -387,6 +399,7 @@ const MIGRATIONS: &[&str] = &[
         labels TEXT NOT NULL DEFAULT '[]',
         labelled INTEGER NOT NULL DEFAULT 1,
         thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+        part_id TEXT REFERENCES plan_parts(id) ON DELETE SET NULL,
         by_name TEXT NOT NULL DEFAULT '',
         why TEXT NOT NULL DEFAULT '',
         seen TEXT,
@@ -409,6 +422,7 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE IF NOT EXISTS plan_docs(
         artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        part_id TEXT REFERENCES plan_parts(id) ON DELETE SET NULL,
         behind INTEGER
     );
     CREATE TABLE IF NOT EXISTS plan_doc_cards(

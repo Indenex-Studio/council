@@ -12,19 +12,21 @@ pub struct Doc {
     pub cards: Vec<i64>,
     /// A card that was completed after the doc was last written or checked.
     pub behind: Option<i64>,
+    /// The part of the design it belongs to.
+    pub part: Option<String>,
 }
 
 pub fn all(st: &AppState, project: &str) -> Result<Vec<Doc>> {
     let c = st.store.conn();
     let mut q = c.prepare("SELECT a.id, a.title, v.n, coalesce(v.author, a.author_label), v.created_at, d.behind,
-            (SELECT group_concat(number) FROM plan_doc_cards x WHERE x.artifact_id=a.id)
+            (SELECT group_concat(number) FROM plan_doc_cards x WHERE x.artifact_id=a.id), d.part_id
         FROM plan_docs d JOIN artifacts a ON a.id=d.artifact_id JOIN artifact_versions v ON v.artifact_id=a.id
         WHERE d.project_id=?1 AND v.n=(SELECT max(n) FROM artifact_versions w WHERE w.artifact_id=a.id) ORDER BY v.created_at DESC")?;
     let v = q.query_map([project], |r| {
         let cards: Option<String> = r.get(6)?;
         let mut cards: Vec<i64> = cards.iter().flat_map(|c| c.split(',')).filter_map(|n| n.parse().ok()).collect();
         cards.sort_unstable();
-        Ok(Doc { id: r.get(0)?, title: r.get(1)?, version: r.get(2)?, author: r.get(3)?, updated_at: r.get(4)?, behind: r.get(5)?, cards })
+        Ok(Doc { id: r.get(0)?, title: r.get(1)?, version: r.get(2)?, author: r.get(3)?, updated_at: r.get(4)?, behind: r.get(5)?, cards, part: r.get(7)? })
     })?.collect::<rusqlite::Result<_>>()?;
     Ok(v)
 }
@@ -36,6 +38,8 @@ pub struct Write<'a> {
     pub text: Option<&'a str>,
     pub note: Option<&'a str>,
     pub cards: Vec<i64>,
+    /// An ID or a title. None: as it was.
+    pub part: Option<&'a str>,
     /// claude | codex | user, and the name to show.
     pub backend: &'a str,
     pub by: &'a str,
@@ -54,6 +58,8 @@ fn owned(st: &AppState, project: &str, id: &str) -> Result<crate::artifacts::Art
 pub fn write(st: &AppState, project: &str, w: Write) -> Result<(String, i64)> {
     st.store.project(project)?;
     ensure!(w.cards.iter().all(|n| *n > 0), "A card's number is its issue number");
+    // Checked first, so that a wrong name doesn't leave a doc behind.
+    let part = w.part.filter(|p| !p.trim().is_empty()).map(|p| parts::find(&parts::all(st, project)?, p)).transpose()?;
     let text = w.text.filter(|t| !t.trim().is_empty());
     let title = w.title.map(str::trim).filter(|t| !t.is_empty());
     let (id, version) = match (w.id, text) {
@@ -75,7 +81,7 @@ pub fn write(st: &AppState, project: &str, w: Write) -> Result<(String, i64)> {
     {
         let mut c = st.store.conn();
         let tx = c.transaction()?;
-        tx.execute("INSERT INTO plan_docs(artifact_id,project_id) VALUES(?1,?2) ON CONFLICT(artifact_id) DO UPDATE SET behind=NULL", params![id, project])?;
+        tx.execute("INSERT INTO plan_docs(artifact_id,project_id,part_id) VALUES(?1,?2,?3) ON CONFLICT(artifact_id) DO UPDATE SET behind=NULL, part_id=coalesce(excluded.part_id, part_id)", params![id, project, part])?;
         for n in &w.cards {
             tx.execute("INSERT OR IGNORE INTO plan_doc_cards(artifact_id,number) VALUES(?1,?2)", params![id, n])?;
         }

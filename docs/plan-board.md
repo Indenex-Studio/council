@@ -1,0 +1,44 @@
+# Plan board
+
+The **Plan** tab of the [Design Studio](design-studio.md) shows a project's GitHub board as four lanes, together with the
+design of the game: a tree of its parts and the design docs. You ask for something, and Council fills in the rest. It needs
+a GitHub repository and a GitHub project board (Projects v2) in the project's settings. It works without an import.
+
+## What is kept where
+
+| What | Where |
+|---|---|
+| Cards, their text, kind, tags and column | GitHub: issues, labels and the board's Status column |
+| Why a card is where it is, cards that GitHub hasn't got yet, the activity list | Council |
+| The design model (the tree of parts) and which part a card or doc belongs to | Council |
+| Design docs and their versions | Council, as the project's artifacts |
+
+A lane is only a view of what happened. It is never a second state of a task, and it never starts, stops, reviews,
+merges or releases anything.
+
+## What Council does by itself
+
+Nothing, until you turn it on for the project (**Council keeps this board up to date**). Then, about once a minute:
+
+- Work that starts without a card gets one. Only the title of the work goes to GitHub.
+- A card moves when what is known about its workers changes: **In progress** when one starts, **Testing** when it waits
+  for review or is in it, **Completed** when its pull request is merged, or when work without code is finished.
+  A pull request that was closed without a merge completes nothing. A merge isn't a release.
+- A move by a person stands until something new happens to the work.
+- Work that ended before it was turned on stays as it is.
+- When GitHub can't be reached, the card waits in Council and is tried again. A hidden mark in the issue's text prevents
+  a second issue when only the answer got lost.
+
+A board without a column for Testing keeps those cards in its column for work in progress. Council then shows them in Testing.
+
+The coordinator is told to plan each request as cards with a kind and tags, to pass the card's number to its workers, to
+keep the tree in order and to write the design docs. Its tools are `plan_board`, `plan_feature`, `tag_card`, `design_part`
+and `write_design_doc`. A worker has only `tag_card`, for its own card, and `write_design_doc`.
+Labels that steer Council or the repository's merging (`claimed`, `cleared`, `hold`, `lane:…`) can't be set as tags.
+
+## Design model and docs
+
+- Each part has a kind, a sentence on what it is for, and a place in the tree. Its bar counts the completed cards in it and
+  in everything inside it. Removing a part moves what is in it up. It removes no card and no doc.
+- Drag parts, cards and docs on the map or in the list, or use **Change**. The board can show a row for each part.
+- When a card is completed, its design docs are marked as to be checked, until someone saves them or says they are still right.

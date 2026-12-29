@@ -223,17 +223,21 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("plan_feature", "Plan something the user asked for: makes a GitHub issue with its labels and puts it in Planned. Returns its number. Pass that as `issue` to spawn_worker, so that Council can move the card. While Council keeps the board up to date, it doesn't ask the user about this.", json!({
             "title": {"type": "string", "description": "Short, in the user's words"},
             "description": {"type": "string", "description": "What the player gets, and how to tell that it is done"},
-            "kind": kind, "tags": {"type": "array", "items": {"type": "string"}, "description": "A few, such as the system or place it belongs to. Use the ones already in use where they fit"}
+            "kind": kind, "tags": {"type": "array", "items": {"type": "string"}, "description": "A few, such as the system or place it belongs to. Use the ones already in use where they fit"}, "part": {"type": "string", "description": "The part of the design model it belongs to: its title or ID"}
         }), &["title", "description", "kind"]));
+        t.push(tool("design_part", "Add, change or remove a part of the design model, the tree of the game's systems, places, characters, chapters and so on. Without id it adds one. Removing one moves what is in it up. plan_board shows the tree.", json!({
+            "id": {"type": "string", "description": "The part to change: its ID, or its title if only one has it"}, "title": {"type": "string"}, "kind": {"type": "string", "enum": crate::design::plan::parts::KINDS},
+            "summary": {"type": "string", "description": "One or two sentences: what it is for in the game"}, "parent": {"type": "string", "description": "The part it goes inside: title or ID. Empty: at the top"}, "remove": {"type": "boolean"}
+        }), &[]));
         t.push(tool("board_set_status", "Move an issue's card to a Status column on the board (e.g. 'In Progress'). The user confirms first.", json!({"number": {"type": "integer"}, "status": {"type": "string"}}), &["number", "status"]));
     }
     if owner != Owner::Reviewer {
-        t.push(tool("tag_card", "Set the kind of a card on the plan board and add tags to it. A worker can do this only for its own card.", json!({
-            "number": {"type": "integer", "description": "The card's issue number"}, "kind": {"type": "string", "enum": crate::design::plan::CATEGORIES}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags to add"}, "remove": {"type": "array", "items": {"type": "string"}, "description": "Tags to take off"}
-        }), &["number", "kind"]));
+        t.push(tool("tag_card", "Change a card on the plan board: its kind, its tags and the part of the design it belongs to. Leave out what stays. A worker can do this only for its own card.", json!({
+            "number": {"type": "integer", "description": "The card's issue number"}, "kind": {"type": "string", "enum": crate::design::plan::CATEGORIES}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags to add"}, "remove": {"type": "array", "items": {"type": "string"}, "description": "Tags to take off"}, "part": {"type": "string", "description": "Title or ID of a part of the design model"}
+        }), &["number"]));
         t.push(tool("write_design_doc", "Write a design doc, or a new version of one, and link it to cards on the plan board. Without id it makes a new doc, so look at list_artifacts first. Say what the player does and gets, the rules, the numbers and where each comes from, and what is still open. Mark guesses as guesses.", json!({
             "id": {"type": "string", "description": "The doc to change"}, "title": {"type": "string"}, "content": {"type": "string", "description": "The whole doc, in Markdown"},
-            "note": {"type": "string", "description": "What changed, in a few words"}, "cards": {"type": "array", "items": {"type": "integer"}, "description": "Issue numbers of the cards it is about. A worker's own card is always linked"},
+            "note": {"type": "string", "description": "What changed, in a few words"}, "cards": {"type": "array", "items": {"type": "integer"}, "description": "Issue numbers of the cards it is about. A worker's own card is always linked"}, "part": {"type": "string", "description": "Title or ID of the part of the design model it belongs to"},
             "unchanged": {"type": "boolean", "description": "With id and no content: it was checked against what was built, and still holds"}
         }), &[]));
     }
@@ -1186,17 +1190,33 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !crate::design::plan::auto(st, &g.project_id) && !confirm(st, g, &format!("Create issue “{title}” in {} and put it on the board", repo_of(st, g)?)).await? {
                 return Ok("The user declined; nothing was planned.".into());
             }
-            let card = crate::design::plan::NewCard { title: title.into(), body: args["description"].as_str().unwrap_or("").into(), category: args["kind"].as_str().map(Into::into), tags: texts(&args["tags"]) };
+            let card = crate::design::plan::NewCard { title: title.into(), body: args["description"].as_str().unwrap_or("").into(), category: args["kind"].as_str().map(Into::into), tags: texts(&args["tags"]), part: args["part"].as_str().map(Into::into) };
             match crate::design::plan::add(st, &g.project_id, card, "Coordinator", "Planned by the coordinator").await? {
                 Some(n) => Ok(format!("Planned as #{n}. Pass issue: {n} to spawn_worker for the workers you start for it.")),
                 None => Ok("The card is saved, but GitHub couldn't be reached, so it has no number yet. Council tries again by itself: don't plan it a second time. Read plan_board in a few minutes for its number before you start a worker for it.".into()),
             }
         }
+        "design_part" => {
+            use crate::design::plan::parts;
+            let (_, by) = author(st, g);
+            if args["remove"] == true {
+                parts::remove(st, &g.project_id, s(args, "id")?)?;
+                return Ok("Removed. What was in it moved up.".into());
+            }
+            let id = parts::save(st, &g.project_id, serde_json::from_value(args.clone()).context("Give the part's fields as text")?, &by)?;
+            Ok(json!({"id": id}).to_string())
+        }
         "tag_card" => {
             let n = args["number"].as_i64().context("`number` is required")?;
             own_card(st, g, n)?;
             let tags = texts(&args["tags"]);
-            if !crate::design::plan::auto(st, &g.project_id) && !confirm(st, g, &format!("Tag #{n} as {}", [s(args, "kind")?.to_string()].into_iter().chain(tags.clone()).collect::<Vec<_>>().join(", "))).await? {
+            if let Some(part) = args["part"].as_str() {
+                crate::design::plan::parts::file_card(st, &g.project_id, n, part)?;
+            }
+            if args["kind"].is_null() && tags.is_empty() && args["remove"].is_null() {
+                return Ok(format!("Filed #{n}."));
+            }
+            if !crate::design::plan::auto(st, &g.project_id) && !confirm(st, g, &format!("Change the tags of #{n}: {}", args["kind"].as_str().map(String::from).into_iter().chain(tags.clone()).chain(texts(&args["remove"]).into_iter().map(|t| format!("without {t}"))).collect::<Vec<_>>().join(", "))).await? {
                 return Ok("The user declined; the tags weren't changed.".into());
             }
             let (_, by) = author(st, g);
@@ -1212,7 +1232,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if g.owner == Owner::Worker {
                 cards.extend(st.store.thread(&g.thread_id)?.issue);
             }
-            let (id, version) = crate::design::plan::docs::write(st, &g.project_id, crate::design::plan::docs::Write { id, title: args["title"].as_str(), text, note: args["note"].as_str(), cards, backend: &backend, by: &by, thread: Some(&g.thread_id) })?;
+            let (id, version) = crate::design::plan::docs::write(st, &g.project_id, crate::design::plan::docs::Write { id, title: args["title"].as_str(), text, note: args["note"].as_str(), cards, part: args["part"].as_str(), backend: &backend, by: &by, thread: Some(&g.thread_id) })?;
             Ok(json!({"id": id, "version": version}).to_string())
         }
         "board_list" => {

@@ -82,7 +82,7 @@ impl Fix {
     async fn plan(&self) -> Plan { get(&self.st, &self.p, false).await.unwrap() }
     async fn card(&self, n: i64) -> PlanCard { self.plan().await.cards.into_iter().find(|c| c.number == Some(n)).unwrap() }
     async fn feature(&self) -> i64 {
-        add(&self.st, &self.p, NewCard { title: " Fishing  line ".into(), body: "Catch fish.".into(), category: Some("Programming".into()), tags: vec!["fishing".into(), "Fishing".into()] }, "Coordinator", "Planned by the coordinator").await.unwrap().unwrap()
+        add(&self.st, &self.p, NewCard { title: " Fishing  line ".into(), body: "Catch fish.".into(), category: Some("Programming".into()), tags: vec!["fishing".into(), "Fishing".into()], part: None }, "Coordinator", "Planned by the coordinator").await.unwrap().unwrap()
     }
     fn worker(&self, title: &str, issue: Option<i64>, profile: &str) -> String {
         let a = self.st.store.accounts().unwrap().first().map(|a| a.id.clone()).unwrap_or_else(|| self.st.store.add_account(crate::backends::BackendKind::Claude, "A", None).unwrap().id);
@@ -123,6 +123,7 @@ async fn a_feature_goes_from_planned_to_completed() {
     assert_eq!((c.lane, c.category, c.tags.clone(), c.reason.as_str()), (Some("planned"), Some("Programming"), vec!["fishing".to_string()], "Planned by the coordinator"));
 
     let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.is(&w, "queued");
     f.pass().await;
     assert_eq!(f.calls("project-item-edit"), 1, "queued work is still planned");
     f.is(&w, "working");
@@ -181,7 +182,7 @@ async fn an_unanswered_creation_makes_one_issue() {
     let f = fix(&FOUR);
     f.on().await;
     std::fs::write(f.path().join("lose-issue-create"), "").unwrap();
-    let card = NewCard { title: "Bees".into(), body: String::new(), category: None, tags: vec![] };
+    let card = NewCard { title: "Bees".into(), body: String::new(), category: None, tags: vec![], part: None };
     assert_eq!(add(&f.st, &f.p, card, "You", "You asked for it").await.unwrap(), None);
     let waiting = f.plan().await.cards.into_iter().find(|c| c.kind == "waiting").unwrap();
     assert!(waiting.waiting.unwrap().contains("connection lost") && waiting.lane == Some("planned"));
@@ -270,6 +271,9 @@ async fn tags_leave_the_other_labels_alone() {
     tag(&f.st, &f.p, |c| c.id == "PVTI_7", None, &["birds".into()], None, "You").await.unwrap();
     assert_eq!(f.gh()["issues"]["7"]["labels"], json!(["claimed", "birds"]));
     assert_eq!(f.card(7).await.tags, ["birds"]);
+    tag(&f.st, &f.p, |c| c.number == Some(7), Some("Bug"), &[], Some(&[]), "T1").await.unwrap();
+    tag(&f.st, &f.p, |c| c.number == Some(7), None, &["rain".into()], Some(&["birds".into()]), "T1").await.unwrap();
+    assert_eq!(f.gh()["issues"]["7"]["labels"], json!(["claimed", "bug", "rain"]), "a kind that isn't given stays");
 }
 
 #[tokio::test]
@@ -277,7 +281,7 @@ async fn docs_are_checked_when_their_card_is_completed() {
     let f = fix(&FOUR);
     f.on().await;
     let n = f.feature().await;
-    let w = |id: Option<&str>, text: Option<&str>| docs::write(&f.st, &f.p, docs::Write { id, title: Some("Fishing"), text, note: None, cards: vec![n], backend: "claude", by: "Coordinator", thread: None });
+    let w = |id: Option<&str>, text: Option<&str>| docs::write(&f.st, &f.p, docs::Write { id, title: Some("Fishing"), text, note: None, cards: vec![n], part: None, backend: "claude", by: "Coordinator", thread: None });
     let (id, v) = w(None, Some("# Fishing")).unwrap();
     assert_eq!(v, 1);
     let t = f.worker("Fishing", Some(n), "read_only");
@@ -293,4 +297,41 @@ async fn docs_are_checked_when_their_card_is_completed() {
     let other = f.st.store.create_project(&ProjectInput { name: "O".into(), short: "o".into(), ..Default::default() }).unwrap().id;
     assert!(docs::read(&f.st, &other, &id, 1).is_err());
     assert!(get(&f.st, &other, false).await.unwrap().problem.unwrap().contains("no GitHub repository"));
+}
+
+#[tokio::test]
+async fn the_design_model_is_a_tree() {
+    use parts::{all, file_card, file_doc, remove, save, Change};
+    let f = fix(&FOUR);
+    f.plan().await;
+    let part = |title: &str, parent: &str| save(&f.st, &f.p, Change { title: Some(title.into()), kind: Some("world".into()), parent: Some(parent.into()), ..Default::default() }, "Coordinator");
+    let marsh = part("The marsh", "").unwrap();
+    let ferry = part("The ferry", "the marsh").unwrap();
+    let rope = part("The rope", &ferry).unwrap();
+    assert!(part("the Ferry", &marsh).is_err(), "twice in one place");
+    assert!(part("Bridge", "Nowhere").unwrap_err().to_string().contains("The marsh, The ferry"));
+    let into = |id: &str, parent: &str| save(&f.st, &f.p, Change { id: Some(id.into()), parent: Some(parent.into()), ..Default::default() }, "You");
+    assert!(into(&marsh, &rope).is_err() && into(&marsh, &marsh).is_err(), "not inside itself");
+    save(&f.st, &f.p, Change { id: Some(ferry.clone()), summary: Some("Crosses at dusk.".into()), ..Default::default() }, "You").unwrap();
+    let p = all(&f.st, &f.p).unwrap().into_iter().find(|p| p.id == ferry).unwrap();
+    assert_eq!((p.title.as_str(), p.kind.as_str(), p.parent.as_deref(), p.summary.as_str()), ("The ferry", "World", Some(marsh.as_str()), "Crosses at dusk."));
+
+    file_card(&f.st, &f.p, 7, "The ferry").unwrap();
+    assert!(file_card(&f.st, &f.p, 99, "The ferry").is_err());
+    let (doc, _) = docs::write(&f.st, &f.p, docs::Write { id: None, title: Some("Ferry"), text: Some("x"), note: None, cards: vec![], part: Some("The rope"), backend: "claude", by: "C", thread: None }).unwrap();
+    assert_eq!(f.card(7).await.part.as_deref(), Some(ferry.as_str()));
+    assert!(view(&f.st, &f.p).await.unwrap().contains("Crosses at dusk."));
+    // What is in a part moves up when it goes.
+    remove(&f.st, &f.p, &ferry).unwrap();
+    assert_eq!(f.card(7).await.part.as_deref(), Some(marsh.as_str()));
+    assert_eq!(all(&f.st, &f.p).unwrap().iter().find(|p| p.id == rope).unwrap().parent.as_deref(), Some(marsh.as_str()));
+    remove(&f.st, &f.p, &rope).unwrap();
+    assert_eq!(f.plan().await.docs[0].part.as_deref(), Some(marsh.as_str()));
+    file_doc(&f.st, &f.p, &doc, "").unwrap();
+    assert_eq!(f.plan().await.docs[0].part, None);
+    // A card can be planned straight into a part, even before GitHub has it.
+    let n = add(&f.st, &f.p, NewCard { title: "Lanterns".into(), body: String::new(), category: None, tags: vec![], part: Some("The marsh".into()) }, "Coordinator", "Planned").await.unwrap().unwrap();
+    assert_eq!(f.card(n).await.part.as_deref(), Some(marsh.as_str()));
+    let other = f.st.store.create_project(&ProjectInput { name: "O".into(), short: "o".into(), ..Default::default() }).unwrap().id;
+    assert!(remove(&f.st, &other, &marsh).is_err() && file_doc(&f.st, &other, &doc, "").is_err());
 }

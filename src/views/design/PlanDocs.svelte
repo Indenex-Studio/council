@@ -3,7 +3,7 @@
   import { untrack } from "svelte";
   import Markdown from "../../lib/Markdown.svelte";
   import { api, type Project } from "../../lib/api.svelte";
-  import { ago, type Plan } from "../../lib/design/plan";
+  import { ago, flat, treeOf, type Plan, type PlanDoc } from "../../lib/design/plan";
 
   let { plan, project, busy, now, change, open = $bindable(), oncard }: {
     plan: Plan; project: Project; busy: boolean; now: number; change: (what: () => Promise<Plan>) => Promise<boolean>;
@@ -12,7 +12,14 @@
   } = $props();
   const fresh = $derived(open?.startsWith("new") ?? false);
   const doc = $derived(plan.docs.find(d => d.id === open) ?? null);
-  const list = $derived([...plan.docs].sort((a, b) => Number(b.behind !== null) - Number(a.behind !== null) || b.updated_at - a.updated_at));
+  let q = $state("");
+  const nodes = $derived(flat(treeOf(plan)));
+  const partOf = (d: PlanDoc) => nodes.find(n => n.part.id === d.part);
+  const trail = (d: PlanDoc) => { const n = partOf(d); return n ? [...n.path, n.part.id].map(id => plan.parts.find(p => p.id === id)!.title).join(" › ") : ""; };
+  const list = $derived([...plan.docs].filter(d => q.toLowerCase().split(/\s+/).every(w => `${d.title} ${trail(d)} ${d.cards.map(n => card(n)?.title).join(" ")}`.toLowerCase().includes(w)))
+    .sort((a, b) => Number(b.behind !== null) - Number(a.behind !== null) || b.updated_at - a.updated_at));
+  // Filed like the design model: each part that has docs, in its order.
+  const groups = $derived([...nodes.map(n => ({ id: n.part.id, name: "", docs: list.filter(d => d.part === n.part.id) })), { id: "", name: plan.parts.length ? "Not in a part yet" : "", docs: list.filter(d => !partOf(d)) }].filter(g => g.docs.length));
   const card = (n: number) => plan.cards.find(c => c.number === n);
 
   let version = $state(0), text = $state<string | null>(null), problem = $state("");
@@ -54,15 +61,17 @@
       <button disabled={text === null || version !== doc.version} onclick={edit}>Edit</button></div>
     <p class="muted">Last changed by {doc.author}, {ago(doc.updated_at, now)}</p>
     {#if doc.behind !== null}<p class="warn note">#{doc.behind} was completed after this was written. {plan.auto ? "Council asked the coordinator to check it." : "Check whether it still describes the game."}</p>{/if}
+    {#if plan.parts.length}<label class="row file">Part of <select value={doc.part ?? ""} disabled={busy} onchange={e => { const part = e.currentTarget.value || null, id = doc!.id; void change(() => api.designPlanFile(project.id, { doc: id }, part)); }}><option value="">No part yet</option>{#each nodes as n (n.part.id)}<option value={n.part.id}>{"\u2003".repeat(n.path.length)}{n.part.title}</option>{/each}</select></label>{/if}
     {#if doc.cards.length}<p class="row wrap">For {#each doc.cards as n}<button class="chip" onclick={() => oncard(n)} disabled={!card(n)}>{card(n)?.title ?? "#" + n}</button>{/each}</p>{/if}
     {#if problem}<p class="warn">{problem}</p>{:else if text === null}<p class="muted">Opening…</p>{:else}<div class="text"><Markdown {text} projectId={project.id} /></div>{/if}
   </article>
 {:else}
-  <div class="row wrap head"><p class="muted grow">The coordinator and its workers write these as features get planned and built, and check them again once the work is completed. You can edit any of them.</p><button onclick={() => (open = "new")}>New doc</button></div>
-  {#if list.length}
-    <ul>{#each list as d (d.id)}<li><button onclick={() => (open = d.id)}><span class="name"><strong>{d.title}</strong><small>{d.cards.map(n => card(n)?.title ?? "#" + n).join(", ") || "Not linked to a card"}</small></span>
+  <div class="row wrap head"><p class="muted grow">The coordinator and its workers write these as features get planned and built, and check them again once the work is completed. You can edit any of them.</p>{#if plan.docs.length > 1}<input class="find" type="text" bind:value={q} placeholder="Find a doc" aria-label="Find a doc" />{/if}<button onclick={() => (open = "new")}>New doc</button></div>
+  {#each groups as g (g.id)}
+    {#if g.id || g.name}<h3>{g.id ? trail(g.docs[0]) : g.name}</h3>{/if}
+    <ul>{#each g.docs as d (d.id)}<li><button onclick={() => (open = d.id)}><span class="name"><strong>{d.title}</strong><small>{d.cards.map(n => card(n)?.title ?? "#" + n).join(", ") || "Not linked to a card"}</small></span>
       <span class:warn={d.behind !== null}>{d.behind !== null ? `To be checked: #${d.behind} was completed` : "Up to date"}</span><span class="muted">Version {d.version}, {ago(d.updated_at, now)}</span></button></li>{/each}</ul>
-  {:else}<p class="muted">No design docs yet.</p>{/if}
+  {:else}<p class="muted">{plan.docs.length ? "Nothing matches." : "No design docs yet."}</p>{/each}
 {/if}
 
 <style>
@@ -73,7 +82,10 @@
   span.grow { flex: 1; }
   .head p { margin: 0; max-width: 70ch; }
   .head { justify-content: space-between; margin-bottom: 14px; }
-  select { width: auto; }
+  select { width: auto; max-width: 100%; }
+  .find { flex: 0 1 220px; }
+  .file { margin-bottom: 10px; }
+  h3 { margin: 20px 4px 8px; font-size: 15px; }
   ul { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 14px; overflow: hidden; background: var(--surface); }
   li + li { border-top: 1px solid var(--border); }
   li button { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) auto; gap: 20px; align-items: center; width: 100%; padding: 13px 18px; text-align: left; border: none; border-radius: 0; background: none; }

@@ -1,10 +1,12 @@
 // The Plan board for `npm run dev`: an invented game whose cards move by themselves, so the board can be tried. Never part of the app.
-import type { Lane, NewCard, Plan, PlanCard } from "./plan";
+import type { Lane, NewCard, Part, PartChange, Plan, PlanCard } from "./plan";
 
 const now = Date.now(), min = 60_000, repo = "https://github.com/example/sample-game/";
+const PART: Record<number, string> = { 41: "economy", 40: "marsh", 38: "ferryman", 39: "fishing", 36: "heron", 35: "bees", 33: "economy", 31: "crafting", 29: "marsh" };
+const part = (id: string, parent: string | null, kind: Part["kind"], title: string, summary: string): Part => ({ id, parent, kind, title, summary, by: "Coordinator", updated_at: now - 200 * min });
 const card = (number: number, lane: Lane, title: string, category: PlanCard["category"], tags: string[], reason: string, age: number, more: Partial<PlanCard> = {}): PlanCard => ({
   id: "PVTI_" + number, number, title, url: `${repo}issues/${number}`, kind: "issue", open: lane !== "done", lane,
-  column: { planned: "Todo", progress: "In Progress", testing: "Testing", done: "Done" }[lane], reason, category, tags, assignees: [], workers: [], waiting: null, updated_at: now - age * min, ...more,
+  column: { planned: "Todo", progress: "In Progress", testing: "Testing", done: "Done" }[lane], reason, category, tags, assignees: [], workers: [], waiting: null, part: PART[number] ?? null, updated_at: now - age * min, ...more,
 });
 const worker = (number: number, title: string, stage: string, pr: number | null = null) => ({ id: "t" + number, number, title, stage, pr_url: pr ? `${repo}pull/${pr}` : null });
 let plan: Plan = {
@@ -22,9 +24,21 @@ let plan: Plan = {
     card(29, "done", "What the marsh is about", "Design", ["world"], "T8 finished it. There was no code to merge", 1500, { workers: [worker(8, "Marsh concept", "done")] }),
   ],
   docs: [
-    { id: "a5", title: "Hand line fishing", version: 3, author: "T1 Hand line fishing", updated_at: now - 9 * min, cards: [39], behind: null },
-    { id: "a6", title: "Crafting: baskets and bags", version: 2, author: "Coordinator", updated_at: now - 1600 * min, cards: [31], behind: 31 },
-    { id: "a7", title: "The marsh", version: 1, author: "T8 Marsh concept", updated_at: now - 1500 * min, cards: [29], behind: null },
+    { id: "a5", title: "Hand line fishing", version: 3, author: "T1 Hand line fishing", updated_at: now - 9 * min, cards: [39], behind: null, part: "fishing" },
+    { id: "a6", title: "Crafting: baskets and bags", version: 2, author: "Coordinator", updated_at: now - 1600 * min, cards: [31], behind: 31, part: "crafting" },
+    { id: "a7", title: "The marsh", version: 1, author: "T8 Marsh concept", updated_at: now - 1500 * min, cards: [29], behind: null, part: "marsh" },
+  ],
+  parts: [
+    part("world", null, "World", "The reed country", "Where the game takes place: slow water, small islands and few roads."),
+    part("marsh", "world", "World", "The marsh", "The first hour of the game. Wet, quiet and easy to get lost in."),
+    part("heron", "marsh", "Character", "Herons", "They stand still until the player comes close, and show where fish are."),
+    part("systems", null, "System", "Living off the land", "What the player does all day to eat, build and trade."),
+    part("fishing", "systems", "System", "Fishing", "The first food that takes skill."),
+    part("bees", "systems", "System", "Bees and honey", "A slow farm that needs flowers nearby."),
+    part("crafting", "systems", "System", "Crafting", "Reed, bone and wood become tools and bags."),
+    part("economy", "systems", "System", "Markets and prices", "Prices follow what players bring, not a fixed list."),
+    part("story", null, "Chapter", "Chapter 1: The ferry", "The player earns a place on the ferry, and learns who runs the river."),
+    part("ferryman", "story", "Character", "The ferryman", "Speaks little. Knows everyone."),
   ],
   log: [
     { id: 5, number: 41, title: "Night market with travelling traders", text: "Added to Planned, tagged Design, economy and world", why: "You asked for it", by: "Coordinator", at: now - 6 * min },
@@ -75,12 +89,12 @@ function play(id: string, title: string, changed: () => void) {
   const at = (seconds: number, run: () => void) => setTimeout(() => { run(); changed(); }, seconds * 1000);
   at(3, () => {
     const c = plan.cards.find(x => x.id === id);
-    if (c && !c.category) { put(id, { category: "Programming", tags: [...c.tags, "new"] }); say(c.number, title, "Tagged Programming and new", "Sorted by the coordinator", "Coordinator"); }
+    if (c && !c.category) { put(id, { category: "Programming", tags: [...c.tags, "new"], part: "systems" }); say(c.number, title, "Tagged Programming and new, filed under Living off the land", "Sorted by the coordinator", "Coordinator"); }
   });
   at(6, () => {
     const doc = "d" + n;
     planDocs[doc] = [`# ${title}\n\n**For the player:** to be written with you.\n\n## Still open\n- What should it cost?`];
-    plan = { ...plan, docs: [{ id: doc, title, version: 1, author: "Coordinator", updated_at: Date.now(), cards: [plan.cards.find(x => x.id === id)?.number ?? 0], behind: null }, ...plan.docs] };
+    plan = { ...plan, docs: [{ id: doc, title, version: 1, author: "Coordinator", updated_at: Date.now(), cards: [plan.cards.find(x => x.id === id)?.number ?? 0], behind: null, part: "systems" }, ...plan.docs] };
   });
   at(9, () => step(id, "progress", `T${n} is working on it`, w("running")));
   at(18, () => step(id, "testing", `T${n}'s work is being reviewed`, w("in_review", true)));
@@ -107,10 +121,27 @@ export async function mockPlan(cmd: string, a: Record<string, unknown>, changed:
     case "design_plan_doc_save": {
       const id = a.id ? String(a.id) : "d" + Date.now(), old = plan.docs.find(d => d.id === id), title = String(a.title);
       planDocs[id] = [...(planDocs[id] ?? []), String(a.text)];
-      const doc = { id, title, version: planDocs[id].length, author: "You", updated_at: Date.now(), cards: old?.cards ?? (a.number ? [Number(a.number)] : []), behind: null };
+      const doc = { id, title, version: planDocs[id].length, author: "You", updated_at: Date.now(), cards: old?.cards ?? (a.number ? [Number(a.number)] : []), behind: null, part: old?.part ?? null };
       plan = { ...plan, docs: [doc, ...plan.docs.filter(d => d.id !== id)] };
       return plan;
     }
+    case "design_plan_part_save": {
+      const p = a.part as PartChange, old = plan.parts.find(x => x.id === p.id);
+      const next = { ...(old ?? part("p" + Date.now(), null, "System", "", "")), ...p, id: old?.id ?? "p" + Date.now(), parent: p.parent === undefined ? old?.parent ?? null : p.parent || null, by: "You", updated_at: Date.now() };
+      plan = { ...plan, parts: old && old.parent === next.parent ? plan.parts.map(x => x.id === next.id ? next : x) : [...plan.parts.filter(x => x.id !== next.id), next] };
+      return plan;
+    }
+    case "design_plan_part_remove": {
+      const up = plan.parts.find(x => x.id === a.id)?.parent ?? null, moved = <T extends { part: string | null }>(x: T) => x.part === a.id ? { ...x, part: up } : x;
+      plan = { ...plan, parts: plan.parts.filter(x => x.id !== a.id).map(x => x.parent === a.id ? { ...x, parent: up } : x), cards: plan.cards.map(moved), docs: plan.docs.map(moved) };
+      return plan;
+    }
+    case "design_plan_file": {
+      const to = a.part ? String(a.part) : null;
+      plan = { ...plan, cards: plan.cards.map(c => a.number && c.number === a.number ? { ...c, part: to } : c), docs: plan.docs.map(d => a.doc && d.id === a.doc ? { ...d, part: to } : d) };
+      return plan;
+    }
+    case "design_plan_arrange": return null;
     case "design_plan_tag": put(String(a.id), { category: a.category as PlanCard["category"], tags: a.tags as string[] }); return plan;
   }
 }

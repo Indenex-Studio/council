@@ -2,7 +2,7 @@
   // One card: where it is and why, who works on it, its docs, and what a person can change.
   import { onMount } from "svelte";
   import { api, type Project } from "../../lib/api.svelte";
-  import { CATEGORIES, LANES, ago, laneName, stageOf, tagsOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
+  import { CATEGORIES, LANES, ago, laneName, flat, stageOf, tagsOf, treeOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
   import type { Evidence } from "../../lib/design/types";
   import { openWorker } from "../../lib/threadLinks";
 
@@ -63,6 +63,11 @@
     {#if asking === "done"}<p role="status">The coordinator was asked to start on it.</p>{:else}<button class="primary" disabled={!!asking} onclick={start}>Start work on it</button>{/if}
   {/if}
 
+  {#if card.number}
+    <label class="move">Part of<select value={card.part ?? ""} disabled={busy || !plan.parts.length} onchange={e => { const el = e.currentTarget; void change(() => api.designPlanFile(project.id, { number: card.number! }, el.value || null)).then(ok => { if (!ok) el.value = card.part ?? ""; }); }}>
+      <option value="">{plan.parts.length ? "No part yet" : "The design model has no parts yet"}</option>{#each flat(treeOf(plan)) as n (n.part.id)}<option value={n.part.id}>{"\u2003".repeat(n.path.length)}{n.part.title}</option>{/each}</select></label>
+  {/if}
+
   <h3>Kind and tags</h3>
   {#if editing}
     <form onsubmit={save}>
@@ -101,6 +106,7 @@
   h2 { font-size: 19px; line-height: 1.35; margin: 6px 0; overflow-wrap: anywhere; outline: none; }
   h3 { font-size: 14px; margin: 20px 0 6px; font-weight: 650; }
   p { margin: 4px 0; }
+  .move select { min-width: 0; }
   .move { display: flex; align-items: center; gap: 10px; margin-top: 10px; white-space: nowrap; }
   ul, ol { list-style: none; margin: 0; padding: 0; }
   ol { display: grid; gap: 10px; font-size: 14px; }
