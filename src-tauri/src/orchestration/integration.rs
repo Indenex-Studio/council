@@ -1537,7 +1537,7 @@ async fn check_mcp_launches(upgrade_queued: bool) {
             .unwrap();
         Arc::get_mut(&mut st).unwrap().store = Store::open(&db).unwrap();
         let version: i64 = st.store.conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         projects::coordinator::start_queued(&st, &st.sink()).await;
         let held = st.store.thread(id).unwrap();
         assert_eq!(held.status, "queued");

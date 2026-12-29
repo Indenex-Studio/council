@@ -1,5 +1,6 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
 import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
+import type { DesignState, Entry as DesignEntry, EntryDataOf, EntryKind, Evidence, ImportPreview, StoredFile } from "./design/types";
 import { forgetHistory } from "./historyCache";
 import { readGroupList } from "./groupLists";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
@@ -1159,6 +1160,31 @@ export const api = {
   runnersMove: (to: string) => invoke<string>("runners_move", { to }),
   runnersRule: () => invoke<{ rule: string; path: string }>("runners_rule"),
   runnersPatterns: (patterns: string[]) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("runners_patterns", { patterns }),
+  // The Design Studio (src/lib/design, src-tauri/src/design). Everything it reads was imported before; nothing is written back.
+  designGet: (projectId: string) => invoke<DesignState>("design_get", { projectId }),
+  designEnable: (projectId: string, enabled: boolean) => invoke<DesignState>("design_enable", { projectId, enabled }),
+  /** Reads and checks a folder on this computer, and saves nothing. */
+  designPreview: (projectId: string, path: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<ImportPreview>("design_preview", { projectId, path }),
+  /** Imports the folder as a new revision and opens it. Fails when it no longer is what the preview showed. */
+  designImport: (projectId: string, path: string, revision: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<DesignState>("design_import", { projectId, path, revision }),
+  /** Stops a running preview or import. Nothing of it is kept. */
+  designCancel: (projectId: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("design_cancel", { projectId }),
+  /** Opens another stored revision, for example to go back. */
+  designSwitch: (projectId: string, revision: string) => invoke<DesignState>("design_switch", { projectId, revision }),
+  /** Removes Council's copies of the imported files. Notes and decisions stay, and so do the source files. */
+  designClear: (projectId: string) => invoke<DesignState>("design_clear", { projectId }),
+  designFiles: (projectId: string, revision: string) => invoke<StoredFile[]>("design_files", { projectId, revision }),
+  /** The texts of stored JSON, CSV and Markdown files, in the order asked for. */
+  designTexts: (projectId: string, revision: string, paths: string[]) => invoke<string[]>("design_texts", { projectId, revision, paths }),
+  /** A stored picture or video as a data URL. */
+  designMedia: (projectId: string, revision: string, path: string) => invoke<string>("design_media", { projectId, revision, path }),
+  designEntrySave: <K extends EntryKind>(projectId: string, entry: { id: string | null; kind: K; subject: string | null; revision: string; data: EntryDataOf[K] }) =>
+    invoke<DesignEntry<K>>("design_entry_save", { projectId, entry }),
+  designEntryDelete: (projectId: string, id: string) => invoke<void>("design_entry_delete", { projectId, id }),
+  /** Writes an export (.md, .json or .csv) to a path the person chose in the Save dialog. */
+  designExport: (path: string, text: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("design_export", { path, text }),
+  /** What GitHub says about links in the project's own repository. Read-only. */
+  designEvidence: (projectId: string, urls: string[], refresh = false) => invoke<Evidence[]>("design_evidence", { projectId, urls, refresh }),
   selftestMode: () => invoke<string | null>("selftest_mode"),
   selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
   selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),

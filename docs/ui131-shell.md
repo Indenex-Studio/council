@@ -4,6 +4,7 @@ T616 owns the two header rows, project picker, thread rail, activity pane and na
 The project picker opens project chat by default. Choosing a project-only destination from
 Ask first opens the picker and continues to that destination. The mark opens threads and
 settings on small screens. The ten workspace buttons stay in the scrolling header.
+Projects that turned the Design Studio on ([design-studio.md](design-studio.md)) get an eleventh, last.
 At 950 CSS pixels and below, the two side panes collapse.
 
 ## Integration
