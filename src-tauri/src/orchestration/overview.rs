@@ -30,6 +30,8 @@ pub struct Overview {
     /// The other computers from Settings → Devices. Only their workers are known here.
     pub devices: Vec<Device>,
     pub accounts: Vec<Account>,
+    /// How often the connection to Codex is lost, since Council keeps it.
+    pub codex: crate::projects::codex_health::Health,
 }
 
 #[derive(Debug, Serialize)]
@@ -220,6 +222,7 @@ pub fn read(st: &AppState) -> Result<Overview> {
         computer,
         devices,
         accounts,
+        codex: crate::projects::codex_health::read(&st.store)?,
     })
 }
 

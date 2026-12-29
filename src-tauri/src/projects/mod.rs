@@ -14,6 +14,7 @@ mod cloud_failure;
 pub mod claude_cloud;
 pub(crate) mod auto_publish;
 mod clear_sweep;
+pub(crate) mod codex_health;
 mod codex_progress;
 pub mod coordinator;
 pub(crate) mod delivery;
@@ -102,6 +103,9 @@ pub fn request_opened(st: &AppState, request: coordinator::WaitingRequest) {
     }
 }
 
+/// What a local session is told when it goes on after a restart of Council.
+pub(crate) const RESTARTED: &str = "Council restarted while you were working. Continue where you left off; check `git status` first.";
+
 /// Resume only interrupted workers when enabled (Settings → Workers). Codex gets a local,
 /// deadline-bound observer and a project timeline notice, never a prompt.
 pub async fn resume_interrupted(st: &Arc<AppState>) {
@@ -147,7 +151,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
             }
             continue;
         }
-        let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
+        let msg = (!t.cloud).then(|| RESTARTED.to_string());
         let what = match resume(st.clone(), sink.clone(), &id, msg).await {
             Ok(()) => "was resumed after Council restarted.".to_string(),
             Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),
@@ -2603,7 +2607,7 @@ done
         stop_and_wait(&st, &t.id).await;
     }
 
-    async fn wait_status(st: &AppState, id: &str, want: &[&str]) -> String {
+    pub(super) async fn wait_status(st: &AppState, id: &str, want: &[&str]) -> String {
         for _ in 0..200 {
             let s = st.store.thread(id).unwrap().status;
             if want.contains(&s.as_str()) {
@@ -3461,7 +3465,7 @@ done
         assert!(changes(&st, &th.id).unwrap_err().to_string().contains("cloud worker"));
     }
 
-    fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
+    pub(super) fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
         NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
     }

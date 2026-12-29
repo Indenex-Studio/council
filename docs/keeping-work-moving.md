@@ -144,6 +144,30 @@ left alone for five minutes, so no other step sends it a second one.
 - **Cloud launches** that wait for GitHub start again at once, and aren't given up during a drop. A try that
   a returning connection starts is extra, so a flapping one doesn't use up the launch's own.
 
+## Watching Codex's connection
+
+Settings → Optimization → **Codex connection** counts the Codex sessions that lost their connection, by
+role (coordinator, lead, worker, reviewer) and by the versions of Council and Codex, so a change in either shows
+whether it helped. "Answered later" counts the lost ones whose answer reached Council after all. The list
+below the table has the latest losses, with their cause, how long the turn had run and how long nothing
+had come. It is on this computer only, not on Council Remote.
+
+`projects/codex_health.rs` keeps one row per Codex turn (`codex_turns`), with IDs, times and Council's own
+labels, and nothing a CLI printed. Cloud sessions from before that are counted from the loss notices in
+their timelines and shown as "Earlier". Losses from before Council wrote such notices aren't known.
+"Lost" says nothing about the task, which may have finished at Codex. Sessions on this computer count as
+lost when their turn failed on a lost connection.
+
+In trials with codex-cli 0.178.0, 7 of 8 long Codex cloud turns lost their connection 4 to 5 minutes in,
+while the task went on. Writing messages meanwhile didn't prevent it, nor did splitting a long command into
+short ones. The cause is unknown.
+
+A reviewer is given what the worker was told after its task (`later_instructions` in
+`projects/autopilot.rs`), so that it doesn't fail work that a later message asked for.
+
+A Codex cloud worker that ends its turn with a question, without `COUNCIL_READY:`, isn't told to push.
+Its lead hears the question, or the coordinator hears of the turn's end.
+
 ## Merging
 
 Council clears pull requests and the repository's own workflow merges them. That robot can stop short:

@@ -429,7 +429,7 @@ pub fn connection_lost(msg: &str) -> bool {
         && (code.is_some() || ["no internet route", "check your connection", "connection error", "unable to connect", "network is unreachable",
             "waiting for network", "ehostunreach", "enetunreach", "enotfound", "eai_again", "econnrefused", "econnreset", "etimedout",
             "socket hang up", "fetch failed", "connection reset", "connection closed", "request timed out", "stream disconnected",
-            "stream closed before", "overloaded", "service unavailable"]
+            "stream closed before", "connection failed:", "error while reading the server response", "overloaded", "service unavailable"]
             .iter().any(|k| m.contains(k)))
 }
 
@@ -441,7 +441,8 @@ mod tests {
     fn a_lost_connection_is_told_from_other_errors() {
         for m in ["API Error: No internet route — check your connection or VPN (EHOSTUNREACH)", "API Error: Connection error.",
             "API Error: 503 Service Unavailable", "API Error: Request timed out.", "unexpected status 502 Bad Gateway: x", "TypeError: fetch failed",
-            "API Error: 529 {\"type\":\"overloaded_error\"}", "stream disconnected before completion: error sending request"] {
+            "API Error: 529 {\"type\":\"overloaded_error\"}", "stream disconnected before completion: error sending request",
+            "Connection failed: error sending request for url (https://example.com)", "Error while reading the server response: error decoding response body, request id: r1"] {
             assert!(connection_lost(m), "{m}");
         }
         for m in ["API Error: 400 prompt is too long", "You've hit your weekly limit", "Please run /login · API Error: 401 unauthorized", "The turn failed", "interrupted",

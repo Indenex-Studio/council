@@ -6,6 +6,7 @@
   import { api, isRemote, type Overview, type OverviewAccount, type OverviewProject } from "../api.svelte";
   import { ago } from "../dashboardLayout";
   import BackendMark from "../BackendMark.svelte";
+  import CodexConnection from "./CodexConnection.svelte";
 
   let data = $state.raw<Overview | null>(null);
   let err = $state<string | null>(null);
@@ -200,6 +201,8 @@
   {:else}
     <p class="small muted">No accounts yet. Add one under Accounts.</p>
   {/if}
+
+  <CodexConnection codex={data.codex} {now} open={openWorker} />
 {/if}
 
 <style>
