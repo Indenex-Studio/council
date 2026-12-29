@@ -13,7 +13,7 @@
 use super::{coordinator, delivery, instructions, note, Boxed, Sink, Thread};
 use crate::mcp::Grant;
 use crate::state::AppState;
-use crate::store::{now_ms, Store};
+use crate::store::{now_ms, Project, Store};
 use anyhow::{bail, ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -100,12 +100,26 @@ fn accepted(store: &Store, worker: &str) -> Result<bool> {
 
 // ---- starting ------------------------------------------------------------------------------------
 
-/// Check `spawn_worker` with `lead`, and make it the one kind of start a lead has: read-only, here.
-pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value, Value)> {
-    ensure!(st.settings().local_leads, "Local leads are off. The user can turn them on in Settings → Workers. Start the worker itself instead");
+/// Whether a new lead could do its work here. The coordinator hears of leads only then.
+pub(super) fn can_start(st: &AppState, project: &Project) -> Result<()> {
+    let s = st.settings();
+    ensure!(s.local_leads, "Local leads are off. The user can turn them on in Settings → Workers. Start the worker itself instead");
     ensure!(delivery::on(st), "A lead needs \"One worker owns each deliverable\" (Settings → Workers), because the cloud worker it starts has to own the work");
     ensure!(super::autopilot::enabled(st), "A lead needs Handoffs (Settings → Workers), because Council does its waiting");
-    ensure!(st.store.project(project)?.github_repo.is_some(), "A lead works through cloud workers, and this project isn't on GitHub");
+    ensure!(s.github_enabled, "A lead works through cloud workers, and GitHub features are off (Settings → Git and GitHub). Start the worker itself instead");
+    ensure!(project.github_repo.is_some(), "A lead works through cloud workers, and this project isn't on GitHub");
+    ensure!(cloud(st, project, "claude") || cloud(st, project, "codex"), "A lead works through cloud workers. Cloud first is off (Settings → Workers), and this project's workers don't run in the cloud either. Start the worker itself instead");
+    Ok(())
+}
+
+/// Whether the user lets Council put this provider's work in the cloud.
+fn cloud(st: &AppState, project: &Project, provider: &str) -> bool {
+    st.settings().cloud_first || if provider == "claude" { project.worker_tools.claude_cloud_default } else { project.worker_tools.cloud_default }
+}
+
+/// Check `spawn_worker` with `lead`, and make it the one kind of start a lead has: read-only, here.
+pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value, Value)> {
+    can_start(st, &st.store.project(project)?)?;
     for key in ["review_of", "part_of", "output", "why_parallel", "files", "scope", "visual", "cloud", "hold_pr", "start_from_branch", "permission_profile", "device"] {
         ensure!(args.get(key).is_none(), "Leave out {key} for a lead. It writes nothing: put what its cloud workers need in the task");
     }
@@ -159,6 +173,8 @@ pub(crate) fn request(st: &AppState, g: &Grant, args: &Value) -> Result<Value> {
     if args.get("backend").is_none() && claude_web(st, &g.project_id)? {
         o.insert("backend".into(), json!("claude"));
     }
+    let provider = o.get("backend").and_then(Value::as_str).unwrap_or("codex");
+    ensure!(cloud(st, &st.store.project(&g.project_id)?, provider), "Your workers run in the cloud, and the user doesn't let {provider} work run there: Cloud first is off (Settings → Workers), and so is this project's own setting. End your turn with a line `{REPORT}` that says so");
     let mine = led(&st.store, &g.thread_id)?;
     ensure!(mine.len() < MAX_WORKERS, "You already started {MAX_WORKERS} workers, which is the most for one lead. Tell the coordinator what is still missing");
     let mut owner = None;

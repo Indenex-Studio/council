@@ -651,3 +651,38 @@ async fn a_leads_worker_goes_where_the_rules_allow() {
     let row = r.call(Owner::Lead, &lead.id, "spawn_worker", args).await.unwrap();
     assert_eq!((&row["provider"], &row["cloud"]), (&json!("codex"), &json!(true)));
 }
+
+/// A lead that couldn't start a worker would only waste its turn, and Cloud first off means here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_needs_github_and_leave_to_use_the_cloud() {
+    let r = rig();
+    let project = |web: bool, codex: bool| {
+        let mut config = project_input(&r.st.store.project(&r.project.id).unwrap());
+        (config.worker_tools.claude_cloud_default, config.worker_tools.cloud_default) = (web, codex);
+        update_project(&r.st, &r.project.id, config).unwrap()
+    };
+    let set = |github: bool, cloud_first: bool| {
+        let mut s = r.st.settings.write().unwrap();
+        (s.github_enabled, s.cloud_first) = (github, cloud_first);
+    };
+    let args = json!({"title": "Lead", "task": "Lead it", "backend": "claude", "lead": true});
+    for (github, cloud_first, web, codex, why) in [
+        (false, true, true, false, "GitHub features are off"),
+        (true, false, false, false, "Cloud first is off"),
+        (true, true, false, false, ""),
+        (true, false, true, false, ""),
+        (true, false, false, true, ""),
+    ] {
+        let p = project(web, codex);
+        set(github, cloud_first);
+        assert_eq!(coordinator::prompt(&r.st, &p, "coordinator").contains("lead=true"), why.is_empty(), "github {github}, cloud first {cloud_first}, web {web}, codex {codex}");
+        if !why.is_empty() {
+            r.refused(Owner::Coordinator, "planner", "spawn_worker", args.clone(), why).await;
+        }
+    }
+    // Only the Codex workers of this project may run in the cloud, so a lead's Claude worker may not.
+    let lead = r.lead(json!({})).await;
+    r.refused(Owner::Lead, &lead.id, "spawn_worker", owner_args(), "doesn't let claude work run there").await;
+    project(true, false);
+    r.owner(&lead.id).await;
+}
