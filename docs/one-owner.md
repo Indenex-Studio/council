@@ -35,7 +35,8 @@ provider can still arrive. A `cleared` label that arrives this way is taken off 
 issues stay as they are, except for what you change yourself: the coordinator's tools refuse to change them. Only your own click opens a pull
 request in a paused project. **Resume**
 reads branches and verdicts again before anything starts. In Remote there is no button: ask the
-coordinator to pause.
+coordinator to pause. Paired devices can read the
+deliverables, for the feature list.
 
 ## What Council enforces
 

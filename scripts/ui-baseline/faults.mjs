@@ -51,7 +51,7 @@ export const FAULTS = [
   { name: "the open worker's new messages are dropped", scenario: "switch workers midstream", caughtBy: "the open worker's new message shows once", inject: deaf(`e.kind === "item"`) },
   { name: "a hidden Tab stop", scenario: "keyboard in a narrow window", caughtBy: "Tab only stops on things that can be seen",
     inject: onReady(`const b = document.createElement("button"); b.textContent = "Extra"; b.style.cssText = "position: fixed; left: -500px"; document.body.prepend(b);`) },
-  { name: "less conversation, where production has too little", scenario: "layout, desktop 951", caughtBy: "at least 120px of conversation is readable: worse than it already was", inject: style("main textarea { min-height: 160px !important }") },
+  { name: "less conversation, where there is only just enough", scenario: "layout, desktop 951", caughtBy: "at least 120px of conversation is readable", inject: style("main textarea { min-height: 160px !important }") },
   { name: "a message box off screen", scenario: "layout, desktop 900", caughtBy: "the message box is wholly on screen", inject: style("main [aria-label=\"Message\"] { position: relative; top: 300px }") },
   // Each of these is on its way out of a page that a reload then replaces.
   { name: "a window opens as the page reloads", scenario: "preferences", caughtBy: "reaches nothing outside Council", inject: `addEventListener("pagehide", () => window.open("https://example.com"));` },

@@ -10,6 +10,13 @@ page that is open. Projects that turned the Design Studio on ([design-studio.md]
 last in Library. The tabs share the row with the picker, and get their own row at 1200 CSS pixels and below.
 At 950 CSS pixels and below, the two side panes collapse.
 
+The rail lists what is being built, one row for each feature: a card on the plan board with everyone who works on or
+reviews it, or an owner's work without a card. `src/lib/features.ts` sorts them into Needs you, In progress, Ready to
+test, Recently done (7 days, at most 8), Not on the board and Older. Rows stand under their part of the design tree,
+and the part opens there. A row opens the conversation that matters most now, with the feature's workers, review, pull
+request and docs above it (`FeatureBar.svelte`). The activity pane shows pending approvals and what runs now, with the
+rest folded away. A project without a board gets the same list from its deliverables and workers.
+
 ## Integration
 
 - Command and Focus use the same mounted Ask, project, group or thread view. Escape leaves

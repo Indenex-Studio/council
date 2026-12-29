@@ -128,6 +128,7 @@ it("keeps a stopped task with an unconfirmed launch in the Active list", async (
 
 it("keeps the hold in the list and in Activity when a newer worker record arrives before the dashboard", async () => {
   await start();
+  localStorage.setItem("council.notRunning", "open");
   const pane = mount(WorkersPane, { target: root });
   try {
     flushSync(() => {
@@ -144,6 +145,7 @@ it("keeps the hold in the list and in Activity when a newer worker record arrive
     expect(clean(root.querySelector(".wrow .status"))).toContain("On hold");
   } finally {
     await unmount(pane);
+    localStorage.removeItem("council.notRunning");
   }
 });
 

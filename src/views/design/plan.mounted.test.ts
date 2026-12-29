@@ -4,6 +4,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { api, type Project } from "../../lib/api.svelte";
 import type { Lane, Part, Plan, PlanCard } from "../../lib/design/plan";
 import { Studio } from "../../lib/design/studio.svelte";
+import { planLink } from "../../lib/design/openPlan.svelte";
 import PlanView from "./Plan.svelte";
 
 const project = { id: "p", name: "Sample" } as Project;
@@ -135,4 +136,18 @@ it("gives up a card that never reached GitHub", async () => {
   await press("Don't add it");
   expect(drop).toHaveBeenCalledWith("p", "w");
   expect(target.querySelector(".details")).toBeNull();
+});
+
+it("goes to the card or the part that a link names, once", async () => {
+  planLink.to = { projectId: "p", part: "marsh" };
+  await show(plan());
+  expect(node("The marsh").classList.contains("open")).toBe(true);
+  expect(planLink.to).toBeNull();
+  planLink.to = { projectId: "other", card: "c1" };
+  await settle();
+  expect(planLink.to, "left for that project").not.toBeNull();
+  planLink.to = { projectId: "p", card: "c2" };
+  await settle();
+  expect(target.textContent).toContain("#2");
+  expect(button("Close")).toBeTruthy();
 });

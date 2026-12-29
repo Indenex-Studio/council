@@ -2,6 +2,7 @@
   import { app } from "./state.svelte";
   import { chat } from "./chat.svelte";
   import { projects, cloudListDetail, elapsed } from "./projects.svelte";
+  import { isRunning } from "./features";
   import { byNeed, isFinished } from "./reviewers";
   import BackendMark from "./BackendMark.svelte";
   import PendingApprovals from "./PendingApprovals.svelte";
@@ -23,13 +24,6 @@
     }
   }
 
-  const KINDS = [["all", "All"], ["workers", "Workers"], ["reviewers", "Reviewers"]] as const;
-  type Kind = (typeof KINDS)[number][0];
-  let kind = $state<Kind>((() => { try { return KINDS.find(([k]) => k === localStorage.getItem("council.workerKind"))?.[0] ?? "all"; } catch { return "all"; } })());
-  function show(k: Kind) {
-    kind = k;
-    try { localStorage.setItem("council.workerKind", k); } catch { /* not kept */ }
-  }
   const openProject = $derived(app.view.kind === "project" ? app.view.id : app.view.kind === "thread" ? app.view.projectId : null);
   const activeThread = $derived(app.view.kind === "thread" ? app.view.id : null);
   const today = $derived(new Date(chat.now).toDateString());
@@ -67,22 +61,29 @@
     });
   });
   type Row = (typeof rows)[number];
-  const matches = (r: Row, k: Kind) => k === "all" || (r.item.role === "Reviewer") === (k === "reviewers");
-  const count = (k: Kind) => rows.filter(r => !r.finished && matches(r, k)).length;
   const first = (a: Row, b: Row) => +(b.w.thread.project_id === openProject) - +(a.w.thread.project_id === openProject);
-  const current = $derived(rows.filter(r => !r.finished && matches(r, kind)).sort((a, b) => first(a, b) || byNeed(a.w, b.w)));
-  const finished = $derived(rows.filter(r => r.finished && matches(r, kind)).sort((a, b) =>
+  const live = $derived(rows.filter(r => !r.finished).sort((a, b) => first(a, b) || byNeed(a.w, b.w)));
+  const running = $derived(live.filter(r => isRunning(r.w.thread)));
+  // What waits, stopped or needs you is in the feature list. Here it is folded away.
+  const resting = $derived(live.filter(r => !isRunning(r.w.thread)));
+  const finished = $derived(rows.filter(r => r.finished).sort((a, b) =>
     first(a, b) || (b.w.thread.updated_at ?? 0) - (a.w.thread.updated_at ?? 0)));
   const selected = (r: Row) => r.item.id === activeThread && r.w.thread.project_id === openProject;
+  let openResting = $state((() => { try { return localStorage.getItem("council.notRunning") === "open"; } catch { return false; } })());
+  function toggleResting() {
+    openResting = !openResting;
+    try { localStorage.setItem("council.notRunning", openResting ? "open" : ""); } catch { /* not kept */ }
+  }
   let openFinished = $state<boolean | null>(null);
   const showFinished = $derived(openFinished ?? finished.some(selected));
 
   // Follow the selected thread by default. Manual paging survives incoming
-  // worker snapshots but resets on a new selection or role filter.
+  // worker snapshots but resets on a new selection.
   const PAGE = 12;
-  const scope = $derived({ openProject, activeThread, kind });
+  const scope = $derived({ openProject, activeThread });
   type Page = { scope: typeof scope; start: number };
   let activePage = $state.raw<Page | null>(null);
+  let restingPage = $state.raw<Page | null>(null);
   let finishedPage = $state.raw<Page | null>(null);
   function page(list: Row[], request: Page | null) {
     const start = request?.scope === scope
@@ -90,7 +91,8 @@
       : Math.max(0, Math.floor(list.findIndex(selected) / PAGE) * PAGE);
     return { start, total: list.length, items: list.slice(start, start + PAGE) };
   }
-  const active = $derived(page(current, activePage));
+  const active = $derived(page(running, activePage));
+  const waiting = $derived(page(resting, restingPage));
   const past = $derived(page(finished, finishedPage));
 </script>
 
@@ -148,21 +150,23 @@
     </div>
   {/if}
   <div class="rows">
-    {#each p.items as r (r.w.thread.project_id + "/" + r.item.id)}{@render card(r)}{:else}<p class="muted small">Nothing open here.</p>{/each}
+    {#each p.items as r (r.w.thread.project_id + "/" + r.item.id)}{@render card(r)}{:else}<p class="muted small">Nothing is running.</p>{/each}
   </div>
 {/snippet}
 {#if projects.workers.length === 0}
   <p class="muted small">No workers yet. Open a project and start a thread.</p>
 {:else}
-  <div class="kinds" role="group" aria-label="Show">
-    {#each KINDS as [k, label] (k)}
-      <button class="ghost small kind" class:on={kind === k} aria-pressed={kind === k} onclick={() => show(k)}>{label} <span>{count(k)}</span></button>
-    {/each}
+  <div class="kinds">
+    <h2>Running now <span class="muted">{running.length}</span></h2>
     <button class="ghost toggle" title="Show activity, account, device, branch and elapsed time" aria-label="Worker details" aria-pressed={details} onclick={() => (details = !details)}>
       <WorkerIcon name="monitor" />
     </button>
   </div>
   {@render feed(active, "active", next => activePage = next)}
+  {#if resting.length}
+    <button class="ghost small fin" aria-expanded={openResting} onclick={toggleResting}><span aria-hidden="true">{openResting ? "▾" : "▸"}</span> Not running <span class="muted">{resting.length}</span></button>
+    {#if openResting}{@render feed(waiting, "waiting", next => restingPage = next)}{/if}
+  {/if}
   {#if finished.length}
     <button class="ghost small fin" aria-expanded={showFinished} onclick={() => (openFinished = !showFinished)}><span aria-hidden="true">{showFinished ? "▾" : "▸"}</span> Finished <span class="muted">{finished.length}</span></button>
     {#if showFinished}{@render feed(past, "finished", next => finishedPage = next)}{/if}
@@ -182,8 +186,8 @@
 <style>
   button:focus-visible, select:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
   .kinds { display: flex; align-items: center; gap: 2px; margin-bottom: 4px; }
-  .kind { padding: 5px 7px; color: var(--muted); font-weight: 550; }
-  .kind.on { color: var(--accent); }
+  .kinds h2 { margin: 0; font-size: 13.5px; }
+  .kinds h2 span { margin-left: 4px; font-weight: 450; }
   .kinds .toggle { margin-left: auto; }
   .pager button, .toggle { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; color: var(--accent); }
   .toggle[aria-pressed="true"] { background: var(--selected); }

@@ -112,6 +112,7 @@ beforeAll(async () => {
   vi.mocked(invoke).mockImplementation(async (cmd, args) => {
     if (cmd === "workers_list") return structuredClone(rows);
     if (cmd === "project_group_chats") return [];
+    if (cmd === "project_delivery") return { enabled: true, paused: null, deliverables: [] };
     if (cmd === "thread_get") {
       const row = rows.find(w => w.thread.id === (args as { id: string }).id)!;
       return {
@@ -139,7 +140,7 @@ beforeAll(async () => {
   flushSync();
   expect(buttons(".wrow")).toHaveLength(11);
   expect(buttons(".thr")).toHaveLength(8);
-  buttons(".grp").find(b => text(b).includes("Reviews & research"))!.click();
+  buttons(".grp").find(b => text(b).includes("Recently done"))!.click();
   flushSync();
   expect(buttons(".thr")).toHaveLength(11);
   initial = await visit(1);
@@ -165,7 +166,7 @@ afterAll(async () => {
   if (opened) await unmount(opened);
   for (const component of lists) await unmount(component);
   root.remove();
-  localStorage.removeItem("council.threadGroups");
+  localStorage.removeItem("council.sections");
   forgetHistory(null);
   vi.useRealTimers();
   vi.unstubAllGlobals();
