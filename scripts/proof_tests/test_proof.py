@@ -26,8 +26,6 @@ class Counting(unittest.TestCase):
     def test_failures_and_empty_runs_count_nothing(self):
         self.assertEqual(proof.tests_run("test result: FAILED. 12 passed; 1 failed; 0 ignored\n", proof.CARGO), (0, 0))
         self.assertEqual(proof.tests_run("test result: ok. 0 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 1.0s\n", proof.CARGO), (0, 9))
-        # A filter left tests out, so this is not the suite.
-        self.assertEqual(proof.tests_run("test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 900 filtered out; finished in 1.0s\n", proof.CARGO), (0, 0))
         self.assertEqual(proof.tests_run("      Tests  1 failed | 3 passed (4)\n", proof.VITEST), (0, 0))
         self.assertEqual(proof.tests_run("Ran 2 tests in 0.1s\n\nOK (skipped=2)\n", proof.UNITTEST), (0, 2))
         self.assertEqual(proof.tests_run("", proof.VITEST), (0, 0))
@@ -81,6 +79,110 @@ class Plan(unittest.TestCase):
                              "environment": "Some Linux, rustc 1", "earlier": ["FAIL (rust)"]})
         self.assertIn("Ran with Some Linux, rustc 1.", text)
         self.assertIn("**Run 2 of this commit in this container.** Earlier: FAIL (rust).", text)
+
+
+class RustPrograms(unittest.TestCase):
+    """Every compiled test runs, and passes, in at least one of the two builds of the library. The one that ships comes first."""
+    BUILD = "cargo test --locked --lib --test integration --test devices --no-run"
+    LIB = "cargo test --locked --lib"
+    HEADLESS = "cargo test --manifest-path target/core/Cargo.toml --lib"
+    CONTRACT = f"{sys.executable} -B scripts/orchestration-offline.py"
+    SHARED = ["chats::tests::asks", "projects::real::real_web", "store::tests::opens"]
+    IGNORED = ["projects::real::real_web"]
+    OWN = ["orchestration_commands::command_roundtrip", "orchestration_commands::t197_followup::valid_queue"]
+    PROGRAMS = {LIB: (["commands::tests::base64_round_trip", *SHARED], IGNORED),
+                "cargo test --locked --test integration": (["coordinator_runs_workers", "real_coordinator"], ["real_coordinator"]),
+                "cargo test --locked --test devices": (["worker_on_another_computer"], []),
+                HEADLESS: (SHARED + OWN, IGNORED)}
+
+    @staticmethod
+    def says(passed, ignored=0, left_out=0):
+        return f"\ntest result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured; {left_out} filtered out; finished in 1.0s\n"
+
+    def checks(self, said=None, compiled=None, written=2, order=("rust", "offline")):
+        """The two checks against a stand-in for cargo. `said`: what a command answers, or an exception, when not
+        what its compiled tests would. `compiled`: other lists than PROGRAMS. Returns (answers, commands)."""
+        said, compiled, commands, answers = said or {}, {**self.PROGRAMS, **(compiled or {})}, [], {}
+
+        def run(name, command, cwd=None, env=None, timeout=None):
+            commands.append(" ".join(command))
+            program, _, options = commands[-1].partition(" -- ")
+            if program in said and not options.startswith("--list"):
+                if isinstance(said[program], Exception):
+                    raise said[program]
+                return said[program]
+            if program not in compiled:
+                return ""
+            listed, ignored = compiled[program]
+            if options.startswith("--list"):
+                return "".join(f"{t}: test\n" for t in (ignored if "--ignored" in options else listed)) + "\n9 tests, 0 benchmarks\n"
+            if options:
+                chosen = set(options.split()[1:]) & set(listed)
+                return self.says(len(chosen), 0, len(listed) - len(chosen))
+            return self.says(len(listed) - len(ignored), len(ignored))
+        with mock.patch.multiple(proof, run=run, headless_only=lambda: written), mock.patch.object(proof, "IN_APP", set()):
+            for name in order:
+                try:
+                    answers[name] = proof.STEPS[name][0](name)
+                except proof.Failed as e:
+                    answers[name] = e
+        return answers, [c for c in commands if "--list" not in c]
+
+    def test_the_app_runs_everything_and_the_headless_build_only_what_is_left(self):
+        answers, ran = self.checks()
+        self.assertEqual(answers, {"rust": "5 tests passed, 2 skipped", "offline": "2 tests passed, 1 skipped; the rest passed in the Rust check"})
+        self.assertEqual(ran, [self.BUILD, *list(self.PROGRAMS)[:3], self.CONTRACT, " ".join([self.HEADLESS, "-- --exact", *self.OWN])])
+
+    def test_a_test_the_app_did_not_pass_runs_headless(self):
+        # Only in the headless build, or left out of the app's: its name isn't among those that passed.
+        new = (self.SHARED + ["github::tests::new"] + self.OWN, self.IGNORED)
+        _, ran = self.checks(compiled={self.HEADLESS: new})
+        self.assertIn("github::tests::new", ran[-1].split())
+        # Ignored in the app only, so it did not run there.
+        _, ran = self.checks(compiled={self.LIB: (self.SHARED, self.SHARED[:2])})
+        self.assertIn("chats::tests::asks", ran[-1].split())
+
+    def test_everything_runs_headless_when_the_apps_tests_did_not_pass(self):
+        for said in ({self.BUILD: proof.Failed("exit code 101")}, {self.LIB: proof.Failed("exit code 101")}, {self.LIB: self.says(2, 1)}):
+            answers, ran = self.checks(said)
+            self.assertIsInstance(answers["rust"], proof.Failed)
+            self.assertEqual(ran[-1], self.HEADLESS)
+            self.assertEqual(answers["offline"], "4 tests passed, 1 skipped")
+        # Nor does a pass of an earlier check carry over when this one starts again and fails.
+        with mock.patch.object(proof, "IN_APP", {"chats::tests::asks"}), mock.patch.object(proof, "run", side_effect=proof.Failed("exit code 101")):
+            self.assertRaises(proof.Failed, proof.rust, "rust")
+            self.assertEqual(proof.IN_APP, set())
+
+    def test_a_program_that_ran_another_set_fails(self):
+        # Fewer, more, another number ignored, some filtered out, twice, or nothing said at all.
+        for output in (self.says(2, 1), self.says(4, 1), self.says(3, 0), self.says(2, 1, 1), self.says(3, 1) * 2, ""):
+            answers, _ = self.checks({self.LIB: output})
+            self.assertIn("did not run exactly the 3 tests", str(answers["rust"]))
+        for output in (self.says(1, 0, 4), self.says(2, 0, 2), self.says(2, 1, 2), self.says(4, 1), ""):
+            answers, _ = self.checks({self.HEADLESS: output})
+            self.assertIn("did not run exactly the 2 tests", str(answers["offline"]))
+        for listed in ([], ["a::t", "a::t"]):
+            answers, _ = self.checks(compiled={self.LIB: (listed, [])})
+            self.assertIn("lists no tests, or one name twice", str(answers["rust"]))
+
+    def test_a_lost_headless_only_test_fails(self):
+        answers, _ = self.checks(compiled={self.HEADLESS: (self.SHARED + self.OWN[:1], self.IGNORED)})
+        self.assertIn("ran 1 of the 2 tests that only it has", str(answers["offline"]))
+        answers, _ = self.checks(compiled={self.HEADLESS: (self.SHARED, self.IGNORED)})
+        self.assertIn("has no test of its own", str(answers["offline"]))
+        answers, _ = self.checks({self.LIB: proof.Failed("x")}, {self.HEADLESS: (self.SHARED, self.IGNORED)}, written=0)
+        self.assertIn("ran 0 of the 0", str(answers["offline"]))
+        self.assertGreater(proof.headless_only(), 0)
+
+    def test_a_broken_queue_contract_fails_before_any_test(self):
+        answers, ran = self.checks({self.CONTRACT: proof.Failed("exit code 1")})
+        self.assertEqual((str(answers["offline"]), ran[-1]), ("exit code 1", self.CONTRACT))
+
+    def test_throwaway_commits_are_not_signed_and_other_git_settings_stay(self):
+        given = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "council.test", "GIT_CONFIG_VALUE_0": "kept"}
+        with mock.patch.dict(os.environ, given):
+            for key, value in (("commit.gpgsign", "false"), ("council.test", "kept")):
+                self.assertEqual(subprocess.check_output(["git", "config", key], env=proof.unsigned(), text=True).strip(), value)
 
 
 # The script as it is, with one check that waits for a file and then passes or fails as the file says.
