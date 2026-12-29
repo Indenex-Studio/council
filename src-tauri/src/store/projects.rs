@@ -2449,10 +2449,16 @@ impl Store {
     }
 
     pub fn add_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>) -> Result<Decision> {
+        self.add_decision_with_images(project_id, thread_id, asked_by, question, options, recommended, &[])
+    }
+
+    /// A question about media already shared in this project. Showing it approves nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_decision_with_images(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>, images: &[String]) -> Result<Decision> {
         let id = uuid::Uuid::new_v4().to_string();
         self.conn().execute(
-            "INSERT INTO decisions(id, chat_id, project_id, thread_id, asked_by, question, options, recommended, ts) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, project_id, thread_id, asked_by, question, serde_json::to_string(options)?, recommended, now_ms()],
+            "INSERT INTO decisions(id, chat_id, project_id, thread_id, asked_by, question, options, recommended, ts, images) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, project_id, thread_id, asked_by, question, serde_json::to_string(options)?, recommended, now_ms(), serde_json::to_string(images)?],
         )?;
         self.decision(&id)
     }

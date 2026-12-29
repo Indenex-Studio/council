@@ -22,9 +22,11 @@ pub struct Visual {
     pub status: String,
     pub feedback: Option<String>,
     pub created_at: i64,
+    /// The media this one is the "after" of, for the comparison view.
+    pub before_id: Option<String>,
 }
 
-const COLS: &str = "id, project_id, thread_id, kind, caption, file, mime, by_label, by_backend, status, feedback, created_at";
+const COLS: &str = "id, project_id, thread_id, kind, caption, file, mime, by_label, by_backend, status, feedback, created_at, before_id";
 
 fn row(r: &Row) -> rusqlite::Result<Visual> {
     Ok(Visual {
@@ -40,6 +42,7 @@ fn row(r: &Row) -> rusqlite::Result<Visual> {
         status: r.get(9)?,
         feedback: r.get(10)?,
         created_at: r.get(11)?,
+        before_id: r.get(12)?,
     })
 }
 
@@ -59,7 +62,7 @@ impl Store {
     pub fn add_visual(&self, v: NewVisual) -> Result<Visual> {
         anyhow::ensure!(["concept", "progress", "final"].contains(&v.kind), "kind must be concept, progress or final");
         self.conn().execute(
-            &format!("INSERT INTO visuals({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'new', NULL, ?10)"),
+            &format!("INSERT INTO visuals({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'new', NULL, ?10, NULL)"),
             params![v.id, v.project_id, v.thread_id, v.kind, v.caption, v.file, v.mime, v.by_label, v.by_backend, now_ms()],
         )?;
         self.visual(v.id)
@@ -86,7 +89,18 @@ impl Store {
         Ok(())
     }
 
+    /// Pair two uploads of the same project and type (images or videos) as before and after.
+    pub fn pair_visuals(&self, before: &str, after: &str) -> Result<Visual> {
+        let (b, a) = (self.visual(before)?, self.visual(after)?);
+        let family = |v: &Visual| v.mime.split('/').next().unwrap_or_default().to_string();
+        anyhow::ensure!(b.id != a.id && b.project_id == a.project_id, "Before and after must be two uploads of the same project");
+        anyhow::ensure!(family(&b) == family(&a) && ["image", "video"].contains(&family(&a).as_str()), "Before and after must both be images or both be videos");
+        self.conn().execute("UPDATE visuals SET before_id = ?1 WHERE id = ?2", params![before, after])?;
+        self.visual(after)
+    }
+
     pub fn delete_visual(&self, id: &str) -> Result<()> {
+        self.conn().execute("UPDATE visuals SET before_id = NULL WHERE before_id = ?1", params![id])?;
         self.conn().execute("DELETE FROM visuals WHERE id = ?1", params![id])?;
         Ok(())
     }

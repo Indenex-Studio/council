@@ -25,6 +25,11 @@ export interface Revision {
 export function revision(v: Visual, commit: string | null = null): Revision {
   return { project_id: v.project_id, visual_id: v.id, mime: v.mime, created_at: v.created_at, commit };
 }
+/** The "before" this media was shared with, if it is still here to compare. */
+export function paired(v: Visual | undefined, list: Visual[] | null): Revision | null {
+  const before = v?.before_id ? list?.find(x => x.id === v.before_id) : undefined;
+  return v && before && comparable(before, v) ? revision(before) : null;
+}
 // Outside a sign-off, including the regular project gallery, the visual ID alone identifies
 // the upload. Never infer a commit from other work in the same thread.
 export function signoffs(decisions: Decision[], v: Visual) {

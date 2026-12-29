@@ -229,7 +229,7 @@
           {:else if app.view.section === "board"}<BoardView project={currentProject} />
           {:else if app.view.section === "orchestration"}<OrchestrationView project={currentProject} />
           {:else if app.view.section === "group" && app.view.chat}<ProjectGroup chatId={app.view.chat} />
-          {:else if app.view.section === "visuals"}<Visuals project={currentProject} />
+          {:else if app.view.section === "visuals"}<Visuals project={currentProject} open={app.view.visual ?? null} />
           {:else if app.view.section === "knowledge"}<Knowledge project={currentProject} />
           {:else if app.view.section === "parking"}<ParkingLot project={currentProject} />
           {:else if app.view.section === "files"}<Files project={currentProject} />

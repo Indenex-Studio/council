@@ -178,9 +178,9 @@ it("closes the full-size image before Focus", async () => {
     return { ...view, items: [...view.items, image] };
   });
   app.view = { kind: "thread", id: "t1", projectId: "p1" };
-  await vi.waitFor(() => expect($("main .thumb")).toBeTruthy());
+  await vi.waitFor(() => expect($("main .imgitem .thumb")).toBeTruthy());
   await enterFocus();
-  const thumb = $("main .thumb")!;
+  const thumb = $("main .imgitem .thumb")!;
   await click(thumb);
   expect($(".lightbox")).toBeTruthy();
   $(".lightbox .close")!.focus();
@@ -398,9 +398,9 @@ it("does not open the chat index behind a full-size image", async () => {
   app.view = { kind: "ask" };
   await settle();
   app.view = { kind: "project", id: "p1", section: "chat" };
-  await vi.waitFor(() => expect($("main .thumb")).toBeTruthy());
+  await vi.waitFor(() => expect($("main .decision .thumb")).toBeTruthy());
   await enterFocus();
-  const thumb = $("main .thumb")!;
+  const thumb = $("main .decision .thumb")!;
   await click(thumb);
   expect($(".lightbox")).toBeTruthy();
   await press("f", { ctrlKey: true });
@@ -558,9 +558,9 @@ it("does not open the quick switcher behind a full-size image", async () => {
     const image = { ...view.items[0], id: "image", kind: "image" as const, text: "Mock-up", data: { visual: "v1", mime: "image/png" } };
     return { ...view, items: [...view.items, image] };
   });
-  await vi.waitFor(() => expect($("main .thumb")).toBeTruthy());
+  await vi.waitFor(() => expect($("main .imgitem .thumb")).toBeTruthy());
   await enterFocus();
-  const thumb = $("main .thumb")!;
+  const thumb = $("main .imgitem .thumb")!;
   await click(thumb);
   expect((await press("k", { ctrlKey: true })).defaultPrevented).toBe(true);
   expect(app.switcherOpen).toBe(false);

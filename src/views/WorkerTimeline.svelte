@@ -24,7 +24,7 @@
   import Markdown from "../lib/Markdown.svelte";
   import ThreadText from "../lib/ThreadText.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
-  import VisualThumb from "../lib/VisualThumb.svelte";
+  import SharedMedia from "../lib/SharedMedia.svelte";
   import RoutingDialog from "../lib/RoutingDialog.svelte";
   import WorkerModel from "../lib/WorkerModel.svelte";
   import { canAcknowledgeHistory, isCodexHistory, lastCodexTurn } from "../lib/codexHistory";
@@ -420,7 +420,7 @@
           {:else if i.kind === "image"}
             <div class="card imgitem">
               <div class="small muted">{i.label} shared {i.data?.kind === "concept" ? "concept art" : i.data?.kind === "final" ? "the final result" : "a progress update"}</div>
-              <VisualThumb id={String(i.data?.visual)} mime={i.data?.mime ?? null} caption={i.text} size={320} />
+              <SharedMedia id={String(i.data?.visual)} before={i.data?.before ?? null} mime={i.data?.mime ?? null} caption={i.text} size={320} />
               {#if i.text}<div class="small">{i.text}</div>{/if}
             </div>
           {:else if i.kind === "signoff"}

@@ -3,7 +3,7 @@
   import { app } from "../../state.svelte";
   import { projects } from "../../projects.svelte";
   import { visualUrl, type Project, type Visual } from "../../api.svelte";
-  import { format, key, kind, revision, short, title, type Revision } from "./media";
+  import { format, key, kind, paired, revision, short, title, type Revision } from "./media";
   import Workbench from "./Workbench.svelte";
   import Icon from "./Icon.svelte";
 
@@ -12,7 +12,7 @@
     close: () => void; refresh: () => void; add: () => void;
   } = $props();
   let current = $state.raw(untrack(() => initial));
-  let reference = $state.raw<Revision | null>(null);
+  let reference = $state.raw<Revision | null>(untrack(() => initial.commit ? null : paired(list?.find(v => v.id === initial.visual_id), list)));
   let dialog = $state<HTMLDialogElement>();
   let drawer = $state(false);
   let filter = $state("");
@@ -107,7 +107,7 @@
           {@const b = current.visual_id === v.id}
           {@const a = reference?.visual_id === v.id}
           <button class="record" class:b class:a aria-pressed={b}
-            title={title(v) + " · " + v.id} onclick={() => select(revision(v))}>
+            title={title(v) + " · " + v.id} onclick={() => select(revision(v), paired(v, list))}>
             <span class="thumb">
               {#if kind(v) === "image"}
                 <img src={visualUrl(v.id)} alt="" loading="lazy" onerror={e => e.currentTarget.setAttribute("hidden", "")} />

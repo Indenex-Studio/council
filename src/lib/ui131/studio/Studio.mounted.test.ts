@@ -175,3 +175,22 @@ it("uses the installed T625 store exclusively and disables annotation if absent"
   expect(target.textContent).toContain("Move the flower");
   expect(target.querySelector(".pin, .addNote")).toBeNull();
 });
+
+it("opens an image from a link beside the before it was shared with, and alone once that is gone", async () => {
+  list = [{ ...still, before_id: "rose" }, make("rose")];
+  component = mount(Visuals, { target, props: { project: { id, name: "Paper Garden" } as Project, open: "iris" } });
+  flushSync();
+  await tick();
+  await tick();
+  flushSync();
+  expect(target.querySelector(".clip img")?.getAttribute("src")).toBe("/api/visual/rose");
+  expect(target.querySelector(".mode button:last-child")?.getAttribute("aria-pressed")).toBe("true");
+  // Picking it again in the media list opens the pair again.
+  click('.mode button:first-child');
+  expect(target.querySelector(".clip img")).toBeNull();
+  click('.record[aria-pressed="true"]');
+  expect(target.querySelector(".clip img")?.getAttribute("src")).toBe("/api/visual/rose");
+  await change([{ ...still, before_id: null }]);
+  click('.record[aria-pressed="true"]');
+  expect(target.querySelector(".clip img")).toBeNull();
+});
