@@ -1591,7 +1591,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_health::began(&st.store, &thread_id, &turn, true, version.as_deref());
         let result = match cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await {
             Ok(Some(result)) => result,
-            // Nothing was sent, or it was stopped after its result was in: that is already recorded.
+            // Nothing was sent, or it was stopped after its result was in, which `publish_terminal` kept.
             other => {
                 codex_health::never_began(&st.store, &turn);
                 other?;
@@ -1600,10 +1600,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         };
         match &result {
             CloudTurn::Busy | CloudTurn::Expired | CloudTurn::Refused(_) => codex_health::never_began(&st.store, &turn),
-            CloudTurn::Done => codex_health::ended(&st.store, &thread_id, &turn, codex_health::End::Completed),
-            CloudTurn::Failed(_) => codex_health::ended(&st.store, &thread_id, &turn, codex_health::End::Failed),
             CloudTurn::Stopped => codex_health::ended(&st.store, &thread_id, &turn, codex_health::End::Stopped),
-            CloudTurn::Dropped(_) => {} // `detached` has the cause.
+            // `publish_terminal` keeps an outcome, and `detached` a loss with its cause.
+            CloudTurn::Done | CloudTurn::Failed(_) | CloudTurn::Dropped(_) => {}
         }
         if let CloudTurn::Refused(refusal) = result {
             // Nothing was created in Codex. The account cools down, and the queue's next pass puts
@@ -1746,6 +1745,8 @@ fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Ite
             if let Some(row) = updated {
                 emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item":row}));
             }
+            let end = if error.is_some() { codex_health::End::Failed } else { codex_health::End::Completed };
+            codex_health::ended(&ctx.st.store, &ctx.thread_id, &ctx.stream_turn, end);
             ctx.status_committed(if error.is_some() { "failed" } else { "idle" }, error);
             Ok(true)
         }

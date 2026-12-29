@@ -100,6 +100,12 @@ case "$msg" in
       '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}' \
       '{"type":"error","message":"stream disconnected"}' '{"type":"turn.completed"}'
     exit 0;;
+  stopped-at-done)
+    # The result is out before the test, which waits for the file, stops the worker.
+    sleep 30 &
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.completed"}'
+    echo $! > descendant
+    exit 0;;
   t228-unbound)
     printf '%s\n' '{"type":"turn.started"}' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Unbound answer"}}' '{"type":"turn.completed"}'
     echo "Error: remote thread already has an active turn" >&2

@@ -485,7 +485,7 @@ async fn codex_cloud_stop_and_errors_end_a_stubborn_process_group() {
     for (prompt, expected) in [
         ("t273-stop", "cloud_uncertain"), ("t273-cleanup", "cloud_uncertain"),
         // The launcher exits after its result, but a descendant does not.
-        ("t323-held-done", "cloud_sent"),
+        ("t323-held-done", "cloud_sent"), ("stopped-at-done", "cloud_sent"),
     ] {
         let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
         fake_launcher(dir.path());
@@ -503,7 +503,7 @@ async fn codex_cloud_stop_and_errors_end_a_stubborn_process_group() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }).await.unwrap();
-        if prompt == "t273-stop" { stop_and_wait(&st, &t.id).await; }
+        if matches!(prompt, "t273-stop" | "stopped-at-done") { stop_and_wait(&st, &t.id).await; }
         wait_for_delivery(&st, &t.id, prompt, expected).await;
         if expected == "cloud_sent" { stop_and_wait(&st, &t.id).await; }
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -516,6 +516,11 @@ async fn codex_cloud_stop_and_errors_end_a_stubborn_process_group() {
             }
         }).await.expect("the cloud launcher left a process or its seat behind");
         assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap().lines().count(), 1);
+        if expected == "cloud_sent" {
+            // Stopped or not, its result was in, and the page counts it.
+            let end: Option<String> = st.store.conn().query_row("SELECT end FROM codex_turns", [], |r| r.get(0)).unwrap();
+            assert_eq!(end.as_deref(), Some("completed"));
+        }
     }
 }
 
