@@ -789,18 +789,17 @@ pub(super) fn clean_up(st: &Arc<AppState>, t: &Thread) {
     }
     let (st, t) = (st.clone(), t.clone());
     tokio::spawn(async move {
-        let removed = async {
-            github::enabled(&st)?;
-            let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
-            github::check_repo(&repo)?;
-            for b in branches {
+        for b in branches {
+            let removed = async {
+                github::enabled(&st)?;
+                let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
+                github::check_repo(&repo)?;
                 let path = format!("repos/{repo}/git/refs/heads/{b}");
-                github::gh(&st, &["api", &path, "--method", "DELETE"].map(String::from)).await?;
+                github::gh(&st, &["api", &path, "--method", "DELETE"].map(String::from)).await
+            }.await;
+            if let Err(e) = removed {
+                eprintln!("council: couldn't remove branch {b} of thread {}: {e:#}", t.number);
             }
-            anyhow::Ok(())
-        }.await;
-        if let Err(e) = removed {
-            eprintln!("council: couldn't remove the check-in branch of thread {}: {e:#}", t.number);
         }
     });
 }
