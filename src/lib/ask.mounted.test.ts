@@ -43,6 +43,7 @@ it("takes Escape, the back button and any other close as a no, and closes nothin
   window.addEventListener("keydown", behind);
   for (const event of [new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }), new Event("cancel", { cancelable: true }), new Event("close")]) {
     const answered = await start();
+    if (event.type === "close") dialog()!.open = false;
     (event.type === "keydown" ? document.activeElement! : dialog()!).dispatchEvent(event);
     await settle();
     expect(answered).toHaveBeenCalledExactlyOnceWith(false);
