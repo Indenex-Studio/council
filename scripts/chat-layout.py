@@ -535,11 +535,76 @@ async def measure(browser, width):
     return result
 
 
+async def finish(browser, width):
+    """End a reply in Ask and group chats through the real events, with the final snapshot before or after "finished".
+
+    The event drops the live text at once, so the reader's selection, focus and sideways scroll stay only if the
+    snapshot was read first. In both orders the finished reply is shown once and the draft stays."""
+    page = await setup(browser, width)
+    results = await page.evaluate(r"""async () => {
+        const {app, chat, api} = fixture;
+        const {fire} = await import(performance.getEntriesByType("resource").find(e => new URL(e.name).pathname === "/src/lib/devmock.ts").name);
+        const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const results = [];
+        app.view = {kind:"ask"};
+        for (const kind of ["ask","group"]) for (const order of ["snapshot first","event first"]) {
+            const id = kind + results.length;
+            const live = "Keep this selected\n\n~~~js\n" + "wide ".repeat(400) + "\n~~~\n\nThe end.", final = live + " Last words.";
+            const row = {chat_id:id, speaker:"seat", seat_id:"s", label:"Claude", status:"running", text:"", exchange:1, created_at:1, elapsed_ms:null, error:null};
+            let done = false, release;
+            const gate = {promise:Promise.resolve()};
+            api.chatGet = async () => {
+                await gate.promise;
+                return {chat:{id, kind, title:"Test", project_id:null, association_generation:1, created_at:1, updated_at:1},
+                    seats:[{id:"s", chat_id:id, backend:"claude", account_id:"a1", label:"Claude", role:kind, session_id:null}],
+                    messages:[{...row, id:"q", speaker:"user", seat_id:null, status:"done", text:"Question"},
+                        done ? {...row, id:"a", status:"done", text:final} : {...row, id:"a"}, {...row, id:"b"}],
+                    revision:id + done, unchanged:false, running_group:false, has_older:false, latest_summary:null, has_answer:false};
+            };
+            const send = (kind, message_id, text) => fire("chat-event", {kind, chat_id:id, message_id, text});
+            await chat.open(id);
+            for (const m of ["a","b"]) send("delta", m, live);
+            await frame();
+            const md = () => document.querySelector('[data-item="a"] .md');
+            const field = document.querySelector("textarea");
+            field.value = "my draft"; field.dispatchEvent(new Event("input", {bubbles:true}));
+            const pre = md().querySelector("pre"), copy = md().querySelector("button.codecopy");
+            pre.scrollLeft = 300;
+            getSelection().selectAllChildren(md().querySelector("p"));
+            copy.focus();
+            await frame();
+            if (pre.scrollLeft !== 300 || document.activeElement !== copy) throw Error("Could not set up the reader's state");
+            done = true;
+            if (order === "snapshot first") { send("changed", ""); await frame(); await frame(); }
+            gate.promise = new Promise(resolve => { release = resolve; });
+            send("finished", "a");
+            await new Promise(resolve => setTimeout(resolve, 300));
+            const waiting = md() ? "reply" : document.querySelector('[data-item="a"]').innerText.includes("Thinking") ? "thinking" : "nothing";
+            release();
+            for (let k = 0; k < 100 && !md()?.innerText.trim().endsWith("Last words."); k++) await frame();
+            results.push({kind, order, waiting, done:md().innerText.trim().endsWith("The end. Last words."), copies:document.querySelectorAll('[data-item="a"] .md').length,
+                same:md().querySelector("pre") === pre, scrolled:md().querySelector("pre").scrollLeft, focus:document.activeElement === copy,
+                selected:getSelection().toString().trim(), draft:document.querySelector("textarea").value});
+        }
+        return results;
+    }""")
+    await page.close()
+    print(width, results, flush=True)
+    for r in results:
+        assert r["done"] and r["copies"] == 1 and r["draft"] == "my draft"
+        if r["order"] == "snapshot first":
+            assert r["waiting"] == "reply" and r["same"] and r["focus"]
+            assert r["scrolled"] == 300 and r["selected"] == "Keep this selected"
+        else:
+            assert r["waiting"] == "thinking" and not r["same"]
+
+
 async def main():
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(executable_path=which("chromium"))
         await asyncio.gather(*(first_lines(browser, width) for width in (1440, 720)))
         await asyncio.gather(*(large_shrink(browser, width) for width in (1440, 720)))
+        await asyncio.gather(*(finish(browser, width) for width in (1440, 720)))
         results = await asyncio.gather(*(measure(browser, width) for width in (1440, 720)))
         await browser.close()
     for r in results:
