@@ -5,6 +5,7 @@ use crate::paths;
 use crate::settings::Settings;
 use crate::settings_patch;
 use crate::setup;
+use crate::signin;
 use crate::chats;
 use crate::state::Shared;
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,53 @@ pub fn account_remove(st: State<'_, Shared>, id: String) -> R<()> {
     st.store.remove_account(&id).map_err(err)
 }
 
+/// Starts the CLI's own sign-in for a new account, or for `account_id`. This computer only.
+#[tauri::command]
+pub async fn signin_start(st: State<'_, Shared>, attempt: String, kind: String, account_id: Option<String>) -> R<signin::Started> {
+    let kind = BackendKind::parse(&kind).map_err(err)?;
+    let r = signin::start(st.inner(), &attempt, kind, account_id.as_deref()).await.map_err(err);
+    // One that didn't start, or that replaced another, can have held work up for a moment.
+    work_goes_on(st.inner());
+    r
+}
+
+#[tauri::command]
+pub async fn signin_wait(st: State<'_, Shared>, attempt: String) -> R<signin::Ended> {
+    let r = signin::wait(st.inner(), &attempt).await.map_err(err);
+    work_goes_on(st.inner());
+    r
+}
+
+#[tauri::command]
+pub async fn signin_cancel(st: State<'_, Shared>, attempt: String) -> R<signin::Cancelled> {
+    let r = signin::cancel(st.inner(), &attempt).await.map_err(err);
+    work_goes_on(st.inner());
+    r
+}
+
+/// Queued work that waited for the sign-in starts now, not at the next heartbeat.
+fn work_goes_on(st: &Shared) {
+    let st = st.clone();
+    tauri::async_runtime::spawn(async move { projects::coordinator::start_queued(&st, &st.sink()).await });
+}
+
+#[tauri::command]
+pub async fn signin_terminal(st: State<'_, Shared>, attempt: String, unreachable: bool) -> R<Option<String>> {
+    signin::terminal(st.inner(), &attempt, unreachable).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn signin_check(st: State<'_, Shared>, attempt: String) -> R<signin::ProfileCheck> {
+    let r = signin::check(st.inner(), &attempt).await.map_err(err);
+    work_goes_on(st.inner());
+    r
+}
+
+#[tauri::command]
+pub async fn signin_save(st: State<'_, Shared>, attempt: String, name: String) -> R<signin::Saved> {
+    signin::save(st.inner(), &attempt, &name).await.map_err(err)
+}
+
 #[derive(Serialize)]
 pub struct SetupReport {
     clis: Vec<setup::CliStatus>,
@@ -125,6 +173,7 @@ pub async fn setup_status(st: State<'_, Shared>) -> R<SetupReport> {
 pub async fn setup_test_prompt(st: State<'_, Shared>, id: String) -> R<setup::TestResult> {
     let st = st.inner().clone();
     let a = st.store.account(&id).map_err(err)?;
+    let Some(_use) = st.gate.try_enter(&id) else { return Err("This account is being signed in to. Finish that first.".into()) };
     let dir = st.paths.new_scratch("check").map_err(err)?;
     let spec = chats::seat_spec(&st, &a, dir.clone()).await;
     let r = match spec {

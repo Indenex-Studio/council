@@ -47,6 +47,7 @@ export const EXTERNAL = words(`
   repo_clone device_clone backup_create_repo backup_now backup_restore update_install voice_download
   design_export design_plan_add design_plan_move design_plan_tag
   remote_pair remote_revoke remote_set runners_set runners_move
+  signin_start signin_wait signin_cancel signin_terminal signin_check signin_save
 `);
 
 /** Changes Council's own data. `clipboard_image` saves the picture it finds, whatever its name suggests. */
