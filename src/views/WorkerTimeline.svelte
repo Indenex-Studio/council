@@ -223,7 +223,7 @@
     await api.threadAllowSite(id, i.id, t.generation, host);
   }
   const canAttach = $derived(timeline.canAct && !!t && !t.cloud && t.status !== "done");
-  const canSend = $derived(!!t && !historyOnly && timeline.canAct && t.status !== "done" &&
+  const canSend = $derived(!!t && !historyOnly && timeline.canAct && (t.status !== "done" || !!t.cloud && !!t.session_id && t.profile !== "read_only") &&
     (!claudeWeb || !!t.session_id) && !draft.posting && !draft.blocked &&
     (draft.pending.length ? canAttach : !!draft.text.trim()));
   const scope = $derived(JSON.stringify([projectId, t?.account_id]));
@@ -481,7 +481,7 @@
     {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id && !projects.decisionsClosed.has(d.id)) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
       <Attachments {draft} />
-      <textarea rows="2" data-keep-focus="composer" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <textarea rows="2" data-keep-focus="composer" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.status === "done" ? "Send more work to open this worker again…" : t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
       <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!canSend}>Send</button></div>
     </div>
     {/if}

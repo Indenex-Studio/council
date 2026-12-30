@@ -83,6 +83,14 @@ pub(crate) fn set_not_needed(store: &crate::store::Store, thread: &str) -> Resul
     Ok(())
 }
 
+/// It got more work. A hold on its pull request stays until somebody lets it go.
+pub(super) fn needed_again(store: &crate::store::Store, thread: &str) -> Result<()> {
+    let c = store.conn();
+    autopilot::init(&c)?;
+    c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha='' AND action=?2", params![thread, NOT_NEEDED])?;
+    Ok(())
+}
+
 pub(crate) fn not_needed(store: &crate::store::Store, thread: &str) -> Result<bool> {
     let c = store.conn();
     autopilot::init(&c)?;

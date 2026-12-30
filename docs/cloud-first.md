@@ -35,7 +35,9 @@ and local hardware.
        Unreal/Unity/Godot editor, texture painting*;
      - local software or hardware: *Xcode, iOS simulator, Android emulator, adb, USB, Bluetooth,
        serial port, webcam, microphone, gamepad, game controller, Ollama, LM Studio*.
-   - **An explicit `start_from_branch`.** (A `device` alone isn't a reason; see rule 1.)
+   - **Read-only work with an explicit `start_from_branch`.** An edit worker with one goes to the cloud:
+     it gets a branch of its own and is told to take in the earlier branch, at its commit, first. (A
+     `device` alone isn't a reason; see rule 1.)
    - **A review of work on another computer**, which Council can't push to GitHub from here.
    - **The project isn't on GitHub** (no GitHub repo or no local repository).
    - **No Codex account is set up**, or routing policy doesn't allow a cloud launch for the work.

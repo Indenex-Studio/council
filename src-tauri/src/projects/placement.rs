@@ -158,8 +158,10 @@ fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegate
             return local("it reviews work on another computer, which Council can't push for a cloud review");
         }
     }
-    if args.get("start_from_branch").is_some() {
-        return local("a starting branch was chosen for it, and cloud tasks start from the base on GitHub");
+    // A cloud worker that writes takes the branch into its own (`cloud::earlier_work`). Moving work
+    // to a named computer stays what was asked for.
+    if args.get("start_from_branch").is_some() && (args["permission_profile"] == "read_only" || args["review_of"].is_string() || args.get("device").is_some()) {
+        return local("a starting branch was chosen for it, and only cloud work that edits files can start from one");
     }
     if project.github_repo.as_deref().is_none_or(|r| r.trim().is_empty()) || project.repo_path.is_none() {
         return local("the project isn't on GitHub");
