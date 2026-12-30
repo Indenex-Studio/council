@@ -22,6 +22,8 @@ const PER_PASS: usize = 3;
 /// Older unpublished work is most likely settled in some other way.
 const RECENT_MS: i64 = 14 * 24 * 60 * 60_000;
 const HOLD: &str = "pr-hold";
+/// The coordinator closed it because the work isn't needed. Its hold alone doesn't say that.
+const NOT_NEEDED: &str = "not-needed";
 /// Council found no pull request for the branch and went on to open one for this commit.
 const TRIED: &str = "publish-tried";
 const SINCE: &str = "publishes_since";
@@ -52,7 +54,7 @@ pub(crate) fn release(st: &AppState, thread: &str) -> Result<bool> {
     let ended = {
         let c = st.store.conn();
         autopilot::init(&c)?;
-        c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND (action='clear' OR (sha='' AND action=?2))", params![thread, HOLD])? > 0
+        c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND (action='clear' OR (sha='' AND action IN (?2,?3)))", params![thread, HOLD, NOT_NEEDED])? > 0
     };
     if ended {
         // Looked at in the next pass rather than half an hour later.
@@ -71,6 +73,20 @@ pub(crate) fn set_aside(st: &AppState, thread: &str, why: &str) -> Result<()> {
         params![thread, HOLD, why, now_ms()],
     )?;
     Ok(())
+}
+
+/// Remember that the work of this thread isn't needed any more.
+pub(crate) fn set_not_needed(store: &crate::store::Store, thread: &str) -> Result<()> {
+    let c = store.conn();
+    autopilot::init(&c)?;
+    c.execute("INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,'',?2,?3,1)", params![thread, NOT_NEEDED, now_ms()])?;
+    Ok(())
+}
+
+pub(crate) fn not_needed(store: &crate::store::Store, thread: &str) -> Result<bool> {
+    let c = store.conn();
+    autopilot::init(&c)?;
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id=?1 AND sha='' AND action=?2)", params![thread, NOT_NEEDED], |r| r.get(0))?)
 }
 
 /// Keep this worker's pull request from being opened, updated or cleared. One that GitHub might

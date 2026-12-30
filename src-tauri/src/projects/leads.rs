@@ -46,10 +46,7 @@ pub(crate) fn init(c: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS lead_workers_lead ON lead_workers(lead_id);
          CREATE TABLE IF NOT EXISTS lead_turns(
             turn TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-            others INTEGER NOT NULL, at INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS lead_holds(
-            thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
-            why TEXT NOT NULL);",
+            others INTEGER NOT NULL, at INTEGER NOT NULL);",
     )?;
     Ok(())
 }
@@ -58,9 +55,6 @@ pub(crate) fn init(c: &Connection) -> Result<()> {
 pub(super) fn enrol(c: &Connection, t: &Thread, v: &Value) -> Result<()> {
     if v["lead"].is_object() {
         c.execute("INSERT INTO leads VALUES(?1,?2,?3)", params![t.id, v["lead"]["issue"].as_i64(), now_ms()])?;
-        if let Some(why) = v["lead"]["hold_pr"].as_str() {
-            c.execute("INSERT INTO lead_holds VALUES(?1,?2)", params![t.id, why])?;
-        }
     }
     if let Some(lead) = v["led_by"].as_str() {
         c.execute("INSERT INTO lead_workers(thread_id,lead_id,created_at) VALUES(?1,?2,?3)", params![t.id, lead, now_ms()])?;
@@ -87,6 +81,23 @@ pub(crate) fn led(store: &Store, lead: &str) -> Result<Vec<Thread>> {
         rows.collect::<rusqlite::Result<_>>()?
     };
     ids.iter().map(|id| store.thread(id)).collect()
+}
+
+/// The threads that share a hold with this one, itself first. A lead's hold is its work's: the lead
+/// keeps it for an owner it hasn't started yet, and every owner it started has it too. So it doesn't
+/// matter which of them `hold_pr` names. Hold [`STARTS`], so that no owner starts in between.
+pub(crate) fn held_together(store: &Store, t: &Thread) -> Result<Vec<Thread>> {
+    let mut all = vec![t.clone()];
+    if delivery::part(store, &t.id)?.is_some() {
+        return Ok(all);
+    }
+    let Some(lead) = (if is_lead(store, &t.id)? { Some(t.clone()) } else { lead_of(store, &t.id)? }) else { return Ok(all) };
+    for other in std::iter::once(lead.clone()).chain(led(store, &lead.id)?) {
+        if other.id != t.id && delivery::part(store, &other.id)?.is_none() && !super::auto_publish::not_needed(store, &other.id)? {
+            all.push(other);
+        }
+    }
+    Ok(all)
 }
 
 /// The lead that hears about this worker now. One that was stopped, failed or is done doesn't, and
@@ -133,17 +144,17 @@ pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value
     let mut out = args.clone();
     let o = out.as_object_mut().expect("arguments were checked");
     o.remove("lead");
-    // The worker that owns the work gets the issue and the hold, not the lead.
+    // The worker that owns the work gets the issue, not the lead.
     let issue = o.remove("issue").unwrap_or_default();
-    let hold = o.remove("hold_pr");
-    if let Some(why) = &hold {
+    // The lead keeps the hold, and its owner starts with it ([`request`]).
+    if let Some(why) = o.get("hold_pr") {
         ensure!(why.as_str().is_some_and(|w| !w.trim().is_empty()), "`hold_pr` says why, in one short sentence");
     }
     o.insert("permission_profile".into(), json!("read_only"));
     o.insert("cloud".into(), json!(false));
     // Not where Settings → Devices sends other local work: it runs beside Council.
     o.insert("device".into(), json!("this"));
-    Ok((out, json!({"issue": issue, "hold_pr": hold})))
+    Ok((out, json!({"issue": issue})))
 }
 
 /// One start at a time, so that two calls at once can't both become the owner.
@@ -197,7 +208,7 @@ pub(crate) fn request(st: &AppState, g: &Grant, args: &Value) -> Result<Value> {
         if t.status != "done" {
             owner = Some(t);
         } else {
-            ensure!(super::auto_publish::held(st, &t.id).is_none(), "Thread {} was closed because this work isn't needed any more, so don't start it again. End your turn", t.number);
+            ensure!(!super::auto_publish::not_needed(&st.store, &t.id)?, "Thread {} was closed because this work isn't needed any more, so don't start it again. End your turn", t.number);
         }
     }
     match owner {
@@ -210,8 +221,7 @@ pub(crate) fn request(st: &AppState, g: &Grant, args: &Value) -> Result<Value> {
             if let Some(n) = issue {
                 o.insert("issue".into(), json!(n));
             }
-            let hold: Option<String> = st.store.conn().query_row("SELECT why FROM lead_holds WHERE thread_id=?1", [&g.thread_id], |r| r.get(0)).optional()?;
-            if let Some(why) = hold {
+            if let Some(why) = super::auto_publish::held(st, &g.thread_id) {
                 o.insert("hold_pr".into(), json!(why));
             }
         }

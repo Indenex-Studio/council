@@ -747,20 +747,73 @@ async fn a_lead_needs_github_and_leave_to_use_the_cloud() {
 }
 
 /// The coordinator holds the work when it starts the lead. The worker that owns it has the hold from
-/// its start; a part and the lead have none.
+/// its start, whichever way the hold came to be, and `hold_pr` may name either of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_given_to_a_lead_is_on_the_worker_that_owns_the_work() {
     let r = rig();
     let args = json!({"title": "Lead", "task": "Lead it", "backend": "claude", "lead": true, "hold_pr": " "});
     r.refused(Owner::Coordinator, "planner", "spawn_worker", args, "says why").await;
     let lead = r.lead(json!({"hold_pr": "the user wants to look first"})).await;
-    assert!(auto_publish::held(&r.st, &lead.id).is_none());
     let owner = r.owner(&lead.id).await;
     assert_eq!(auto_publish::held(&r.st, &owner.id).as_deref(), Some("the user wants to look first"));
     // Nobody else's lead has it.
     let other = r.lead(json!({"title": "Another"})).await;
     let theirs = r.owner(&other.id).await;
     assert!(auto_publish::held(&r.st, &theirs.id).is_none());
+
+    let held = |id: &str| auto_publish::held(&r.st, id);
+    let hold = async |id: &str, args: serde_json::Value| {
+        let mut a = json!({"id": id});
+        a.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        tools::call(&r.st, &Grant { project_id: r.project.id.clone(), thread_id: "planner".into(), owner: Owner::Coordinator }, "hold_pr", &a).await.unwrap()
+    };
+    // Naming the lead reaches the owner it has, and naming the owner reaches the lead.
+    let said = hold(&other.id, json!({"hold": true, "reason": "look first"})).await;
+    assert!(said.contains(&format!("Thread {} (Export button) is on hold", theirs.number)), "{said}");
+    assert_eq!((held(&other.id), held(&theirs.id)), (Some("look first".into()), Some("look first".into())));
+    hold(&theirs.id, json!({"hold": false})).await;
+    assert_eq!((held(&other.id), held(&theirs.id)), (None, None));
+    // Before there is an owner, both changes of mind count for the one that comes.
+    let later = r.lead(json!({"title": "Held later"})).await;
+    hold(&later.id, json!({"hold": true, "reason": "wait"})).await;
+    assert_eq!(held(&r.owner(&later.id).await.id).as_deref(), Some("wait"));
+    let free = r.lead(json!({"title": "Let go", "hold_pr": "wait"})).await;
+    let said = hold(&free.id, json!({"hold": false})).await;
+    assert!(said.contains("isn't on hold any more"), "{said}");
+    assert_eq!(held(&r.owner(&free.id).await.id), None);
+    // The same request again with a hold is the same lead, and its work is on hold.
+    let twice = r.lead(json!({"title": "Twice"})).await;
+    let mine = r.owner(&twice.id).await;
+    let args = json!({"title": "Twice", "task": "Get the export button built.", "backend": "claude", "lead": true, "hold_pr": "wait"});
+    let row = r.call(Owner::Coordinator, "planner", "spawn_worker", args.clone()).await.unwrap();
+    assert_eq!((row["id"].as_str(), held(&mine.id).as_deref()), (Some(twice.id.as_str()), Some("wait")));
+    assert!(row["note"].as_str().unwrap().contains("on hold"), "{row}");
+    // Another issue is other work.
+    let mut issue = args;
+    issue["issue"] = json!(7);
+    assert_ne!(r.call(Owner::Coordinator, "planner", "spawn_worker", issue).await.unwrap()["id"], json!(twice.id));
+}
+
+/// A held owner that was lost gets a held replacement. One closed as not needed gets none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_owner_can_be_replaced_unless_it_is_not_needed() {
+    for not_needed in [false, true] {
+        let r = rig();
+        let lead = r.lead(json!({"hold_pr": "look first"})).await;
+        let owner = r.owner(&lead.id).await;
+        r.st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&lead.id]).unwrap();
+        let grant = Grant { project_id: r.project.id.clone(), thread_id: "planner".into(), owner: Owner::Coordinator };
+        tools::call(&r.st, &grant, "mark_worker_done", &json!({"id": owner.id, "reason": "its session was lost", "force": true, "not_needed": not_needed})).await.unwrap();
+        let mut again = owner_args();
+        again["request_id"] = json!("owner-2");
+        if not_needed {
+            r.refused(Owner::Lead, &lead.id, "spawn_worker", again, "isn't needed any more").await;
+        } else {
+            let row = r.call(Owner::Lead, &lead.id, "spawn_worker", again).await.unwrap();
+            assert_ne!(row["id"], json!(owner.id));
+            assert_eq!(auto_publish::held(&r.st, row["id"].as_str().unwrap()).as_deref(), Some("look first"));
+        }
+    }
 }
 
 /// Codex as the lead: a real process that speaks `codex app-server`, from its start to its report.
