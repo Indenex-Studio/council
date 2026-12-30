@@ -459,7 +459,7 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
     exactly what it's told (`thread_instructions`).
   - Delivery state from local refs only (`git::delivery`): uncommitted changes, commits not on
     `origin/<branch>` (or never pushed). Shown on each worker, in `list_workers`. The list reads up to six
-    worktrees at a time and waits 20 seconds at most; a worker that wasn't read in time says `unknown`.
+    worktrees at a time (three on each other computer) and waits 20 seconds at most; a worker that wasn't read in time says `unknown`.
   - Heartbeat (`projects/heartbeat.rs`, every `heartbeat_minutes`, default 5; 0 = off): Council checks
     without a model and notes the coordinator once per state about stalled workers (no progress for
     `stall_minutes`, cloud workers excluded) and stopped workers with work not on GitHub. Follow-ups

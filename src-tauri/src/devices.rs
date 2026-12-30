@@ -47,6 +47,14 @@ pub fn set(devices: &[DeviceConfig], runtime: &std::path::Path) {
     *DEVICES.get_or_init(|| RwLock::new(vec![])).write().unwrap_or_else(|p| p.into_inner()) = devices.to_vec();
 }
 
+/// Tests run side by side and share the devices, so each adds its own instead of replacing them all.
+#[cfg(test)]
+pub(crate) fn add(device: DeviceConfig) {
+    let mut devices = DEVICES.get_or_init(|| RwLock::new(vec![])).write().unwrap_or_else(|p| p.into_inner());
+    devices.retain(|d| d.name != device.name);
+    devices.push(device);
+}
+
 pub fn get(name: &str) -> Result<DeviceConfig> {
     let devices = DEVICES.get_or_init(|| RwLock::new(vec![])).read().unwrap_or_else(|p| p.into_inner());
     let mut matches = devices.iter().filter(|d| d.name == name);

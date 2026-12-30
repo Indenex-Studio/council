@@ -4167,7 +4167,7 @@ done
                 repos: [("another-project".to_string(), "~/elsewhere".to_string())].into(),
             }];
         }
-        crate::devices::set(&st.settings().devices, &st.paths.runtime);
+        crate::devices::add(st.settings().devices[0].clone());
         let mut n = new(&proj, &st, BackendKind::Claude, "Hero sprite");
         n.visual = true;
         let e = start_thread(st.clone(), sink.clone(), n).await.unwrap_err();

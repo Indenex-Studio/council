@@ -154,6 +154,65 @@ async fn a_slow_worktree_does_not_hold_up_the_list_or_pass_for_clean() {
     let _ = std::fs::File::options().write(true).custom_flags(libc::O_NONBLOCK).open(&old);
 }
 
+/// This computer's workers are read while another one hangs, also when the list is asked for again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_that_hangs_does_not_keep_the_others_from_being_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = big(&Shape { codex: 0, queued: 0, worktrees: 8, gone: 0, other: 0, ..SMALL });
+    let here = b.st.store.threads(Some(&b.project.id)).unwrap();
+    let away = (0..8).map(|n| Thread { id: format!("away-{n}"), worktree_path: Some("@hung:~/wt".into()), ..here[0].clone() });
+    let all: Vec<Thread> = away.chain(here.iter().cloned()).collect();
+    let (ssh, end) = (b._dir.path().join("ssh"), b._dir.path().join("end"));
+    std::fs::write(&ssh, format!("#!/bin/sh\nwhile [ -e '{}' ] && [ ! -e '{}' ]; do sleep 0.1; done\nexit 1\n", ssh.display(), end.display())).unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("COUNCIL_SSH", &ssh);
+    crate::devices::add(crate::devices::DeviceConfig { name: "hung".into(), host: "hung".into(), ..Default::default() });
+    let at = Instant::now();
+    let mut read = vec![];
+    for _ in 0..2 {
+        let states = crate::mcp::worker_list::git_states(&all, Duration::from_secs(4)).await;
+        read.push((here.iter().filter(|t| matches!(states.get(&t.id), Some(Some(_)))).count(), states.values().flatten().count()));
+    }
+    std::fs::write(&end, "").unwrap();
+    assert!(at.elapsed() >= Duration::from_secs(8), "the other computer did hang");
+    assert_eq!(read, [(8, 8), (8, 8)]);
+}
+
+/// The plain list doesn't show it, so it has to say that done work may still be only here.
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_work_that_was_never_pushed_can_be_found() {
+    let b = big(&Shape { codex: 0, queued: 0, worktrees: 3, gone: 0, other: 0, ..SMALL });
+    let wt = b._dir.path().join("wt/2");
+    git::git(&wt, &["commit", "--allow-empty", "-qm", "work"]).unwrap();
+    let plain = json(&b.list(json!({})).await);
+    assert_eq!(numbers(&plain), [1, 2]);
+    assert!(plain["left_out"]["how"].as_str().unwrap().contains("never pushed"));
+    assert!(coordinator::prompt(&b.st, &b.project, "coordinator").contains("Done doesn't mean pushed"));
+    for args in [json!({"finished": true}), json!({"search": "T3"})] {
+        assert_eq!(json(&b.list(args).await)["workers"][0]["delivery"]["summary"], "1 commit, branch never pushed");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_takes_numbers_as_people_write_them() {
+    let b = big(&SMALL);
+    let id = b.st.store.threads(Some(&b.project.id)).unwrap()[9].id.clone();
+    b.st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/o/r/pull/184', issue=77 WHERE id=?1", [&id]).unwrap();
+    for search in ["184", "#184", "PR 184", "PR #184", "pull request 184", "pull/184", "https://github.com/o/r/pull/184", "#77", "issue 77", "T10", "T10,", "(T10)", "\"T10\".", "thread 10", "Thread T10", "worker #10", &id] {
+        let found = json(&b.list(json!({"search": search})).await);
+        assert_eq!((numbers(&found), &found["left_out"]), (vec![10], &json!(null)), "{search}");
+    }
+    // A named kind of number is that kind only.
+    for search in ["PR 10", "issue 184", "thread 184", "T184", "...", "no such work"] {
+        let found = json(&b.list(json!({"search": search})).await);
+        assert_eq!((numbers(&found), &found["left_out"]["searched"]), (vec![], &json!(46)), "{search}");
+        assert!(found["left_out"]["how"].as_str().unwrap().contains("doesn't prove"));
+    }
+    assert_eq!(numbers(&json(&b.list(json!({"finished": true, "before": "T9", "limit": 2})).await)), [8, 7]);
+    let grant = Grant { owner: Owner::Coordinator, project_id: b.project.id.clone(), thread_id: "fixture".into() };
+    assert!(tools::call(&b.st, &grant, "list_workers", &json!({"finished": true, "before": "last week"})).await.unwrap_err().to_string().contains("before"));
+}
+
 /// The count of a saved stream goes on from the last read, and comes to the same as a fresh one.
 #[test]
 fn a_saved_stream_is_counted_on_from_the_last_read() {
