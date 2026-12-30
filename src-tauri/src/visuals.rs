@@ -191,10 +191,28 @@ pub fn range(header: Option<&str>, len: u64) -> Option<(u64, u64)> {
     (start <= end && end < len).then_some((start, end))
 }
 
+pub(crate) fn urlencoding_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(n) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
+                out.push(n);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// A picture of an imported design revision: `council-visual://localhost/design/<project>/<revision>/<path>`, each
 /// part percent-encoded. As a file it loads beside the page; as text it would hold the page up while it is read.
 fn design_picture(st: &AppState, rest: &str) -> Option<tauri::http::Response<Vec<u8>>> {
-    let mut parts = rest.splitn(3, '/').map(crate::commands::urlencoding_decode);
+    let mut parts = rest.splitn(3, '/').map(urlencoding_decode);
     let (project, revision, path) = (parts.next()?, parts.next()?, parts.next()?);
     let (mime, bytes) = crate::design::store::media_bytes(st, &project, &revision, &path).ok()?;
     if !mime.starts_with("image/") {
