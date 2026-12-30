@@ -189,6 +189,7 @@ export class Backend {
       case "project_get": return d.projects.find(p => p.id === args.id);
       case "project_chat": return this.#projectChat(args);
       case "design_plan": return { auto: false, problem: null, board: null, columns: [], lanes: { planned: null, progress: null, testing: null, done: null }, cards: [], docs: [], parts: [], log: [], fetched_at: d.now };
+      case "design_plan_recent": return { since: d.now, until: d.now, items: [], problem: null };
       case "design_get": return { enabled: false };
       case "project_group_chats": return d.chats.filter(c => c.project_id === project);
       case "decisions_open": return d.decisions.filter(x => !x.answer);

@@ -11,10 +11,12 @@
   import PlanDetails from "./PlanDetails.svelte";
   import PlanDocs from "./PlanDocs.svelte";
   import PlanModel from "./PlanModel.svelte";
+  import PlanPhases from "./PlanPhases.svelte";
+  import PlanRecent from "./PlanRecent.svelte";
   import PlanSetup from "./PlanSetup.svelte";
 
   let { studio, project }: { studio: Studio; project: Project } = $props();
-  type View = "board" | "model" | "docs" | "activity";
+  type View = "board" | "model" | "phases" | "docs" | "recent" | "activity";
   // svelte-ignore state_referenced_locally
   const saved = studio.recall<{ view: View; q: string; category: Category | null; tag: string | null; rows?: boolean }>("plan", { view: "board", q: "", category: null, tag: null });
   let view = $state(saved.view), q = $state(saved.q), category = $state(saved.category), tag = $state(saved.tag), rows = $state(saved.rows ?? false);
@@ -224,7 +226,9 @@
       <div class="views" role="group" aria-label="Show">
         <button aria-pressed={view === "board"} onclick={() => (view = "board")}>Board</button>
         <button aria-pressed={view === "model"} onclick={() => (view = "model")}>Design tree</button>
+        <button aria-pressed={view === "phases"} onclick={() => (view = "phases")}>Phases</button>
         <button aria-pressed={view === "docs"} onclick={() => { doc = null; view = "docs"; }}>Design docs{#if behind}<span class="mark">{behind} to check</span>{/if}{#if unsaved}<span class="mark">{unsaved} not saved</span>{/if}</button>
+        <button aria-pressed={view === "recent"} onclick={() => (view = "recent")}>Recent work</button>
         <button aria-pressed={view === "activity"} onclick={() => (view = "activity")}>Activity</button>
       </div>
       {#if view === "board"}
@@ -274,6 +278,10 @@
           </div>{/if}
         {:else if view === "model"}
           <PlanModel bind:this={model} bind:open={partOpen} start={part} {plan} {studio} {project} {busy} {change} card={open} oncard={show} onpart={() => { open = null; part = null; }} ondoc={readDoc} onrows={() => { rows = true; view = "board"; }} />
+        {:else if view === "phases"}
+          <PlanPhases {plan} card={open} oncard={show} onpart={id => { open = null; part = { id }; partOpen = id; view = "model"; }} ontree={() => (view = "model")} />
+        {:else if view === "recent"}
+          <PlanRecent {plan} {studio} {project} card={open} oncard={show} />
         {:else if view === "docs"}
           <PlanDocs {plan} {project} {busy} {now} {change} bind:open={doc} oncard={openCard} />
         {:else if view === "activity"}

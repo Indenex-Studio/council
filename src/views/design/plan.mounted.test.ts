@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { api, type Project } from "../../lib/api.svelte";
-import type { Lane, Part, Plan, PlanCard } from "../../lib/design/plan";
+import type { Lane, Part, Plan, PlanCard, Recent, RecentItem } from "../../lib/design/plan";
 import { Studio } from "../../lib/design/studio.svelte";
 import { planLink } from "../../lib/design/openPlan.svelte";
 import { app } from "../../lib/state.svelte";
@@ -530,4 +530,54 @@ it("goes Back to a card only once the page has read its own plan", async () => {
   expect(trail.toPlan).toBeNull();
   expect(trail.plan?.spot.card).toBe("c9");
   expect(target.querySelector(".card.selected")!.textContent).toContain("Night market");
+});
+
+it("shows the phases with their goals, and opens a card and a goal from there", async () => {
+  await show(plan({ parts: [part("one", null, "Phase 1: First playable"), part("marsh", "one", "The marsh"), part("two", null, "Phase 2: The market")], cards: [card(1, "planned", "Rain sounds", "marsh"), card(2, "done", "Reed baskets", "one"), card(3, "done", "Old boat", null)] }));
+  await press("Phases");
+  const phases = [...target.querySelectorAll(".phase")];
+  expect(phases.map(p => p.querySelector(".title")!.textContent)).toEqual(["Phase 1First playable", "Phase 2The market"]);
+  expect(phases.map(p => p.querySelector(".meter b")!.textContent)).toEqual(["1 of 2 completed", "No cards yet"]);
+  expect(target.querySelector(".loose")!.textContent).toContain("Old boat");
+  target.querySelector<HTMLElement>("[data-card=c1]")!.click(); await settle();
+  expect(target.querySelector(".beside, aside")!.textContent).toContain("Rain sounds");
+  await press("The marsh");
+  expect(button("Design tree").getAttribute("aria-pressed")).toBe("true");
+});
+
+const item = (more: Partial<RecentItem>): RecentItem => ({ card: null, thread: null, number: null, title: "", worked: null, completed: null, pushed: null, at: Date.now(), ...more });
+const happened = (items: RecentItem[], problem: string | null = null): Recent => ({ since: 0, until: Date.now(), items, problem });
+it("sums up what was worked on, completed and pushed in the time that was chosen", async () => {
+  await show(plan());
+  const read = vi.spyOn(api, "designPlanRecent").mockResolvedValue(happened([
+    item({ card: "c1", number: 1, title: "Rain sounds", worked: { at: 1, workers: [4, 6], said: "It rains now" }, pushed: { at: 1, times: 3, merged: null } }),
+    item({ card: "c2", number: 2, title: "Reed baskets", completed: { at: 1, why: "Pull request 9 was merged" }, pushed: { at: 1, times: 0, merged: 9 } }),
+    item({ thread: "t9", title: "Look around", worked: { at: 1, workers: [9], said: "" } }),
+  ], "GitHub is slow"));
+  await press("Recent work");
+  expect(read).toHaveBeenLastCalledWith("p", 60);
+  expect([...target.querySelectorAll(".facts button")].map(b => b.textContent)).toEqual(["2Worked on", "1Completed", "2Pushed"]);
+  const text = target.querySelector("ol")!.textContent!;
+  for (const t of ["It rains now", "Pushed 3 times", "T4, T6", "#1 · The marsh", "Merged #9", "Not on the board"]) expect(text).toContain(t);
+  expect(target.querySelector(".warn")!.textContent).toBe("GitHub is slow");
+  target.querySelectorAll<HTMLElement>(".facts button")[1].click(); await settle();
+  expect([...target.querySelectorAll("ol .top strong")].map(e => e.textContent)).toEqual(["Reed baskets"]);
+  await press("15 minutes");
+  expect(read).toHaveBeenLastCalledWith("p", 15);
+  const own = target.querySelector<HTMLInputElement>(".times input")!;
+  own.value = "99999"; own.dispatchEvent(new Event("change", { bubbles: true })); await settle();
+  expect([read.mock.lastCall, own.value]).toEqual([["p", 1440], "1440"]);
+  own.value = ""; own.dispatchEvent(new Event("change", { bubbles: true })); await settle();
+  expect(own.value).toBe("1440");
+});
+it("keeps the newest answer when an older one comes late, and opens a worker that has no card", async () => {
+  await show(plan());
+  let late!: (r: Recent) => void;
+  vi.spyOn(api, "designPlanRecent").mockImplementation((_, m) => m === 60 ? new Promise(done => { late = done; }) : Promise.resolve(happened([item({ thread: "t9", title: "New", worked: { at: 1, workers: [9], said: "" } })])));
+  await press("Recent work");
+  await press("30 minutes");
+  late(happened([item({ thread: "t1", title: "Old" })])); await settle();
+  expect(target.querySelector("ol .top strong")!.textContent).toBe("New");
+  target.querySelector<HTMLElement>("ol button")!.click(); await settle();
+  expect(app.view).toEqual({ kind: "thread", id: "t9", projectId: "p" });
 });

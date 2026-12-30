@@ -55,7 +55,32 @@ again with its form. Saving and Cancel end it, and so does closing or reloading 
 - Each part has a kind, a sentence on what it is for, and a place in the tree. Its bar counts the completed cards in it and
   in everything inside it. Removing a part moves what is in it up. It removes no card and no doc.
 - Drag parts, cards and docs on the map or in the list, or use **Change**. The board can show a row for each part.
-- Click a card to open its details beside the tree or the activity list. **Part of** files it there. **Show on the board** goes to its lane.
+- Click a card to open its details beside the tree, the phases, the recent work or the activity list. **Part of** files it there. **Show on the board** goes to its lane.
 - When a card is completed, its design docs are marked as to be checked, until someone saves them or says they are still right.
   While Council keeps the board up to date, the coordinator is asked to check them.
 - A worker can change only design docs and what it wrote itself, not other artifacts.
+
+## Phases
+
+**Phases** shows the design tree as a roadmap: each phase side by side, its goals below it, and how many of its cards are completed.
+
+- A phase is a part whose title starts with "Phase", "Milestone" or "Stage" and a number, such as "Phase 1: First playable".
+  It can be anywhere in the tree. The parts inside it are its goals, and count everything inside them.
+- Without such parts, the parts at the top of the tree take their place. The coordinator names them as phases when you ask for a roadmap.
+- Cards outside every phase are listed below. Completed is the board's lane. The plan doesn't know which release a card is in.
+
+## Recent work
+
+**Recent work** lists the cards that were worked on, completed or pushed in the last minutes, from one minute to a day
+(`src-tauri/src/design/plan/recent.rs`). It reads again every minute while it is open.
+
+| Word | What it means |
+| --- | --- |
+| Worked on | A worker on the card wrote or used a tool in that time. Its reviewer and the workers on its parts count too |
+| Completed | The card moved to Completed in that time, or its issue was closed on GitHub as completed, and it is still in Completed |
+| Pushed | A push to the branch of one of its workers, or the merge of its pull request, as GitHub lists them |
+
+- The line below a title is the first line of the last thing its worker said.
+- Work without a card is listed as **Not on the board**, and opens its worker.
+- When GitHub can't be asked, the rest is still shown, with a line that says what may be missing.
+- A card that someone drags to Done on GitHub itself, without closing its issue, isn't listed as completed: GitHub doesn't say when that happened.
