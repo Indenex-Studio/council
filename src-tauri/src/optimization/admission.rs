@@ -249,6 +249,11 @@ impl queue::Host for Host {
         project == self.worker.project_id && self.worker.account_id.as_deref() == Some(owner)
     }
 
+    // `eligibility` and `plan` read no other entry than these.
+    fn reserves(&self, _: &str, id: &str) -> bool {
+        self.unregistered.contains_key(id)
+    }
+
     fn eligibility(&self, e: &Entry, all: &[Entry]) -> Option<Eligibility> {
         let t = &self.worker;
         self.input.as_ref()?;
@@ -373,8 +378,10 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
         (settings.max_workers as usize)
             .saturating_sub(crate::projects::coordinator::running_workers(st, None))
     };
-    // Bound the reservation read before filtering out already registered
-    // workers. Reject overflow instead of using incomplete resource evidence.
+    // Bound what still reserves something, never the open rows as such: most
+    // belong to workers that ended without a result Council could verify, and
+    // counting those shut every project's queue once there were 256. Reject
+    // overflow instead of using incomplete resource evidence.
     // A removed worker was stopped or never registered, so it uses no local
     // slot in any project. A held one still reserves its files.
     // What a worker that is still listed holds is the planner's decision
@@ -382,22 +389,18 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
     // Its queue row can stay open long after its work ended or its launch
     // failed, so that row alone reserves nothing here.
     let reservations = st.store.conn().prepare(
-        "SELECT q.id, coalesce(t.cloud,1),
-           t.id IS NULL OR (t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown'))
-         FROM optimization_work_queue q INDEXED BY optimization_work_reserved
+        "SELECT q.id, coalesce(t.cloud,1) FROM optimization_work_queue q INDEXED BY optimization_work_reserved
          LEFT JOIN threads t ON t.id=q.id AND t.project_id=q.project
          WHERE q.phase NOT IN ('queued','done') AND NOT (q.project=? AND q.id=?)
+           AND (t.id IS NULL OR (t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown')))
          ORDER BY q.seq LIMIT ?"
-    )?.query_map(params![t.project_id, t.id, MAX_CONTEXT - parents], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?, r.get::<_,bool>(2)?)))?
+    )?.query_map(params![t.project_id, t.id, MAX_CONTEXT - parents], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
         1 + parents + reservations.len() <= MAX_CONTEXT,
         ContextLimit
     );
-    let unregistered = reservations
-        .into_iter()
-        .filter_map(|(id, cloud, missing)| missing.then_some((id, cloud)))
-        .collect();
+    let unregistered = reservations.into_iter().collect();
     Ok(Host {
         worker: t,
         revision,

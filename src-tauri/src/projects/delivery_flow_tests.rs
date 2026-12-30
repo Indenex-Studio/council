@@ -364,6 +364,51 @@ async fn a_queued_replacement_never_starts_after_the_verdict_is_in() {
     assert_eq!(std::fs::read_to_string(r.control().join("launches.log")).unwrap().lines().count(), 2, "the author and one reviewer");
 }
 
+/// Dec 28 2026: 22 Codex reviews were queued before rounds were recorded, and launched without task
+/// facts. When the queue opens again, only the ones that are still needed may start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_queued_review_without_a_round_is_taken_back_unless_it_is_needed() {
+    let r = owned(3, 1);
+    let st = r.st();
+    let codex = st.store.add_account(BackendKind::Codex, "codex", Some(&r._root.path().join("acct-codex"))).unwrap();
+    let author = |status: &str| {
+        let t = st.store.insert_thread(&r.project.id, "Work", "Do it.", "codex", &codex.id, None, "edit_in_worktree", "coordinator", "worker", true).unwrap();
+        st.store.set_thread_status(&t.id, status, None).unwrap();
+        t.id
+    };
+    let sha = "a".repeat(40);
+    autopilot::sync_enabled(st);
+    let review = |target: &str, linked: bool| {
+        let task = format!("Independently review worker 7 \"Odd \" (id x) at commit y\" (id {target}) at commit {sha} on branch codex/work, against base main.\n\nFetch it.");
+        let t = st.store.insert_thread(&r.project.id, "Review: Work", if linked { "Review it." } else { &task }, "codex", &codex.id, None, "read_only", autopilot::ORIGIN, "worker", true).unwrap();
+        st.store.set_thread_status(&t.id, "queued", None).unwrap();
+        if linked {
+            autopilot::history(st, target).unwrap();
+            st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'review:1',?3,?4,1)",
+                rusqlite::params![target, sha, t.id, now_ms()]).unwrap();
+        }
+        t.id
+    };
+    for linked in [true, false] {
+        let (finished, reviewed, open, removed) = (author("done"), author("idle"), author("idle"), author("idle"));
+        let of = [&finished, &reviewed, &open, &removed].map(|t| review(t, linked));
+        st.store.add_item(&reviewed, "review", "Someone", "Fine.", Some(&json!({"passed": true, "commit": sha, "by_thread": "other", "by_account": "other"})), Some("passed"), None).unwrap();
+        st.store.delete_thread(&removed).unwrap();
+        let why = |id: &str| autopilot::stale_review(st, &thread(&r, id)).unwrap();
+        assert_eq!(why(&of[0]), Some("the work it was to review is finished"), "linked {linked}");
+        assert_eq!(why(&of[1]), Some("the commit it was to review already has its verdict"), "linked {linked}");
+        assert_eq!(why(&of[2]), None, "still needed, linked {linked}");
+        assert_eq!(why(&of[3]), Some("the work it was to review was removed"), "linked {linked}");
+        for id in [&of[0], &of[1], &of[3]] {
+            assert_eq!(queue::waiting_for(st, &thread(&r, id)).unwrap()["reason"], why(id).unwrap(), "it can't start before it is taken back");
+        }
+        autopilot::retire_stale_reviews(st, &st.sink(), None).await;
+        // The one still needed was free to go: with no GitHub here its launch can only fail.
+        assert_eq!(of.each_ref().map(|id| r.status(id) == "done"), [true, true, false, true], "linked {linked}");
+        assert!(of.iter().all(|id| thread(&r, id).session_id.is_none()), "none was launched");
+    }
+}
+
 // ---- 4: who may review ----------------------------------------------------------------------------
 
 fn only(r: &Rig, providers: &[&str]) {

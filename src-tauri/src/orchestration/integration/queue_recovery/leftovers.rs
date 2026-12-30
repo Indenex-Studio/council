@@ -42,6 +42,43 @@ async fn an_open_row_of_an_ended_cloud_worker_holds_nothing() {
     }
 }
 
+/// Dec 29 2026: 256 open rows, 228 of them of workers marked done, shut the queue of every project.
+/// Only rows that still reserve something count against the limit, however many others there are.
+#[tokio::test]
+async fn open_rows_of_finished_workers_do_not_fill_the_queue_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let next = queued_web(&st, &projects[0], &account, "fixture/next");
+    let open = |n: usize, status: &str, row: &str| for i in 0..n {
+        let t = st.store.insert_thread(&projects[1], "Old", "probe", "claude", &account.id, None, "read_only", "user", "worker", true).unwrap();
+        set(&st, &format!("UPDATE threads SET status='{status}',cloud_phase='sent',session_id='{status}-{row}-{i}' WHERE id=?"), &t.id);
+        assert_eq!(st.store.conn().execute(
+            "INSERT INTO optimization_work_queue(project,id,definition,generation,phase,starts)
+             SELECT ?1,?2,json_set(definition,'$.id',?2,'$.project',?1),1,?3,1 FROM optimization_work_queue WHERE id=?4",
+            params![projects[1], t.id, row, next.id]).unwrap(), 1);
+    };
+    open(256, "done", "running");
+    open(20, "idle", "running");
+    open(20, "stopped", "worker_missing");
+    // Removed workers whose launch may have arrived still reserve: 255 of them and the candidate fit.
+    let orphans = |from: usize, to: usize| for i in from..to {
+        st.store.conn().execute(
+            "INSERT INTO optimization_work_queue(project,id,definition,generation,phase,starts)
+             SELECT ?1,?2,json_set(definition,'$.id',?2,'$.project',?1),1,'uncertain',0 FROM optimization_work_queue WHERE id=?3",
+            params![projects[1], format!("removed-{i}"), next.id]).unwrap();
+    };
+    orphans(0, 256);
+    let error = admission::claim(&st, &next).unwrap_err();
+    assert!(error.is::<admission::ContextLimit>(), "{error:#}");
+    assert_eq!(phase(&st, &next.id).as_deref(), Some("queued"));
+    set(&st, "DELETE FROM optimization_work_queue WHERE id=?", "removed-0");
+    assert!(admission::claim(&st, &next).unwrap(), "255 reservations and the candidate");
+    assert_eq!(phase(&st, &next.id).as_deref(), Some("uncertain"), "the send right was used");
+    let kept: i64 = st.store.conn().query_row(
+        "SELECT count(*) FROM optimization_work_queue WHERE phase='running'", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 276, "no outcome was made up");
+}
+
 /// A launch that was sent and then lost keeps its files, so the owner must be able to see and
 /// release it whatever its row says. Removing such a worker releases it too, as before.
 #[tokio::test]
