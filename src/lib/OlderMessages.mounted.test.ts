@@ -109,7 +109,27 @@ it("leaves trying again after a failure to the button", () => {
   state.set("error", "offline");
   set("loading", false);
   wheel(-100);
+  // The message about it can disappear by itself.
+  set("error", null);
+  wheel(-100);
   expect(load).toHaveBeenCalledTimes(1);
   scroller.querySelector("button")!.click();
+  expect(load).toHaveBeenCalledTimes(2);
+  set("loading", false);
+  expect(load).toHaveBeenCalledTimes(2);
+  wheel(-100);
+  expect(load).toHaveBeenCalledTimes(3);
+});
+
+it("loads by itself again once another read succeeds", () => {
+  scroller.scrollTop = 0;
+  wheel(-100);
+  state.set("error", "offline");
+  set("loading", false);
+  set("loading", true);
+  state.set("error", null);
+  set("loading", false);
+  expect(load).toHaveBeenCalledTimes(1);
+  wheel(-100);
   expect(load).toHaveBeenCalledTimes(2);
 });

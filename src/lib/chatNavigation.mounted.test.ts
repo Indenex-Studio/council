@@ -140,6 +140,25 @@ it.each(["idle", "running", "moved"])("settles a pending group send across G-H-G
   expect(field().value).toBe("other draft");
 });
 
+it("doesn't carry a scroll for older messages into the next Ask chat", async () => {
+  const pending = deferred<ChatView>();
+  historyCache.put("next", view("next", null), "");
+  const get = vi.spyOn(api, "chatGet").mockResolvedValueOnce(view("ask", null)).mockReturnValueOnce(pending.promise)
+    .mockImplementation(async (id, limit) => ({ ...view(id, null), has_older: limit === PAGE }));
+  await chat.open("ask");
+  component = mount(Ask, { target });
+  await settle();
+  const scroll = target.querySelector<HTMLElement>(".scroll")!;
+  Object.defineProperty(scroll, "clientHeight", { value: 600 });
+  scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }));
+  expect(get).toHaveBeenLastCalledWith("ask", PAGE * 2);
+  await chat.open("next");
+  await settle();
+  expect(target.textContent).toContain("next tail");
+  expect(get).toHaveBeenCalledTimes(3);
+  expect(get).toHaveBeenLastCalledWith("next", PAGE, "next1");
+});
+
 it.each([false, true])("retries an older reply after offscreen completion and a failed expansion (full=%s)", async full => {
   const tail = view("ask", null);
   const old: Message = { ...tail.messages[0], id: "old", speaker: "seat", text: "", seat_id: "seat",

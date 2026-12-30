@@ -116,7 +116,7 @@
 
     <div class="scroll" bind:this={scroller}>
     {#if v?.has_older}
-      <OlderMessages {scroller} loading={chat.loading} error={chat.error} load={() => void chat.older(scroller)} />
+      {#key v.chat.id}<OlderMessages {scroller} loading={chat.loading} error={chat.error} load={() => void chat.older(scroller)} />{/key}
     {/if}
       {#if !v && chat.loading}<div class="muted">Loading…</div>
       {:else if !v && chat.verificationFailed}

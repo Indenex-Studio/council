@@ -6,18 +6,24 @@
   let { scroller, loading, error, load }: {
     scroller: HTMLElement | undefined;
     loading: boolean;
-    /** After a failure only the button tries again, or every notch of the wheel would. */
+    /** After a failure only the button tries again, until some read succeeds. Every notch of the wheel would otherwise. */
     error: unknown;
     load: () => void;
   } = $props();
   // Stays set through a load, so that a page that adds little height, such as one folded run, is followed by the next.
   let wanted = false;
+  // `error` can clear itself, so remember that our own load failed until a later read succeeds.
+  let asked = false, failed = false;
 
   function check() {
     if (!wanted || loading) return;
     // Without a height the chat isn't on screen.
-    if (error || !scroller?.clientHeight || scroller.scrollTop > scroller.clientHeight) wanted = false;
-    else load();
+    if (error || failed || !scroller?.clientHeight || scroller.scrollTop > scroller.clientHeight) wanted = false;
+    else more();
+  }
+  function more() {
+    asked = true;
+    load();
   }
   function want() {
     wanted = true;
@@ -54,8 +60,13 @@
     };
   });
   $effect(() => {
-    if (!loading) untrack(check);
+    if (loading) return;
+    untrack(() => {
+      if (asked || !error) failed = !!error;
+      asked = false;
+      check();
+    });
   });
 </script>
 
-<button class="ghost small older" disabled={loading} onclick={load}>Load older messages</button>
+<button class="ghost small older" disabled={loading} onclick={more}>Load older messages</button>
