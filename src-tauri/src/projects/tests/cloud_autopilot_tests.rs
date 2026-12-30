@@ -1468,6 +1468,44 @@ async fn an_asked_review_of_a_finished_worker_is_replaced_once() {
     }
 }
 
+/// As `an_asked_review_of_a_finished_worker_is_replaced_once`, case "lost", but another cloud
+/// worker is being launched, so the replacement has to wait in the queue. `enrolled`: with a round.
+async fn queued_replacement(enrolled: bool) {
+    let l = lost_review(false).await;
+    let root = l.d.path();
+    fs::create_dir(root.join("branches")).unwrap();
+    fs::create_dir(root.join("messages")).unwrap();
+    fs::write(root.join("branches/codex+work"), &l.head).unwrap();
+    l.st.settings.write().unwrap().claude_path = root.join("fake").display().to_string();
+    let run = |sql: &str, id: &str| { l.st.store.conn().execute(sql, [id]).unwrap(); };
+    run("DELETE FROM autopilot_actions WHERE thread_id=?1", &l.t.id);
+    run("UPDATE threads SET created_by='cloud-review' WHERE id=?1", &l.id);
+    run("UPDATE threads SET status='done' WHERE id=?1", &l.t.id);
+    if enrolled { run("INSERT OR IGNORE INTO deliveries(thread_id,created_at) VALUES(?1,1)", &l.t.id); }
+    crate::orchestration::dispatch::attach(&l.st.store, &l.reviewer(), &json!({"review_of": l.t.id})).ok();
+    autopilot::pin_review_head(&l.st, &l.id, &l.head);
+    l.quiet(50);
+    let other = l.st.cloud_start.clone().try_lock_owned().unwrap();
+    autopilot::reconcile(&l.st, &l.sink).await;
+    let new: Vec<_> = l.st.store.threads(None).unwrap().into_iter().filter(|r| r.created_by == "autopilot").collect();
+    assert_eq!(new.len(), 1);
+    assert_eq!(crate::projects::delivery::round(&l.st.store, &new[0].id).unwrap().is_some(), enrolled);
+    assert_eq!(l.st.store.thread(&new[0].id).unwrap().status, "queued", "it waits, and isn't taken back");
+    drop(other);
+    for _ in 0..3 {
+        l.st.claude_polls.lock().unwrap().clear();
+        autopilot::reconcile(&l.st, &l.sink).await;
+        crate::projects::queue::start_queued(&l.st, &l.sink).await;
+    }
+    assert_eq!(l.st.store.thread(&new[0].id).unwrap().status, "cloud_pending", "the review that was asked for was taken back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_asked_review_survives_the_queue_without_round() { queued_replacement(false).await }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_asked_review_survives_the_queue_with_round() { queued_replacement(true).await }
+
 /// No other review can be started, on a commit where Council had stopped once before: that is said
 /// again, once, and it isn't tried over and over.
 #[tokio::test(flavor = "multi_thread")]

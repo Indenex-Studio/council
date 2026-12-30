@@ -1048,6 +1048,10 @@ impl Store {
             .with_context(|| format!("no thread with id {id}"))
     }
 
+    pub(crate) fn thread_exists(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)", [id], |r| r.get(0))?)
+    }
+
     // Caller holds the runner registry lock through dispatch.
     pub fn check_seat(&self, project: &str, kind: &str, id: &str, account: &str, generation: i64, stopping: bool) -> Result<()> {
         let current: bool = self.conn().query_row(
