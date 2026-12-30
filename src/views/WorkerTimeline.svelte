@@ -13,6 +13,7 @@
   import CopyButton from "../lib/CopyButton.svelte";
   import { parkMessage } from "../lib/knowledge";
   import JumpNav from "../lib/JumpNav.svelte";
+  import OlderMessages from "../lib/OlderMessages.svelte";
   import { historyOf, threadPlace } from "../lib/ui131/continuity";
   import { visitHere } from "../lib/ui131/continuity/visit";
   import MicButton from "../lib/MicButton.svelte";
@@ -362,7 +363,7 @@
     {#if tab === "timeline"}
       <div class="scroll" bind:this={scroller}>
         {#if v.has_older}
-          <button class="ghost small" disabled={timeline.loading} onclick={() => timeline.older()}>Load older messages</button>
+          <OlderMessages {scroller} loading={timeline.loading} error={timeline.error} load={() => void timeline.older()} />
         {/if}
         {#each blocks as b, bi (b.id)}
           {#if b.tools}
