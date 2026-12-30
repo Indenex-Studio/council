@@ -4,6 +4,7 @@
   import type { Project } from "../../lib/api.svelte";
   import { Studio, type Tab } from "../../lib/design/studio.svelte";
   import DesignNav from "./DesignNav.svelte";
+  import { trail } from "../../lib/back.svelte";
   import { planLink } from "../../lib/design/openPlan.svelte";
   import SearchBox from "./SearchBox.svelte";
   import Home from "./Home.svelte";
@@ -36,6 +37,18 @@
 
   // A link from the feature list. The Plan opens the card or part itself.
   $effect(() => { if (planLink.to?.projectId === project.id) untrack(() => studio.go({ tab: "plan" })); });
+
+  // Council's Back button. It goes there before the place is reported, so that the old one is no step of its own.
+  $effect(() => {
+    const to = trail.toPlace;
+    if (to?.projectId !== project.id) return;
+    untrack(() => { trail.toPlace = null; studio.go(to.place); });
+  });
+  $effect(() => {
+    const mine = { projectId: project.id, place: studio.place };
+    trail.studio = mine;
+    return () => { if (trail.studio === mine) trail.studio = null; };
+  });
 
   onMount(() => { void studio.open(); return () => studio.close(); });
 

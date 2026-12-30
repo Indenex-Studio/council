@@ -5,6 +5,7 @@
   import { layout } from "./remote.svelte";
   import { remoteState } from "./api.svelte";
   import AccountUsage, { DOT, HEALTH } from "./AccountUsage.svelte";
+  import { trail } from "./back.svelte";
   import { openLayer } from "./layers";
   import { designEnabled } from "./design/enabled.svelte";
 
@@ -46,6 +47,7 @@
   let menu: HTMLButtonElement;
   let activity: HTMLButtonElement;
   let cog: HTMLButtonElement;
+  let backButton: HTMLButtonElement;
   // The open category. Its menu is fixed to the window, because the strip scrolls and would cut it off.
   let category = $state<string | null>(null);
   const USAGE = "Usage";
@@ -118,6 +120,12 @@
       picker.querySelector("summary")?.focus();
     }
   }
+  async function back() {
+    await trail.back();
+    await tick();
+    // A button that is switched off loses the keyboard focus.
+    if (!trail.can && (document.activeElement === document.body || document.activeElement === backButton)) focusTab();
+  }
   function openThreads() {
     if (focused) changeFocus(false);
     if (layout.narrow) {
@@ -153,6 +161,9 @@
       onclick={openThreads}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
       <strong>Council</strong>
+    </button>
+    <button class="back" bind:this={backButton} aria-label="Back" title="Back" disabled={!trail.can} onclick={back}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg>
     </button>
     <details class="sidebar" bind:this={picker} ontoggle={(e) => {
       if (!e.currentTarget.open) pending = "chat";
@@ -276,5 +287,11 @@
     nav > button, .category > button { padding: 0 10px; }
     .category > button { padding-right: 6px; }
     .category svg { margin-left: 2px; }
+  }
+  /* A phone keeps the buttons in one row. */
+  @media(max-width:480px) {
+    .tools > button { padding: 0 5px; }
+    .tools .brand { margin-right: 0; }
+    summary { max-width: 30vw; }
   }
 </style>

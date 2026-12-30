@@ -38,9 +38,11 @@
   import LiveCaption from "./lib/LiveCaption.svelte";
   import { closeTopLayer, modalOpen, openLayer } from "./lib/layers";
   import { lastIn, RailFocus, viewOf } from "./lib/ui131/continuity";
+  import { trail } from "./lib/back.svelte";
   import SyncBanner from "./lib/SyncBanner.svelte";
 
   $effect(applyCurrentAppearance);
+  $effect(() => trail.record());
 
   const byId = $derived(new Map(projects.list.map(p => [p.id, p])));
   const currentProject = $derived(app.view.kind === "project" ? byId.get(app.view.id) : undefined);

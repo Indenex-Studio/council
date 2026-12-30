@@ -40,3 +40,11 @@ CSS tokens for the approved themes and the bundled Lexend font in the browser on
 The failure capture injects a rejected dashboard read in the preview. The keyboard
 capture shows Ctrl+K inside Focus. Desktop is 1440 by 960 and phone is 390 by 884.
 The companion branches are not included. Check the integrated views again after landing.
+
+## Back
+
+The arrow in the header goes back through the pages that were open in this window, up to 50 steps, until the window
+closes. `src/lib/back.svelte.ts` keeps them. App reports every change of page, and the Design Studio and its Plan
+report the place, card, part or doc that is open, so each of those is a step too. Closing a card, part, doc or page of
+the studio by hand takes its step away. Projects, workers and chats that are gone are passed over. What is open inside
+other pages, such as a folder in Files, is no step.
