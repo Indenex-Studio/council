@@ -440,6 +440,8 @@ struct Ctx {
     resuming: bool,
     codex_thread: Option<String>,
     codex_turn: Option<String>,
+    /// Turns Codex has ended. A tool call can outlive its turn and still report its result.
+    codex_ended: std::collections::HashSet<String>,
     queued: Vec<Prompt>,
     /// Codex turn/start and turn/steer request ids → the text they carried. Only an accepted
     /// response proves a durable instruction arrived (see `instructions`).
@@ -539,6 +541,7 @@ impl Ctx {
             resuming: false,
             codex_thread: None,
             codex_turn: None,
+            codex_ended: Default::default(),
             queued: vec![],
             codex_inputs: HashMap::new(),
             starts_pending: Default::default(),
@@ -634,6 +637,12 @@ impl Ctx {
     }
 
     fn apply(&mut self, e: BackendEvent) {
+        self.apply_from(e, false);
+    }
+
+    /// `late`: it belongs to a turn that has ended. It is shown as usual but starts no work: no second
+    /// end would follow, and the chat would stay "working".
+    fn apply_from(&mut self, e: BackendEvent, late: bool) {
         if matches!(e, BackendEvent::TurnDone { .. }) {
             self.turns_due = self.turns_due.saturating_sub(1);
             // Before the status changes, so an idle worker has no card of the ended turn still open.
@@ -650,7 +659,7 @@ impl Ctx {
         }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
-            if !(self.status == "waiting_for_you" && s == "working") {
+            if !(s == "working" && (late || self.status == "waiting_for_you")) {
                 let completed = matches!(e, BackendEvent::TurnDone { ok: true, .. }) && !self.interrupting && !self.stopping;
                 // The failure's own words go to the timeline and not with the status, so the loss is kept here.
                 if let BackendEvent::TurnDone { ok: false, message: Some(m), .. } = &e {
@@ -1321,6 +1330,10 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
             if m == "turn/started" {
                 ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
             }
+            let late = v["params"]["turnId"].as_str().is_some_and(|t| ctx.codex_ended.contains(t));
+            if m == "turn/completed" {
+                ctx.codex_ended.extend(v["params"]["turn"]["id"].as_str().map(String::from));
+            }
             let events = codex::parse_appserver(&v);
             let handled_request = events.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { .. }));
             if has_id && !handled_request {
@@ -1330,7 +1343,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
             for e in events {
                 // Codex's own thread/started duplicates what we learned from the response.
                 if !matches!(e, BackendEvent::Started { .. }) {
-                    ctx.apply(e);
+                    ctx.apply_from(e, late);
                 }
             }
             // Helpers that Codex starts have chats of their own.
@@ -1521,6 +1534,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         resuming: false,
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
+        codex_ended: Default::default(),
         queued: vec![],
         codex_inputs: HashMap::new(),
         starts_pending: Default::default(),
@@ -2746,6 +2760,71 @@ mod worker_tests {
         assert!(turn["params"].get("permissions").is_none());
         assert!(line(&mut ctx, started(&turn["id"])).await.is_empty());
         assert!(line(&mut ctx, note("turn/started")).await.is_empty());
+    }
+
+    /// A tool call can outlive its turn: Codex ends the turn and reports the call's result later.
+    /// No other end follows, so a chat set back to "working" by it would stay there.
+    #[tokio::test]
+    async fn late_codex_events_do_not_restart_a_finished_turn() {
+        let note = |method: &str, turn: &str, mut params: Value| {
+            params["threadId"] = json!("s");
+            params["turnId"] = json!(turn);
+            json!({"method": method, "params": params})
+        };
+        let started = |turn: &str| json!({"method": "turn/started", "params": {"threadId": "s", "turn": {"id": turn}}});
+        let ended = |turn: &str| json!({"method": "turn/completed", "params": {"threadId": "s", "turn": {"id": turn, "status": "completed", "items": []}}});
+        let call = |id: &str| json!({"item": {"type": "mcpToolCall", "id": id, "server": "council", "tool": "wait", "status": "inProgress"}});
+        let result = |id: &str| json!({"item": {"type": "mcpToolCall", "id": id, "server": "council", "tool": "wait", "status": "completed"}});
+        let (state, thread, spec) = fixture();
+        let st = Arc::new(state);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *st.status_tx.lock().unwrap() = Some(tx);
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+        ctx.kind = BackendKind::Codex;
+        ctx.codex_thread = Some("s".into());
+        async fn line(ctx: &mut Ctx, v: Value) {
+            codex_line(ctx, &mut tokio::io::sink(), v).await.unwrap();
+        }
+        let status = || st.store.thread(&thread.id).unwrap().status;
+        let tool = |id: &str| st.store.item_by_ref(&thread.id, "tool", id).unwrap().unwrap().status;
+        let turns = || st.store.conn().query_row("SELECT count(*), count(end) FROM codex_turns", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+
+        line(&mut ctx, started("one")).await;
+        line(&mut ctx, note("item/started", "one", call("slow"))).await;
+        line(&mut ctx, note("item/started", "one", call("slower"))).await;
+        assert_eq!(status(), "working");
+        line(&mut ctx, ended("one")).await;
+        assert_eq!((status().as_str(), tool("slow").as_deref()), ("idle", Some("running")));
+        let stream = ctx.stream_turn.clone();
+        while rx.try_recv().is_ok() {}
+
+        line(&mut ctx, note("item/completed", "one", result("slow"))).await;
+        assert_eq!(tool("slow").as_deref(), Some("ok"), "its row still shows the result");
+        for late in [
+            note("item/started", "one", call("new")),
+            note("item/agentMessage/delta", "one", json!({"delta": "Late"})),
+            note("item/completed", "one", json!({"item": {"type": "agentMessage", "id": "m", "text": "Late"}})),
+            note("turn/plan/updated", "one", json!({"plan": [{"step": "Late", "status": "completed"}]})),
+        ] {
+            line(&mut ctx, late).await;
+        }
+        assert_eq!((ctx.status.as_str(), status().as_str()), ("idle", "idle"));
+        assert_eq!(ctx.stream_turn, stream);
+        assert_eq!(turns(), (1, 1), "no turn was counted that never ends");
+        assert!(rx.try_recv().is_err(), "nobody is told of a change");
+        assert!(ctx.may_retire());
+
+        // Codex starts the next turn itself (a goal). Its own events count, the first turn's still don't.
+        line(&mut ctx, started("two")).await;
+        line(&mut ctx, note("item/completed", "one", result("slower"))).await;
+        assert_eq!(status(), "idle");
+        line(&mut ctx, note("item/started", "two", call("next"))).await;
+        assert_eq!(status(), "working");
+        line(&mut ctx, ended("two")).await;
+        line(&mut ctx, note("item/completed", "one", result("new"))).await;
+        line(&mut ctx, note("item/completed", "two", result("next"))).await;
+        assert_eq!(status(), "idle");
+        assert_eq!(turns(), (2, 2));
     }
 
     fn fixture() -> (AppState, Thread, LaunchSpec) {
