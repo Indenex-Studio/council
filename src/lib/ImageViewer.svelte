@@ -98,6 +98,8 @@
 
 <style>
   dialog { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; background: rgb(12 12 14 / .94); color: #eee; overflow: hidden; outline: none; }
+  /* The chat outlines whatever has the keyboard, which here would frame the whole window. */
+  dialog:focus-visible { outline: none !important; }
   dialog[open] { display: grid; grid-template-rows: minmax(0, 1fr) auto; }
   .stage { position: relative; overflow: hidden; touch-action: none; user-select: none; }
   /* The viewer sits inside whatever opened it, so a thumbnail rule there must not limit it. */
