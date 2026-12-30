@@ -150,6 +150,24 @@ it("never leads to a part that was removed", async () => {
   await back();
   expect(pressed()).toBe("Board");
 });
+it("leaves a card open that was clicked while the plan was still being read", async () => {
+  await go(page("design"));
+  await vi.waitFor(async () => { await settle(); expect(named("Plan", ".studio nav button")).toBeTruthy(); }, 10_000);
+  await press("Plan", ".studio nav button");
+  await vi.waitFor(async () => { await settle(); expect(pressed()).toBe("Board"); });
+  await go(page("files"));
+  const plan = await api.designPlan("p1", false);
+  let answer = () => {};
+  vi.spyOn(api, "designPlan").mockImplementation(() => new Promise(done => { answer = () => done(plan); }));
+  await back();
+  const card = document.querySelector<HTMLButtonElement>("[data-card]")!;
+  card.click();
+  await settle();
+  expect(trail.toPlan).toBeNull();
+  answer();
+  await settle();
+  expect(trail.plan?.spot.card).toBe(card.dataset.card);
+});
 it("closing a card by hand is no step, and a link into the plan is one", async () => {
   const card = (await api.designPlan("p1", false)).cards[0].id;
   openPlan("p1", { card });
