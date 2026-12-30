@@ -362,7 +362,7 @@
 
     {#if timeline.error}<div class="error-box small">{timeline.error} <button disabled={timeline.loading} onclick={() => timeline.refresh()}>Retry</button></div>{/if}
     {#if tab === "timeline"}
-      <div class="scroll" bind:this={scroller}>
+      <div class="scroll" data-pictures bind:this={scroller}>
         {#if v.has_older}
           <OlderMessages {scroller} loading={timeline.loading} error={timeline.error} load={() => void timeline.older()} />
         {/if}

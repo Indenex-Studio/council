@@ -135,7 +135,7 @@
     <button class="ghost danger" onclick={remove} disabled={!ready || running}>Delete</button>
   </div>
 
-  <div class="scroll" bind:this={scroller}>
+  <div class="scroll" data-pictures bind:this={scroller}>
     {#if v?.has_older}
       <OlderMessages {scroller} loading={chat.loading} error={chat.error} load={() => void chat.older(scroller)} />
     {/if}
