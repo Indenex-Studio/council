@@ -12,6 +12,8 @@ interface Options {
   alone?: boolean;
   /** A click beside the picture. */
   outside?: () => void;
+  /** Moves to the next picture (1) or the one before (-1). Undefined while there is only one. */
+  swipe?: () => ((by: 1 | -1) => void) | undefined;
 }
 /** These use the pointer themselves. data-drags marks one that is no form control. */
 const CONTROLS = "button, input, select, label, a, video[controls], [data-drags]";
@@ -19,10 +21,14 @@ const CONTROLS = "button, input, select, label, a, video[controls], [data-drags]
 const PANS = "[data-pans]";
 /** Wheel events closer together than this are one scroll. */
 const PAUSE = 400;
+/** How far a finger goes sideways before the picture changes. */
+const SWIPE = 50;
 
 export class Zoomer {
   z = $state.raw<Zoom>(FIT);
   dragging = $state(false);
+  /** How far a finger has pulled a picture that isn't zoomed sideways, to change to another one. */
+  pulled = $state(0);
   readonly zoomed = $derived(this.z.scale > 1);
   readonly full = $derived(this.z.scale >= MAX_ZOOM);
   readonly transform = $derived(`translate(${this.z.x}px, ${this.z.y}px) scale(${this.z.scale})`);
@@ -87,11 +93,13 @@ export class Zoomer {
 
     const fingers = new Map<number, { x: number; y: number }>();
     let start = { x: 0, y: 0 }, moved = false, panned = false, pressed = false, clicked = -Infinity;
+    // One finger on a picture that isn't zoomed. A second finger makes it a pinch for good.
+    let swiping = false;
     const down = (e: PointerEvent) => {
       if (!on() || e.button || (e.target as Element).closest(CONTROLS) && !(e.target as Element).closest(PANS)) return;
       pressed = true;
-      if (!fingers.size) { panned = false; start = { x: e.clientX, y: e.clientY }; moved = false; }
-      else moved = true;
+      if (!fingers.size) { panned = false; start = { x: e.clientX, y: e.clientY }; moved = false; swiping = e.pointerType === "touch" && !this.zoomed && !!o.swipe?.(); }
+      else { moved = true; swiping = false; this.pulled = 0; }
       fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     };
     const move = (e: PointerEvent) => {
@@ -100,6 +108,8 @@ export class Zoomer {
       const now = { x: e.clientX, y: e.clientY };
       if (!moved && Math.hypot(now.x - start.x, now.y - start.y) < 5) return;
       moved = true;
+      const across = now.x - start.x;
+      if (swiping) this.pulled = Math.abs(across) > Math.abs(now.y - start.y) ? across : 0;
       if (this.zoomed || fingers.size > 1) {
         this.dragging = panned = true;
         if (!box.hasPointerCapture?.(e.pointerId)) box.setPointerCapture?.(e.pointerId);
@@ -113,7 +123,14 @@ export class Zoomer {
       } else if (this.zoomed) this.pan(now.x - old.x, now.y - old.y);
       fingers.set(e.pointerId, now);
     };
-    const up = (e: PointerEvent) => { fingers.delete(e.pointerId); if (!fingers.size) this.dragging = false; };
+    const up = (e: PointerEvent) => {
+      fingers.delete(e.pointerId);
+      if (fingers.size) return;
+      const pulled = this.pulled;
+      this.dragging = swiping = false;
+      this.pulled = 0;
+      if (e.type === "pointerup" && Math.abs(pulled) >= SWIPE) o.swipe?.()?.(pulled < 0 ? 1 : -1);
+    };
     const click = (e: MouseEvent) => {
       if ((e.target as Element).closest(PANS)) {
         // The end of a drag is no click on the button.

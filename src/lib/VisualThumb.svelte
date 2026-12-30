@@ -4,6 +4,7 @@
   import { videoProblem } from "./videoProblem";
   import ImageViewer from "./ImageViewer.svelte";
   import ModelViewer from "./ModelViewer.svelte";
+  import { picture } from "./pictures";
   import { openLayer } from "./layers";
 
   let { id, caption = "", size = 160, mime = null, onopen }: { id: string; caption?: string; size?: number; mime?: string | null; onopen?: () => void } = $props();
@@ -18,6 +19,7 @@
     if (!mime) api.visualGet(id).then((v) => (type = v.mime)).catch(() => (type = "image/png"));
   });
   const kind = $derived(type?.startsWith("video/") ? "video" : type?.startsWith("model/") ? "model" : "image");
+  const shown = $derived({ src: visualUrl(id), alt: caption || "Shared image", caption });
   // WebKitGTK won't play media straight from a custom scheme, so videos play from a blob in memory.
   let player = $state<HTMLVideoElement>();
   let videoUrl = $state<string | null>(null);
@@ -49,7 +51,7 @@
   });
 </script>
 
-<button bind:this={thumb} class="thumb" style="--s: {size}px" onclick={() => onopen ? onopen() : (open = true)} aria-label={caption || "Open full size"} title={caption || "Open full size"}>
+<button bind:this={thumb} {@attach picture(() => type && kind === "image" ? shown : undefined)} class="thumb" style="--s: {size}px" onclick={() => onopen ? onopen() : (open = true)} aria-label={caption || "Open full size"} title={caption || "Open full size"}>
   {#if !type}
     <span class="ph"></span>
   {:else if kind === "video"}
@@ -63,7 +65,7 @@
   {/if}
 </button>
 {#if open && kind === "image"}
-  <ImageViewer src={visualUrl(id)} alt={caption || "Shared image"} {caption} opener={thumb} close={() => (open = false)} />
+  <ImageViewer {...shown} opener={thumb} close={() => (open = false)} />
 {:else if open}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div class="lightbox" onclick={(e) => e.target === e.currentTarget && (open = false)}>

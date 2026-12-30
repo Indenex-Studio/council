@@ -6,7 +6,7 @@
 </script>
 
 {#if draft.attached || draft.adding || draft.imageError}
-  <div class="pending">
+  <div class="pending" data-pictures>
     {#each draft.pending as p (p.id)}
       <span class="thumb"><ZoomImage src={p.url} alt="To send" /><button class="ghost x" onclick={() => draft.pending = draft.pending.filter(x => x !== p)} aria-label="Remove image" title="Remove">×</button></span>
     {/each}
