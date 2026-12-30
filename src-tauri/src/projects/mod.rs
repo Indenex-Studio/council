@@ -2873,9 +2873,9 @@ done
         let (id, path) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
         let ids = std::slice::from_ref(&id);
         let stale = Some(("previous".to_string(), project.reviewer_account_id.clone(), true));
-        assert!(coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "", ids, stale, None, None).await.is_err());
+        assert!(coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "", ids, stale, None, None, &[]).await.is_err());
         let expected = Some((accounts[0].id.clone(), project.reviewer_account_id.clone(), true));
-        coordinator::chat_send_with(st.clone(), sink, &project.id, "", ids, expected, None, None).await.unwrap();
+        coordinator::chat_send_with(st.clone(), sink, &project.id, "", ids, expected, None, None, &[]).await.unwrap();
         for (seat, mut rx) in queues {
             let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("missing message") };
             assert_eq!(prompt.images, std::slice::from_ref(&path));
@@ -2911,7 +2911,7 @@ done
         let token = uuid::Uuid::new_v4().to_string();
         let send = |text: &'static str, id: String, token: Option<String>| {
             let (st, sink, project) = (st.clone(), sink.clone(), project.id.clone());
-            async move { coordinator::chat_send_with(st, sink, &project, text, &[], None, token.as_deref(), Some(&id)).await }
+            async move { coordinator::chat_send_with(st, sink, &project, text, &[], None, token.as_deref(), Some(&id), &[]).await }
         };
         fn text(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>) -> String {
             let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("missing message") };
@@ -2956,6 +2956,50 @@ done
     }
 
     #[tokio::test]
+    async fn a_long_message_and_a_dropped_text_file_reach_the_coordinator_whole() {
+        let (_dir, st, sink, _, project) = setup(false);
+        let mut input = project_input(&project);
+        input.coordinator_account_id = Some(st.store.accounts().unwrap()[0].id.clone());
+        let project = update_project(&st, &project.id, input).unwrap();
+        let lead = coordinator::seat(&st, &project, "coordinator").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(lead.id.clone(), worker::Registration::fixture(lead.generation, tx));
+        let mut got = move || {
+            let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("missing message") };
+            prompt.text
+        };
+        let send = |text: String, files: Vec<coordinator::ChatFile>, reply: Option<String>, token: Option<String>| {
+            let (st, sink, id) = (st.clone(), sink.clone(), project.id.clone());
+            async move { coordinator::chat_send_with(st, sink, &id, &text, &[], None, token.as_deref(), reply.as_deref(), &files).await }
+        };
+        let file = |name: &str, text: &str| coordinator::ChatFile { name: name.into(), text: text.into() };
+        let long: String = (0..61_000).map(|n| if n % 80 == 79 { '\n' } else { 'é' }).collect();
+
+        send(long.clone(), vec![], None, None).await.unwrap();
+        assert_eq!(got(), long);
+
+        // Dropped with nothing typed. The timeline keeps the name and size, not the text.
+        let token = uuid::Uuid::new_v4().to_string();
+        send(String::new(), vec![file("Hearth\nwood.txt", &long)], None, Some(token.clone())).await.unwrap();
+        let text = got();
+        assert!(text.starts_with("[Council] The user attached the text file \"Hearth wood.txt\"") && text.contains(&long), "{}", &text[..200]);
+        let row = st.store.items(&lead.id, None).unwrap().pop().unwrap();
+        assert_eq!((row.text.as_str(), &row.data.as_ref().unwrap()["files"]), ("", &json!([{"name": "Hearth wood.txt", "chars": 61_000}])));
+        assert!(send(String::new(), vec![file("other.txt", "x")], None, Some(token)).await.is_err(), "one send, one set of files");
+
+        // A reply carries its file too, and quoting a message that was only a file names the file.
+        send("use this".into(), vec![file("a.md", "alpha"), file("b.md", "beta")], Some(row.id), None).await.unwrap();
+        let text = got();
+        assert!(text.contains("\n> [with the file Hearth wood.txt]\n\nTheir reply:\nuse this\n\n[Council]"), "{text}");
+        assert!(text.contains("\nalpha\n") && text.contains("\nbeta\n"));
+
+        // The limit counts the files.
+        let over = send("x".into(), vec![file("big.txt", &"x".repeat(crate::chats::MAX_PROMPT_CHARS))], None, None).await;
+        assert!(over.unwrap_err().to_string().contains("too long"));
+        assert!(send("x".into(), vec![file("none.txt", " ")], None, None).await.is_err());
+    }
+
+    #[tokio::test]
     async fn partial_image_retry_only_enqueues_outstanding_recipient() {
         let (_dir, st, sink, _, project) = setup(false);
         let mut input = project_input(&project);
@@ -2975,7 +3019,7 @@ done
         let (one, path) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
         let (two, _) = crate::visuals::add_chat_image(&st, b"GIF89a2").unwrap();
         let ids = [one.clone(), two.clone()];
-        let send = |images| coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "caption", images, None, Some(&token), None);
+        let send = |images| coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "caption", images, None, Some(&token), None, &[]);
         let reversed = [two, one];
         assert!(send(&ids).await.is_err());
         let view = coordinator::chat_view(&st, &project.id, Some(40), None).await.unwrap();

@@ -946,9 +946,9 @@ pub async fn project_chat(st: State<'_, Shared>, project_id: String, limit: Opti
 }
 
 #[tauri::command]
-pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>, reply_to: Option<String>) -> R<()> {
+pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>, reply_to: Option<String>, files: Option<Vec<projects::coordinator::ChatFile>>) -> R<()> {
     let sink = st.sink();
-    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref(), reply_to.as_deref()).await.map_err(err)
+    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref(), reply_to.as_deref(), &files.unwrap_or_default()).await.map_err(err)
 }
 
 /// Desktop only. Requested by a focused composer on explicit paste when WebKit
@@ -965,6 +965,12 @@ pub async fn clipboard_image(st: State<'_, Shared>, app: AppHandle) -> R<Option<
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await
         .map_err(|_| "Clipboard timed out. Paste again or attach a file.".to_string())?.map_err(err)??;
     bytes.map(|bytes| crate::visuals::add_chat_image(&st, &bytes).map(|(id, _)| id).map_err(err)).transpose()
+}
+
+/// Desktop only. One file of the latest drop on the window (see `drops`).
+#[tauri::command]
+pub async fn dropped_file(drops: State<'_, crate::drops::Drops>, drop: u64, index: usize) -> R<tauri::ipc::Response> {
+    drops.read(drop, index).map(tauri::ipc::Response::new).map_err(err)
 }
 
 /// Save an image pasted or dropped into a chat box (base64). Its id goes with the message.

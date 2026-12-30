@@ -714,7 +714,7 @@ pub async fn project_group_start(st: Arc<AppState>, app: Sink, project_id: Strin
         if let Some(t) = st.store.seat_thread(&project_id, kind)? {
             for i in st.store.items(&t.id, None)? {
                 match i.kind.as_str() {
-                    "user" if kind == "coordinator" && i.label != "Council" && !matches!(i.status.as_deref(), Some("failed" | "sending")) => lines.push((i.created_at, "user", i.label.clone(), i.text.clone(), i.data.as_ref().and_then(|d| d.get("images")).map(|ids| serde_json::from_value(ids.clone())).transpose()?.unwrap_or_default())),
+                    "user" if kind == "coordinator" && i.label != "Council" && !matches!(i.status.as_deref(), Some("failed" | "sending")) => lines.push((i.created_at, "user", i.label.clone(), with_names(&i), i.data.as_ref().and_then(|d| d.get("images")).map(|ids| serde_json::from_value(ids.clone())).transpose()?.unwrap_or_default())),
                     "assistant" => lines.push((i.created_at, "seat", who.to_string(), i.text.clone(), vec![])),
                     _ => {}
                 }
@@ -731,6 +731,13 @@ pub async fn project_group_start(st: Arc<AppState>, app: Sink, project_id: Strin
     st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "system", label: "", text: &note, status: "done", exchange: 0 })?;
     emit(&app, ChatEvent::Changed { chat_id: chat.id.clone() });
     Ok(chat.id)
+}
+
+/// A project chat message and the names of the files sent with it. The group chat doesn't get their text.
+fn with_names(i: &crate::store::Item) -> String {
+    let files = crate::projects::coordinator::sent_files(i);
+    if files.is_empty() { return i.text.clone(); }
+    format!("{}\n[Sent the coordinator the file {}]", i.text, files.join(", ")).trim_start().to_string()
 }
 
 /// Send a project group chat's latest summary to the project's coordinator.
