@@ -145,3 +145,43 @@ it("shows no buttons for a picture that is alone", async () => {
   await swipe(-200);
   expect(picture()).toBe("elsewhere.png");
 });
+
+/** Everything that zooms a picture, tried on one that isn't there. */
+async function tryToZoom() {
+  const box = $(".lightbox .stage")!;
+  send("pointerdown", 500, 250);
+  send("pointerup", 500, 250);
+  box.dispatchEvent(new MouseEvent("click", { clientX: 500, clientY: 250, bubbles: true, cancelable: true }));
+  box.dispatchEvent(new WheelEvent("wheel", { clientX: 500, clientY: 250, deltaY: -60, bubbles: true, cancelable: true }));
+  await key("+");
+  expect($(".lightbox .level")!.textContent).toBe("Fit");
+}
+
+it("doesn't zoom a picture that can't be shown, so the keys and swipes still pass it", async () => {
+  await open("First");
+  await key("ArrowRight");
+  $(".lightbox img")!.dispatchEvent(new Event("error"));
+  await settle();
+  expect($(".lightbox [role=alert]")).not.toBeNull();
+  await tryToZoom();
+  await key("ArrowRight");
+  expect(picture()).toBe("c.png");
+  await key("ArrowLeft");
+  $(".lightbox img")!.dispatchEvent(new Event("error"));
+  await settle();
+  await tryToZoom();
+  await swipe(120);
+  expect(picture()).toBe("a.png");
+});
+
+it("doesn't zoom a picture that is still loading, and shows it whole when it comes", async () => {
+  await open("First");
+  await key("ArrowRight");
+  await tryToZoom();
+  await loaded();
+  expect([picture(), $(".lightbox .level")!.textContent, $(".lightbox img")!.style.width]).toEqual(["b.png", "Fit", "1000px"]);
+  await key("ArrowRight");
+  await tryToZoom();
+  await swipe(120);
+  expect(picture()).toBe("b.png");
+});

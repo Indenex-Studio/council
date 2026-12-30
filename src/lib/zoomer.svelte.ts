@@ -45,6 +45,8 @@ export class Zoomer {
   }
   reset = () => { this.z = FIT; };
   by = (factor: number, e?: { clientX: number; clientY: number; target?: EventTarget | null }) => {
+    // A full window with nothing in it yet, or a picture that failed: zooming would go unseen, and hold the swipes and arrow keys.
+    if (this.#o.alone && !this.#o.natural()) return;
     const a = this.#area(e);
     this.z = zoomAt(this.z, factor, a.x, a.y, a.w, a.h, a.shown);
   };
