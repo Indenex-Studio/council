@@ -19,6 +19,7 @@ pub mod chats;
 pub mod design;
 mod outgoing;
 mod commands;
+mod desktop;
 pub mod github;
 pub mod groupchat;
 pub mod knowledge;

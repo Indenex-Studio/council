@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api, isRemote } from "./api.svelte";
+  import { openFile } from "./openOutside";
   import Markdown from "./Markdown.svelte";
   import ZoomImage from "./ZoomImage.svelte";
   import CodeView from "./CodeView.svelte";
@@ -17,7 +18,7 @@
 </script>
 
 <div class="fp">
-  <div class="row"><strong class="grow">{name}</strong>{#if !isRemote}<button class="ghost small" onclick={() => api.fileOpenExternal(projectId, name)}>Open</button>{/if}</div>
+  <div class="row"><strong class="grow">{name}</strong>{#if !isRemote}<button class="ghost small" onclick={() => openFile(projectId, name)}>Open</button>{/if}</div>
   {#if err}<div class="error-box small">{err}</div>{/if}
   {#if f}
     {#if f.kind === "image"}
