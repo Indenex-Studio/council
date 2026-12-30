@@ -442,6 +442,8 @@ struct Ctx {
     codex_turn: Option<String>,
     /// Turns Codex has ended. A tool call can outlive its turn and still report its result.
     codex_ended: std::collections::HashSet<String>,
+    /// The open approval came from an ended turn: once answered, the chat goes back to this status.
+    after_answer: Option<String>,
     queued: Vec<Prompt>,
     /// Codex turn/start and turn/steer request ids → the text they carried. Only an accepted
     /// response proves a durable instruction arrived (see `instructions`).
@@ -542,6 +544,7 @@ impl Ctx {
             codex_thread: None,
             codex_turn: None,
             codex_ended: Default::default(),
+            after_answer: None,
             queued: vec![],
             codex_inputs: HashMap::new(),
             starts_pending: Default::default(),
@@ -656,6 +659,9 @@ impl Ctx {
             if !self.interrupting {
                 self.add("error", &self.label, message.as_deref().unwrap_or("The turn failed"), Some(json!({"error": error})), None, None);
             }
+        }
+        if matches!(e, BackendEvent::ApprovalNeeded { .. }) && self.status != "waiting_for_you" {
+            self.after_answer = (late && !status::RUNNING.contains(&self.status.as_str())).then(|| self.status.clone());
         }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
@@ -1205,7 +1211,9 @@ async fn answer(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), item_id: &
         emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
     }
     if ctx.approvals.is_empty() {
-        ctx.set_status("working", None);
+        // Unless a turn was started meanwhile.
+        let back = ctx.after_answer.take().filter(|_| ctx.codex_turn.is_none() && ctx.turns_due == 0);
+        ctx.set_status(back.as_deref().unwrap_or("working"), None);
     }
     Ok(())
 }
@@ -1535,6 +1543,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
         codex_ended: Default::default(),
+        after_answer: None,
         queued: vec![],
         codex_inputs: HashMap::new(),
         starts_pending: Default::default(),
@@ -2825,6 +2834,51 @@ mod worker_tests {
         line(&mut ctx, note("item/completed", "two", result("next"))).await;
         assert_eq!(status(), "idle");
         assert_eq!(turns(), (2, 2));
+    }
+
+    /// Nor does answering a request that such a call makes after its turn ended.
+    #[tokio::test]
+    async fn answering_a_late_codex_request_leads_back_to_the_ended_turn() {
+        let turn = |method: &str, id: &str, status: &str| json!({"method": method, "params": {"threadId": "s", "turn": {"id": id, "status": status, "items": []}}});
+        let ask = |id: u64, turn: &str| json!({"id": id, "method": "item/commandExecution/requestApproval", "params": {"threadId": "s", "turnId": turn, "command": "touch x"}});
+        async fn line(ctx: &mut Ctx, v: Value) {
+            codex_line(ctx, &mut tokio::io::sink(), v).await.unwrap();
+        }
+        async fn reply(ctx: &mut Ctx, allow: bool) {
+            assert_eq!(ctx.status, "waiting_for_you");
+            let id = ctx.approvals.keys().next().unwrap().clone();
+            answer(ctx, &mut tokio::io::sink(), &id, allow, false).await.unwrap();
+        }
+        for (end, rest) in [("completed", "idle"), ("failed", "failed")] {
+            let (state, thread, spec) = fixture();
+            let st = Arc::new(state);
+            let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+            ctx.kind = BackendKind::Codex;
+            ctx.codex_thread = Some("s".into());
+            line(&mut ctx, turn("turn/started", "one", "inProgress")).await;
+            line(&mut ctx, ask(1, "one")).await;
+            reply(&mut ctx, true).await;
+            assert_eq!(ctx.status, "working", "the turn still runs");
+            line(&mut ctx, turn("turn/completed", "one", end)).await;
+            assert_eq!(ctx.status, rest);
+            for (id, allow) in [(2, true), (3, false)] {
+                line(&mut ctx, ask(id, "one")).await;
+                reply(&mut ctx, allow).await;
+                assert_eq!((ctx.status.as_str(), st.store.thread(&thread.id).unwrap().status.as_str()), (rest, rest));
+            }
+
+            // A message sent while the request is open starts a turn, which the answer doesn't end.
+            line(&mut ctx, ask(4, "one")).await;
+            send(&mut ctx, &mut tokio::io::sink(), "go".into()).await.unwrap();
+            reply(&mut ctx, true).await;
+            assert_eq!(ctx.status, "working");
+            line(&mut ctx, turn("turn/started", "two", "inProgress")).await;
+            line(&mut ctx, ask(5, "two")).await;
+            reply(&mut ctx, true).await;
+            assert_eq!(ctx.status, "working");
+            line(&mut ctx, turn("turn/completed", "two", "completed")).await;
+            assert_eq!(ctx.status, "idle");
+        }
     }
 
     fn fixture() -> (AppState, Thread, LaunchSpec) {
