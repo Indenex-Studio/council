@@ -7,6 +7,7 @@
   import { trail } from "../../lib/back.svelte";
   import { planLink } from "../../lib/design/openPlan.svelte";
   import type { Studio } from "../../lib/design/studio.svelte";
+  import { features } from "../../lib/features.svelte";
   import PlanDetails from "./PlanDetails.svelte";
   import PlanDocs from "./PlanDocs.svelte";
   import PlanModel from "./PlanModel.svelte";
@@ -19,14 +20,18 @@
   let view = $state(saved.view), q = $state(saved.q), category = $state(saved.category), tag = $state(saved.tag), rows = $state(saved.rows ?? false);
   $effect(() => studio.remember("plan", { view, q, category, tag, rows }));
 
-  let plan = $state.raw<Plan | null>(null);
+  // The feature list beside this page has read the plan already. It is shown until this page has read it too.
+  // svelte-ignore state_referenced_locally
+  let plan = $state.raw<Plan | null>(features.projectId === project.id ? features.plan : null);
+  /** Read by this page. What is new since then, such as a card somebody follows a link to, is in it. */
+  let read = $state(false);
   let failed = $state(""), busy = $state(false), loading = $state(true), setup = $state(false);
   let open = $state<string | null>(null), doc = $state<string | null>(null);
   let run = 0;
   async function load(refresh = false) {
     const mine = ++run;
     loading = true;
-    try { const p = await api.designPlan(project.id, refresh); if (mine === run) { plan = p; void pictures(); if (refresh) failed = ""; } }
+    try { const p = await api.designPlan(project.id, refresh); if (mine === run) { plan = p; read = true; void pictures(); if (refresh) failed = ""; } }
     catch (e) { if (mine === run) failed = String(e); }
     finally { if (mine === run) loading = false; }
   }
@@ -47,7 +52,7 @@
     busy = true;
     failed = "";
     const mine = ++run;
-    try { const p = await what(); if (mine === run) plan = p; return true; }
+    try { const p = await what(); if (mine === run) { plan = p; read = true; } return true; }
     catch (e) { failed = String(e); return false; }
     finally { busy = false; loading = false; if (mine !== run) void load(); }
   }
@@ -70,7 +75,7 @@
   const opened = $derived(cards.find(c => c.id === open) ?? null);
   const behind = $derived(plan?.docs.filter(d => d.behind !== null).length ?? 0);
   const filtered = $derived(!!q.trim() || !!category || !!tag);
-  $effect(() => { if (tag && plan && !tags.some(([t]) => t === tag)) untrack(() => (tag = null)); });
+  $effect(() => { if (tag && read && !tags.some(([t]) => t === tag)) untrack(() => (tag = null)); });
   const PAGE = 25;
   let more = $state<Record<string, number>>({});
 
@@ -146,7 +151,7 @@
   $effect(() => { if (view !== "model") partOpen = null; });
   $effect(() => {
     const to = planLink.to;
-    if (!plan || to?.projectId !== project.id) return;
+    if (!read || to?.projectId !== project.id) return;
     untrack(() => {
       planLink.to = null;
       doc = to.doc ?? null;
@@ -163,7 +168,7 @@
   // Council's Back button. The filters stay as they are. It goes there before the spot is reported, as in DesignStudio.
   $effect(() => {
     const to = trail.toPlan;
-    if (!plan || to?.projectId !== project.id) return;
+    if (!read || to?.projectId !== project.id) return;
     untrack(() => {
       trail.toPlan = null;
       const { spot } = to;
@@ -179,7 +184,7 @@
     });
   });
   $effect(() => {
-    if (!plan) return;
+    if (!read) return;
     // A doc that is being started has no page to come back to yet. Its text is kept with the unsaved ones.
     const mine = { projectId: project.id, spot: { view, card: view === "docs" ? null : open, part: view === "model" ? partOpen : null, doc: view === "docs" && !doc?.startsWith("new") ? doc : null } };
     trail.plan = mine;

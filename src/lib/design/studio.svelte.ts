@@ -1,7 +1,8 @@
 // One project's open Design Studio: the current snapshot, what people wrote, and where the reader is.
 import { api, onEvent } from "../api.svelte";
 import { buildSnapshot } from "./adapt";
-import { memoryKey } from "./enabled.svelte";
+import { UNREADABLE } from "./adapt/check";
+import { keepStudio, keptStudio, memoryKey } from "./enabled.svelte";
 import type { DesignRecord, DesignState, Edge, Entry, EntryDataOf, EntryKind, Snapshot } from "./types";
 
 export type Tab = "home" | "plan" | "library" | "encyclopedia" | "progression" | "economy" | "visuals" | "decisions" | "delivery" | "quests";
@@ -43,6 +44,8 @@ export class Studio {
   readonly in = $derived(group(this.snapshot?.edges ?? [], e => e.to));
 
   constructor(readonly projectId: string) {
+    const kept = keptStudio(projectId);
+    if (kept) { this.state = kept.state; this.snapshot = kept.snapshot; this.loading = false; }
     try {
       const saved = JSON.parse(localStorage.getItem(memoryKey(projectId)) ?? "{}");
       this.memory = saved.memory ?? {};
@@ -59,7 +62,13 @@ export class Studio {
     this.stop = off;
     await this.load();
   }
-  close() { this.stop?.(); this.run++; }
+  close() {
+    this.stop?.();
+    this.run++;
+    // What couldn't be read is tried again the next time, and so is a load that hadn't finished.
+    const s = this.snapshot, whole = s && !this.outdated && s.revision === this.state.current && !s.problems.some(p => p.reason.startsWith(UNREADABLE));
+    keepStudio(this.projectId, whole ? { state: this.state, snapshot: s } : null);
+  }
 
   /** `fresh` reads the open revision again even if it is the same one, after its files were repaired. */
   async load(fresh = false) {
