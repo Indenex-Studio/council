@@ -1887,7 +1887,8 @@ pub(crate) fn stale_review(st: &AppState, r: &Thread) -> Result<Option<&'static 
     if split_review::passed(st, &t.id, &sha, &given).unwrap_or(answered.len()) >= required(st, &t, &sha) {
         return Ok(Some("the commit it was to review already has its verdict"));
     }
-    if t.status == "done" && r.created_by == ORIGIN {
+    // Council's replacement for a lost review that the coordinator asked for is still owed.
+    if t.status == "done" && r.created_by == ORIGIN && over(st, &t, &sha)? {
         return Ok(Some("the work it was to review is finished"));
     }
     if !t.cloud && t.worktree_path.as_deref().is_some_and(|w| Path::new(w).exists()) {

@@ -997,3 +997,39 @@ async fn an_owner_is_not_finished_with_a_part_still_open() {
     finish(&r, "the whole", || r.status(&owner) == "done" && r.status(&part) == "done").await;
     assert_eq!(delivery::part(&r.st().store, &part).unwrap().unwrap().state, "integrated");
 }
+
+/// 300 open rows of finished workers, then a dozen queued workers. The computer's limit holds
+/// while they drain, and nothing starts on an account without usage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limits_hold_when_a_full_queue_opens() {
+    let r = owned(2, 0);
+    let st = r.st();
+    let mut ids = vec![];
+    for i in 0..12 {
+        let f = format!("src/f{i}");
+        ids.push(spawn(&r, &format!("Work{i}"), "Do it. [hang]", &[&f], json!({})).await);
+    }
+    let from: String = st.store.conn().query_row("SELECT id FROM optimization_work_queue WHERE phase='queued' LIMIT 1", [], |r| r.get(0)).unwrap();
+    for i in 0..300 {
+        let t = st.store.insert_thread(&r.project.id, &format!("Old{i}"), "x", "claude", &r.author.id, None, "read_only", "user", "worker", true).unwrap();
+        let c = st.store.conn();
+        c.execute("UPDATE threads SET status='done',cloud_phase='sent',session_id=?1 WHERE id=?1", [&t.id]).unwrap();
+        c.execute("INSERT INTO optimization_work_queue(project,id,definition,generation,phase,starts) SELECT project,?1,json_set(definition,'$.id',?1),1,'running',1 FROM optimization_work_queue WHERE id=?2", [&t.id, &from]).unwrap();
+    }
+    let running = || ids.iter().filter(|id| matches!(r.status(id).as_str(), "starting" | "working")).count();
+    let queued = || ids.iter().filter(|id| r.status(id) == "queued").count();
+    beats(&r, 3).await;
+    assert_eq!((running(), queued()), (2, 10));
+    // No usage left: a freed slot starts nobody.
+    let now = now_ms();
+    let row = json!({"account_id": r.author.id, "provider": "claude", "remaining_pct": 0, "reset_at_ms": now + 3_600_000, "observed_at_ms": now, "source": "fixture"});
+    st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", rusqlite::params![r.author.id, row.to_string()]).unwrap();
+    st.settings.write().unwrap().max_workers = 5;
+    beats(&r, 3).await;
+    assert_eq!((running(), queued()), (2, 10));
+    st.store.conn().execute("DELETE FROM orchestration_usage", []).unwrap();
+    beats(&r, 9).await;
+    // More slots and usage again: the project's own limit holds the rest.
+    assert_eq!(running(), 3);
+    std::fs::write(r.control().join("unhang"), "").unwrap();
+}
