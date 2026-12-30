@@ -75,7 +75,7 @@ async fn three_legacy_read_only_codex_sessions_recover_without_dispatch() {
             assert_eq!(m.last_activity, (n != 2).then_some(at));
             assert_eq!(m.last_check, (n == 1).then_some(at+9));
             assert_eq!(m.progress_age_minutes(at + 65 * 60_000), (n != 2).then_some(65));
-            let row = rows.as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).unwrap();
+            let row = rows["workers"].as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).unwrap();
             assert_eq!(row["history_only"], true);
             assert_eq!(row["connectivity"], "unknown");
             assert_eq!(row["passive_reconciliation"], "unsupported");
@@ -200,7 +200,7 @@ async fn codex_recovery_two_reopens_keep_seven_silent_workers_and_one_recent_ite
             assert!(m.passive && m.disconnected && m.stream_generation.is_none());
             assert_eq!(m.since, if n == 0 { now } else { start });
             let detail: serde_json::Value = serde_json::from_str(&tools::call(&st, &grant, "read_worker", &json!({"id":id})).await.unwrap()).unwrap();
-            let summary = list.as_array().unwrap().iter().find(|v| v["id"] == id.as_str()).unwrap();
+            let summary = list["workers"].as_array().unwrap().iter().find(|v| v["id"] == id.as_str()).unwrap();
             for result in [summary, &detail] {
                 assert_eq!(result["local_status"], "working");
                 assert_eq!(result["recovery"], "pending");

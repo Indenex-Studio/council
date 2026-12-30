@@ -2147,8 +2147,8 @@ fn the_coordinator_is_told_never_to_ask_about_pull_requests() {
 }
 
 async fn publication_facts(st: &Arc<AppState>, t: &Thread) -> serde_json::Value {
-    let rows: serde_json::Value = serde_json::from_str(&as_coordinator(st, t, "list_workers", json!({})).await.unwrap()).unwrap();
-    rows.as_array().unwrap().iter().find(|r| r["id"] == t.id.as_str()).unwrap()["publication"].clone()
+    let rows: serde_json::Value = serde_json::from_str(&as_coordinator(st, t, "list_workers", json!({"search": format!("T{}", t.number)})).await.unwrap()).unwrap();
+    rows["workers"].as_array().unwrap().iter().find(|r| r["id"] == t.id.as_str()).unwrap()["publication"].clone()
 }
 
 /// Somebody takes the label off to hold the pull request: nothing puts it back until it is let go,
@@ -2171,8 +2171,15 @@ async fn a_label_taken_off_by_somebody_stays_off_until_it_is_let_go() {
     as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":false})).await.unwrap();
     clear_sweep::run(&st, &sink).await;
     assert!(cleared(root));
+    // Finished work stays in the plain list for as long as its pull request is open.
+    st.store.set_thread_status(&t.id, "done", None).unwrap();
+    let plain = || async { serde_json::from_str::<serde_json::Value>(&as_coordinator(&st, &t, "list_workers", json!({})).await.unwrap()).unwrap() };
+    let list = plain().await;
+    assert_eq!((&list["workers"][0]["id"], &list["left_out"]), (&json!(t.id), &json!(null)), "{list}");
     fs::write(root.join("merged"), "").unwrap();
     assert!(publication_facts(&st, &t).await["github_now"].as_str().unwrap().contains("not open"));
+    let list = plain().await;
+    assert_eq!((&list["workers"], &list["left_out"]["finished"], &list["left_out"]["pull_requests"]), (&json!([]), &json!(1), &json!(null)), "{list}");
 }
 
 /// Called not needed once it could already merge: GitHub must not merge it any more.
