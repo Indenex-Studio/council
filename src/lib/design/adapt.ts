@@ -2,7 +2,7 @@
 // by what is in them, never by the project's name. The format is described in docs/design-studio.md.
 import { api, inTauri } from "../api.svelte";
 import type { DesignRecord, Media, Page, Snapshot, StoredFile } from "./types";
-import { Problems, resolvePath } from "./adapt/check";
+import { Problems, resolvePath, UNREADABLE } from "./adapt/check";
 import { Economy } from "./adapt/economy";
 import { mediaStem, mediaSubject, toMedia } from "./adapt/media";
 import { guidesOf, linksOf, Mentions, toPage } from "./adapt/markdown";
@@ -36,11 +36,11 @@ async function readTexts(projectId: string, revision: string, files: StoredFile[
     for (let bytes = 0; i < files.length && batch.length < BATCH_FILES && (!batch.length || bytes + files[i].bytes <= BATCH_BYTES); i++) { batch.push(files[i]); bytes += files[i].bytes; }
     try {
       const texts = await api.designTexts(projectId, revision, batch.map(f => f.path));
-      batch.forEach((f, n) => { if (typeof texts[n] === "string") out.set(f.path, texts[n]); else problems.add(f.path, "Couldn't be read"); });
+      batch.forEach((f, n) => { if (typeof texts[n] === "string") out.set(f.path, texts[n]); else problems.add(f.path, UNREADABLE); });
     } catch {
       for (const f of batch) {
         try { out.set(f.path, (await api.designTexts(projectId, revision, [f.path]))[0] ?? ""); }
-        catch (e) { failure = e; problems.add(f.path, "Couldn't be read"); }
+        catch (e) { failure = e; problems.add(f.path, UNREADABLE); }
       }
     }
   }

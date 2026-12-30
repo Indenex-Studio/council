@@ -1,6 +1,8 @@
 // Careful reading of imported values. Nothing from a file is trusted to have the right type, length or count.
 import type { EvidenceState } from "../types";
 
+/** Why a file is missing that may well be there the next time. */
+export const UNREADABLE = "Couldn't be read";
 /** What was left out, one line per file and reason however often it happens. */
 export class Problems {
   private found = new Map<string, { path: string; reason: string; count: number; examples: string[] }>();

@@ -5,6 +5,7 @@ import { api, type Project } from "../../lib/api.svelte";
 import type { Lane, Part, Plan, PlanCard } from "../../lib/design/plan";
 import { Studio } from "../../lib/design/studio.svelte";
 import { planLink } from "../../lib/design/openPlan.svelte";
+import { features } from "../../lib/features.svelte";
 import PlanView from "./Plan.svelte";
 
 const project = { id: "p", name: "Sample" } as Project;
@@ -38,7 +39,7 @@ const drag = async (from: Element, to: Element) => {
 const node = (title: string) => [...target.querySelectorAll(".node")].find(n => n.querySelector("strong")!.textContent === title)!;
 
 beforeEach(() => { document.body.append(target); localStorage.clear(); });
-afterEach(() => { if (shown) void unmount(shown); shown = undefined; vi.restoreAllMocks(); target.remove(); });
+afterEach(() => { features.projectId = features.plan = null; if (shown) void unmount(shown); shown = undefined; vi.restoreAllMocks(); target.remove(); });
 
 it("plans what was asked for, then asks the coordinator to start on it", async () => {
   await show(plan());
@@ -477,4 +478,23 @@ it("doesn't take a new doc or part for the one that is still being saved", async
   expect(savePart.mock.lastCall![1].id).toBeUndefined();
   done(plan());
   await settle();
+});
+
+it("shows the plan that the feature list has until its own arrives, and follows a link in the new one", async () => {
+  let arrive!: (p: Plan) => void;
+  vi.spyOn(api, "designPlan").mockImplementationOnce(() => new Promise(done => (arrive = done))).mockResolvedValue(plan({ cards: [card(9, "planned", "Night market", null)] }));
+  vi.spyOn(api, "visualsList").mockResolvedValue([]);
+  features.projectId = "p";
+  features.plan = plan();
+  planLink.to = { projectId: "p", card: "c9" };
+  shown = mount(PlanView, { target, props: { studio: new Studio("p"), project } });
+  await settle();
+  expect(target.textContent).toContain("Rain sounds");
+  // The card is newer than what is shown, so the link waits for it.
+  expect(planLink.to).not.toBeNull();
+  arrive(plan({ cards: [card(9, "planned", "Night market", null)] }));
+  await settle();
+  expect(target.textContent).not.toContain("Rain sounds");
+  expect(planLink.to).toBeNull();
+  expect(target.querySelector(".card.selected")!.textContent).toContain("Night market");
 });

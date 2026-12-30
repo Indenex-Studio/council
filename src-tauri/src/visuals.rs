@@ -191,10 +191,30 @@ pub fn range(header: Option<&str>, len: u64) -> Option<(u64, u64)> {
     (start <= end && end < len).then_some((start, end))
 }
 
+/// A picture of an imported design revision: `council-visual://localhost/design/<project>/<revision>/<path>`, each
+/// part percent-encoded. As a file it loads beside the page; as text it would hold the page up while it is read.
+fn design_picture(st: &AppState, rest: &str) -> Option<tauri::http::Response<Vec<u8>>> {
+    let mut parts = rest.splitn(3, '/').map(crate::commands::urlencoding_decode);
+    let (project, revision, path) = (parts.next()?, parts.next()?, parts.next()?);
+    let (mime, bytes) = crate::design::store::media_bytes(st, &project, &revision, &path).ok()?;
+    if !mime.starts_with("image/") {
+        return None;
+    }
+    tauri::http::Response::builder()
+        .header("Content-Type", mime)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cache-Control", "private, max-age=31536000, immutable")
+        .body(bytes)
+        .ok()
+}
+
 /// A response for one request: the whole file, or the asked range (videos seek with ranges).
 pub fn respond(st: &AppState, url_path: &str, range_header: Option<&str>) -> tauri::http::Response<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let not_found = || tauri::http::Response::builder().status(404).body(Vec::new()).expect("valid");
+    if let Some(rest) = url_path.strip_prefix("/design/") {
+        return design_picture(st, rest).unwrap_or_else(not_found);
+    }
     let Some((path, mime)) = locate(st, url_path) else { return not_found() };
     let Ok(mut f) = std::fs::File::open(&path) else { return not_found() };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);

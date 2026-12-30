@@ -350,6 +350,14 @@ fn one_project_never_reads_anothers_files_or_entries() {
     assert!(import::preview(&f.st, "nobody", &f.path()).is_err());
     assert!(store::media(&f.st, &f.project, &id, "art/bell.png").unwrap().starts_with("data:image/png;base64,iVBOR"));
     assert!(store::media(&f.st, &f.project, &id, "docs/gate.md").is_err());
+    // The same rules when the window loads a picture by its address.
+    let get = |project: &str, revision: &str, path: &str| crate::visuals::respond(&f.st, &format!("/design/{project}/{revision}/{path}"), None);
+    let bell = get(&f.project, &id, "art%2Fbell.png");
+    assert_eq!((bell.status().as_u16(), bell.headers()["content-type"].to_str().unwrap()), (200, "image/png"));
+    assert!(bell.body().starts_with(b"\x89PNG"));
+    for (project, revision, path) in [(&other, id.as_str(), "art%2Fbell.png"), (&f.project, "..", "art%2Fbell.png"), (&f.project, &id, "docs%2Fgate.md"), (&f.project, &id, "..%2Fmanifest.json"), (&f.project, &id, "")] {
+        assert_eq!(get(project, revision, path).status().as_u16(), 404, "{project}/{revision}/{path}");
+    }
     assert!(store::texts(&f.st, &f.project, &id, &["art/bell.png".into()]).is_err());
 }
 

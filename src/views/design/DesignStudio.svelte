@@ -32,7 +32,8 @@
   const tab = $derived(studio.place.tab);
   const VIEWS = { home: Home, plan: Plan, library: Library, encyclopedia: Encyclopedia, progression: Progression, economy: Economy, visuals: Gallery, quests: Quests, decisions: Decisions, delivery: Delivery };
   const View = $derived(VIEWS[tab]);
-  const shows = $derived(!!studio.snapshot || (tab === "plan" && !studio.loading));
+  // The plan needs no imported files, so it never waits for them.
+  const shows = $derived(!!studio.snapshot || tab === "plan");
 
   // A link from the feature list. The Plan opens the card or part itself.
   $effect(() => { if (planLink.to?.projectId === project.id) untrack(() => studio.go({ tab: "plan" })); });
@@ -58,7 +59,7 @@
 <section class="studio" aria-label="Design Studio">
   <header>
     <h1>{studio.snapshot?.project ?? project.name} Design</h1>
-    {#if studio.snapshot || !studio.loading}<DesignNav {studio} />{/if}
+    {#if shows || !studio.loading}<DesignNav {studio} />{/if}
     {#if studio.snapshot}<SearchBox {studio} />{/if}
     <!-- Without something open there is nothing to detail, and the page gets the whole width. -->
     {#if studio.snapshot && studio.place.subject}<button class="ghost" aria-pressed={inspector} onclick={() => { inspector = !inspector; studio.remember("inspector", inspector); }}>Details</button>{/if}
