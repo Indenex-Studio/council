@@ -17,7 +17,7 @@
 //!   computer: local is a last resort, for work that has no cloud path at all.
 //!
 //! The state is per app (`AppState::cloud_capacity`), never a process-wide static.
-use super::{status, AppState, Sink, Thread};
+use super::{AppState, Sink, Thread};
 use crate::store::{now_ms, CloudMonitor, Store};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,9 +69,9 @@ pub fn backoff(strikes: u32) -> i64 {
 /// until it is `lost`: Codex refuses a launch past its own limit, and that is handled.
 pub fn running(st: &AppState, account: &str) -> usize {
     let now = now_ms();
-    st.store.threads(None).unwrap_or_default().iter()
+    st.store.running_threads().unwrap_or_default().iter()
         .filter(|t| t.kind == "worker" && t.cloud && t.backend == "codex" && t.account_id.as_deref() == Some(account)
-            && status::RUNNING.contains(&t.status.as_str()) && !lost(&st.store, t, now).unwrap_or(false))
+            && !lost(&st.store, t, now).unwrap_or(false))
         .count()
 }
 

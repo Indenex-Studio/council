@@ -2164,6 +2164,7 @@ mod tests {
     mod overflow_tests;
     mod leads_tests;
     mod reopen_tests;
+    mod worker_list_tests;
     #[path = "player_reports_tests.rs"]
     mod player_reports_tests;
     use super::*;
@@ -3316,7 +3317,7 @@ done
         for (n, id) in ids.iter().enumerate() {
             let task = format!("cloud-thread-{n}");
             assert_eq!(calls.matches(&format!("{task} always-busy")).count(), 4);
-            let summary = list.as_array().unwrap().iter().find(|r| r["id"] == *id).unwrap();
+            let summary = list["workers"].as_array().unwrap().iter().find(|r| r["id"] == *id).unwrap();
             let detail: Value = serde_json::from_str(&call(&st, &grant, "read_worker", &json!({"id": id})).await.unwrap()).unwrap();
             for row in [summary, &detail] {
                 assert_eq!(row["cloud_task"], task);

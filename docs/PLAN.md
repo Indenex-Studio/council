@@ -194,7 +194,7 @@ CLI ──stdio MCP──▶ council mcp ──Unix socket (0600, $XDG_RUNTIME_D
 | Tool | Who | Behaviour |
 |---|---|---|
 | `spawn_worker(title, task, backend, account?, issue?, permission_profile?)` | coordinator | create thread; queue if cap reached; returns `{id, status}` |
-| `list_workers()` | coordinator | id, title, status, last activity, branch, issue |
+| `list_workers(finished?, search?, before?, limit?)` | coordinator | id, title, status, last activity, branch, issue. Finished workers only on request, except those whose pull request is open |
 | `read_worker(id, since?)` | coordinator | recent messages + tool-call summary |
 | `message_worker(id, text)` | coordinator | send labelled "Coordinator:" |
 | `stop_worker(id)` | coordinator | |
@@ -458,7 +458,8 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
     before the project's instructions in local and cloud briefs. "Instructions" on a worker shows
     exactly what it's told (`thread_instructions`).
   - Delivery state from local refs only (`git::delivery`): uncommitted changes, commits not on
-    `origin/<branch>` (or never pushed). Shown on each worker, in `list_workers`.
+    `origin/<branch>` (or never pushed). Shown on each worker, in `list_workers`. The list reads up to six
+    worktrees at a time and waits 20 seconds at most; a worker that wasn't read in time says `unknown`.
   - Heartbeat (`projects/heartbeat.rs`, every `heartbeat_minutes`, default 5; 0 = off): Council checks
     without a model and notes the coordinator once per state about stalled workers (no progress for
     `stall_minutes`, cloud workers excluded) and stopped workers with work not on GitHub. Follow-ups

@@ -81,7 +81,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("list_devices", "The computers that can run workers: this one and the user's other devices (Settings → Devices), with where new workers go by default.", json!({}), &[]));
     }
     if owner != Owner::Worker {
-        t.push(tool("list_workers", "List project workers and recorded progress. For Codex cloud, local_status describes Council. Check connectivity and provider_progress_age_minutes separately.", json!({}), &[]));
+        t.push(tool("list_workers", "List the project's workers that aren't finished, and finished ones whose pull request is still open, with recorded progress. left_out says how many finished workers aren't shown: use finished or search to see them. For Codex cloud, local_status describes Council. Check connectivity and provider_progress_age_minutes separately.", super::worker_list::fields(), &[]));
         t.push(tool(
             "read_worker",
             "Read a worker's recent messages, a short summary of its tool calls, and the files it changed. A queued worker also lists the queued prerequisites holding it. No blockers there does not mean it is ready: waiting_for says what holds it now, while the \"Queued\" note only says what held it when it was queued.",
@@ -444,7 +444,7 @@ fn s<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
 }
 
 /// A worker of the caller's project, by id or number.
-fn worker_of(st: &AppState, g: &Grant, id: &str) -> Result<Thread> {
+pub(super) fn worker_of(st: &AppState, g: &Grant, id: &str) -> Result<Thread> {
     let t = match id.trim().trim_start_matches('#').parse::<i64>() {
         Ok(n) => st.store.threads(Some(&g.project_id))?.into_iter().find(|t| t.number == n && t.kind == "worker"),
         Err(_) => st.store.thread(id).ok(),
@@ -567,7 +567,7 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
 
 // The thread lifecycle describes Council's local process. A running
 // monitor alone is no evidence that the remote task is still working.
-fn with_cloud_progress(t: &Thread, mut row: Value) -> Value {
+pub(super) fn with_cloud_progress(t: &Thread, mut row: Value) -> Value {
     if let Some(status) = &t.cloud_status {
         let monitor = t.cloud_monitor.as_ref();
         row["local_status"] = json!(t.status);
@@ -911,24 +911,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let minutes = args["window_minutes"].as_u64().map(|m| m.min(u32::MAX as u64) as u32);
             Ok(serde_json::to_string_pretty(&projects::throughput::summary(st, minutes)?)?)
         }
-        "list_workers" => {
-            let threads = st.store.threads(Some(&g.project_id))?;
-            let open = projects::auto_publish::open_now(st, &g.project_id, &threads).await;
-            let rows: Vec<Value> = threads
-                .into_iter()
-                .filter(|t| t.kind == "worker" && (g.owner != Owner::Lead || worker_of(st, g, &t.id).is_ok()))
-                .map(|t| {
-                    let d = projects::delivery_of(&t);
-                    let session = (projects::claude_cloud::applies(&t) && t.status == "cloud_pending").then(|| projects::web_watch::summary(&st.store, &t).ok()).flatten();
-                    with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url, "web_session": session, "publication": projects::auto_publish::state(st, &t, &open),
-                        "deliverable": if projects::delivery::enrolled(&st.store, &t.id).unwrap_or(false) { projects::delivery::overview_of(st, &t, crate::store::now_ms()).unwrap_or_default() } else { Value::Null },
-                        "leads": projects::leads::is_lead(&st.store, &t.id).unwrap_or(false).then(|| projects::leads::led(&st.store, &t.id).unwrap_or_default().iter().map(|w| w.number).collect::<Vec<_>>()),
-                        "led_by": projects::leads::lead_of(&st.store, &t.id).ok().flatten().map(|l| l.number),
-                        "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))}))
-                })
-                .collect();
-            Ok(serde_json::to_string_pretty(&rows)?)
-        }
+        "list_workers" => super::worker_list::list(st, g, args).await,
         "read_worker" => {
             let mut t = worker_of(st, g, s(args, "id")?)?;
             let delivery = if projects::claude_cloud::applies(&t) {
