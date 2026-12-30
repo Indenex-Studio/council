@@ -54,7 +54,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "part_of": {"type":"string","description":"Only for separable work that saves time done beside its owner: the ID of the worker that owns the deliverable and takes this part into its branch. Needs output, why_parallel and files the owner doesn't write. A part gets no review or pull request of its own. Work that one worker can do in sequence stays with that worker."},
                 "output": {"type":"string","description":"With part_of: what this part hands over, in one sentence"},
                 "why_parallel": {"type":"string","description":"With part_of: what doing it at the same time saves"},
-                "lead": {"type":"boolean","description":"Start a lead instead of a worker, when Settings → Workers allows it: a read-only session on this computer that starts and answers the cloud workers for this one deliverable, then reports. Leave out files, scope, cloud, permission_profile, visual, part_of and review_of."},
+                "lead": {"type":"boolean","description":"Start a lead instead of a worker, when Settings → Workers allows it: a read-only session on this computer that starts and answers the cloud workers for this one deliverable, then reports. Leave out files, scope, cloud, permission_profile, visual, part_of and review_of. An issue or hold_pr goes to the worker that owns the work."},
                 "request_id": {"type":"string","description":"Optional ID of this request. Reuse it when you retry a spawn whose answer you never got: the same worker is returned instead of a second one."},
                 "hold_pr": {"type": "string", "description": "Only for work that must not get a pull request by itself, because the user wants to hold it or another branch takes it in: why, in one short sentence. Otherwise Council opens its PR once its review passes"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
@@ -687,13 +687,26 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         // A review asked for again after the branch moved is another review.
                         None => match args["review_of"].as_str() {
                             Some(id) => (format!("{}:{}", request_key(args), projects::current_head(st, &worker_of(st, g, id)?).await.unwrap_or_default()), false),
+                            None if lead => {
+                                // The same lead with a hold added is the same lead, but another issue is other work.
+                                let mut asked = args.clone();
+                                if let Some(o) = asked.as_object_mut() {
+                                    o.remove("hold_pr");
+                                    if record["lead"]["issue"].is_i64() { o.insert("issue".into(), record["lead"]["issue"].clone()); }
+                                }
+                                (request_key(&asked), false)
+                            }
                             None => (request_key(args), false),
                         },
                     };
                     if let projects::delivery::Request::Existing(id) = projects::delivery::request(&st.store, &g.project_id, &key, named)? {
                         let t = st.store.thread(&id)?;
                         projects::delivery::log(&st.store, &t.id, "duplicate", None, json!({}));
-                        let note = format!("You already started this worker, so no second one was started.{}", existing_note(st, &t)?);
+                        let mut note = format!("You already started this worker, so no second one was started.{}", existing_note(st, &t)?);
+                        // Asked for again to hold its work: a lead's hold reaches its owner.
+                        if let Some(why) = hold.as_ref().filter(|_| lead && projects::auto_publish::held(st, &t.id).is_none()) {
+                            note = format!("{note} {}", hold_work(st, &t, why).await?);
+                        }
                         return Ok(with_cloud_progress(&t, json!({"existing": true, "note": note, "id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "cloud": t.cloud})).to_string());
                     }
                     record["request"] = json!(key);
@@ -725,7 +738,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 // user keeps out of the cloud.
                 if g.owner == Owner::Lead && !projects::leads::cloud(st, &project, account.kind.as_str()) {
                     options = asked;
-                    account = crate::orchestration::delegate(st, &project, args, &options)?;
+                    account = crate::orchestration::delegate_blocked(st, &project, args, &mut options)?;
                     if !projects::leads::cloud(st, &project, account.kind.as_str()) {
                         bail!("Your workers run in the cloud. The accounts that may do that are at their usage limit, and the user doesn't let {} work run there. End your turn with a line `{}` that says so", account.kind.as_str(), projects::leads::REPORT);
                     }
@@ -1095,16 +1108,18 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "hold_pr" => {
             let t = worker_of(st, g, s(args, "id")?)?;
             if !args["hold"].as_bool().context("`hold` is required")? {
-                if !projects::auto_publish::release(st, &t.id)? {
-                    return Ok(format!("Thread {} ({}) wasn't on hold.", t.number, t.title));
+                let _starts = projects::leads::STARTS.lock().await;
+                let mut out = vec![];
+                for t in projects::leads::held_together(&st.store, &t)? {
+                    if projects::auto_publish::release(st, &t.id)? {
+                        projects::note(st, &sink, &t.id, "The coordinator let its pull request go.");
+                        out.push(format!("Thread {} ({}) isn't on hold any more.", t.number, t.title));
+                    }
                 }
-                projects::note(st, &sink, &t.id, "The coordinator let its pull request go.");
-                return Ok(format!("Thread {} ({}) isn't on hold any more.", t.number, t.title));
+                return Ok(if out.is_empty() { format!("Thread {} ({}) wasn't on hold.", t.number, t.title) } else { out.join(" ") });
             }
             let reason = s(args, "reason")?.trim().chars().take(300).collect::<String>();
-            projects::note(st, &sink, &t.id, &format!("The coordinator put its pull request on hold: {reason}"));
-            let done = projects::auto_publish::hold(st, &t, &reason).await?;
-            Ok(format!("Thread {} ({}) is on hold. {done}", t.number, t.title))
+            hold_work(st, &t, &reason).await
         }
         "mark_worker_done" => {
             let t = worker_of(st, g, s(args, "id")?)?;
@@ -1114,6 +1129,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let aside = || async {
                 if !not_needed {
                     return String::new();
+                }
+                if let Err(e) = projects::auto_publish::set_not_needed(&st.store, &t.id) {
+                    return format!(" {e:#}");
                 }
                 match projects::auto_publish::hold(st, &t, &reason).await {
                     Ok(text) => format!(" {text}"),
@@ -1769,6 +1787,28 @@ fn existing_note(st: &AppState, t: &Thread) -> Result<String> {
 fn request_key(args: &Value) -> String {
     use sha2::{Digest, Sha256};
     format!("work:{:x}", Sha256::digest(args.to_string().as_bytes()))
+}
+
+/// Put this work on hold: a worker, or a lead with the workers that own its work.
+async fn hold_work(st: &Arc<AppState>, t: &Thread, why: &str) -> Result<String> {
+    let all = {
+        let _starts = projects::leads::STARTS.lock().await;
+        let all = projects::leads::held_together(&st.store, t)?;
+        for t in &all {
+            projects::auto_publish::set_aside(st, &t.id, why)?;
+        }
+        all
+    };
+    let mut out = vec![];
+    for t in &all {
+        projects::note(st, &st.sink(), &t.id, &format!("The coordinator put its pull request on hold: {why}"));
+        out.push(if projects::leads::is_lead(&st.store, &t.id)? {
+            format!("Thread {} ({}) is a lead, and its work is on hold: a worker that it starts to own the work gets no pull request either.", t.number, t.title)
+        } else {
+            format!("Thread {} ({}) is on hold. {}", t.number, t.title, projects::auto_publish::hold(st, t, why).await?)
+        });
+    }
+    Ok(out.join(" "))
 }
 
 /// A spawn request that is given back unless a worker came of it (`delivery::request`).

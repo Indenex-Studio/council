@@ -83,6 +83,23 @@ pub(crate) fn led(store: &Store, lead: &str) -> Result<Vec<Thread>> {
     ids.iter().map(|id| store.thread(id)).collect()
 }
 
+/// The threads that share a hold with this one, itself first. A lead's hold is its work's: the lead
+/// keeps it for an owner it hasn't started yet, and every owner it started has it too. So it doesn't
+/// matter which of them `hold_pr` names. Hold [`STARTS`], so that no owner starts in between.
+pub(crate) fn held_together(store: &Store, t: &Thread) -> Result<Vec<Thread>> {
+    let mut all = vec![t.clone()];
+    if delivery::part(store, &t.id)?.is_some() {
+        return Ok(all);
+    }
+    let Some(lead) = (if is_lead(store, &t.id)? { Some(t.clone()) } else { lead_of(store, &t.id)? }) else { return Ok(all) };
+    for other in std::iter::once(lead.clone()).chain(led(store, &lead.id)?) {
+        if other.id != t.id && delivery::part(store, &other.id)?.is_none() && !super::auto_publish::not_needed(store, &other.id)? {
+            all.push(other);
+        }
+    }
+    Ok(all)
+}
+
 /// The lead that hears about this worker now. One that was stopped, failed or is done doesn't, and
 /// Council never starts one again that somebody stopped. With Handoffs off none does, because
 /// nothing would wake it.
@@ -109,6 +126,7 @@ pub(super) fn can_start(st: &AppState, project: &Project) -> Result<()> {
     ensure!(s.github_enabled, "A lead works through cloud workers, and GitHub features are off (Settings → GitHub and backup). Start the worker itself instead");
     ensure!(project.github_repo.is_some(), "A lead works through cloud workers, and this project isn't on GitHub");
     ensure!(cloud(st, project, "claude") || cloud(st, project, "codex"), "A lead works through cloud workers. Cloud first is off (Settings → Workers), and this project's workers don't run in the cloud either. Start the worker itself instead");
+    ensure!(st.store.accounts()?.iter().any(|a| cloud(st, project, a.kind.as_str())), "A lead works through cloud workers, and there is no account of a provider whose work may run in the cloud. Start the worker itself instead");
     Ok(())
 }
 
@@ -120,7 +138,7 @@ pub(crate) fn cloud(st: &AppState, project: &Project, provider: &str) -> bool {
 /// Check `spawn_worker` with `lead`, and make it the one kind of start a lead has: read-only, here.
 pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value, Value)> {
     can_start(st, &st.store.project(project)?)?;
-    for key in ["review_of", "part_of", "output", "why_parallel", "files", "scope", "visual", "cloud", "hold_pr", "start_from_branch", "permission_profile", "device"] {
+    for key in ["review_of", "part_of", "output", "why_parallel", "files", "scope", "visual", "cloud", "start_from_branch", "permission_profile", "device"] {
         ensure!(args.get(key).is_none(), "Leave out {key} for a lead. It writes nothing: put what its cloud workers need in the task");
     }
     let mut out = args.clone();
@@ -128,6 +146,10 @@ pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value
     o.remove("lead");
     // The worker that owns the work gets the issue, not the lead.
     let issue = o.remove("issue").unwrap_or_default();
+    // The lead keeps the hold, and its owner starts with it ([`request`]).
+    if let Some(why) = o.get("hold_pr") {
+        ensure!(why.as_str().is_some_and(|w| !w.trim().is_empty()), "`hold_pr` says why, in one short sentence");
+    }
     o.insert("permission_profile".into(), json!("read_only"));
     o.insert("cloud".into(), json!(false));
     // Not where Settings → Devices sends other local work: it runs beside Council.
@@ -186,7 +208,7 @@ pub(crate) fn request(st: &AppState, g: &Grant, args: &Value) -> Result<Value> {
         if t.status != "done" {
             owner = Some(t);
         } else {
-            ensure!(super::auto_publish::held(st, &t.id).is_none(), "Thread {} was closed because this work isn't needed any more, so don't start it again. End your turn", t.number);
+            ensure!(!super::auto_publish::not_needed(&st.store, &t.id)?, "Thread {} was closed because this work isn't needed any more, so don't start it again. End your turn", t.number);
         }
     }
     match owner {
@@ -198,6 +220,9 @@ pub(crate) fn request(st: &AppState, g: &Grant, args: &Value) -> Result<Value> {
             let issue: Option<i64> = st.store.conn().query_row("SELECT issue FROM leads WHERE thread_id=?1", [&g.thread_id], |r| r.get(0))?;
             if let Some(n) = issue {
                 o.insert("issue".into(), json!(n));
+            }
+            if let Some(why) = super::auto_publish::held(st, &g.thread_id) {
+                o.insert("hold_pr".into(), json!(why));
             }
         }
     }
@@ -566,4 +591,4 @@ How to work:
 /// Added to the coordinator's instructions while leads are on.
 pub(crate) const COORDINATOR: &str = r#"
 
-Leads: for a deliverable that will need steering over several turns, you can start a lead with spawn_worker and lead=true: a read-only session on this computer that starts the cloud worker which owns the work, answers its questions and reports to you. Give it the goal, the limits, the acceptance criteria and every decision the user made, and leave out files, cloud and permission_profile. A lead costs its own usage, so start ordinary work directly. While a lead runs, don't message its workers (list_workers shows led_by): send what they need to know to the lead. Council still tells you about a worker's failed launch, a silent session and anything else that only you can settle."#;
+Leads: for a deliverable that will need steering over several turns, you can start a lead with spawn_worker and lead=true: a read-only session on this computer that starts the cloud worker which owns the work, answers its questions and reports to you. Give it the goal, the limits, the acceptance criteria and every decision the user made, and leave out files, cloud and permission_profile. If the user wants the work held, give hold_pr: it goes to the worker that owns the work. A lead costs its own usage, so start ordinary work directly. While a lead runs, don't message its workers (list_workers shows led_by): send what they need to know to the lead. Council still tells you about a worker's failed launch, a silent session and anything else that only you can settle."#;
