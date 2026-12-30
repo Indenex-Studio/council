@@ -217,6 +217,11 @@ fn last_report(store: &Store, thread: &str) -> Result<Option<(i64, Report)>> {
     }))
 }
 
+/// The words of the newest check-in, and when Council first saw it.
+pub(crate) fn last_words(store: &Store, thread: &str) -> Result<Option<(i64, String)>> {
+    Ok(last_report(store, thread)?.map(|(at, r)| (at, r.text)))
+}
+
 /// When the session that has the work now last checked in.
 pub(super) fn checked_in(store: &Store, thread: &str) -> Result<Option<i64>> {
     Ok(last_report(store, thread)?.map(|(at, _)| at))

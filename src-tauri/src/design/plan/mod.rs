@@ -182,7 +182,9 @@ fn row_of(st: &AppState, p: &Place, number: i64, title: &str) -> Result<Row> {
 fn log(st: &AppState, project: &str, number: Option<i64>, title: &str, text: &str, why: &str, by: &str) -> Result<()> {
     let c = st.store.conn();
     c.execute("INSERT INTO plan_log(project_id,number,title,text,why,by_name,at) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![project, number, title, text, why, by, now_ms()])?;
-    c.execute("DELETE FROM plan_log WHERE project_id=?1 AND id <= (SELECT id FROM plan_log WHERE project_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)", params![project, LOG_KEPT])?;
+    // Recent work needs the whole last day, and each card's last move however old it is.
+    c.execute("DELETE FROM plan_log WHERE project_id=?1 AND id <= (SELECT id FROM plan_log WHERE project_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2) AND at < ?3
+        AND id NOT IN (SELECT max(id) FROM plan_log WHERE project_id=?1 AND number IS NOT NULL AND text LIKE '%→%' GROUP BY number)", params![project, LOG_KEPT, now_ms() - 25 * 3_600_000])?;
     Ok(())
 }
 

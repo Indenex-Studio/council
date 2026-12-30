@@ -37,7 +37,9 @@ elif what == 'api-graphql':
         'assignees': {'nodes': []}, 'labels': {'nodes': [{'name': l} for l in s['issues'][n]['labels']]}}} for n, c in s['board'].items()]
     print(json.dumps({'data': {'repositoryOwner': {'projectV2': {'id': 'PVT_1', 'title': 'Game', 'url': 'https://github.com/orgs/X/projects/1',
         'field': {'id': 'F1', 'options': [{'id': c, 'name': c} for c in s['columns']]}, 'items': {'pageInfo': {'hasNextPage': False}, 'nodes': nodes}}}}}))
-elif what.startswith('api-repos/X/H/activity'): print(json.dumps(s.get('activity', [])))
+elif what.startswith('api-repos/X/H/activity'): print(json.dumps(s.get('activity', [])[:100]))
+elif what == 'api---paginate' and '/activity?' in a[2]:
+    for i in range(0, len(s['activity']), 100): print(json.dumps(s['activity'][i:i+100]))
 elif what.startswith('api-repos/X/H/issues?state=closed&since='): print(json.dumps(s.get('closed', [])))
 elif what != 'label-create': sys.exit('gh: not in the test')
 "#;
@@ -659,10 +661,75 @@ async fn recent_work_counts_a_review_for_what_it_reviews_and_does_without_github
     f.said(&review, "assistant", "I found two things", 2);
     std::fs::write(f.path().join("fail-api"), "").unwrap();
     let r = recent::get(&f.st, &f.p, 60).await.unwrap();
-    assert!(r.problem.unwrap().contains("pushes and merges may be missing"));
+    assert!(r.problem.unwrap().contains("pushes, merges and closed issues may be missing"));
     assert_eq!((r.items.len(), r.items[0].number, r.items[0].worked.as_ref().unwrap().said.as_str()), (1, Some(n), "I found two things"));
     f.said(&w, "assistant", "Fixed both", 4);
     let r = recent::get(&f.st, &f.p, 60).await.unwrap();
     let worked = r.items[0].worked.as_ref().unwrap();
     assert_eq!((worked.said.as_str(), worked.workers.as_slice()), ("Fixed both", &[1, 2][..]));
+}
+
+#[tokio::test]
+async fn recent_work_hears_a_web_worker_by_its_check_ins() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.st.store.conn().execute("UPDATE threads SET cloud=1 WHERE id=?1", [&w]).unwrap();
+    crate::projects::autopilot::init(&f.st.store.conn()).unwrap();
+    let report = |sha: &str, text: &str, ago: i64| {
+        f.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'report',?3,?4,1)",
+            params![w, sha, json!({"turn": 1, "waiting": false, "text": text}).to_string(), now_ms() - ago * 60_000]).unwrap();
+    };
+    report("a", "Started", 90);
+    assert!(recent::get(&f.st, &f.p, 60).await.unwrap().items.is_empty());
+    report("b", "Tuning the float", 5);
+    let r = recent::get(&f.st, &f.p, 60).await.unwrap();
+    let worked = r.items[0].worked.as_ref().unwrap();
+    assert_eq!((r.items[0].number, worked.said.as_str(), worked.workers.len()), (Some(n), "Tuning the float", 1));
+}
+
+#[tokio::test]
+async fn recent_work_keeps_completions_through_a_busy_day_and_leaves_old_ones_out() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.set(&w, "pr_url", "https://github.com/X/H/pull/52");
+    f.change(|v| v["pulls"]["52"] = json!("MERGED"));
+    f.is(&w, "done");
+    f.pass().await;
+    let completed = |r: recent::Recent| r.items.into_iter().find(|i| i.number == Some(n)).and_then(|i| i.completed);
+    // More moves than the list shows, and more than are kept from before the last day.
+    for _ in 0..LOG_KEPT + 20 { log(&f.st, &f.p, Some(7), "Other", "Planned → In progress", "", "Council").unwrap(); }
+    let logged = completed(recent::get(&f.st, &f.p, 1440).await.unwrap()).expect("still there").at;
+    // Merged half an hour before Council noticed.
+    let merged = millis(&recent::iso(now_ms() - 30 * 60_000));
+    f.change(|v| v["closed"] = json!([{"number": 52, "closed_at": recent::iso(merged), "pull_request": {"html_url": "https://github.com/X/H/pull/52", "merged_at": recent::iso(merged)}}]));
+    let at = completed(recent::get(&f.st, &f.p, 60).await.unwrap()).unwrap().at;
+    assert!(at == merged && at < logged);
+    // Completed three days ago, and its issue closed only now.
+    f.st.store.conn().execute("UPDATE plan_log SET at=at-3*86400000", []).unwrap();
+    for _ in 0..3 { log(&f.st, &f.p, Some(7), "Other", "Planned → In progress", "", "Council").unwrap(); }
+    f.change(|v| v["closed"] = json!([{"number": n, "closed_at": recent::iso(now_ms() - 60_000), "state_reason": "completed"}]));
+    assert!(completed(recent::get(&f.st, &f.p, 60).await.unwrap()).is_none());
+    let left: i64 = f.st.store.conn().query_row("SELECT count(*) FROM plan_log", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, LOG_KEPT + 1, "the old ones go, except the card's last move");
+}
+
+#[tokio::test]
+async fn recent_work_reads_every_page_of_a_busy_repository() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.set(&w, "branch", "claude/p-t1-fishing");
+    let push = |branch: &str, ago: i64| json!({"activity_type": "push", "ref": format!("refs/heads/{branch}"), "timestamp": recent::iso(now_ms() - ago * 60_000)});
+    f.change(|v| v["activity"] = (0..250).map(|i| push(if i == 249 { "claude/p-t1-fishing" } else { "other" }, i)).collect());
+    let r = recent::get(&f.st, &f.p, 1440).await.unwrap();
+    assert_eq!((r.problem, r.items[0].pushed.as_ref().unwrap().times), (None, 1));
+    let asked = f.calls("api---paginate");
+    assert_eq!(asked, 1);
+    assert!(recent::get(&f.st, &f.p, 60).await.unwrap().items.is_empty());
+    assert_eq!(f.calls("api---paginate"), asked, "the first page reaches back far enough");
 }

@@ -68,7 +68,6 @@ struct Told {
     merged: Vec<(String, i64, i64)>,
     /// Issue, when it was closed as completed.
     closed: Vec<(i64, i64)>,
-    full: bool,
 }
 
 /// A time as GitHub writes it, the other way round from `millis`.
@@ -84,17 +83,26 @@ pub(super) fn iso(at: i64) -> String {
     format!("{:04}-{month:02}-{d:02}T{:02}:{:02}:{:02}Z", year + era * 400 + i64::from(month <= 2), s / 3600, s / 60 % 60, s % 60)
 }
 
-async fn list(st: &AppState, path: String) -> Result<Vec<Value>> {
-    Ok(serde_json::from_str(&github::gh(st, &["api".into(), path]).await?)?)
+/// `more` looks at the first page and says whether there can be more of interest behind it.
+async fn list(st: &AppState, path: String, more: impl Fn(&[Value]) -> bool) -> Result<Vec<Value>> {
+    let first: Vec<Value> = serde_json::from_str(&github::gh(st, &["api".into(), path.clone()]).await?)?;
+    if first.len() < PAGE || !more(&first) {
+        return Ok(first);
+    }
+    // Older versions of `gh` write one list after the other, newer ones a single list.
+    let all = github::gh(st, &["api".into(), "--paginate".into(), path]).await?;
+    let pages = serde_json::Deserializer::from_str(&all).into_iter::<Vec<Value>>().collect::<serde_json::Result<Vec<_>>>()?;
+    Ok(pages.into_iter().flatten().collect())
 }
 
 async fn ask(st: &AppState, repo: &str, since: i64) -> Result<Told> {
-    let (pushes, closed) = tokio::try_join!(
-        list(st, format!("repos/{repo}/activity?time_period=day&per_page={PAGE}")),
-        list(st, format!("repos/{repo}/issues?state=closed&since={}&per_page={PAGE}", iso(since))),
-    )?;
     let time = |v: &Value| v.as_str().map_or(0, millis);
-    let mut told = Told { full: closed.len() >= PAGE || (pushes.len() >= PAGE && pushes.last().is_some_and(|p| time(&p["timestamp"]) >= since)), ..Default::default() };
+    let (pushes, closed) = tokio::try_join!(
+        // Newest first.
+        list(st, format!("repos/{repo}/activity?time_period=day&per_page={PAGE}"), |p| p.last().is_some_and(|p| time(&p["timestamp"]) >= since)),
+        list(st, format!("repos/{repo}/issues?state=closed&since={}&per_page={PAGE}", iso(since)), |_| true),
+    )?;
+    let mut told = Told::default();
     for p in &pushes {
         let at = time(&p["timestamp"]);
         // A new branch that is only a copy of another one also counts: it is how a worker's first push arrives.
@@ -130,11 +138,8 @@ pub async fn get(st: &AppState, project: &str, minutes: i64) -> Result<Recent> {
     let repo = st.store.project(project)?.github_repo.filter(|r| !r.trim().is_empty());
     let (told, problem) = match &repo {
         Some(r) if st.settings().github_enabled => match ask(st, r, since).await {
-            Ok(t) => {
-                let full = t.full.then(|| "GitHub had more to tell than Council reads at once, so some pushes may be missing. Choose a shorter time.".to_string());
-                (t, full)
-            }
-            Err(e) => (Told::default(), Some(format!("GitHub couldn't be asked, so pushes and merges may be missing. {}", explain(&e)))),
+            Ok(t) => (t, None),
+            Err(e) => (Told::default(), Some(format!("GitHub couldn't be asked, so pushes, merges and closed issues may be missing. {}", explain(&e)))),
         },
         _ => (Told::default(), Some("GitHub isn't set up for this project, so pushes and merges can't be shown.".into())),
     };
@@ -172,15 +177,17 @@ pub async fn get(st: &AppState, project: &str, minutes: i64) -> Result<Recent> {
         })
     };
 
+    // Whose words a card shows now: a worker's before a reviewer's, then the newest.
+    let mut words: HashMap<String, (bool, i64)> = HashMap::new();
     for t in &threads {
-        let Some((at, said)) = worked(st, &t.id, since)? else { continue };
+        let Some((at, said)) = worked(st, t, since)? else { continue };
         let Some((key, blank)) = place(&t.id) else { continue };
-        let item = items.entry(key).or_insert(blank);
-        let reviews = targets.contains_key(&t.id);
+        let item = items.entry(key.clone()).or_insert(blank);
         let w = item.worked.get_or_insert(Worked { at: 0, workers: vec![], said: String::new() });
-        // A reviewer's words stand only where the worker itself said nothing.
-        if !said.is_empty() && (w.said.is_empty() || (!reviews && at >= w.at)) {
+        let rank = (!targets.contains_key(&t.id), at);
+        if !said.is_empty() && words.get(&key).map_or(true, |old| rank >= *old) {
             w.said = said;
+            words.insert(key, rank);
         }
         w.at = w.at.max(at);
         w.workers.push(t.number);
@@ -193,25 +200,29 @@ pub async fn get(st: &AppState, project: &str, minutes: i64) -> Result<Recent> {
         pushed.times += 1;
         pushed.at = pushed.at.max(p.at);
     }
+    let mut merged_at: HashMap<String, i64> = HashMap::new();
     for (url, number, at) in &told.merged {
         let Some(t) = threads.iter().find(|t| t.pr_url.as_deref().is_some_and(|u| u.to_lowercase() == *url)) else { continue };
         let Some((key, blank)) = place(&t.id) else { continue };
+        let last = merged_at.entry(key.clone()).or_insert(*at);
+        *last = (*last).max(*at);
         let pushed = items.entry(key).or_insert(blank).pushed.get_or_insert_with(Default::default);
         pushed.merged = Some(*number);
         pushed.at = pushed.at.max(*at);
     }
     // Completed, and still completed now.
     let done = |n: i64| card_by_number.get(&n).map(|i| &plan.cards[*i]).filter(|c| c.lane == Some(lanes::DONE));
-    let moved = format!("→ {}", lanes::name(lanes::DONE));
-    let ended = plan.log.iter().filter(|m| m.at >= since && m.text.ends_with(&moved)).filter_map(|m| Some((m.number?, m.at, m.why.clone())))
-        .chain(told.closed.iter().map(|(n, at)| (*n, *at, "Its issue was closed on GitHub".to_string())));
-    for (n, at, why) in ended {
-        let Some(c) = done(n) else { continue };
-        let item = items.entry(c.id.clone()).or_insert_with(|| of_card(c));
-        // Council's own reason comes first, and says more.
-        if item.completed.is_none() {
-            item.completed = Some(Completed { at, why });
-        }
+    let moves = last_moves(st, project)?;
+    for (n, m) in &moves {
+        let Some(c) = done(*n).filter(|_| m.completed && m.at >= since) else { continue };
+        // Council may have noticed a merge long after it happened.
+        let at = merged_at.get(&c.id).map_or(m.at, |merged| m.at.min(*merged));
+        items.entry(c.id.clone()).or_insert_with(|| of_card(c)).completed = Some(Completed { at, why: m.why.clone() });
+    }
+    for (n, at) in &told.closed {
+        // Council had completed it already, now or long ago. Closing its issue later is only tidying up.
+        let Some(c) = done(*n).filter(|_| !moves.get(n).is_some_and(|m| m.completed)) else { continue };
+        items.entry(c.id.clone()).or_insert_with(|| of_card(c)).completed = Some(Completed { at: *at, why: "Its issue was closed on GitHub".into() });
     }
 
     let mut items: Vec<Item> = items.into_values().collect();
@@ -229,11 +240,31 @@ fn of_card(c: &PlanCard) -> Item {
     Item { card: Some(c.id.clone()), number: c.number, title: c.title.clone(), ..Default::default() }
 }
 
-/// When this worker last did something in that time, and what it said last. A note of Council's own is no work.
-fn worked(st: &AppState, thread: &str, since: i64) -> Result<Option<(i64, String)>> {
+struct LastMove {
+    completed: bool,
+    at: i64,
+    why: String,
+}
+
+/// The last move of each card. The plan's own list stops at 200 lines, which a busy day fills.
+fn last_moves(st: &AppState, project: &str) -> Result<HashMap<i64, LastMove>> {
+    let to = format!("→ {}", lanes::name(lanes::DONE));
     let c = st.store.conn();
-    let at: Option<i64> = c.query_row("SELECT max(created_at) FROM thread_items WHERE thread_id=?1 AND created_at>=?2 AND kind IN ('assistant','tool')", params![thread, since], |r| r.get(0))?;
-    let Some(at) = at else { return Ok(None) };
-    let said: Option<String> = c.query_row("SELECT text FROM thread_items WHERE thread_id=?1 AND created_at>=?2 AND kind='assistant' AND trim(text)<>'' ORDER BY created_at DESC, rowid DESC LIMIT 1", params![thread, since], |r| r.get(0)).optional()?;
-    Ok(Some((at, first_words(&said.unwrap_or_default()))))
+    let mut q = c.prepare("SELECT number, text, at, why FROM plan_log WHERE id IN (SELECT max(id) FROM plan_log WHERE project_id=?1 AND number IS NOT NULL AND text LIKE '%→%' GROUP BY number)")?;
+    let rows = q.query_map([project], |r| Ok((r.get(0)?, LastMove { completed: r.get::<_, String>(1)?.ends_with(&to), at: r.get(2)?, why: r.get(3)? })))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// When this worker last did something in that time, and what it said last. A note of Council's own is no work.
+fn worked(st: &AppState, t: &crate::store::Thread, since: i64) -> Result<Option<(i64, String)>> {
+    let (at, said): (Option<i64>, Option<(i64, String)>) = {
+        let c = st.store.conn();
+        (c.query_row("SELECT max(created_at) FROM thread_items WHERE thread_id=?1 AND created_at>=?2 AND kind IN ('assistant','tool')", params![t.id, since], |r| r.get(0))?,
+         c.query_row("SELECT created_at, text FROM thread_items WHERE thread_id=?1 AND created_at>=?2 AND kind='assistant' AND trim(text)<>'' ORDER BY created_at DESC, rowid DESC LIMIT 1", params![t.id, since], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+    };
+    // Council can't read a web session. All it has are the check-ins.
+    let report = if t.cloud { crate::projects::web_watch::last_words(&st.store, &t.id)?.filter(|r| r.0 >= since) } else { None };
+    let Some(last) = at.max(report.as_ref().map(|r| r.0)) else { return Ok(None) };
+    let said = said.into_iter().chain(report).max_by_key(|s| s.0).map(|s| s.1);
+    Ok(Some((last, first_words(&said.unwrap_or_default()))))
 }
