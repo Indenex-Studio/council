@@ -202,10 +202,19 @@ async fn search_takes_numbers_as_people_write_them() {
         let found = json(&b.list(json!({"search": search})).await);
         assert_eq!((numbers(&found), &found["left_out"]), (vec![10], &json!(null)), "{search}");
     }
+    // Without a number they are words like any other.
+    let titles = ["Fix the pull request link", "Open pull requests faster", "Improve the pull request page", "Issue list and worker thread", "Save fix (replaces T12)"];
+    let made: Vec<i64> = titles.iter().map(|title| b.st.store.create_thread(&b.project.id, title, "-", "claude", "a", None, "edit_in_worktree", "coordinator").unwrap().number).collect();
+    for (title, number) in titles.iter().zip(&made) {
+        assert_eq!(numbers(&json(&b.list(json!({"search": title})).await)), [*number], "{title}");
+    }
+    for (search, found) in [("pull request", vec![made[2], made[1], made[0]]), ("pull request link", vec![made[0]]), ("worker thread", vec![made[3]]), ("issue", vec![made[3]])] {
+        assert_eq!(numbers(&json(&b.list(json!({"search": search})).await)), found, "{search}");
+    }
     // A named kind of number is that kind only.
     for search in ["PR 10", "issue 184", "thread 184", "T184", "...", "no such work"] {
         let found = json(&b.list(json!({"search": search})).await);
-        assert_eq!((numbers(&found), &found["left_out"]["searched"]), (vec![], &json!(46)), "{search}");
+        assert_eq!((numbers(&found), &found["left_out"]["searched"]), (vec![], &json!(51)), "{search}");
         assert!(found["left_out"]["how"].as_str().unwrap().contains("doesn't prove"));
     }
     assert_eq!(numbers(&json(&b.list(json!({"finished": true, "before": "T9", "limit": 2})).await)), [8, 7]);

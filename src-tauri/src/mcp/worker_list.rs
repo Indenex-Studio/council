@@ -101,27 +101,34 @@ fn places(t: &Thread) -> Arc<Semaphore> {
 fn matches(t: &Thread, search: &str) -> bool {
     let text = [Some(t.title.as_str()), t.branch.as_deref(), t.pr_url.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ").to_lowercase();
     let pr = t.pr_url.as_deref().and_then(|u| u.rsplit('/').next()).and_then(|n| n.parse::<i64>().ok());
-    let search = search.to_lowercase().replace("pull request", "pr");
+    let search = search.to_lowercase();
     let words: Vec<&str> = search.split_whitespace()
         .map(|w| w.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '#').trim_end_matches(|c: char| !c.is_alphanumeric()))
         .filter(|w| !w.is_empty()).collect();
-    let mut rest = words.iter().copied().peekable();
-    while let Some(word) = rest.next() {
-        // What kind of number comes next, if this word says so.
-        if matches!(word, "thread" | "worker" | "pr" | "issue") {
-            if let Some((next, n)) = rest.peek().and_then(|w| Some((*w, w.trim_start_matches(['#', 't']).parse::<i64>().ok()?))) {
-                rest.next();
-                let named = match word { "pr" => pr == Some(n), "issue" => t.issue == Some(n), _ => t.number == n };
-                if named || text.contains(&format!("{word} {next}")) { continue; }
-                return false;
-            }
+    // Its own title finds a worker, whatever numbers are in it.
+    if words.len() > 1 && text.contains(search.trim()) { return true; }
+    let mut rest = words.as_slice();
+    while let Some((word, after)) = rest.split_first() {
+        // What kind of number comes next, if these words say so.
+        let kind = match rest {
+            ["pull", "request", ..] => Some(("pr", 2)),
+            ["thread" | "worker" | "pr" | "issue", ..] => Some((*word, 1)),
+            _ => None,
+        };
+        let numbered = kind.and_then(|(kind, len)| Some((kind, len, rest.get(len)?.trim_start_matches(['#', 't']).parse::<i64>().ok()?)));
+        if let Some((kind, len, n)) = numbered {
+            let named = match kind { "pr" => pr == Some(n), "issue" => t.issue == Some(n), _ => t.number == n };
+            if !named && !text.contains(&rest[..=len].join(" ")) { return false; }
+            rest = &rest[len + 1..];
+            continue;
         }
+        rest = after;
         let any = |n: i64| t.number == n || t.issue == Some(n) || pr == Some(n);
-        let found = word == t.id || match (word.strip_prefix('t').and_then(|n| n.parse::<i64>().ok()), word.strip_prefix('#').and_then(|n| n.parse::<i64>().ok())) {
+        let found = *word == t.id || match (word.strip_prefix('t').and_then(|n| n.parse::<i64>().ok()), word.strip_prefix('#').and_then(|n| n.parse::<i64>().ok())) {
             // "T12" is one worker, not every branch with t12 in it.
             (Some(n), _) => t.number == n,
             (_, Some(n)) => any(n),
-            _ => word.parse().is_ok_and(any) || text.contains(word),
+            _ => word.parse().is_ok_and(any) || text.contains(*word),
         };
         if !found { return false; }
     }
