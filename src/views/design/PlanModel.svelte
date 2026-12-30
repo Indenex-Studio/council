@@ -36,12 +36,12 @@
   const current = $derived(nodes.find(n => n.part.id === open) ?? null);
   let side = $state<HTMLElement>();
   /** The part whose form is open, or `new`. */
-  const keyOf = (id: string) => project.id + "/" + id;
+  const keyOf = (id: string, of = project.id) => of + "/" + id;
   const form = $derived(writing === null ? null : drafts.get(keyOf(writing)));
   $effect(() => { const id = writing; if (id !== null) { const key = keyOf(id); return () => drafts.leave(key); } });
   function write(f: PartForm) { const id = f.id ?? "new"; if (!drafts.changed(keyOf(id))) drafts.start(keyOf(id), f); writing = id; }
   /** What was written about a part and not saved opens again with it. */
-  const back = (id: string) => { writing = drafts.changed(keyOf(id)) ? id : null; };
+  const back = (id: string, of = project.id) => { writing = drafts.changed(keyOf(id, of)) ? id : null; };
   const aside = $derived(!plan.cards.some(c => c.id === card) && !!(form || current));
   function look(id: string) { onpart(); open = id; back(id); removing = false; void tick().then(() => side?.focus()); }
   function add(parent: string | null) { onpart(); removing = false; write({ title: "", kind: "System", summary: "", parent: parent ?? "" }); void tick().then(() => side?.querySelector("input")?.focus()); }
@@ -65,13 +65,17 @@
   function shutSide() { onpart(); writing = null; open = null; removing = false; }
   async function save(e: SubmitEvent) {
     e.preventDefault();
-    const f = form!, before = new Set(plan.parts.map(p => p.id));
-    if (!await change(() => api.designPlanPartSave(project.id, { ...f } satisfies PartChange))) return;
-    drafts.drop(keyOf(f.id ?? "new"));
+    const held = form!, f = { ...held }, was = f.id ?? "new", before = new Set(plan.parts.map(p => p.id));
+    const of = project.id;
+    let after: Plan | undefined;
+    if (!await change(async () => (after = await api.designPlanPartSave(of, { ...f } satisfies PartChange)))) return;
+    // After the wait this page may show another project, or be gone. So neither `project` nor `plan` is read from here on.
+    const made = f.id ?? after?.parts.find(p => !before.has(p.id))?.id ?? null;
+    const own = drafts.saved(keyOf(was, of), held, f, keyOf(made ?? was, of), made ? { id: made } : {});
     // Something else may have been opened while it was saved.
-    if (writing !== (f.id ?? "new")) return;
-    writing = null;
-    open = f.id ?? plan.parts.find(p => !before.has(p.id))?.id ?? null;
+    if (!own || writing !== was) return;
+    open = made;
+    if (made) back(made, of); else writing = null;
   }
   async function remove(n: Node) { if (await change(() => api.designPlanPartRemove(project.id, n.part.id))) shutSide(); }
 

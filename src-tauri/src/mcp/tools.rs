@@ -555,7 +555,8 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
     }
     crate::knowledge::review_recorded(st, t, by, passed, summary, expected);
-    projects::coordinator::note(st, &sink, &t.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary)).await;
+    let next = projects::split_review::due(st, t, expected).filter(|_| passed).map(|why| format!(" {why}.")).unwrap_or_default();
+    projects::coordinator::note(st, &sink, &t.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary) + &next).await;
     if projects::autopilot::enabled(st) {
         // The reviewer is still in its turn: hand the verdict on without waiting for it.
         projects::autopilot::spawn_advance(st.clone(), sink.clone(), t.id.clone());
@@ -826,7 +827,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         if let Some(why) = projects::autopilot::needless_review(st, &target, &head)? {
                             bail!("No review was started for thread {}: {why}", target.number);
                         }
-                        let need = if crate::orchestration::dispatch::critical(&st.store, &target)? { 2 } else { 1 };
+                        let need = projects::autopilot::required(st, &target, &head);
                         let round = projects::delivery::plan_rounds(&st.store, &target, &head, need, &[&account.id])?.pop().unwrap_or_default();
                         contract.push_str(&projects::delivery::review_contract(&st.store, &target, &round, cloud)?);
                         record["review"] = round;

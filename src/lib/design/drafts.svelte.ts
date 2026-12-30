@@ -7,6 +7,15 @@ export class Drafts<T extends object> {
   start(key: string, now: T): T { this.all[key] = { now, was: JSON.stringify(now) }; return this.all[key].now; }
   get(key: string): T | null { return this.all[key]?.now ?? null; }
   changed(key: string): boolean { const d = this.all[key]; return !!d && JSON.stringify(d.now) !== d.was; }
+  /** `sent` was saved. What was written since then stays, now as a change to what was saved, which may have a key of its own.
+   *  `held` is the draft it was saved from. Another one that took its key meanwhile is left alone, and the answer is false. */
+  saved(key: string, held: T, sent: T, to = key, more: Partial<T> = {}): boolean {
+    const d = this.all[key];
+    if (!d || d.now !== held) return false;
+    this.drop(key);
+    if (JSON.stringify(d.now) !== JSON.stringify(sent)) this.all[to] = { now: { ...d.now, ...more }, was: JSON.stringify({ ...sent, ...more }) };
+    return true;
+  }
   drop(key: string) { delete this.all[key]; }
   /** The form is closed. What nobody touched isn't worth keeping. */
   leave(key: string) { if (!this.changed(key)) this.drop(key); }

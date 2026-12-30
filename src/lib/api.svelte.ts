@@ -200,6 +200,7 @@ export interface Settings {
   single_owner: boolean;
   local_leads: boolean;
   cloud_first: boolean;
+  codex_reviews_here: boolean;
   cloud_overflow: boolean;
   cloud_overflow_limit: number;
   cloud_task_limit: number;

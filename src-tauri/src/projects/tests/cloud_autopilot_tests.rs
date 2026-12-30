@@ -31,8 +31,13 @@ fn push(root: &Path, work: &Path, file: &str) -> String {
 
 /// Handoffs only drive workers started after the setting was turned on; the fixture starts its
 /// worker first, so turn the setting on and count the worker as started afterwards.
+/// With reviews in one step, which most of these tests are about. `review_routing_tests` has the others.
 pub(super) fn enable_handoffs(st: &AppState, t: &Thread) {
-    st.settings.write().unwrap().autonomous_handoffs = true;
+    let on = |s: &mut crate::settings::Settings| {
+        s.autonomous_handoffs = true;
+        s.codex_reviews_here = false;
+    };
+    on(&mut st.settings.write().unwrap());
     autopilot::sync_enabled(st);
     std::thread::sleep(std::time::Duration::from_millis(2));
     st.store.conn().execute("UPDATE threads SET started_at=?2 WHERE id=?1", rusqlite::params![t.id, now_ms()]).unwrap();

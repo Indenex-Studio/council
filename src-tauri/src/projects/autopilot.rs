@@ -19,6 +19,9 @@
 //!    Council stops and tells the coordinator and the user once.
 //!    Partial work from a crashed turn is never reviewed: the resumed turn has to end first.
 //!
+//! With Codex reviews on this computer on, an ordinary review has two steps: tests in the cloud by
+//! Claude, then Codex here with their results (see `split_review`).
+//!
 //! Every step is decided from durable facts (the thread, its Git head and the recorded review
 //! items) and claimed once in `autopilot_actions` before it runs. The same decision is
 //! reconciled on every heartbeat tick, so a restart, a lost status event or a concurrent caller
@@ -59,7 +62,7 @@
 //! or a launch never returned a task ID, Council tells the coordinator and the user once
 //! (`escalate_lost_reviews`). A verdict that arrives later counts.
 use super::cloud::Outcome;
-use super::{coordinator, delivery, git, parts, Sink};
+use super::{coordinator, delivery, git, parts, split_review, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
 use crate::store::{now_ms, CloudMonitor, Item, Store, Thread};
@@ -280,7 +283,7 @@ pub(crate) struct Claimed {
 
 impl Claimed {
     /// Done, or still plausibly running.
-    fn live(&self, now: i64) -> bool {
+    pub(super) fn live(&self, now: i64) -> bool {
         self.completed || self.created_at >= now - STALE_CLAIM_MS
     }
 }
@@ -349,6 +352,9 @@ pub(crate) async fn passed(st: &AppState, t: &Thread) -> Result<bool> {
     let items = st.store.items(&t.id, None)?;
     let last = items.iter().rev().find_map(|i| verdicts(std::slice::from_ref(i)).pop().filter(|v| v.sha == head).map(|v| (i.created_at, v.passed)));
     let Some((at, true)) = last else { return Ok(false) };
+    if split_review::due(st, t, &head).is_some() {
+        return Ok(false);
+    }
     Ok(!web || super::web_turns::finished(&st.store, t)? || last_message(&st.store, &t.id)?.is_none_or(|m| m <= at))
 }
 
@@ -362,6 +368,11 @@ fn last_seen(store: &Store, thread: &str) -> Result<Option<String>> {
 /// Whether this review entry is a verdict that turned `head` down.
 pub(super) fn failed_at(item: &Item, head: &str) -> bool {
     verdicts(std::slice::from_ref(item)).iter().any(|v| !v.passed && v.sha == head)
+}
+
+/// Every verdict on this worker that still stands, oldest first.
+pub(super) fn verdicts_of(st: &AppState, t: &Thread) -> Result<Vec<Verdict>> {
+    Ok(verdicts(&st.store.items(&t.id, None)?))
 }
 
 fn verdicts(items: &[Item]) -> Vec<Verdict> {
@@ -433,8 +444,13 @@ pub(crate) struct Facts {
     /// One of them was for this head: it may still be on its way or being answered.
     pub corrected: bool,
     pub correction_limit: u32,
+    /// Reviewers with a verdict on this head that hold none of the slots `reviewers` counts.
+    pub answered_elsewhere: usize,
     /// Distinct passing accounts this worker needs (two for critical work).
     pub required: usize,
+    /// How many of its two steps this head passed, when it is reviewed that way (see `split_review`).
+    /// Who passed it matters there, so accounts aren't counted.
+    pub steps: Option<usize>,
     /// It owns a deliverable, so only its own word sends a commit to review (see `delivery`).
     pub owned: bool,
     pub ready: bool,
@@ -442,6 +458,24 @@ pub(crate) struct Facts {
     pub part: bool,
     /// Reviews of this head that the coordinator started and that may still give a verdict.
     pub asked: usize,
+}
+
+impl Facts {
+    /// The latest verdict per reviewer at this exact head. Earlier heads never count.
+    fn latest(&self) -> Vec<&Verdict> {
+        let mut latest: Vec<&Verdict> = vec![];
+        for v in self.verdicts.iter().filter(|v| v.sha == self.head) {
+            latest.retain(|l| l.by_thread != v.by_thread);
+            latest.push(v);
+        }
+        latest
+    }
+
+    /// Reviews of this head that may still give a verdict.
+    fn outstanding(&self) -> usize {
+        let answered = self.latest().len().saturating_sub(self.answered_elsewhere);
+        self.reviewers.saturating_sub(answered + self.silent_reviewers + self.blocked_reviewers.len()).max(self.unknown_reviewers) + self.asked
+    }
 }
 
 pub(crate) fn decide(f: &Facts) -> Step {
@@ -470,15 +504,10 @@ pub(crate) fn decide(f: &Facts) -> Step {
     if f.part {
         return if f.ready { Step::HandOver } else { Step::AskReady };
     }
-    // The latest verdict per reviewer at this exact head. Earlier heads never count.
-    let mut latest: Vec<&Verdict> = vec![];
-    for v in f.verdicts.iter().filter(|v| v.sha == f.head) {
-        latest.retain(|l| l.by_thread != v.by_thread);
-        latest.push(v);
-    }
+    let latest = f.latest();
     let failed: Vec<String> = latest.iter().filter(|v| !v.passed).map(|v| v.summary.clone()).collect();
     // Someone else's verdict never stands in for a review that may still be running.
-    let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers + f.blocked_reviewers.len()).max(f.unknown_reviewers) + f.asked;
+    let outstanding = f.outstanding();
     if !failed.is_empty() {
         // The owner gets everybody's findings in one handoff, not one correction per reviewer.
         if f.owned && outstanding > 0 && !f.corrected {
@@ -496,7 +525,8 @@ pub(crate) fn decide(f: &Facts) -> Step {
     let mut accounts: Vec<&str> = latest.iter().filter(|v| v.passed).map(|v| v.by_account.as_deref().unwrap_or(v.by_thread.as_str())).collect();
     accounts.sort();
     accounts.dedup();
-    if accounts.len() >= f.required {
+    let passes = f.steps.unwrap_or(accounts.len());
+    if passes >= f.required {
         return Step::Done;
     }
     if outstanding > 0 {
@@ -514,7 +544,7 @@ pub(crate) fn decide(f: &Facts) -> Step {
     if f.silent_reviewers > 0 && f.reviewers > f.required {
         return Step::Escalate { reason: "its reviewers ended without recording a verdict".into() };
     }
-    Step::Review { count: f.required - accounts.len() }
+    Step::Review { count: f.required - passes }
 }
 
 /// Workers this module drives: edit workers with their own branch, started while the setting was
@@ -1064,11 +1094,12 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     let asked = if owned { asked_live(st, &t.id, &head, &verdicts, &reviews)? } else { 0 };
     let facts = crate::orchestration::dispatch::facts(&st.store, &t.id).unwrap_or(Value::Null);
     let correction_limit = facts["max_retries"].as_u64().map(|n| n as u32).unwrap_or(DEFAULT_CORRECTIONS);
-    let critical = crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(false);
     // Only finished resumes count. An attempt cut off by an exit keeps its number, so the next pass
     // waits for it (while it may still be running) and then takes over the same claim.
     let resumes = |at_head: bool| done.iter().filter(|c| c.action.starts_with("resume:") && (!at_head || c.sha == head) && c.completed).count() as u32;
     let last_resume = done.iter().filter(|c| c.action.starts_with("resume:")).map(|c| c.created_at).max().unwrap_or(0);
+    let answered: std::collections::HashSet<&str> = verdicts.iter().filter(|v| v.sha == head).map(|v| v.by_thread.as_str()).collect();
+    let answered_elsewhere = answered.into_iter().filter(|id| !reviews.iter().any(|c| c.detail.as_deref() == Some(id))).count();
     Ok(Facts {
         idle,
         // Cloud workers report their own failures; only a local CLI is resumed here.
@@ -1079,6 +1110,8 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         head: head.clone(),
         ahead,
         dirty,
+        answered_elsewhere,
+        steps: split_review::passed(st, &t.id, &head, &verdicts),
         verdicts,
         reviewers: reviews.len(),
         silent_reviewers,
@@ -1088,7 +1121,7 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         corrections: done.iter().filter(|c| c.action == "correct").count() as u32,
         corrected: done.iter().any(|c| c.action == "correct" && c.sha == head),
         correction_limit,
-        required: if critical { 2 } else { 1 },
+        required: required(st, t, &head),
         owned,
         ready,
         part: owned && delivery::part(&st.store, &t.id)?.is_some(),
@@ -1329,7 +1362,7 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
     if !t.cloud && t.status == "usage_limit" {
         return continue_after_limit(st, sink, t).await;
     }
-    let f = if super::claude_cloud::applies(t) {
+    let mut f = if super::claude_cloud::applies(t) {
         claude_facts(st, sink, t).await?
     } else if t.cloud {
         cloud_facts(st, t).await?
@@ -1355,6 +1388,20 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
     }
     if f.idle && f.ahead && !f.failed && replied_to_lead(st, t, &head)? {
         tell_lead(st, sink, t, "answered you without a new commit").await?;
+    }
+    // A reviewer of the two steps that waits in the queue for an account that can't take it now.
+    if f.idle && f.ahead && f.steps.is_some() && split_review::retire(st, sink, t, &head).await? {
+        f = Facts { silent_reviewers: f.silent_reviewers + 1, required: required(st, t, &head), steps: split_review::passed(st, &t.id, &head, &f.verdicts), ..f };
+    }
+    // Codex can't do its part of a review: the one it was to follow, or the ordinary way, decides.
+    if f.idle && f.ahead && f.reviewers > 0 && f.outstanding() == 0 && split_review::active(st, &t.id, &head) && !f.latest().iter().any(|v| !v.passed)
+        && f.steps.is_some_and(|n| n < f.required)
+    {
+        if let Err(why) = split_review::second(st, &st.store.project(&t.project_id)?, t, &head) {
+            split_review::drop(st, sink, t, &head, &why)?;
+            f.required = required(st, t, &head);
+            f.steps = None;
+        }
     }
     match decide(&f) {
         // Nothing to review, so nothing else would come of this turn.
@@ -1532,11 +1579,33 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
         .filter_map(|c| c.detail)
         .filter_map(|id| st.store.thread(&id).ok().and_then(|r| r.account_id))
         .collect();
+    // The coordinator's own review is replaced as it was asked for. Everything else gets its tests
+    // from Claude in the cloud first, and then goes to Codex here (see `split_review`).
+    let mut tester = None;
+    let mut after_tests = None;
+    if !asked {
+        if live == 0 {
+            tester = split_review::tester(st, &project, t, head)?;
+            if tester.is_none() && split_review::active(st, &t.id, head) {
+                split_review::drop(st, sink, t, head, "its tests can't run in the cloud first")?;
+            }
+        } else if split_review::active(st, &t.id, head) {
+            match split_review::second(st, &project, t, head) {
+                Ok(found) => after_tests = Some(found),
+                Err(why) => return split_review::drop(st, sink, t, head, &why),
+            }
+        }
+    }
+    if let Some((account, report)) = after_tests {
+        return start_each(st, sink, &project, t, head, vec![account], Place::AfterTests(report), live, asked).await;
+    }
     // Whatever cut one review off from Codex may do it to the next one too.
-    let found = match lost_at(st, &t.id, head)?.then(|| other_provider(st, &project, t, count, &used)).flatten() {
-        Some(accounts) => Ok(accounts),
-        None => cloud_reviewer_accounts(st, &project, t, count, &used),
+    let elsewhere = match &tester {
+        Some(account) => Some(vec![account.clone()]),
+        None if lost_at(st, &t.id, head)? => other_provider(st, &project, t, count, &used),
+        None => None,
     };
+    let found = elsewhere.map_or_else(|| cloud_reviewer_accounts(st, &project, t, count, &used), Ok);
     // Local work is pushed to its branch on GitHub first, so a cloud reviewer can fetch it.
     let cloud_accounts = match found {
         Ok(a) if !t.cloud => match push_for_review(st, t, head).await {
@@ -1548,19 +1617,41 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
     // No builds here when only usage or the user's choice of reviewers keeps the review out of the cloud.
     let limited = crate::orchestration::dispatch::review_providers(&st.store, Some(&t.project_id))?.is_some_and(|p| !p.iter().any(|p| p == "codex"));
     let light = matches!(&cloud_accounts, Err(why) if why == OUT_OF_CODEX || (limited && st.settings().cloud_first));
-    let (accounts, cloud) = match cloud_accounts {
-        Ok(a) => (a, true),
+    let (accounts, place) = match cloud_accounts {
+        Ok(a) if tester.is_some() => (a, Place::CloudBeforeCodex),
+        Ok(a) => (a, Place::Cloud),
         Err(why) => {
             if claim(st, &t.id, head, "local-review", Some(&why)).unwrap_or(false) {
                 eprintln!("council: review of thread {} runs on this computer: {why}", t.number);
                 complete(st, &t.id, head, "local-review");
             }
             match reviewer_accounts(st, &project, t, count, &used) {
-                Ok(a) => (a, false),
+                Ok(a) => (a, if light { Place::ReadOnly } else { Place::Here }),
                 Err(e) => return no_reviewer(st, sink, t, head, &format!("{e:#}"), asked).await,
             }
         }
     };
+    start_each(st, sink, &project, t, head, accounts, place, live, asked).await
+}
+
+/// Where a reviewer runs, and what it has to know about that.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Place {
+    /// It builds and tests in its own cloud environment.
+    Cloud,
+    /// The same, and Codex reads its results afterwards (see `split_review`).
+    CloudBeforeCodex,
+    /// On this computer, building and testing through `verify`.
+    Here,
+    /// On this computer only for lack of a cloud reviewer, so without building.
+    ReadOnly,
+    /// On this computer after the tests ran in the cloud, with their report.
+    AfterTests(String),
+}
+
+/// Start one reviewer of `head` on each of these accounts, in the next free review slots.
+#[allow(clippy::too_many_arguments)]
+async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, accounts: Vec<Account>, place: Place, live: usize, asked: bool) -> Result<()> {
     // Numbered slots: a slot whose launch was cut off is taken over under the same name.
     let taken: Vec<String> = history(st, &t.id)?
         .into_iter()
@@ -1574,8 +1665,12 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
     }
     let mut slots = (1..).map(|n| format!("review:{n}")).filter(|a| !taken.contains(a));
     let owned = delivery::enrolled(&st.store, &t.id)?;
+    // Before its first reviewer starts, so an exit in between can't leave that one's pass to count alone.
+    if place == Place::CloudBeforeCodex {
+        split_review::begin(st, &t.id, head)?;
+    }
     let picked: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
-    let mut rounds = if owned { delivery::plan_rounds(&st.store, t, head, required(st, t), &picked)?.into_iter() } else { vec![].into_iter() };
+    let mut rounds = if owned { delivery::plan_rounds(&st.store, t, head, required(st, t, head), &picked)?.into_iter() } else { vec![].into_iter() };
     for account in accounts {
         let round = rounds.next();
         let action = slots.next().context("No review slot")?;
@@ -1594,7 +1689,7 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
         // A launch that got as far as creating its reviewer before an exit is adopted,
         // never started twice.
         if let Some(orphan) = orphan_reviewer(st, t, head)? {
-            set_detail(st, &t.id, head, &action, &orphan);
+            record_reviewer(st, &t.id, head, &action, &orphan, &place);
             complete(st, &t.id, head, &action);
             continue;
         }
@@ -1602,20 +1697,40 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
             release(st, &t.id, head, &action);
             return Ok(());
         }
-        match start_reviewer(st, sink, &project, t, head, &account, cloud, light, round.as_ref()).await {
+        match start_reviewer(st, sink, project, t, head, &account, &place, round.as_ref()).await {
             Ok(reviewer) => {
-                set_detail(st, &t.id, head, &action, &reviewer.id);
+                record_reviewer(st, &t.id, head, &action, &reviewer.id, &place);
                 complete(st, &t.id, head, &action);
-                let place = if reviewer.cloud { "in the cloud" } else { "on this computer" };
-                super::note(st, sink, &t.id, &format!("Council started an independent review of {} by thread {} ({}, {place}).", &head[..8], reviewer.number, account.name));
+                let said = match place {
+                    Place::CloudBeforeCodex => "in the cloud, with extra tests. Codex reviews it on this computer once they pass",
+                    Place::AfterTests(_) => "on this computer, with the test results from the cloud",
+                    _ if reviewer.cloud => "in the cloud",
+                    _ => "on this computer",
+                };
+                super::note(st, sink, &t.id, &format!("Council started an independent review of {} by thread {} ({}, {said}).", &head[..8], reviewer.number, account.name));
             }
             Err(e) => {
                 release(st, &t.id, head, &action);
+                if matches!(place, Place::CloudBeforeCodex | Place::AfterTests(_)) {
+                    // A lost connection to GitHub: the next heartbeats try again for a while. After
+                    // anything else, that one goes on without the second step.
+                    return if may_pass(&e) && split_review::again(st, &t.id, head, &place)? { Err(e) } else { split_review::drop(st, sink, t, head, &format!("a reviewer couldn't start ({e:#})")) };
+                }
                 return no_reviewer(st, sink, t, head, &format!("Council could not start a reviewer: {e:#}"), asked).await;
             }
         }
     }
     Ok(())
+}
+
+/// The slot's reviewer, and that it is the one who tests, in one write: an exit can't leave the first
+/// without the second.
+fn record_reviewer(st: &AppState, thread: &str, head: &str, action: &str, reviewer: &str, place: &Place) {
+    let tester = if *place == Place::CloudBeforeCodex { split_review::STEP } else { action };
+    let _ = st.store.conn().execute(
+        "UPDATE autopilot_actions SET detail=?5 WHERE thread_id=?1 AND sha=?2 AND action IN (?3,?4)",
+        params![thread, head, action, tester, reviewer],
+    );
 }
 
 /// No reviewer could be started. An `asked` one replaces a lost review, which this commit may have
@@ -1636,9 +1751,10 @@ async fn no_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, re
     escalate(st, sink, t, head, reason).await
 }
 
-/// Distinct passing accounts this work needs.
-fn required(st: &AppState, t: &Thread) -> usize {
-    if crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(true) { 2 } else { 1 }
+/// Distinct passing accounts this work needs at `head`: two for critical work, and for a commit that
+/// Codex reviews after its tests (see `split_review`).
+pub(crate) fn required(st: &AppState, t: &Thread, head: &str) -> usize {
+    if crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(true) || split_review::active(st, &t.id, head) { 2 } else { 1 }
 }
 
 /// How often Council asks one owner whether it is finished.
@@ -1668,8 +1784,9 @@ pub(crate) fn needless_review(st: &AppState, t: &Thread, head: &str) -> Result<O
         return Ok(Some("its author hasn't handed this commit in. Call ready_for_review with its id if the work is finished".into()));
     }
     let given = verdicts(&items);
-    let need = required(st, t);
-    if settled_by(&given, head, need) {
+    let need = required(st, t, head);
+    let passed = counted(st, t, head, &given);
+    if settled_by(&given, head, passed, need) {
         return Ok(Some("the reviews this commit needs are already in".into()));
     }
     let now = now_ms();
@@ -1677,7 +1794,8 @@ pub(crate) fn needless_review(st: &AppState, t: &Thread, head: &str) -> Result<O
     let live = delivery::reviewers_at(&st.store, &t.id, head)?.into_iter()
         .filter(|id| !given.iter().any(|v| v.by_thread == *id && v.sha == head) && !done.iter().any(|c| c.action == lost_step(id)) && !is_blocked(st, &t.id, id))
         .filter_map(|id| st.store.thread(&id).ok()).filter(|r| under_way(r, now) || review_unknown(st, r) && r.status != "done").count();
-    let passed = passes(&given, head);
+    // Of two steps only one runs at a time, and Council starts the other.
+    let need = if split_review::active(st, &t.id, head) && live > 0 { 1 } else { need };
     Ok((live + passed >= need).then(|| "a review of this commit is already under way".to_string()))
 }
 
@@ -1690,17 +1808,22 @@ fn passes(verdicts: &[Verdict], head: &str) -> usize {
     latest.values().filter(|v| v.passed).map(|v| v.by_account.as_deref().unwrap_or(&v.by_thread)).collect::<std::collections::HashSet<_>>().len()
 }
 
+/// How many of the reviews it needs this commit passed: see [`required`].
+fn counted(st: &AppState, t: &Thread, head: &str, verdicts: &[Verdict]) -> usize {
+    split_review::passed(st, &t.id, head, verdicts).unwrap_or_else(|| passes(verdicts, head))
+}
+
 /// Every review this commit needs is in and passed, and no reviewer's latest word on it is a failure.
 pub(crate) fn fully_passed(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
     let given = verdicts(&st.store.items(&t.id, None)?);
     let failed = given.iter().enumerate().any(|(i, v)| v.sha == head && !v.passed && !given[i + 1..].iter().any(|n| n.sha == head && n.by_thread == v.by_thread));
-    Ok(!failed && passes(&given, head) >= required(st, t))
+    Ok(!failed && counted(st, t, head, &given) >= required(st, t, head))
 }
 
 /// This commit has its verdict: enough passes, or a failure that sends it back.
-fn settled_by(verdicts: &[Verdict], head: &str, need: usize) -> bool {
+fn settled_by(verdicts: &[Verdict], head: &str, passed: usize, need: usize) -> bool {
     let failed = verdicts.iter().rfind(|v| v.sha == head).is_some_and(|v| !v.passed);
-    failed || passes(verdicts, head) >= need
+    failed || passed >= need
 }
 
 /// Why this queued review has nothing left to review, if so. From saved evidence only, so the queue
@@ -1715,7 +1838,8 @@ pub(crate) fn stale_review(st: &AppState, r: &Thread) -> Result<Option<&'static 
     // Critical work gets every verdict it needs, also after the first one failed it: its owner then has
     // all the findings at once, and both accounts have read all of it.
     let answered: std::collections::HashSet<&str> = given.iter().filter(|v| v.sha == round.sha).map(|v| v.by_account.as_deref().unwrap_or(&v.by_thread)).collect();
-    if answered.len() >= required(st, &t) {
+    // In two steps it matters who answered, not how many.
+    if split_review::passed(st, &t.id, &round.sha, &given).unwrap_or(answered.len()) >= required(st, &t, &round.sha) {
         return Ok(Some("the commit it was to review already has its verdict"));
     }
     if t.status == "done" && r.created_by == ORIGIN {
@@ -2686,7 +2810,7 @@ fn tell_unreviewed(st: &AppState, sink: &Sink, r: &Thread, target: &str) {
 }
 
 /// The accounts that the user lets review this project.
-fn permitted(st: &AppState, project: &str, accounts: Vec<Account>) -> Result<Vec<Account>> {
+pub(super) fn permitted(st: &AppState, project: &str, accounts: Vec<Account>) -> Result<Vec<Account>> {
     let allowed = crate::orchestration::dispatch::review_providers(&st.store, Some(project))?;
     Ok(accounts.into_iter().filter(|a| allowed.as_ref().is_none_or(|l| l.iter().any(|p| p == a.kind.as_str()))).collect())
 }
@@ -2735,9 +2859,9 @@ pub(crate) fn pick_reviewers(accounts: &[Account], limited: &[String], preferred
     Ok(picked)
 }
 
-pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, account: &Account, cloud: bool, light: bool, round: Option<&Value>) -> Result<Thread> {
-    if cloud {
-        return start_cloud_reviewer(st, sink, t, head, account, round).await;
+pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, account: &Account, place: &Place, round: Option<&Value>) -> Result<Thread> {
+    if matches!(place, Place::Cloud | Place::CloudBeforeCodex) {
+        return start_cloud_reviewer(st, sink, t, head, account, *place == Place::CloudBeforeCodex, round).await;
     }
     let mut base = t.base.clone().unwrap_or_else(|| "main".into());
     let branch = t.branch.clone().unwrap_or_default();
@@ -2746,21 +2870,28 @@ pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &cr
         let repo = project.repo_path.as_deref().context("A cloud worker's review runs on this computer, so the project needs its local repository (Project → Settings)")?;
         base = tokio::task::block_in_place(|| fetch_cloud_commit(Path::new(repo), t, head))?;
     }
+    let (build, unrun) = if matches!(place, Place::AfterTests(_)) { (String::new(), "") } else {
+        (format!("To build or test it, call Council's `verify` tool with commit \"{head}\" (e.g. command \"cargo test --lib\"): it runs in Council's own clean checkout of that commit. "),
+            "run it through `verify` first, and if it still can't run, ")
+    };
     let task = format!(
         "Independently review worker {number} \"{title}\" (id {id}) at commit {head} on branch {branch}, against base {base}.\n\n\
          The repository is at {repo}. Inspect exactly this commit read-only, for example `git -C {repo} diff {base}...{head}` and `git -C {repo} show {head}`. \
-         Do not change files. To build or test it, call Council's `verify` tool with commit \"{head}\" (e.g. command \"cargo test --lib\"): \
-         it runs in Council's own clean checkout of that commit. Shell commands that change files are refused in a review.\n\n\
+         Do not change files. {build}Shell commands that change files are refused in a review.\n\n\
          The worker's task was:\n{task}{later}\n\n\
          When you are done, call record_review with id \"{id}\", expected_sha \"{head}\", passed true or false, and a summary of what you checked. \
          Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
-         Never fail it only because a check couldn't run: run it through `verify` first, and if it still can't run, judge the work on what you could inspect and name the check you couldn't run in your summary. \
+         Never fail it only because a check couldn't run: {unrun}judge the work on what you could inspect and name the check you couldn't run in your summary. \
          For a failure, state exactly what must change.",
         number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task), later = later_instructions(&st.store, t)?,
     );
     let task = match round { Some(r) => task + &delivery::review_contract(&st.store, t, r, false)?, None => task };
-    // Local only for lack of usage: that is no reason to build here.
-    let task = if light { format!("{task}\n\n{NO_LOCAL_BUILDS}") } else { task };
+    let task = match place {
+        // Local only for lack of usage: that is no reason to build here.
+        Place::ReadOnly => format!("{task}\n\n{NO_LOCAL_BUILDS}"),
+        Place::AfterTests(report) => task + &split_review::evidence(report),
+        _ => task,
+    };
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
     let mut facts = json!({"task_kind":"review","review_of":t.id});
     if let Some(risk) = risk {
@@ -2825,12 +2956,12 @@ pub(crate) const NO_LOCAL_BUILDS: &str = "Whatever this task says about building
 
 /// Whether this thread must not build or test on this computer.
 pub(crate) fn builds_held(t: &Thread) -> bool {
-    !t.cloud && t.task.contains(NO_LOCAL_BUILDS)
+    !t.cloud && (t.task.contains(NO_LOCAL_BUILDS) || t.task.contains(split_review::READ_ONLY))
 }
 
 /// Claude accounts that can review on the web for `count` cloud reviewers: with usage left, never the
 /// author's when another exists, and not for critical work, which keeps its routing.
-fn web_reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String]) -> Result<Vec<Account>> {
+pub(super) fn web_reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String]) -> Result<Vec<Account>> {
     anyhow::ensure!(st.settings().github_enabled, "GitHub is off");
     anyhow::ensure!(!crate::orchestration::dispatch::critical(&st.store, author)?, "critical work isn't reviewed on Claude's web");
     let require = crate::orchestration::dispatch::review_mode(&st.store, author)? == "require";
@@ -2940,7 +3071,7 @@ pub(crate) fn later_instructions(store: &Store, t: &Thread) -> Result<String> {
     ))
 }
 
-async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, account: &Account, round: Option<&Value>) -> Result<Thread> {
+async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, account: &Account, before_codex: bool, round: Option<&Value>) -> Result<Thread> {
     let base = t.base.clone().context("Missing cloud base")?;
     let branch = t.branch.clone().context("Missing cloud branch")?;
     let task = format!(
@@ -2954,6 +3085,7 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
         number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task), later = later_instructions(&st.store, t)?,
     );
     let task = match round { Some(r) => task + &delivery::review_contract(&st.store, t, r, true)?, None => task };
+    let task = if before_codex { format!("{task}\n\n{}", split_review::TESTER) } else { task };
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
     let mut facts = json!({"task_kind":"review","review_of":t.id});
     if let Some(risk) = risk {
@@ -3368,7 +3500,7 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
 /// The step that records, on the reviewed worker, that a reviewer (its id follows) was blocked.
 const BLOCKED: &str = "blocked:";
 
-fn is_blocked(st: &AppState, target: &str, reviewer: &str) -> bool {
+pub(super) fn is_blocked(st: &AppState, target: &str, reviewer: &str) -> bool {
     let action = format!("{BLOCKED}{reviewer}");
     history(st, target).is_ok_and(|h| h.iter().any(|c| c.action == action))
 }
@@ -3498,7 +3630,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], corrections: 0, corrected: false, correction_limit: 2, required: 1, owned: false, ready: false, part: false, asked: 0 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], answered_elsewhere: 0, steps: None, corrections: 0, corrected: false, correction_limit: 2, required: 1, owned: false, ready: false, part: false, asked: 0 }
     }
 
     #[test]
@@ -3621,6 +3753,23 @@ mod tests {
         assert!(matches!(decide(&f), Step::Escalate { .. }));
         f.verdicts = vec![v("h1", false, "r2", "a2")];
         assert!(matches!(decide(&f), Step::Correct { .. }));
+    }
+
+    /// Somebody else's verdict neither ends the wait for a running reviewer nor passes a step.
+    #[test]
+    fn a_verdict_from_elsewhere_answers_for_no_running_reviewer() {
+        let mut f = facts();
+        f.required = 2;
+        f.reviewers = 1;
+        f.steps = Some(0);
+        f.answered_elsewhere = 2;
+        f.verdicts = vec![v("h1", true, "x", "a2"), v("h1", true, "y", "a3")];
+        assert_eq!(decide(&f), Step::Wait);
+        f.verdicts.push(v("h1", true, "tester", "a2"));
+        f.steps = Some(1);
+        assert_eq!(decide(&f), Step::Review { count: 1 });
+        f.steps = Some(2);
+        assert_eq!(decide(&f), Step::Done);
     }
 
     #[test]

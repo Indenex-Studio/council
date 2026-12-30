@@ -38,6 +38,7 @@ fn rig() -> Rig {
         s.local_leads = true;
         s.cloud_first = true;
         s.autonomous_handoffs = true;
+        s.codex_reviews_here = false;
         // As the user runs Council. A lead stays read-only all the same.
         s.auto_approve = "all".into();
     }

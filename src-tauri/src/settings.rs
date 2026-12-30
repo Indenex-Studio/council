@@ -237,6 +237,10 @@ pub struct Settings {
     /// computer (GPU, artwork, desktop-only software or hardware) or a Codex account has no room
     /// (see projects::placement). On by default.
     pub cloud_first: bool,
+    /// With cloud first on, a review has two steps: Claude tests the commit in the cloud, and only
+    /// when that passes Codex reviews it on this computer with the results, building nothing here
+    /// (projects::split_review). Off, a review runs as one Codex cloud task. On by default.
+    pub codex_reviews_here: bool,
     /// When every local worker slot is busy, move waiting work that has never run to a Codex cloud
     /// task instead (see projects::overflow). Off by default.
     pub cloud_overflow: bool,
@@ -315,6 +319,7 @@ impl Default for Settings {
             single_owner: true,
             local_leads: true,
             cloud_first: true,
+            codex_reviews_here: true,
             cloud_overflow: false,
             cloud_overflow_limit: crate::projects::overflow::DEFAULT_LIMIT,
             cloud_task_limit: crate::projects::cloud_capacity::DEFAULT_LIMIT,
