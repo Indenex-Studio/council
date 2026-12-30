@@ -20,6 +20,7 @@ use crate::backends::{Account, BackendKind};
 use crate::state::AppState;
 use crate::store::{Project, Thread};
 use anyhow::{Context, Result};
+use std::sync::Arc;
 
 /// The step on the reviewed worker that marks one commit as reviewed in two steps. Its detail is the
 /// reviewer who tests.
@@ -28,7 +29,7 @@ pub(super) const STEP: &str = "codex-after-tests";
 const DROPPED: &str = "codex-after-tests-dropped";
 /// Codex reviewers that may end without a verdict before Claude's review counts alone.
 const TRIES: usize = 2;
-/// The step that says since when a reviewer can't start for lack of a connection.
+/// The step that says since when a reviewer can't start, for lack of a connection or held in the queue.
 const OFFLINE: &str = "codex-after-tests-offline";
 /// How long such a start is tried again before the commit is reviewed without the second step.
 const OFFLINE_MS: i64 = 30 * 60_000;
@@ -82,9 +83,13 @@ pub(crate) fn passed(st: &AppState, thread: &str, head: &str, verdicts: &[Verdic
     Some(tests as usize + codex as usize)
 }
 
-/// Whether to try again to start a reviewer that couldn't for lack of a connection.
+fn offline(place: &autopilot::Place) -> String {
+    format!("{OFFLINE}:{}", if matches!(place, autopilot::Place::AfterTests(_)) { "codex" } else { "tests" })
+}
+
+/// Whether to go on trying to start a reviewer that couldn't so far.
 pub(crate) fn again(st: &AppState, thread: &str, head: &str, place: &autopilot::Place) -> Result<bool> {
-    let step = format!("{OFFLINE}:{}", if matches!(place, autopilot::Place::AfterTests(_)) { "codex" } else { "tests" });
+    let step = offline(place);
     if claim(st, thread, head, &step, None)? {
         complete(st, thread, head, &step);
     }
@@ -99,6 +104,51 @@ pub(crate) fn drop(st: &AppState, sink: &Sink, t: &Thread, head: &str, why: &str
         super::note(st, sink, &t.id, &format!("Codex doesn't review {} on this computer: {why}. One review of this commit is enough then.", &head[..8.min(head.len())]));
     }
     Ok(())
+}
+
+/// Takes back this commit's reviewer if it still waits in the queue and nothing there will start it:
+/// the queue keeps a worker whose account ran out until that has usage again, which can be days.
+/// [`second`] then picks another account or ends the two steps.
+pub(crate) async fn retire(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str) -> Result<bool> {
+    for id in history(st, &t.id)?.into_iter().filter(|c| c.sha == head && c.action.starts_with("review:")).filter_map(|c| c.detail) {
+        let Ok(r) = st.store.thread(&id) else { continue };
+        if r.status != "queued" {
+            continue;
+        }
+        let Some((why, over)) = held(st, t, head, &r)? else { continue };
+        // Only what never started: a launch that began meanwhile has another status.
+        if !super::mark_done_if(st, sink, &r).await? {
+            continue;
+        }
+        super::note(st, sink, &r.id, &format!("Not started: {why}."));
+        if over {
+            drop(st, sink, t, head, &why)?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Why this queued reviewer won't start, and whether that ends the two steps at once. None while it
+/// only waits for its turn: for a slot, a sign-in or a paused project.
+fn held(st: &AppState, t: &Thread, head: &str, r: &Thread) -> Result<Option<(String, bool)>> {
+    let account = r.account_id.as_deref().unwrap_or_default();
+    if !autopilot::permitted(st, &t.project_id, st.store.accounts()?)?.iter().any(|a| a.id == account) {
+        return Ok(Some(("its account may not review this project any more".into(), false)));
+    }
+    if super::queue::spent(st, account) || r.backend == "codex" && crate::chats::nearly_out(st, account) {
+        return Ok(Some(("its account has too little usage left".into(), false)));
+    }
+    let place = if r.cloud { autopilot::Place::CloudBeforeCodex } else { autopilot::Place::AfterTests(String::new()) };
+    let wait = super::queue::waiting_for(st, r);
+    let reason = wait.as_ref().map(|w| w["reason"].as_str().unwrap_or("not ready")).unwrap_or(super::queue::NO_SLOT);
+    if reason == super::queue::NO_SLOT || st.gate.is_closed(account) || super::pause::is(st, &t.project_id) || autopilot::stale_review(st, r)?.is_some() {
+        // Its turn may come at any time. Another hold later gets its own while.
+        autopilot::release(st, &t.id, head, &offline(&place));
+        return Ok(None);
+    }
+    // Anything else that holds it may pass, so it gets a while.
+    Ok((!again(st, &t.id, head, &place)?).then(|| (format!("a reviewer waited too long in the queue ({reason})"), true)))
 }
 
 /// The Codex account that could do the second step now. The author's own only when

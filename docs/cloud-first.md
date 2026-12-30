@@ -118,7 +118,9 @@ both steps again, as a recheck. The decision is recorded once per commit (`codex
 Codex never holds the work for good. When no permitted Codex account has enough usage, or Codex ends
 twice without a verdict, the first review counts alone and the worker's thread says why. When the
 tester ends without a verdict or can't run the checks, or a reviewer can't start for half an hour for
-lack of a connection, the commit is reviewed the ordinary way.
+lack of a connection, the commit is reviewed the ordinary way. A reviewer still waiting in the queue is taken back when its account
+runs out of usage or may no longer review the project, or when anything but a busy slot, a sign-in or a
+paused project holds it for half an hour.
 
 Reviews run in one step, as described above, when the setting, cloud first or handoffs are off, for critical
 work (two reviews of its own), when the policy requires another provider or keeps one of the two off
