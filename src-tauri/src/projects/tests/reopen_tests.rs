@@ -77,6 +77,11 @@ async fn what_cannot_go_on_stays_finished() {
     // Council's own words open nothing.
     assert!(send(st.clone(), sink.clone(), &t.id, "ping", "Council").await.is_err());
     assert_eq!(status(&st, &t), "done");
+    // Neither does a message that is too long to send.
+    let long = "x".repeat(crate::chats::MAX_PROMPT_CHARS + 1);
+    let e = send(st.clone(), sink.clone(), &t.id, &long, "User").await.unwrap_err();
+    assert!(e.to_string().contains("too long"), "{e:#}");
+    assert_eq!(status(&st, &t), "done");
     // Its branch is gone, as after a merge.
     fs::rename(root.join("head"), root.join("kept")).unwrap();
     refused("no longer on its branch").await;
@@ -119,7 +124,8 @@ async fn a_message_opens_a_finished_codex_task_and_its_result_no_longer_stands()
     let satisfied = || crate::optimization::completion::satisfied(&st.store, &st.store.thread(&t.id).unwrap()).unwrap();
     assert!(satisfied());
 
-    let token = uuid::Uuid::new_v4().to_string();
+    // As the app writes it.
+    let token = uuid::Uuid::new_v4().simple().to_string();
     let again = || send_with(st.clone(), sink.clone(), &t.id, "Please add tests", "User", &[], None, Some(&token));
     again().await.unwrap();
     eventually("the answer", || st.store.items(&t.id, None).unwrap().iter().any(|i| i.text == "Cloud says: Please add tests")).await;

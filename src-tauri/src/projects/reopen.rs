@@ -24,9 +24,11 @@ pub(super) fn wanted(st: &AppState, t: &Thread, from: &str, text: &str, images: 
         || text.trim().is_empty() || !images.is_empty() || account.is_some_and(|a| t.account_id.as_deref() != Some(a)) {
         return Ok(false);
     }
+    // Refused here, before anything is opened for it.
+    crate::chats::validate_prompt(text)?;
     // A repeated request for a message that went out before the worker finished.
     let Some(id) = send_id else { return Ok(true) };
-    Ok(st.store.item_by_ref(&t.id, "user", &format!("send-{id}"))?.is_none_or(|i| i.status.as_deref() == Some("failed")))
+    Ok(st.store.item_by_ref(&t.id, "user", &crate::outgoing::reference(id)?)?.is_none_or(|i| i.status.as_deref() == Some("failed")))
 }
 
 /// Held until the message is out, or until the call that sends it goes away.
