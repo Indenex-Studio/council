@@ -64,7 +64,14 @@ deliverables, for the feature list.
    unlocks nothing, and findings in a late failure are kept.
 7. **Letting files go finishes nothing.** Assignment, session, files, review and publication are
    separate states. A lost cloud task is shown as *may still be running*, never as stopped.
-8. **Evidence names its commit.** For work on this computer, a check of another branch or tree is refused.
+8. **A late correction goes back to its owner.** A message from you or the coordinator opens a finished
+   cloud worker again, in the same session and on the same branch. Its pull request
+   loses `cleared` first, and if Council can't confirm that, nothing is sent. The new commit is reviewed
+   and finished as before, and work that waits for it waits again. An answer without a new commit
+   finishes it too, but doesn't clear the pull request again. It stays finished when its pull request is merged, its branch
+   is gone, another worker now holds its files, or it was a part or a reviewer. Then start a
+   replacement, with `start_from_branch` if the branch still has work that isn't merged.
+9. **Evidence names its commit.** For work on this computer, a check of another branch or tree is refused.
    Council can't verify the commit that a cloud worker names. Packaging is kept apart from tests.
 
 ## Before and after

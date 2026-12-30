@@ -24,10 +24,14 @@ pub struct Attempt {
     pub id: String,
 }
 
+/// What a message with this token is stored under. The app writes its tokens without hyphens.
+pub fn reference(token: &str) -> Result<String> {
+    Ok(format!("send-{}", Uuid::parse_str(token)?))
+}
+
 impl Attempt {
     pub fn begin(token: Option<&str>) -> Result<Self> {
-        let token = token.map(Uuid::parse_str).transpose()?.unwrap_or_else(Uuid::new_v4);
-        let id = format!("send-{token}");
+        let id = match token { Some(t) => reference(t)?, None => format!("send-{}", Uuid::new_v4()) };
         ensure!(ACTIVE.lock().unwrap().insert(id.clone()), "This message is already being sent");
         Ok(Self { id })
     }

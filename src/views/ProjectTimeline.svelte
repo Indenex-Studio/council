@@ -3,6 +3,7 @@
   import Attachments from "../lib/Attachments.svelte";
   import AttachButton from "../lib/AttachButton.svelte";
   import DeliveryStatus from "../lib/DeliveryStatus.svelte";
+  import FileChips from "../lib/FileChips.svelte";
   import MessageImages from "../lib/MessageImages.svelte";
   import { imageInput } from "../lib/images.svelte";
   import { PAGE, Timeline } from "../lib/timeline.svelte";
@@ -15,13 +16,14 @@
   import ReplyQuote from "./chat/ReplyQuote.svelte";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
+  import OlderMessages from "../lib/OlderMessages.svelte";
   import { historyOf, projectPlace } from "../lib/ui131/continuity";
   import { visitHere } from "../lib/ui131/continuity/visit";
   import MicButton from "../lib/MicButton.svelte";
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
-  import { api, type Item, type Project, type ProjectInput } from "../lib/api.svelte";
+  import { api, type Item, type Project, type ProjectInput, type SentFile } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import ThreadText from "../lib/ThreadText.svelte";
@@ -226,7 +228,7 @@
 
   // A full tail of push notes can displace its own context and stop the
   // count at PAGE. Extend that first window once via normal history paging.
-  // Any further backfill is explicit, using Load older messages.
+  // Any further backfill waits until the reader scrolls up (OlderMessages).
   let extended = false;
   $effect.pre(() => {
     if (extended || destination || !timeline.verified || timeline.loading || timeline.error || !hasOlder || items.length < PAGE) return;
@@ -282,8 +284,8 @@
   }
   async function send() {
     if (!project.coordinator_account_id) return;
-    const sent = await timeline.mutate(() => draft.send((text, images, sendId, replyTo) =>
-      api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply], sendId, replyTo)));
+    const sent = await timeline.mutate(() => draft.send((text, images, sendId, replyTo, ...files) =>
+      api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply], sendId, replyTo, ...files)));
     if (sent) {
       if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
       await timeline.refresh();
@@ -291,7 +293,7 @@
   }
   let composer = $state<HTMLTextAreaElement>();
   function replyTo(i: Item) {
-    draft.reply = { id: i.id, from: i.kind === "user" ? i.label : seatOf(i).name, text: i.text };
+    draft.reply = { id: i.id, from: i.kind === "user" ? i.label : seatOf(i).name, text: i.text || (i.data?.files ?? []).map((f: SentFile) => f.name).join(", ") };
     composer?.focus();
   }
   function cancelReply() {
@@ -392,7 +394,7 @@
   </div>
 {/snippet}
 
-<div class="chat" use:fitKeyboard>
+<div class="chat" use:fitKeyboard use:imageInput={{ draft, enabled: canAttach, scope }}>
   <header class="row">
     <div class="grow head">
       <h1 title={project.name}>{project.name}</h1>
@@ -507,7 +509,7 @@
       </div>
     {/if}
     {#if c?.has_older}
-      <button class="ghost small" disabled={timeline.loading} onclick={() => timeline.older()}>Load older messages</button>
+      <OlderMessages {scroller} loading={timeline.loading} error={timeline.error} load={() => void timeline.older()} />
     {/if}
     {#if !c}
       {#if !timeline.error}<div class="muted">Loading…</div>{/if}
@@ -541,6 +543,7 @@
           {#if i.data?.reply_to}<ReplyQuote reply={i.data.reply_to} onOpen={jumpTo} />{/if}
           <DeliveryStatus item={i} />
           <MessageImages ids={i.data?.images} />
+          <FileChips files={i.data?.files} />
           {#if i.text.trim()}<Markdown text={i.text} projectId={project.id} />{/if}
         </div>
       {:else if i.kind === "assistant"}
@@ -602,18 +605,18 @@
   {/if}
   {#if projects.error}<div class="error-box small failure" role="alert">{projects.error}</div>{/if}
 
-  <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
+  <div class="composer card">
     {#if draft.reply}<ReplyQuote reply={draft.reply} onOpen={jumpTo} onCancel={cancelReply} />{/if}
     <Attachments {draft} />
     <textarea rows="2" bind:this={composer} use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey}
-      placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick a coordinator in Seats first"}
+      placeholder={project.coordinator_account_id ? "What should get done? (drop images or text files too)" : "Pick a coordinator in Seats first"}
       aria-label="Message" data-keep-focus="composer" disabled={!project.coordinator_account_id}></textarea>
     <div class="controls row">
       <AttachButton {draft} disabled={!canAttach} />
       <MicButton onText={onDictation} disabled={!project.coordinator_account_id} />
       {#if project.reviewer_account_id}<span class="mention muted" title="Mention @reviewer to ask the second seat">@reviewer</span>{/if}
       <span class="grow small muted hint">Enter to send · Shift+Enter for a new line</span>
-      <button class="primary" aria-label="Send" onclick={send} disabled={!timeline.canAct || (!draft.text.trim() && !draft.pending.length) || draft.sending || draft.blocked || !project.coordinator_account_id}><span>Send</span> <ChatIcon name="send" /></button>
+      <button class="primary" aria-label="Send" onclick={send} disabled={!timeline.canAct || (!draft.text.trim() && !draft.attached) || draft.sending || draft.blocked || !project.coordinator_account_id}><span>Send</span> <ChatIcon name="send" /></button>
     </div>
   </div>
 </div>
@@ -636,6 +639,7 @@
   }
   .chat :where(button, select, input) { min-width: 0; border-radius: 9px; }
   .chat button { display: inline-flex; justify-content: center; align-items: center; gap: 6px; min-height: 36px; }
+  .scroll > :global(.older) { min-height: 36px; }
   .chat button :global(svg) { flex: none; }
   .chat :global(:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

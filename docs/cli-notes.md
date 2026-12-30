@@ -416,7 +416,7 @@ unrecognized terminal output, prompts and inconsistent session links. It never g
 trust or automatically retries an uncertain launch.
 
 For MCP, use `spawn_worker` with `backend="claude"`, `cloud=true` and `edit_in_worktree`.
-Omit device and start_from_branch. Choose `cloud=false` for local tools, graphical work or review.
+Omit device. Choose `cloud=false` for local tools, graphical work or review.
 The launcher checks the selected account and CLI help (2.1.353 advertises
 `--cloud [description|session_id|url]`). It never types into the terminal. Handle permissions,
 onboarding and login yourself. On a timeout or missing receipt check claude.ai/code before

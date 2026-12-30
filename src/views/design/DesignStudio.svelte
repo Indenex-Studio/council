@@ -4,6 +4,7 @@
   import type { Project } from "../../lib/api.svelte";
   import { Studio, type Tab } from "../../lib/design/studio.svelte";
   import DesignNav from "./DesignNav.svelte";
+  import { trail } from "../../lib/back.svelte";
   import { planLink } from "../../lib/design/openPlan.svelte";
   import SearchBox from "./SearchBox.svelte";
   import Home from "./Home.svelte";
@@ -32,10 +33,23 @@
   const tab = $derived(studio.place.tab);
   const VIEWS = { home: Home, plan: Plan, library: Library, encyclopedia: Encyclopedia, progression: Progression, economy: Economy, visuals: Gallery, quests: Quests, decisions: Decisions, delivery: Delivery };
   const View = $derived(VIEWS[tab]);
-  const shows = $derived(!!studio.snapshot || (tab === "plan" && !studio.loading));
+  // The plan needs no imported files, so it never waits for them.
+  const shows = $derived(!!studio.snapshot || tab === "plan");
 
   // A link from the feature list. The Plan opens the card or part itself.
   $effect(() => { if (planLink.to?.projectId === project.id) untrack(() => studio.go({ tab: "plan" })); });
+
+  // Council's Back button. It goes there before the place is reported, so that the old one is no step of its own.
+  $effect(() => {
+    const to = trail.toPlace;
+    if (to?.projectId !== project.id) return;
+    untrack(() => { trail.toPlace = null; studio.go(to.place); });
+  });
+  $effect(() => {
+    const mine = { projectId: project.id, place: studio.place };
+    trail.studio = mine;
+    return () => { if (trail.studio === mine) trail.studio = null; };
+  });
 
   onMount(() => { void studio.open(); return () => studio.close(); });
 
@@ -58,7 +72,7 @@
 <section class="studio" aria-label="Design Studio">
   <header>
     <h1>{studio.snapshot?.project ?? project.name} Design</h1>
-    {#if studio.snapshot || !studio.loading}<DesignNav {studio} />{/if}
+    {#if shows || !studio.loading}<DesignNav {studio} />{/if}
     {#if studio.snapshot}<SearchBox {studio} />{/if}
     <!-- Without something open there is nothing to detail, and the page gets the whole width. -->
     {#if studio.snapshot && studio.place.subject}<button class="ghost" aria-pressed={inspector} onclick={() => { inspector = !inspector; studio.remember("inspector", inspector); }}>Details</button>{/if}

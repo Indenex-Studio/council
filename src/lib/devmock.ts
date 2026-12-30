@@ -466,6 +466,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_send": {
         const thread_id = cmd === "project_chat_send" ? "c1" : String(args.id);
         const message = item(crypto.randomUUID(), "user", settings.user_name, String(args.text), { thread_id, data: { images: args.images,
+          files: (args.files as { name: string; text: string }[] | undefined)?.map(f => ({ name: f.name, chars: f.text.length })),
           reply_to: args.replyTo && (reply => reply && { id: reply.id, from: reply.kind === "user" ? reply.label : "Coordinator", text: reply.text })([...chatItems(), ...mockItems].find(i => i.id === args.replyTo)) } });
         mockItems.push(message);
         fire("thread-event", { thread_id, kind: "item", item: message });

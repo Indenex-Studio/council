@@ -3,6 +3,7 @@
   import { app } from "../lib/state.svelte";
   import { projects, workerStatus } from "../lib/projects.svelte";
   import { api, type Board, type Card, type Project } from "../lib/api.svelte";
+  import { openGithub } from "../lib/openOutside";
   import IssuePanel from "./IssuePanel.svelte";
 
   let { project }: { project: Project } = $props();
@@ -109,7 +110,7 @@
       </div>
       <button onclick={() => (creating = !creating)}>New issue</button>
       <button class="ghost" onclick={() => load(true)} disabled={loading} title="Refresh from GitHub">↻</button>
-      {#if board?.url}<button class="ghost" onclick={() => api.openGithub(board!.url)} title="Open on GitHub">↗</button>{/if}
+      {#if board?.url}<button class="ghost" onclick={() => openGithub(board!.url)} title="Open on GitHub">↗</button>{/if}
     </div>
     {#if creating}
       <div class="card newissue">

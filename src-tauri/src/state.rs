@@ -46,6 +46,8 @@ pub struct AppState {
     pub(crate) web_sends: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     /// Workers whose reviewed work is being published right now.
     pub(crate) publishing: Mutex<std::collections::HashSet<String>>,
+    /// Finished cloud workers being opened again right now, until their message is out (`reopen`).
+    pub(crate) reopening: Mutex<std::collections::HashSet<String>>,
     /// When each Claude cloud worker's branch was last read from GitHub (autopilot polling).
     pub(crate) claude_polls: Mutex<std::collections::HashMap<String, i64>>,
     /// Least time between two of those reads. Fixed, except in tests.
@@ -117,6 +119,7 @@ impl AppState {
             autopilot_held: Default::default(),
             web_sends: Default::default(),
             publishing: Default::default(),
+            reopening: Default::default(),
             claude_polls: Default::default(),
             claude_poll_ms: crate::projects::autopilot::CLAUDE_POLL_MS.into(),
             steps: Default::default(),

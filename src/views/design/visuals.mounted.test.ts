@@ -19,7 +19,10 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 const ipc = vi.mocked(invoke), project = { id: "p", name: "Print" } as Project;
 const target = document.createElement("main");
 let studio: Studio, mounted: ReturnType<typeof mount> | undefined, saved: Entry[], unreadable: boolean;
-const settle = async () => { for (let i = 0; i < 3; i++) { await new Promise(done => setTimeout(done, 0)); flushSync(); } };
+const settle = async () => { for (let i = 0; i < 3; i++) { await new Promise(done => setTimeout(done, 0)); flushSync(); arrive(); flushSync(); } };
+/** jsdom loads no pictures, so this says what the window would. */
+const arrive = () => { for (const i of target.querySelectorAll("img")) if (!arrived.has(i) || arrived.get(i) !== i.src) { arrived.set(i, i.src); i.dispatchEvent(new Event(unreadable ? "error" : "load")); } };
+const arrived = new WeakMap<Element, string>();
 const text = () => target.textContent!.replace(/\s+/g, " ");
 const button = (name: string) => [...target.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent!.trim()) === name)!;
 const click = async (name: string) => { expect(button(name), name).toBeTruthy(); button(name).click(); await settle(); };
@@ -41,7 +44,6 @@ beforeEach(() => {
   saved = [];
   unreadable = false;
   ipc.mockReset().mockImplementation(async (cmd, args) => {
-    if (cmd === "design_media") { if (unreadable) throw "Missing"; return "data:image/svg+xml,"; }
     if (cmd === "design_entry_save") {
       const e = { ...(args as { entry: Entry }).entry, id: "n" + (saved.length + 1), by: "You", created_at: 1000 + saved.length, updated_at: 1000 + saved.length };
       saved = [e, ...saved];
@@ -83,8 +85,18 @@ it("approves one exact version of a concept, and asks again when its bytes chang
 it("doesn't let anyone judge a picture that can't be shown", async () => {
   unreadable = true;
   await open(Gallery, sample, "m-iron");
+  expect(text()).toContain("can't be shown");
   expect(text()).toContain("has to be on screen");
   expect(button("Save this decision").disabled).toBe(true);
+});
+
+it("shows a picture again after its files were read again at the same address", async () => {
+  await open(Gallery, sample, "m-iron");
+  expect(button("Save this decision").disabled).toBe(false);
+  studio.snapshot = { ...sample };
+  await settle();
+  expect(target.querySelector(".stage img")!.classList).toContain("loaded");
+  expect(button("Save this decision").disabled).toBe(false);
 });
 
 it("compares two versions side by side and before and after", async () => {

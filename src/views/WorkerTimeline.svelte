@@ -13,6 +13,7 @@
   import CopyButton from "../lib/CopyButton.svelte";
   import { parkMessage } from "../lib/knowledge";
   import JumpNav from "../lib/JumpNav.svelte";
+  import OlderMessages from "../lib/OlderMessages.svelte";
   import { historyOf, threadPlace } from "../lib/ui131/continuity";
   import { visitHere } from "../lib/ui131/continuity/visit";
   import MicButton from "../lib/MicButton.svelte";
@@ -21,6 +22,7 @@
   import { chat } from "../lib/chat.svelte";
   import { projects, workerStatus, cloudProgressAge, cloudTime, profileLabel, elapsed } from "../lib/projects.svelte";
   import { api, type FileChange, type Item } from "../lib/api.svelte";
+  import { openGithub } from "../lib/openOutside";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import ThreadText from "../lib/ThreadText.svelte";
@@ -221,7 +223,7 @@
     await api.threadAllowSite(id, i.id, t.generation, host);
   }
   const canAttach = $derived(timeline.canAct && !!t && !t.cloud && t.status !== "done");
-  const canSend = $derived(!!t && !historyOnly && timeline.canAct && t.status !== "done" &&
+  const canSend = $derived(!!t && !historyOnly && timeline.canAct && (t.status !== "done" || !!t.cloud && !!t.session_id && t.profile !== "read_only") &&
     (!claudeWeb || !!t.session_id) && !draft.posting && !draft.blocked &&
     (draft.pending.length ? canAttach : !!draft.text.trim()));
   const scope = $derived(JSON.stringify([projectId, t?.account_id]));
@@ -246,9 +248,9 @@
         <span>{account?.name ?? "removed account"}{t.model ? ` · ${t.model}` : ""}</span>
         {#if !t.cloud}<RoutingDialog projectId={t.project_id} targets={[t]} disabled={!timeline.canAct} />{/if}
         <span>· {profileLabel[t.profile]}</span>
-        {#if t.branch}<span>· <span class="mono">{t.branch}</span> from <span class="mono">{t.base}</span>{#if v.delivery}{#if v.delivery.uncommitted || v.delivery.unpushed > 0}<span class="warn-text"> · {[v.delivery.uncommitted ? "uncommitted changes" : "", v.delivery.unpushed > 0 ? `${v.delivery.unpushed} commit${v.delivery.unpushed === 1 ? "" : "s"} ${v.delivery.pushed ? "not pushed" : "not on GitHub yet"}` : ""].filter(Boolean).join(", ")}</span>{:else if v.delivery.commits > 0} · all on GitHub{/if}{/if}</span>{#if t.cloud && project?.github_repo}<span>· <button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/tree/${t.branch}`)}>branch on GitHub ↗</button></span>{/if}{:else}<span>· scratch folder</span>{/if}
-        {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
-        {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
+        {#if t.branch}<span>· <span class="mono">{t.branch}</span> from <span class="mono">{t.base}</span>{#if v.delivery}{#if v.delivery.uncommitted || v.delivery.unpushed > 0}<span class="warn-text"> · {[v.delivery.uncommitted ? "uncommitted changes" : "", v.delivery.unpushed > 0 ? `${v.delivery.unpushed} commit${v.delivery.unpushed === 1 ? "" : "s"} ${v.delivery.pushed ? "not pushed" : "not on GitHub yet"}` : ""].filter(Boolean).join(", ")}</span>{:else if v.delivery.commits > 0} · all on GitHub{/if}{/if}</span>{#if t.cloud && project?.github_repo}<span>· <button class="ghost link" onclick={() => openGithub(`https://github.com/${project!.github_repo}/tree/${t.branch}`)}>branch on GitHub ↗</button></span>{/if}{:else}<span>· scratch folder</span>{/if}
+        {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
+        {#if t.pr_url}<span>· <button class="ghost link" onclick={() => openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
       {#if historyOnly}
         <div class="small history">
@@ -362,7 +364,7 @@
     {#if tab === "timeline"}
       <div class="scroll" bind:this={scroller}>
         {#if v.has_older}
-          <button class="ghost small" disabled={timeline.loading} onclick={() => timeline.older()}>Load older messages</button>
+          <OlderMessages {scroller} loading={timeline.loading} error={timeline.error} load={() => void timeline.older()} />
         {/if}
         {#each blocks as b, bi (b.id)}
           {#if b.tools}
@@ -479,7 +481,7 @@
     {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id && !projects.decisionsClosed.has(d.id)) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
       <Attachments {draft} />
-      <textarea rows="2" data-keep-focus="composer" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <textarea rows="2" data-keep-focus="composer" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.status === "done" ? "Send more work to open this worker again…" : t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
       <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!canSend}>Send</button></div>
     </div>
     {/if}

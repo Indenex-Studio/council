@@ -162,14 +162,21 @@ pub fn texts(st: &AppState, project_id: &str, revision: &str, paths: &[String]) 
         .collect()
 }
 
+/// A stored picture or video as text, for a paired device and for videos.
 pub fn media(st: &AppState, project_id: &str, revision: &str, path: &str) -> Result<String> {
+    let (mime, bytes) = media_bytes(st, project_id, revision, path)?;
+    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
+/// Its type and bytes, checked against what was imported.
+pub fn media_bytes(st: &AppState, project_id: &str, revision: &str, path: &str) -> Result<(&'static str, Vec<u8>)> {
     let dir = revision_dir(st, project_id, revision)?;
     let files = manifest(&dir)?;
     let f = listed(&files, path)?;
     ensure!(matches!(f.kind.as_str(), "image" | "video"), "{path} isn't a picture or video");
     ensure!(f.bytes <= MAX_MEDIA, "{path} is larger than {} MB, too large to show in Council. Open the original file instead.", MAX_MEDIA >> 20);
     let mime = import::type_of(path).context("Unknown file type")?.mime;
-    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(read(&dir, f)?)))
+    Ok((mime, read(&dir, f)?))
 }
 
 // ---- entries ---------------------------------------------------------------------------------------

@@ -504,6 +504,9 @@ export interface ReplyTo {
   text: string;
 }
 
+/** A text file sent with a chat message, as the timeline keeps it. */
+export type SentFile = { name: string; chars: number };
+
 export interface Item {
   id: string;
   thread_id: string;
@@ -1108,8 +1111,10 @@ export const api = {
   },
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
-  projectChatSend: (projectId: string, text: string, images: string[] = [], expectedSeats?: [string, string | null, boolean], sendId?: string, replyTo?: string) => invoke<void>("project_chat_send", { projectId, text, images, expectedSeats, sendId, replyTo }),
+  projectChatSend: (projectId: string, text: string, images: string[] = [], expectedSeats?: [string, string | null, boolean], sendId?: string, replyTo?: string, files?: { name: string; text: string }[]) => invoke<void>("project_chat_send", { projectId, text, images, expectedSeats, sendId, replyTo, files }),
   clipboardImage: inTauri ? () => invoke<string | null>("clipboard_image") : undefined,
+  /** Desktop only: the bytes of a file from the latest drop on the window. */
+  droppedFile: (drop: number, index: number) => invoke<ArrayBuffer>("dropped_file", { drop, index }),
   /** Save a pasted image (a data URL) and return its ID. */
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
   decisionAnswer: (id: string, answer: string) => invoke<void>("decision_answer", { id, answer }),

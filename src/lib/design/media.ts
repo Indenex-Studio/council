@@ -1,11 +1,13 @@
 // Pictures and videos of the open revision, read when they are first shown. Pictures are kept for a while.
-import { api } from "../api.svelte";
+import { api, inTauri } from "../api.svelte";
 
 const cache = new Map<string, Promise<string>>();
 const KEEP = 24;
 
 /** A URL for an <img>. `project` and `revision` keep projects and versions apart. */
 export function mediaUrl(project: string, revision: string, path: string): Promise<string> {
+  // The app loads a picture beside the page. As a text of several megabytes, each one would hold the page up.
+  if (inTauri) return Promise.resolve("council-visual://localhost/design/" + [project, revision, path].map(encodeURIComponent).join("/"));
   const key = JSON.stringify([project, revision, path]);
   const known = cache.get(key);
   if (known) {

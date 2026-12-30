@@ -394,7 +394,7 @@ pub fn artifact_export(st: State<'_, Shared>, id: String, n: i64, path: String) 
 /// Write a temporary copy (HTML gets the same no-network policy) and open it with the desktop's
 /// default app.
 #[tauri::command]
-pub fn artifact_open_external(st: State<'_, Shared>, id: String, n: i64) -> R<()> {
+pub async fn artifact_open_external(st: State<'_, Shared>, id: String, n: i64) -> R<()> {
     let arts = st.artifacts();
     let a = arts.get(&id).map_err(err)?;
     let content = arts.read(&id, n).map_err(err)?;
@@ -403,14 +403,7 @@ pub fn artifact_open_external(st: State<'_, Shared>, id: String, n: i64) -> R<()
     paths::private_dir(&dir).map_err(err)?;
     let file = dir.join(format!("{}-v{n}.{}", &a.id[..8], crate::artifacts::extension(&a.kind, a.lang.as_deref())));
     std::fs::write(&file, content).map_err(err)?;
-    std::process::Command::new("xdg-open")
-        .arg(&file)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Couldn't run xdg-open: {e}"))?;
-    Ok(())
+    crate::desktop::open(file).await
 }
 
 /// Open the artifact preview in its own window.
@@ -570,10 +563,9 @@ pub fn file_delete(st: State<'_, Shared>, project_id: String, name: String) -> R
 }
 
 #[tauri::command]
-pub fn file_open_external(st: State<'_, Shared>, project_id: String, name: String) -> R<()> {
+pub async fn file_open_external(st: State<'_, Shared>, project_id: String, name: String) -> R<()> {
     let p = projects::files::path_of(&projects::files::dir(&st.paths.data, &project_id), &name).map_err(err)?;
-    std::process::Command::new("xdg-open").arg(p).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
-    Ok(())
+    crate::desktop::open(p).await
 }
 
 #[derive(Deserialize)]
@@ -946,9 +938,9 @@ pub async fn project_chat(st: State<'_, Shared>, project_id: String, limit: Opti
 }
 
 #[tauri::command]
-pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>, reply_to: Option<String>) -> R<()> {
+pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>, reply_to: Option<String>, files: Option<Vec<projects::coordinator::ChatFile>>) -> R<()> {
     let sink = st.sink();
-    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref(), reply_to.as_deref()).await.map_err(err)
+    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref(), reply_to.as_deref(), &files.unwrap_or_default()).await.map_err(err)
 }
 
 /// Desktop only. Requested by a focused composer on explicit paste when WebKit
@@ -965,6 +957,12 @@ pub async fn clipboard_image(st: State<'_, Shared>, app: AppHandle) -> R<Option<
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await
         .map_err(|_| "Clipboard timed out. Paste again or attach a file.".to_string())?.map_err(err)??;
     bytes.map(|bytes| crate::visuals::add_chat_image(&st, &bytes).map(|(id, _)| id).map_err(err)).transpose()
+}
+
+/// Desktop only. One file of the latest drop on the window (see `drops`).
+#[tauri::command]
+pub async fn dropped_file(drops: State<'_, crate::drops::Drops>, drop: u64, index: usize) -> R<tauri::ipc::Response> {
+    drops.read(drop, index).map(tauri::ipc::Response::new).map_err(err)
 }
 
 /// Save an image pasted or dropped into a chat box (base64). Its id goes with the message.
@@ -1123,22 +1121,20 @@ pub async fn from_issue(st: State<'_, Shared>, project_id: String, number: i64, 
 
 /// Open a validated Claude web session in the user's browser.
 #[tauri::command]
-pub fn open_claude_cloud(session: String) -> R<()> {
+pub async fn open_claude_cloud(session: String) -> R<()> {
     if !crate::backends::claude::cloud::valid_id(&session) {
         return Err("Invalid Claude session".into());
     }
-    std::process::Command::new("xdg-open").arg(format!("https://claude.ai/code/{session}")).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
-    Ok(())
+    crate::desktop::open(format!("https://claude.ai/code/{session}")).await
 }
 
 /// Open a GitHub page in the user's browser (only github.com links).
 #[tauri::command]
-pub fn open_github(url: String) -> R<()> {
+pub async fn open_github(url: String) -> R<()> {
     if !url.starts_with("https://github.com/") || url.contains(char::is_whitespace) {
         return Err("Only github.com links".into());
     }
-    std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
-    Ok(())
+    crate::desktop::open(url).await
 }
 
 #[tauri::command]
@@ -1208,23 +1204,7 @@ pub fn visual_upload(st: State<'_, Shared>, app: AppHandle, request: tauri::ipc:
     Ok(v)
 }
 
-pub(crate) fn urlencoding_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(n) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
-                out.push(n);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+pub(crate) use crate::visuals::urlencoding_decode;
 
 #[cfg(test)]
 mod upload_tests {

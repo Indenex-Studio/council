@@ -10,9 +10,11 @@
   import { PART_KINDS, fits, flat, found, laneName, treeOf, type Node, type PartChange, type PartKind, type Plan, type PlanCard } from "../../lib/design/plan";
   import type { Studio } from "../../lib/design/studio.svelte";
 
-  let { plan, studio, project, busy, change, card, oncard, onpart, ondoc, onrows, start = null }: {
+  let { plan, studio, project, busy, change, card, oncard, onpart, ondoc, onrows, start = null, open = $bindable(null) }: {
     /** The part to open first. */
-    start?: { id: string } | null; plan: Plan; studio: Studio; project: Project; busy: boolean; change: (what: () => Promise<Plan>) => Promise<boolean>;
+    start?: { id: string } | null;
+    /** The part at the side. */
+    open?: string | null; plan: Plan; studio: Studio; project: Project; busy: boolean; change: (what: () => Promise<Plan>) => Promise<boolean>;
     /** The card whose details are open beside the tree. They take the place of the part's until they are closed.
         `onpart`: the reader opened another part or closed this one. */
     card: string | null; oncard: (c: PlanCard, from: HTMLElement) => void; onpart: () => void; ondoc: (id: string) => void; onrows: () => void;
@@ -32,7 +34,7 @@
   const loose = $derived({ cards: plan.cards.filter(c => c.number && !nodes.some(n => n.part.id === c.part)), docs: plan.docs.filter(d => !nodes.some(n => n.part.id === d.part)) });
 
   // ---- one part, open at the side
-  let open = $state<string | null>(null), writing = $state<string | null>(null), removing = $state(false);
+  let writing = $state<string | null>(null), removing = $state(false);
   const current = $derived(nodes.find(n => n.part.id === open) ?? null);
   let side = $state<HTMLElement>();
   /** The part whose form is open, or `new`. */
@@ -62,7 +64,9 @@
     });
   });
   function edit(n: Node) { write({ id: n.part.id, title: n.part.title, kind: n.part.kind, summary: n.part.summary, parent: n.part.parent ?? "" }); }
-  function shutSide() { onpart(); writing = null; open = null; removing = false; }
+  /** Closes the part without a word to the page around it. */
+  export function leave() { writing = null; open = null; removing = false; }
+  function shutSide() { onpart(); leave(); }
   async function save(e: SubmitEvent) {
     e.preventDefault();
     const held = form!, f = { ...held }, was = f.id ?? "new", before = new Set(plan.parts.map(p => p.id));

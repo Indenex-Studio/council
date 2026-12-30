@@ -33,6 +33,7 @@ pub(super) fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
 /// A worker that was asked for more after its latest review is about to replace that commit, or has
 /// just done so. Its older pass no longer says that this commit is what the user wants merged.
 pub(super) fn asked_for_more(st: &AppState, t: &Thread) -> Result<()> {
+    ensure!(!super::reopen::under_way(st, &t.id)?, "its worker is being opened again for more work.");
     let items = st.store.items(&t.id, None)?;
     let review = items.iter().rposition(|i| i.kind == "review").context("No review yet")?;
     let sent = items[review..].iter().any(|i| i.kind == "user" && i.status.as_deref() != Some("failed"))

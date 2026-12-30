@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The page of one record. Its parts are places, so Back returns to them.
+  // The page of one record. Its parts are places, so Council's Back button returns to them.
   import Basis from "../../lib/design/Basis.svelte";
   import Picture from "../../lib/design/Picture.svelte";
   import { capital, gaps, sections } from "../../lib/design/encyclopedia";
@@ -37,7 +37,7 @@
 
 <nav class="crumbs" aria-label="Encyclopedia">
   <button class="ghost" onclick={() => studio.go({ tab: "encyclopedia" })}>All records</button>
-  <button class="ghost" onclick={() => studio.back()}>Back</button>
+  <button class="ghost" onclick={() => studio.go({ tab: "encyclopedia" })}>← All records</button>
 </nav>
 
 <header class:pictured={media.length > 0 && !part}>
