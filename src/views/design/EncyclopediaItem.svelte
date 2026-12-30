@@ -36,7 +36,6 @@
 </script>
 
 <nav class="crumbs" aria-label="Encyclopedia">
-  <button class="ghost" onclick={() => studio.go({ tab: "encyclopedia" })}>All records</button>
   <button class="ghost" onclick={() => studio.go({ tab: "encyclopedia" })}>← All records</button>
 </nav>
 

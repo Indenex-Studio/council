@@ -128,6 +128,28 @@ it("steps through the Design Studio, also after leaving it", async () => {
   expect(app.view).toEqual(page("chat"));
   expect(button().disabled).toBe(true);
 });
+it("never leads to a part that was removed", async () => {
+  await go(page("design"));
+  await vi.waitFor(async () => { await settle(); expect(named("Plan", ".studio nav button")).toBeTruthy(); }, 10_000);
+  await press("Plan", ".studio nav button");
+  await vi.waitFor(async () => { await settle(); expect(pressed()).toBe("Board"); });
+  await press("Design tree");
+  const part = () => trail.plan?.spot.part ?? null;
+  const open = async (i: number) => { document.querySelectorAll<HTMLButtonElement>(".node .face")[i].click(); await settle(); return part(); };
+  const first = await open(0), second = await open(1);
+  await open(0);
+  await open(1);
+  await press("Remove this part", "aside button");
+  await press("Remove it", "aside button");
+  await vi.waitFor(async () => { await settle(); expect(document.querySelector('aside[aria-label="Part"]')).toBeNull(); });
+  expect((await api.designPlan("p1", false)).parts.some(p => p.id === second)).toBe(false);
+  await back();
+  expect(part()).toBe(first);
+  await back();
+  expect([part(), pressed()]).toEqual([null, "Design tree"]);
+  await back();
+  expect(pressed()).toBe("Board");
+});
 it("closing a card by hand is no step, and a link into the plan is one", async () => {
   const card = (await api.designPlan("p1", false)).cards[0].id;
   openPlan("p1", { card });
