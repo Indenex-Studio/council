@@ -498,13 +498,14 @@ export interface Thread {
 }
 
 /** The message a project chat message answers, as the timeline keeps it. */
-/** A text file sent with a chat message, as the timeline keeps it. */
-export type SentFile = { name: string; chars: number };
 export interface ReplyTo {
   id: string;
   from: string;
   text: string;
 }
+
+/** A text file sent with a chat message, as the timeline keeps it. */
+export type SentFile = { name: string; chars: number };
 
 export interface Item {
   id: string;

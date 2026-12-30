@@ -1,4 +1,4 @@
-import { api, visualUrl } from "./api.svelte";
+import { api, inTauri, visualUrl } from "./api.svelte";
 
 type Preview = { id: string; url: string };
 /** A text file sent with a message. Its whole text goes to the model with the message. */
@@ -10,11 +10,13 @@ const INSTEAD = "Add it in Library → Files instead.";
 
 // What was dropped, whatever its type. A folder comes as a File that can't be read.
 const droppedFiles = (data: DataTransfer | null) => Array.from(data?.files ?? []);
-// The desktop app's WebKitGTK shows a dragged file as a link.
+// The desktop app's WebKitGTK shows a dragged file as a link. A browser puts a dropped link in the field itself.
 const mayCarryFiles = (e: DragEvent) => {
   const types = Array.from(e.dataTransfer?.types ?? []);
-  return types.includes("Files") || types.includes("text/uri-list");
+  return types.includes("Files") || (inTauri && types.includes("text/uri-list"));
 };
+/** Why some of what was dropped on the desktop app isn't among the files (see `drops.ts`). */
+export const dropProblem = (e: DragEvent) => (e.dataTransfer as { problem?: string } | null)?.problem ?? "";
 const carriesFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
 
 // FileList and DataTransferItemList often expose the same files through
@@ -212,10 +214,14 @@ export function imageInput(node: HTMLElement, options: Options) {
   function drop(e: DragEvent) {
     leave();
     const files = droppedFiles(e.dataTransfer);
-    if (!files.length && !carriesFiles(e)) return; // dragged text goes into the field
+    const problem = dropProblem(e);
+    if (!files.length && !problem && !carriesFiles(e)) return; // dragged text goes into the field
     e.preventDefault();
     if (!options.enabled) options.draft.imageError = "This chat can't take files right now.";
-    else if (files.length) void options.draft.attach(files);
+    else if (files.length || problem) {
+      if (files.length) void options.draft.attach(files);
+      if (problem) options.draft.imageError = problem;
+    }
     else options.draft.imageError = "Council couldn't read what you dropped. Attach the file with the paperclip instead.";
   }
   const controller = new AbortController();

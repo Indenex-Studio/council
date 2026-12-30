@@ -16,10 +16,13 @@ const MAX: u64 = crate::projects::files::MAX_FILE as u64;
 pub struct Drops(Mutex<(u64, Vec<PathBuf>)>);
 
 impl Drops {
-    fn put(&self, paths: &[PathBuf]) -> serde_json::Value {
+    /// `at` is where they were let go, in the window's own coordinates.
+    fn put(&self, dropped: &[PathBuf], at: (f64, f64)) -> serde_json::Value {
+        // A dragged web link arrives here as a path too.
+        let paths: Vec<PathBuf> = dropped.iter().filter(|p| p.is_absolute()).cloned().collect();
         let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        *last = (last.0 + 1, paths.to_vec());
-        json!({"drop": last.0, "names": paths.iter().map(|p| name(p)).collect::<Vec<_>>()})
+        *last = (last.0 + 1, paths);
+        json!({"drop": last.0, "names": last.1.iter().map(|p| name(p)).collect::<Vec<_>>(), "links": last.1.len() < dropped.len(), "at": at})
     }
 
     pub fn read(&self, drop: u64, index: usize) -> Result<Vec<u8>> {
@@ -43,9 +46,9 @@ fn name(path: &Path) -> String {
 
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     use tauri::Manager;
-    if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+    if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event {
         if !paths.is_empty() {
-            let _ = window.emit_to(window.label(), "files-dropped", window.state::<Drops>().put(paths));
+            let _ = window.emit_to(window.label(), "files-dropped", window.state::<Drops>().put(paths, (position.x, position.y)));
         }
     }
 }
@@ -62,12 +65,13 @@ mod tests {
         std::fs::File::create(&big).unwrap().set_len(MAX + 1).unwrap();
         let drops = Drops::default();
         assert!(drops.read(0, 0).is_err());
-        assert_eq!(drops.put(&[a.clone(), dir.path().to_path_buf(), big])["names"][0], "a b.txt");
+        assert_eq!(drops.put(&[a.clone(), dir.path().to_path_buf(), big], (3.0, 4.0))["names"][0], "a b.txt");
         assert_eq!(drops.read(1, 0).unwrap(), "héllo".as_bytes());
         for (index, why) in [(1, "is a folder"), (2, "larger than 25 MB"), (3, "Nothing was dropped")] {
             assert!(drops.read(1, index).unwrap_err().to_string().contains(why));
         }
-        assert_eq!(drops.put(&[a])["drop"], 2);
+        assert_eq!(drops.put(&["https://example.com/page".into(), a], (3.0, 4.0)), json!({"drop": 2, "names": ["a b.txt"], "links": true, "at": [3.0, 4.0]}));
+        assert_eq!(drops.read(2, 0).unwrap(), "héllo".as_bytes());
         assert!(drops.read(1, 0).is_err());
     }
 }

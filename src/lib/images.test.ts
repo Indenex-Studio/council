@@ -115,6 +115,19 @@ it("takes dropped text files whole and says why it refuses anything else", async
   } finally { action.destroy(); }
 });
 
+it("leaves a dragged link to the browser", () => {
+  const draft = new ImageDraft();
+  const action = imageInput(node, { draft, enabled: true, scope: "first" });
+  try {
+    const over = new Event("dragover", { bubbles: true, cancelable: true });
+    Object.defineProperty(over, "dataTransfer", { value: { types: ["text/uri-list", "text/plain"] } });
+    node.dispatchEvent(over);
+    expect(over.defaultPrevented).toBe(false);
+    expect(drop(node, [], ["text/uri-list", "text/plain"])).toBe(false);
+    expect(draft.imageError).toBe("");
+  } finally { action.destroy(); }
+});
+
 it("says that the other chats take only images", async () => {
   const draft = new ImageDraft();
   const action = imageInput(node, { draft, enabled: true, scope: "first" });
