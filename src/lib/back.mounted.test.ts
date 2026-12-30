@@ -157,14 +157,15 @@ it("leaves a card open that was clicked while the plan was still being read", as
   await vi.waitFor(async () => { await settle(); expect(pressed()).toBe("Board"); });
   await go(page("files"));
   const plan = await api.designPlan("p1", false);
-  let answer = () => {};
-  vi.spyOn(api, "designPlan").mockImplementation(() => new Promise(done => { answer = () => done(plan); }));
+  // The feature list may read the plan too meanwhile.
+  const reads: (() => void)[] = [];
+  vi.spyOn(api, "designPlan").mockImplementation(() => new Promise(done => { reads.push(() => done(plan)); }));
   await back();
   const card = document.querySelector<HTMLButtonElement>("[data-card]")!;
   card.click();
   await settle();
   expect(trail.toPlan).toBeNull();
-  answer();
+  reads.forEach(answer => answer());
   await settle();
   expect(trail.plan?.spot.card).toBe(card.dataset.card);
 });
