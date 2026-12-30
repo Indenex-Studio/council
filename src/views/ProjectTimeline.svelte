@@ -15,6 +15,7 @@
   import ReplyQuote from "./chat/ReplyQuote.svelte";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
+  import OlderMessages from "../lib/OlderMessages.svelte";
   import { historyOf, projectPlace } from "../lib/ui131/continuity";
   import { visitHere } from "../lib/ui131/continuity/visit";
   import MicButton from "../lib/MicButton.svelte";
@@ -226,7 +227,7 @@
 
   // A full tail of push notes can displace its own context and stop the
   // count at PAGE. Extend that first window once via normal history paging.
-  // Any further backfill is explicit, using Load older messages.
+  // Any further backfill waits until the reader scrolls up (OlderMessages).
   let extended = false;
   $effect.pre(() => {
     if (extended || destination || !timeline.verified || timeline.loading || timeline.error || !hasOlder || items.length < PAGE) return;
@@ -507,7 +508,7 @@
       </div>
     {/if}
     {#if c?.has_older}
-      <button class="ghost small" disabled={timeline.loading} onclick={() => timeline.older()}>Load older messages</button>
+      <OlderMessages {scroller} loading={timeline.loading} error={timeline.error} load={() => void timeline.older()} />
     {/if}
     {#if !c}
       {#if !timeline.error}<div class="muted">Loading…</div>{/if}
@@ -636,6 +637,7 @@
   }
   .chat :where(button, select, input) { min-width: 0; border-radius: 9px; }
   .chat button { display: inline-flex; justify-content: center; align-items: center; gap: 6px; min-height: 36px; }
+  .scroll > :global(.older) { min-height: 36px; }
   .chat button :global(svg) { flex: none; }
   .chat :global(:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

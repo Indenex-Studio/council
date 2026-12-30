@@ -9,6 +9,7 @@
   import CopyButton from "../lib/CopyButton.svelte";
   import { untrack } from "svelte";
   import JumpNav from "../lib/JumpNav.svelte";
+  import OlderMessages from "../lib/OlderMessages.svelte";
   import { chatPlace, historyOf, type Visit } from "../lib/ui131/continuity";
   import { arrive } from "../lib/ui131/continuity/visit";
   import MicButton from "../lib/MicButton.svelte";
@@ -115,7 +116,7 @@
 
     <div class="scroll" bind:this={scroller}>
     {#if v?.has_older}
-      <button class="ghost small" disabled={chat.loading} onclick={() => chat.older(scroller)}>Load older messages</button>
+      <OlderMessages {scroller} loading={chat.loading} error={chat.error} load={() => void chat.older(scroller)} />
     {/if}
       {#if !v && chat.loading}<div class="muted">Loading…</div>
       {:else if !v && chat.verificationFailed}
