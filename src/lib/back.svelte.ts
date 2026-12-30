@@ -3,7 +3,7 @@
 // one step back closes a card or returns to the previous page of the studio. It takes those steps itself when it is open.
 import { chat } from "./chat.svelte";
 import type { Place } from "./design/studio.svelte";
-import { onForget } from "./historyCache";
+import { onForget, onMove } from "./historyCache";
 import { projects } from "./projects.svelte";
 import { app, type View } from "./state.svelte";
 
@@ -43,6 +43,8 @@ class Trail {
   private steps = $state.raw<Spot[]>([]);
   private here: Spot | null = null;
   private goneChats = new Set<string>();
+  /** The project that a chat was linked to last, or null for none. */
+  private linked = new Map<string, string | null>();
   /** Reported by the open studio and its Plan. */
   studio = $state.raw<{ projectId: string; place: Place } | null>(null);
   plan = $state.raw<{ projectId: string; spot: PlanSpot } | null>(null);
@@ -56,6 +58,11 @@ class Trail {
     onForget(removal => {
       if (!removal) { this.steps = []; this.here = null; }
       else if (removal.kind === "chat") { this.goneChats.add(removal.id); this.steps = [...this.steps]; }
+    });
+    onMove((id, projectId) => {
+      if (this.linked.get(id) === projectId) return;
+      this.linked.set(id, projectId);
+      this.steps = [...this.steps];
     });
   }
 
@@ -81,7 +88,7 @@ class Trail {
 
   /** A project, worker or chat that was deleted or moved meanwhile is passed over. */
   private exists({ view, chat }: Spot): boolean {
-    if (chat?.id && this.goneChats.has(chat.id)) return false;
+    if (chat?.id && (this.goneChats.has(chat.id) || (this.linked.has(chat.id) && this.linked.get(chat.id) !== chat.project))) return false;
     const id = view.kind === "project" ? view.id : view.kind === "thread" ? view.projectId : null;
     if (id && !projects.list.some(p => p.id === id)) return false;
     const list = view.kind === "thread" ? projects.threads[view.projectId] : view.kind === "project" && view.section === "group" ? projects.groupChats[view.id] : undefined;

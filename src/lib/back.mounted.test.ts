@@ -7,7 +7,7 @@ import { api } from "./api.svelte";
 import { trail } from "./back.svelte";
 import { chat } from "./chat.svelte";
 import { openPlan } from "./design/openPlan.svelte";
-import { forgetHistory } from "./historyCache";
+import { chatIn, forgetHistory } from "./historyCache";
 import { projects } from "./projects.svelte";
 import { app, type View } from "./state.svelte";
 
@@ -83,6 +83,15 @@ it("returns to the chat that Ask showed, and passes over one that was deleted", 
   expect(open).toHaveBeenLastCalledWith("a", null);
   await go(page("files"));
   forgetHistory({ kind: "chat", id: "a" });
+  await back();
+  expect(app.view).toEqual(page("chat"));
+});
+it("passes over a chat that was linked to a project meanwhile", async () => {
+  app.view = { kind: "ask" };
+  void chat.open("moved");
+  await settle();
+  await go(page("files"));
+  chatIn("moved", "p1");
   await back();
   expect(app.view).toEqual(page("chat"));
 });
