@@ -966,3 +966,121 @@ async fn a_codex_that_cannot_work_holds_nothing() {
         assert!(texts(&st, &t.id).iter().any(|x| x.contains("Codex doesn't review")), "{seen}");
     }
 }
+
+/// Two steps whose tests passed while every slot here was busy, so Codex's review waits in the queue.
+/// The last one is the thread in the slot.
+async fn codex_queued() -> (tempfile::TempDir, Arc<AppState>, Thread, String, Thread, Thread) {
+    let (d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    st.settings.write().unwrap().max_workers = 1;
+    let busy = st.store.insert_thread(&t.project_id, "Busy", "Other work", "claude", &account(&st, BackendKind::Claude).id, None, "edit_in_worktree", "user", "worker", false).unwrap();
+    st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&busy.id]).unwrap();
+    tested(&d, &st, &tester, &head, "PASS").await;
+    cloud_autopilot_tests::eventually("Codex waits in the queue", || codex_reviewer(&st, &t).is_some_and(|r| r.status == "queued")).await;
+    settle(&st, &t).await;
+    let r = codex_reviewer(&st, &t).unwrap();
+    assert_eq!(r.status, "queued", "{:?}", texts(&st, &t.id));
+    (d, st, t, head, r, busy)
+}
+
+/// What the queue and the handoffs do over a few heartbeats.
+async fn beats(st: &Arc<AppState>, t: &Thread) {
+    for _ in 0..3 {
+        queue::start_queued(st, &st.sink()).await;
+        settle(st, t).await;
+        for r in council_reviewers(st, t) { autopilot::advance(st, &st.sink(), &r.id).await; }
+    }
+}
+
+fn free(st: &AppState, busy: &Thread) {
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&busy.id]).unwrap();
+}
+
+fn counts_alone(st: &AppState, t: &Thread, head: &str, case: &str) {
+    let seen = format!("{case}: {:?}\n{:?}", autopilot::history(st, &t.id).unwrap(), texts(st, &t.id));
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "done", "{seen}");
+    assert!(!split_review::active(st, &t.id, head) && texts(st, &t.id).iter().any(|x| x.contains("Codex doesn't review")), "{seen}");
+    assert!(council_reviewers(st, t).iter().all(|r| r.status != "queued"), "{seen}");
+}
+
+/// Codex's review waits for a slot, and by the time it could start, Codex can't: nothing waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_codex_that_cannot_work_any_more_holds_nothing() {
+    for case in ["out of usage", "out while the slot is still busy", "taken off reviews", "taken off while the slot is still busy", "not installed"] {
+        let (d, st, t, head, r, busy) = codex_queued().await;
+        match case {
+            "taken off reviews" | "taken off while the slot is still busy" => { crate::orchestration::save(&st.store, &json!({"scope": "project", "project_id": t.project_id, "policy": {"review_providers": ["claude"]}})).unwrap(); }
+            "not installed" => fs::remove_file(d.path().join("codex-here")).unwrap(),
+            _ => {
+                st.store.conn().execute("DELETE FROM orchestration_usage", []).unwrap();
+                weekly_left(&st, &account(&st, BackendKind::Codex), 0.);
+            }
+        }
+        if !case.contains("still busy") { free(&st, &busy); }
+        beats(&st, &t).await;
+        counts_alone(&st, &t, &head, case);
+        // In a free slot the launch itself may say no first.
+        if !matches!(case, "not installed" | "taken off reviews") {
+            assert!(texts(&st, &r.id).iter().any(|x| x.starts_with("Not started:")), "{case}: {:?}", texts(&st, &r.id));
+        }
+    }
+}
+
+/// With another Codex account that has usage, that one takes the review.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_codex_review_moves_to_another_account() {
+    let (_d, st, t, head, r, busy) = codex_queued().await;
+    let first = account(&st, BackendKind::Codex);
+    let other = st.store.add_account(BackendKind::Codex, "Codex B", Some(Path::new("/tmp/codex-b-two-steps"))).unwrap();
+    st.store.conn().execute("DELETE FROM orchestration_usage", []).unwrap();
+    weekly_left(&st, &first, 0.);
+    weekly_left(&st, &other, 90.);
+    settle(&st, &t).await;
+    let next = codex_reviewer(&st, &t).unwrap();
+    assert!(next.id != r.id && next.account_id.as_deref() == Some(other.id.as_str()) && next.status == "queued", "{next:?}");
+    assert_eq!(st.store.thread(&r.id).unwrap().status, "done");
+    assert!(split_review::active(&st, &t.id, &head) && st.store.thread(&t.id).unwrap().status != "done");
+    free(&st, &busy);
+}
+
+/// Waiting for a slot is no reason to go on without Codex, however long it takes. Another hold is, after
+/// half an hour.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_codex_review_keeps_its_turn_but_no_other_hold_for_good() {
+    let (_d, st, t, head, r, busy) = codex_queued().await;
+    let later = || { st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-93600000", []).unwrap(); };
+    later();
+    beats(&st, &t).await;
+    assert!(st.store.thread(&r.id).unwrap().status == "queued" && split_review::active(&st, &t.id, &head));
+
+    st.store.conn().execute_batch(&format!("CREATE TABLE IF NOT EXISTS queue_overtaken(id TEXT PRIMARY KEY); INSERT INTO queue_overtaken(id) VALUES('{}');", r.id)).unwrap();
+    beats(&st, &t).await;
+    assert!(st.store.thread(&r.id).unwrap().status == "queued" && split_review::active(&st, &t.id, &head), "it may pass");
+    // Free again for a moment: the next hold gets its own half hour.
+    st.store.conn().execute("DELETE FROM queue_overtaken", []).unwrap();
+    later();
+    settle(&st, &t).await;
+    st.store.conn().execute("INSERT INTO queue_overtaken(id) VALUES(?1)", [&r.id]).unwrap();
+    settle(&st, &t).await;
+    assert!(split_review::active(&st, &t.id, &head));
+    later();
+    settle(&st, &t).await;
+    counts_alone(&st, &t, &head, "held");
+    free(&st, &busy);
+}
+
+/// A tester that waits in the queue for a Claude account without usage is replaced the ordinary way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_tester_without_usage_ends_the_two_steps() {
+    let (_d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    st.store.conn().execute("UPDATE threads SET status='queued', session_id=NULL WHERE id=?1", [&tester.id]).unwrap();
+    weekly_left(&st, &account(&st, BackendKind::Claude), 0.);
+    settle(&st, &t).await;
+    assert_eq!(st.store.thread(&tester.id).unwrap().status, "done");
+    assert!(!split_review::active(&st, &t.id, &head));
+    let rs = council_reviewers(&st, &t);
+    assert!(rs.iter().any(|r| r.id != tester.id && r.backend == "codex"), "{rs:?}");
+}

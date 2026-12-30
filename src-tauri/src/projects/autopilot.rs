@@ -1389,6 +1389,10 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
     if f.idle && f.ahead && !f.failed && replied_to_lead(st, t, &head)? {
         tell_lead(st, sink, t, "answered you without a new commit").await?;
     }
+    // A reviewer of the two steps that waits in the queue for an account that can't take it now.
+    if f.idle && f.ahead && f.steps.is_some() && split_review::retire(st, sink, t, &head).await? {
+        f = Facts { silent_reviewers: f.silent_reviewers + 1, required: required(st, t, &head), steps: split_review::passed(st, &t.id, &head, &f.verdicts), ..f };
+    }
     // Codex can't do its part of a review: the one it was to follow, or the ordinary way, decides.
     if f.idle && f.ahead && f.reviewers > 0 && f.outstanding() == 0 && split_review::active(st, &t.id, &head) && !f.latest().iter().any(|v| !v.passed)
         && f.steps.is_some_and(|n| n < f.required)
