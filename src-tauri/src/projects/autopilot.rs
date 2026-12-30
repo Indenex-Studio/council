@@ -264,11 +264,6 @@ pub(super) fn release(st: &AppState, thread: &str, sha: &str, action: &str) {
     );
 }
 
-/// This worker got more work after it was done, so it can be marked done once more.
-pub(super) fn may_finish_again(st: &AppState, thread: &str) {
-    let _ = st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha<>'' AND action='done'", [thread]);
-}
-
 fn set_detail(st: &AppState, thread: &str, sha: &str, action: &str, detail: &str) {
     let _ = st.store.conn().execute(
         "UPDATE autopilot_actions SET detail=?4 WHERE thread_id=?1 AND sha=?2 AND action=?3",
@@ -1101,6 +1096,7 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     let correction_limit = facts["max_retries"].as_u64().map(|n| n as u32).unwrap_or(DEFAULT_CORRECTIONS);
     // Only finished resumes count. An attempt cut off by an exit keeps its number, so the next pass
     // waits for it (while it may still be running) and then takes over the same claim.
+    let reopened = super::reopen::since(&done).unwrap_or(0);
     let resumes = |at_head: bool| done.iter().filter(|c| c.action.starts_with("resume:") && (!at_head || c.sha == head) && c.completed).count() as u32;
     let last_resume = done.iter().filter(|c| c.action.starts_with("resume:")).map(|c| c.created_at).max().unwrap_or(0);
     let answered: std::collections::HashSet<&str> = verdicts.iter().filter(|v| v.sha == head).map(|v| v.by_thread.as_str()).collect();
@@ -1123,7 +1119,8 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         unknown_reviewers,
         // Only this module's own reviewers hold a slot that `reviewers` counts.
         blocked_reviewers: blocked.into_iter().filter(|(id, _)| reviews.iter().any(|c| c.detail.as_deref() == Some(id))).map(|(_, why)| why).collect(),
-        corrections: done.iter().filter(|c| c.action == "correct").count() as u32,
+        // Work that was opened again gets its corrections anew.
+        corrections: done.iter().filter(|c| c.action == "correct" && c.created_at > reopened).count() as u32,
         corrected: done.iter().any(|c| c.action == "correct" && c.sha == head),
         correction_limit,
         required: required(st, t, &head),
@@ -1310,6 +1307,10 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     if crate::orchestration::archive::is_archived(&st.store.conn(), &t.id) {
         return;
     }
+    // Opened again, and its message isn't out yet: what is on its branch is from before.
+    if super::reopen::waits(st, sink, &t).await {
+        return;
+    }
     // Read before the message below. Another pass may save its message at any moment, which hides the
     // drop: read the other way round, neither would show, and the drop would pass for a crash.
     let failed_at = if continues_after_drop(st, &t) { super::net::cut_off(st, &t) } else { None };
@@ -1390,6 +1391,9 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
     // A finished cloud turn whose branch never reached GitHub: its work is only in the cloud.
     if t.cloud && f.idle && head.is_empty() && !f.failed {
         return publish_cloud(st, sink, t).await;
+    }
+    if f.idle && !f.failed && codex_cloud(t) && late_patch(st, sink, t, &head).await? {
+        return Ok(());
     }
     if f.idle && f.ahead && !f.failed && replied_to_lead(st, t, &head)? {
         tell_lead(st, sink, t, "answered you without a new commit").await?;
@@ -1547,9 +1551,13 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
                 }
                 delivery::log(&st.store, &t.id, "accepted", Some(&head), json!({}));
                 // Before it is done, while the evidence just checked still describes this thread.
-                let merging = match super::publication::clear_reviewed(st, sink, t).await {
-                    Ok(text) => text,
-                    Err(e) => format!("Council couldn't check its pull request ({e:#}): call open_pr."),
+                let merging = if super::reopen::unanswered(st, t, &head)? {
+                    "It ended without a new commit since it was opened again, so Council doesn't clear that commit for merging again. Read its answer: if the commit should merge as it is, call open_pr.".into()
+                } else {
+                    match super::publication::clear_reviewed(st, sink, t).await {
+                        Ok(text) => text,
+                        Err(e) => format!("Council couldn't check its pull request ({e:#}): call open_pr."),
+                    }
                 };
                 match super::mark_done_if(st, sink, t).await {
                     Ok(true) => {}
@@ -3235,6 +3243,7 @@ async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Op
             if delivery::said_ready(&st.store.items(&t.id, None)?) {
                 delivery::mark_ready(&st.store, t, &head, "its patch")?;
             }
+            set_detail(st, &t.id, sha, &key, &head);
             super::note(st, sink, &t.id, &format!("The cloud task couldn't push, so Council applied the patch from its reply on this computer and pushed `{branch}` at {}.", &head[..8.min(head.len())]));
             schedule(st, sink, &t.id, 0);
             Ok(Patch::Pushed)
@@ -3244,6 +3253,33 @@ async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Op
             Ok(Patch::None)
         }
     }
+}
+
+/// A Codex worker that was opened again and couldn't push: its correction is a patch in its reply,
+/// while its branch still shows the finished commit. True when this pass ends here, because the
+/// patch was applied, waits, or can't be applied, which the coordinator is told.
+async fn late_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str) -> Result<bool> {
+    let done = history(st, &t.id)?;
+    let Some(reopened) = super::reopen::since(&done) else { return Ok(false) };
+    let Some(patch) = super::cloud_rescue::latest_patch(st, t, reopened)? else { return Ok(false) };
+    let key = super::cloud_rescue::key(&patch);
+    // On the branch already, below this commit.
+    if done.iter().any(|c| c.action == key && c.sha != head && c.created_at >= reopened) {
+        return Ok(false);
+    }
+    if !cloud_settled(st, t)? || apply_cloud_patch(st, sink, t, Some(head), reopened).await? != Patch::None {
+        return Ok(true);
+    }
+    // Applied, and GitHub still answers with the commit before it.
+    if history(st, &t.id)?.iter().any(|c| c.action == key && c.sha == head && c.detail.is_some()) {
+        return Ok(true);
+    }
+    let text = format!(
+        "Thread {} \"{}\" couldn't push its correction and sent it as a patch, but Council couldn't apply that patch to {}. The branch is still without the correction, so the worker isn't finished. Ask it with message_worker for a patch on top of that commit, or start a replacement with start_from_branch.",
+        t.number, t.title, &head[..8.min(head.len())]
+    );
+    report_once(st, sink, t, head, &format!("{key}:refused"), &text)?;
+    Ok(true)
 }
 
 /// A read-only cloud reviewer started by this version (never a legacy history-only thread): a Codex

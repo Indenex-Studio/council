@@ -228,7 +228,7 @@ pub(super) fn brief_from(project: &Project, thread: &Thread, rules: &str, takeov
         "\nHow to work:\n- {start}\n- Commit as you finish each step, run the project's builds and tests in your environment, and push the branch to GitHub (`git push origin {branch}`) when you're done (and whenever you have a useful checkpoint).\n- Don't open a pull request: Council opens it after a review. Never merge, never force-push, never push to other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
     ));
     if thread.backend == "codex" {
-        s.push_str(&format!("- {}\n", super::cloud_rescue::patch_help(&format!("<the {base} commit you started from>..HEAD"))));
+        s.push_str(&format!("- {}\n", super::cloud_rescue::patch_help(&format!("<the {base} commit you started from, or when a later message asked for more, your last commit before that message>..HEAD"))));
     }
     if let Some(n) = thread.issue {
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
@@ -263,7 +263,7 @@ pub(crate) async fn earlier_work(st: &AppState, project: &Project, source: &str,
     } else {
         format!("git merge --no-edit {head}`")
     };
-    Ok(format!("First take in the earlier work this builds on. It is on the branch `{source}`, at commit {head}. On your own new branch, before anything else, run `git fetch --unshallow origin 2>/dev/null; git fetch origin {source}`, then `{take}. Resolve conflicts so that both the earlier work and `{base}` keep working, and push that as your first checkpoint. Read what it changed before you go on. Never push to `{source}`. If that commit can't be fetched, stop and say so instead of doing the work again.\n\n"))
+    Ok(format!("First take in the earlier work this builds on. It is on the branch `{source}`, at commit {head}. On your own new branch, before anything else, run `FROM=$(git remote get-url origin 2>/dev/null || echo https://github.com/{repo}.git); git fetch --unshallow $FROM 2>/dev/null; git fetch $FROM {source}`, then `{take}. Resolve conflicts so that both the earlier work and `{base}` keep working, and push that as your first checkpoint. Read what it changed before you go on. Never push to `{source}`. If that commit can't be fetched, stop and say so instead of doing the work again.\n\n"))
 }
 
 pub(super) fn check_branch(st: &AppState, project: &Project, thread: &Thread) -> Result<()> {

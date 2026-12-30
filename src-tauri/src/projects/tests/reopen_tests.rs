@@ -182,3 +182,158 @@ async fn a_cloud_worker_can_start_from_another_branch() {
     }
     assert_eq!(st.store.threads(Some(&p.id)).unwrap().len(), count, "a refused start leaves nothing behind");
 }
+
+/// Its pull request, which GitHub merges by the `cleared` label.
+fn with_pr(root: &Path, st: &AppState, t: &Thread) {
+    for (file, content) in [("race", "stable"), ("created", t.branch.as_deref().unwrap()), ("uses-cleared", ""), ("readied", "")] {
+        fs::write(root.join(file), content).unwrap();
+    }
+    st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/org/demo/pull/7' WHERE id=?1", [&t.id]).unwrap();
+}
+
+fn told(st: &AppState, t: &Thread, what: &str) -> usize {
+    st.store.items(&t.id, None).unwrap().iter().filter(|i| i.kind == "system" && i.text.contains(what)).count()
+}
+
+/// GitHub mustn't merge the commit that was just called wrong, nor one nobody has reviewed.
+#[tokio::test(flavor = "multi_thread")]
+async fn its_pull_request_is_not_cleared_while_it_is_corrected() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let root = d.path();
+    let label = || root.join("labels").exists();
+    with_pr(root, &st, &t);
+    push_and_pass(root, &st, &sink, &t, "c", 0).await;
+    assert!(label());
+    let message = |text: &'static str| tool_owned(&st, &t, text);
+
+    // Not known to be off: nothing is sent and it stays finished.
+    fs::write(root.join("keep-label"), "").unwrap();
+    let e = message("The save is wrong").await.unwrap_err();
+    assert!(format!("{e:#}").contains("couldn't confirm"), "{e:#}");
+    assert_eq!(status(&st, &t), "done");
+    assert!(!root.join("followups").exists());
+    fs::remove_file(root.join("keep-label")).unwrap();
+
+    message("The save is wrong").await.unwrap();
+    assert!(!label());
+    assert_eq!(told(&st, &t, "lost `cleared`"), 1);
+    // An unreviewed checkpoint doesn't bring it back.
+    fs::write(root.join("head"), "d".repeat(40)).unwrap();
+    fs::write(root.join("message"), "checkpoint").unwrap();
+    minutes_pass(&st, &t, 5);
+    autopilot::advance(&st, &sink, &t.id).await;
+    crate::projects::clear_sweep::run(&st, &sink).await;
+    assert!(!label());
+    push_and_pass(root, &st, &sink, &t, "e", 1).await;
+    assert!(label(), "the corrected commit has passed");
+
+    // An answer without a new commit finishes it, but nothing says that this commit is right now.
+    message("The save is still wrong").await.unwrap();
+    assert!(!label());
+    fs::write(root.join("message"), claude_cloud::done_line(&t, 2)).unwrap();
+    for _ in 0..4 {
+        minutes_pass(&st, &t, 300);
+        autopilot::advance(&st, &sink, &t.id).await;
+        crate::projects::clear_sweep::run(&st, &sink).await;
+    }
+    assert!(!label());
+}
+
+async fn tool_owned(st: &Arc<AppState>, t: &Thread, text: &str) -> Result<String> {
+    tool(st, &t.project_id, "message_worker", json!({"id": t.id, "text": text})).await
+}
+
+/// Council exits, or the call goes away, between opening the worker and sending the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopening_that_was_cut_off_is_told_and_can_finish() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let root = d.path();
+    push_and_pass(root, &st, &sink, &t, "c", 0).await;
+    let signing_in = st.gate.close(t.account_id.as_deref().unwrap()).unwrap();
+    let sending = tokio::spawn({ let (st, t) = (st.clone(), t.clone()); async move { tool_owned(&st, &t, "Fix it").await } });
+    eventually("it to be opened", || status(&st, &t) == "cloud_pending").await;
+    // Still on its way: a pass leaves it alone.
+    minutes_pass(&st, &t, 1);
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!((status(&st, &t).as_str(), told(&st, &t, "cut off")), ("cloud_pending", 0));
+    sending.abort();
+    let _ = sending.await;
+    drop(signing_in);
+    for _ in 0..4 {
+        minutes_pass(&st, &t, 300);
+        autopilot::advance(&st, &sink, &t.id).await;
+    }
+    assert_eq!(told(&st, &t, "cut off"), 1);
+    assert_eq!(status(&st, &t), "done");
+    // And it can be sent again.
+    tool_owned(&st, &t, "Fix it").await.unwrap();
+    assert!(fs::read_to_string(root.join("followups")).unwrap().contains("Fix it"));
+}
+
+/// A Codex task that can't push answers with a patch, while its branch still shows the passed commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_correction_that_comes_as_a_patch_is_applied_before_it_finishes() {
+    let (d, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let root = d.path();
+    let (repo, origin, work) = (root.join("repo"), root.join("origin.git"), root.join("cloud"));
+    let run = |dir: &Path, args: &[&str]| git::git(dir, args).unwrap().trim().to_string();
+    run(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
+    run(&repo, &["remote", "add", "origin", "https://github.com/org/demo.git"]);
+    run(&repo, &["config", &format!("url.{}.insteadOf", origin.display()), "https://github.com/org/demo.git"]);
+    run(&repo, &["push", "-q", "origin", "main"]);
+    run(root, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]);
+    let commit = |text: &str| {
+        fs::write(work.join("save.txt"), text).unwrap();
+        run(&work, &["add", "."]);
+        run(&work, &["-c", "user.name=W", "-c", "user.email=w@example.invalid", "commit", "-qm", "Save"]);
+        run(&work, &["rev-parse", "HEAD"])
+    };
+    let branch = t.branch.clone().unwrap();
+    let first = commit("wrong\n");
+    run(&work, &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")]);
+    commit("right\n");
+    let patch = git::git(&work, &["format-patch", "--stdout", &format!("{first}..HEAD")]).unwrap();
+    fs::write(root.join("comparison"), "1").unwrap();
+    fs::write(root.join("head"), &first).unwrap();
+    enable_handoffs(&st, &t);
+    let passed = |sha: &str| st.store.add_item(&t.id, "review", "R", "ok", Some(&json!({"commit": sha, "expected_sha": sha, "passed": true, "by_thread": "r", "by_account": "z", "by_backend": "claude", "branch": t.branch})), Some("passed"), None).unwrap();
+    passed(&first);
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+
+    // Opened again, as a message does before it goes out, and answered.
+    let reopen = || {
+        minutes_pass(&st, &t, 1);
+        assert!(st.store.reopen_worker(&st.store.thread(&t.id).unwrap(), "idle").unwrap());
+        crate::projects::reopen::settled(&st, &t.id);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    };
+    let answer = |patch: &str| {
+        let text = format!("I can't push.\n{}\n{patch}{}\n", cloud_rescue::PATCH_BEGIN, cloud_rescue::PATCH_END);
+        st.store.add_item(&t.id, "assistant", "Codex", &text, None, None, None).unwrap();
+        completed_turn(&st, &t);
+    };
+    reopen();
+    answer(&patch.replace("-wrong", "-something else"));
+    for _ in 0..3 { autopilot::advance(&st, &sink, &t.id).await; }
+    assert_eq!(run(&origin, &["rev-parse", &branch]), first);
+    assert_eq!(status(&st, &t), "idle", "not finished without the correction");
+    assert_eq!(told(&st, &t, "couldn't apply the patch"), 1);
+    let steps = autopilot::history(&st, &t.id).unwrap();
+    assert_eq!(steps.iter().filter(|c| c.action.ends_with(":refused")).count(), 1, "the coordinator is told once");
+
+    answer(&patch);
+    for _ in 0..3 { autopilot::advance(&st, &sink, &t.id).await; }
+    let head = run(&origin, &["rev-parse", &branch]);
+    assert_ne!(head, first);
+    assert_eq!(run(&origin, &["show", &format!("{head}:save.txt")]), "right");
+    assert_eq!(status(&st, &t), "idle", "GitHub may still answer with the old commit");
+    // The corrected commit needs its own review, and the patch isn't applied to it again.
+    fs::write(root.join("head"), &head).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_ne!(status(&st, &t), "done");
+    passed(&head);
+    completed_turn(&st, &t);
+    for _ in 0..2 { autopilot::advance(&st, &sink, &t.id).await; }
+    assert_eq!(status(&st, &t), "done");
+    assert_eq!(run(&origin, &["rev-parse", &branch]), head);
+}

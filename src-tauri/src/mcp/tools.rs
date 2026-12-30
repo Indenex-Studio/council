@@ -972,7 +972,10 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             projects::send(st.clone(), sink, &t.id, s(args, "text")?, from).await?;
             if t.status == "done" {
                 let held = projects::auto_publish::held(st, &t.id).map(|why| format!(" Its pull request is still on hold ({why}).")).unwrap_or_default();
-                return Ok(format!("Opened thread {} ({}) again and sent it the message. It goes on in its own session, on `{}`.{held}", t.number, t.title, t.branch.as_deref().unwrap_or_default()));
+                return Ok(format!("Opened thread {} ({}) again and sent it the message. It goes on in its own session, on `{}`.{held}", t.number, t.title, t.branch.as_deref().unwrap_or_default()) + &match projects::web_watch::successor(&st.store, &t) {
+                    Ok(Some(next)) => format!(" Thread {} \"{}\" already replaces or continues this work: make sure they don't both do it.", next.number, next.title),
+                    _ => String::new(),
+                });
             }
             if t.cloud && t.backend == "codex" {
                 return Ok(format!("Queued a follow-up turn for thread {} ({}). Delivery is unconfirmed. Council retries explicit busy rejections up to three times.", t.number, t.title));

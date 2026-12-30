@@ -36,7 +36,7 @@ pub mod instructions;
 pub(crate) mod leads;
 pub(crate) mod queue;
 pub(crate) mod recovery;
-mod reopen;
+pub(crate) mod reopen;
 pub mod resource_pause;
 pub(crate) mod queue_health;
 mod publication;
@@ -1520,9 +1520,9 @@ pub(crate) fn send_marked<'a>(st: Arc<AppState>, sink: Sink, thread_id: &'a str,
     Box::pin(async move {
         let thread = st.store.thread(thread_id)?;
         let reopened = reopen::wanted(&st, &thread, from, text, images, expected_account, send_id)?;
-        if reopened { reopen::open(&st, &sink, &thread).await?; }
+        let _opening = if reopened { Some(reopen::open(&st, &sink, &thread).await?) } else { None };
         let sent = send_now(st.clone(), sink, thread_id, text, from, images, expected_account, send_id, marker).await;
-        if reopened { reopen::settled(&st, &thread); }
+        if reopened { reopen::settled(&st, &thread.id); }
         sent
     })
 }

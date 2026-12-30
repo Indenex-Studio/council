@@ -1288,7 +1288,10 @@ impl Store {
              WHERE id=?1 AND generation=?4 AND session_id IS ?5 AND status='done' AND cloud=1 AND kind='worker' AND cloud_phase='sent'",
             params![t.id, status, now_ms(), t.generation, t.session_id],
         )?;
-        if n == 1 { crate::optimization::completion::reopen(&tx, t)?; }
+        if n == 1 {
+            crate::optimization::completion::reopen(&tx, t)?;
+            crate::projects::reopen::begin(&tx, &t.id)?;
+        }
         tx.commit()?;
         Ok(n == 1)
     }
