@@ -264,6 +264,11 @@ pub(super) fn release(st: &AppState, thread: &str, sha: &str, action: &str) {
     );
 }
 
+/// This worker got more work after it was done, so it can be marked done once more.
+pub(super) fn may_finish_again(st: &AppState, thread: &str) {
+    let _ = st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha<>'' AND action='done'", [thread]);
+}
+
 fn set_detail(st: &AppState, thread: &str, sha: &str, action: &str, detail: &str) {
     let _ = st.store.conn().execute(
         "UPDATE autopilot_actions SET detail=?4 WHERE thread_id=?1 AND sha=?2 AND action=?3",

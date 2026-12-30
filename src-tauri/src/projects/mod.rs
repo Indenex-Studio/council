@@ -36,6 +36,7 @@ pub mod instructions;
 pub(crate) mod leads;
 pub(crate) mod queue;
 pub(crate) mod recovery;
+mod reopen;
 pub mod resource_pause;
 pub(crate) mod queue_health;
 mod publication;
@@ -1516,7 +1517,14 @@ pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &st
 /// Durable instructions use it to recognize the CLI's echo (see `instructions`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_marked<'a>(st: Arc<AppState>, sink: Sink, thread_id: &'a str, text: &'a str, from: &'a str, images: &'a [String], expected_account: Option<&'a str>, send_id: Option<&'a str>, marker: Option<&'a str>) -> Boxed<'a, Result<()>> {
-    Box::pin(send_now(st, sink, thread_id, text, from, images, expected_account, send_id, marker))
+    Box::pin(async move {
+        let thread = st.store.thread(thread_id)?;
+        let reopened = reopen::wanted(&st, &thread, from, text, images, expected_account, send_id)?;
+        if reopened { reopen::open(&st, &sink, &thread).await?; }
+        let sent = send_now(st.clone(), sink, thread_id, text, from, images, expected_account, send_id, marker).await;
+        if reopened { reopen::settled(&st, &thread); }
+        sent
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2155,6 +2163,7 @@ mod tests {
     mod dispatch_tests;
     mod overflow_tests;
     mod leads_tests;
+    mod reopen_tests;
     #[path = "player_reports_tests.rs"]
     mod player_reports_tests;
     use super::*;

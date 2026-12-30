@@ -57,9 +57,9 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "lead": {"type":"boolean","description":"Start a lead instead of a worker, when Settings → Workers allows it: a read-only session on this computer that starts and answers the cloud workers for this one deliverable, then reports. Leave out files, scope, cloud, permission_profile, visual, part_of and review_of. An issue or hold_pr goes to the worker that owns the work."},
                 "request_id": {"type":"string","description":"Optional ID of this request. Reuse it when you retry a spawn whose answer you never got: the same worker is returned instead of a second one."},
                 "hold_pr": {"type": "string", "description": "Only for work that must not get a pull request by itself, because the user wants to hold it or another branch takes it in: why, in one short sentence. Otherwise Council opens its PR once its review passes"},
-                "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
+                "start_from_branch": {"type": "string", "description": "Go on from this branch, which has to be on GitHub, instead of only the base branch: to correct or finish work whose own worker can't, or to move a stopped worker's work to another computer. The new worker gets a branch of its own that contains that work. Works in the cloud too. If the worker that made the branch can still do it, use message_worker instead, also when it is done"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there. Only for work that needs a computer (a GPU, desktop art software or local hardware): under cloud first, naming a device doesn't keep other work off the cloud"},
-                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Running on this computer is a last resort. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it truly needs this computer (a GPU, desktop art software or local hardware). Reviews, read-only checks and graphical work (screenshots committed under .council/visuals/) run in the cloud too. When every Codex account is busy the work waits in the cloud queue. The reply's placement says where and why. Under cloud first, false doesn't keep work on this computer: only work that needs a GPU, desktop art software or local hardware runs here (say which in the task, or set task_kind gpu, art or hardware). Never run tests or builds on the user's computers: if the user must check something there, ask them to run it. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud work is Codex only, except reviews. Cloud workers can't use Council's tools or local apps (Blender, Gaea, Cascadeur, Tripo in the browser); they push their branch, the coordinator shares their committed images with share_media, and Council handles review and the PR"}
+                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Running on this computer is a last resort. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it truly needs this computer (a GPU, desktop art software or local hardware). Reviews, read-only checks and graphical work (screenshots committed under .council/visuals/) run in the cloud too. When every Codex account is busy the work waits in the cloud queue. The reply's placement says where and why. Under cloud first, false doesn't keep work on this computer: only work that needs a GPU, desktop art software or local hardware runs here (say which in the task, or set task_kind gpu, art or hardware). Never run tests or builds on the user's computers: if the user must check something there, ask them to run it. For Claude omit device, use edit_in_worktree. Read-only cloud work is Codex only, except reviews. Cloud workers can't use Council's tools or local apps (Blender, Gaea, Cascadeur, Tripo in the browser); they push their branch, the coordinator shares their committed images with share_media, and Council handles review and the PR"}
             }),
             &["title", "task"],
         ));
@@ -92,7 +92,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner == Owner::Coordinator {
         t.push(tool(
             "message_worker",
-            "Send a coordinator message. This starts a new cloud turn. Never use it to check status. For a local worker Council keeps the message until the worker reads it, survives restarts and retries a few times.",
+            "Send a coordinator message. This starts a new cloud turn. A cloud worker that is done is opened again on its own branch, so send it late corrections, unless its work was merged. Never use it to check status. For a local worker Council keeps the message until the worker reads it, survives restarts and retries a few times.",
             json!({
                 "id": id,
                 "text": {"type": "string"},
@@ -120,7 +120,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         ));
         t.push(tool(
             "mark_worker_done",
-            "Mark a worker done yourself: it finished, other work covers it, or it isn't needed any more. That ends its reservations, so work waiting for its files or slot starts. Its branch stays on GitHub, and message_worker can still send it more work. Nothing is merged and no review is recorded. Refused while it runs on this computer, and unless force is true while work depends on it and no review passed its newest commit, or while it has uncommitted changes.",
+            "Mark a worker done yourself: it finished, other work covers it, or it isn't needed any more. That ends its reservations, so work waiting for its files or slot starts. Its branch stays on GitHub, and message_worker can still send a cloud worker more work. Nothing is merged and no review is recorded. Refused while it runs on this computer, and unless force is true while work depends on it and no review passed its newest commit, or while it has uncommitted changes.",
             json!({
                 "id": id,
                 "reason": {"type": "string", "description": "Why, in one short sentence. Shown on the worker's timeline."},
@@ -857,16 +857,18 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let low = placement.strip_prefix("local: ").is_some_and(|why| why.starts_with(projects::placement::LOW_USAGE));
                 let task_text = if low { format!("{task_text}\n\n{}", projects::autopilot::NO_LOCAL_BUILDS) } else { task_text };
                 let before: Vec<String> = st.store.threads(Some(&g.project_id))?.into_iter().map(|t| t.id).collect();
-                if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
-                    bail!("Claude cloud starts only from the configured base");
-                }
+                let task_text = match start_from.as_deref().filter(|_| cloud && !args["review_of"].is_string()) {
+                    Some(_) if profile_is_read_only => bail!("Read-only cloud work can't start from a branch. Leave out start_from_branch and name the branch in the task"),
+                    Some(source) => projects::cloud::earlier_work(st, &project, source, backend == "codex").await? + &task_text,
+                    None => task_text,
+                };
                 if let Some(why) = &hold { options["hold_pr"] = json!(why); }
                 if record["part_of"].is_string() { options["hold_pr"] = json!("another worker takes this part into its branch"); }
                 options["delivery"] = record;
                 let started = projects::start_configured(
                     st.clone(),
                     sink.clone(),
-                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud || requested == Some(true)).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from },
+                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud || requested == Some(true)).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: start_from.filter(|_| !cloud) },
                     options,
                 )
                 .await;
@@ -968,6 +970,10 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let from = if g.owner == Owner::Lead { projects::leads::SENDER } else { "Coordinator" };
             projects::send(st.clone(), sink, &t.id, s(args, "text")?, from).await?;
+            if t.status == "done" {
+                let held = projects::auto_publish::held(st, &t.id).map(|why| format!(" Its pull request is still on hold ({why}).")).unwrap_or_default();
+                return Ok(format!("Opened thread {} ({}) again and sent it the message. It goes on in its own session, on `{}`.{held}", t.number, t.title, t.branch.as_deref().unwrap_or_default()));
+            }
             if t.cloud && t.backend == "codex" {
                 return Ok(format!("Queued a follow-up turn for thread {} ({}). Delivery is unconfirmed. Council retries explicit busy rejections up to three times.", t.number, t.title));
             }
@@ -1777,7 +1783,7 @@ fn existing_note(st: &AppState, t: &Thread) -> Result<String> {
         "stopped" => format!(" It is stopped, with its work kept: continue it with restart_worker or message_worker. {again}"),
         "failed" if projects::cloud_capacity::never_created(t.error.as_deref()) => format!(" Codex refused its cloud task, so nothing is running. Council tries it again by itself, and says so when it gives up. {again}"),
         "failed" if projects::delivery::unconfirmed(&st.store, &t.id)? => format!(" Its cloud launch was never confirmed, so its task may be running: check the provider's site. If it isn't there: {again}"),
-        "done" => " It is done. For new work, use a new request_id.".into(),
+        "done" => " It is done. For a correction to its work, send it with message_worker. For new work, use a new request_id.".into(),
         _ => String::new(),
     })
 }

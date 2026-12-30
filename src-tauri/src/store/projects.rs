@@ -1279,6 +1279,20 @@ impl Store {
         Ok(applied)
     }
 
+    /// Undo [`Self::finish_worker`] for a cloud worker that gets more work. False when it changed since.
+    pub(crate) fn reopen_worker(&self, t: &Thread, status: &str) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE threads SET status=?2,error=NULL,last_activity=NULL,updated_at=?3
+             WHERE id=?1 AND generation=?4 AND session_id IS ?5 AND status='done' AND cloud=1 AND kind='worker' AND cloud_phase='sent'",
+            params![t.id, status, now_ms(), t.generation, t.session_id],
+        )?;
+        if n == 1 { crate::optimization::completion::reopen(&tx, t)?; }
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
     pub(crate) fn result_state(c: &rusqlite::Connection, t: &Thread)
         -> Result<(Project, Option<Item>, Option<Item>, Option<String>)> {
         let p = c.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id=?"),

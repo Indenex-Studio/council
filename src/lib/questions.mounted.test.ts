@@ -209,3 +209,30 @@ it("uses ask() instead of window.confirm and alert everywhere", () => {
   }).map(([name]) => name);
   expect(found).toEqual([]);
 });
+
+it("sends more work to a finished cloud worker, but not to a finished local or read-only one", async () => {
+  await projects.loadWorkers();
+  const id = "t1";
+  const snapshot: Snapshot = await api.threadGet(id);
+  const get = vi.spyOn(api, "threadGet");
+  const send = vi.spyOn(api, "threadSend").mockResolvedValue(undefined as never);
+  const open = async (over: Partial<Snapshot["thread"]>) => {
+    if (view) await unmount(view);
+    get.mockResolvedValue({ ...snapshot, thread: { ...snapshot.thread, status: "done", session_id: "task", ...over } });
+    show(WorkerTimeline, { id });
+    await vi.waitFor(() => { flushSync(); expect(root.querySelector("textarea[aria-label=Message]")).not.toBeNull(); });
+    const box = root.querySelector<HTMLTextAreaElement>("textarea[aria-label=Message]")!;
+    box.value = "Fix the empty save";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    return box;
+  };
+  await open({ cloud: false });
+  expect(button("Send", root)!.disabled).toBe(true);
+  await open({ cloud: true, profile: "read_only" });
+  expect(button("Send", root)!.disabled).toBe(true);
+  const box = await open({ cloud: true, profile: "edit_in_worktree" });
+  expect(box.placeholder).toContain("open this worker again");
+  await press("Send");
+  expect(send.mock.calls[0].slice(0, 2)).toEqual([id, "Fix the empty save"]);
+});

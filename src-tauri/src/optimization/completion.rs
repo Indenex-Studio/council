@@ -181,6 +181,17 @@ pub(crate) fn commit(
     Ok(false)
 }
 
+/// A finished worker got more work. Its result no longer stands for what is on its branch, so work
+/// that hasn't started yet waits for the next one, which is recorded as the first was.
+pub(crate) fn reopen(tx: &Transaction<'_>, t: &Thread) -> Result<()> {
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='optimization_result')", [], |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    tx.execute("DELETE FROM optimization_result WHERE project=? AND id=?", params![t.project_id, t.id])?;
+    tx.execute("UPDATE optimization_work_queue SET phase='running' WHERE project=? AND id=? AND phase='done'", params![t.project_id, t.id])?;
+    Ok(())
+}
+
 fn apply(tx: &Transaction<'_>, t: &Thread, proof: &Verified) -> Result<bool> {
     let (revision, attempt) = notices::identity(tx, t)?;
     if revision != proof.attempt.input_revision || attempt != proof.attempt.generation {

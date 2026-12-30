@@ -246,6 +246,26 @@ pub(super) fn brief_from(project: &Project, thread: &Thread, rules: &str, takeov
     Ok(s)
 }
 
+/// What a new cloud worker is told to do first when its work goes on from another branch, which is
+/// read on GitHub now. Every cloud task starts from the base there, so the worker takes the branch
+/// into its own: that keeps it ahead of the base it was launched from, which Council checks.
+pub(crate) async fn earlier_work(st: &AppState, project: &Project, source: &str, codex: bool) -> Result<String> {
+    super::workspace::check_branch(source)?;
+    let repo = project.github_repo.as_deref().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
+    let base = project.base_branch.as_deref().unwrap_or("main");
+    anyhow::ensure!(source != base, "Every cloud worker starts from {base}. Leave out start_from_branch");
+    let head = crate::github::branch_head(st, repo, source).await?
+        .with_context(|| format!("The branch {source} isn't on GitHub, so a cloud worker can't start from it. If it was merged, leave out start_from_branch"))?;
+    anyhow::ensure!(super::delivery::full_sha(&head), "Invalid head of the branch {source}");
+    // One plain commit for Codex: the patch it falls back to when it can't push has no merges.
+    let take = if codex {
+        format!("git merge --squash {head}` and commit the result")
+    } else {
+        format!("git merge --no-edit {head}`")
+    };
+    Ok(format!("First take in the earlier work this builds on. It is on the branch `{source}`, at commit {head}. On your own new branch, before anything else, run `git fetch --unshallow origin 2>/dev/null; git fetch origin {source}`, then `{take}. Resolve conflicts so that both the earlier work and `{base}` keep working, and push that as your first checkpoint. Read what it changed before you go on. Never push to `{source}`. If that commit can't be fetched, stop and say so instead of doing the work again.\n\n"))
+}
+
 pub(super) fn check_branch(st: &AppState, project: &Project, thread: &Thread) -> Result<()> {
     let branch = thread.branch.as_deref().context("Missing cloud branch")?;
     if thread.owner_rename.is_some() {
