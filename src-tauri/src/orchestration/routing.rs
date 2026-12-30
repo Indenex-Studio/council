@@ -623,7 +623,7 @@ pub fn delegate_or_default(
 }
 
 /// [`delegate`], else the account's defaults (see [`delegate_or_default`]).
-fn delegate_blocked(
+pub fn delegate_blocked(
     st: &crate::state::AppState,
     project: &crate::store::Project,
     args: &Value,

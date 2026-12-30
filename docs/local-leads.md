@@ -32,6 +32,8 @@ no turn and takes no worker slot.
   further one is a part, with the usual conditions. The lead is never enrolled as an owner.
 - **It has its own kind of access** (`mcp::Owner::Lead`), not the coordinator's. Every start and message
   goes through the same checks as the coordinator's: files, parts, limits, holds and Pause project.
+- **You can still hold the pull request.** The coordinator says so when it starts the lead, and Council puts
+  the hold on the worker that owns the work from the start.
 - **It stays read-only under Everything** (`auto_approve = "all"`). Council declines a lead's request to
   run anything that isn't a plain read. It gets none of your own MCP tools or account connectors.
 - **One request, one worker.** Each start carries a name (`request_id`). A lead that was restarted and

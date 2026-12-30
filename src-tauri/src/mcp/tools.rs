@@ -54,7 +54,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "part_of": {"type":"string","description":"Only for separable work that saves time done beside its owner: the ID of the worker that owns the deliverable and takes this part into its branch. Needs output, why_parallel and files the owner doesn't write. A part gets no review or pull request of its own. Work that one worker can do in sequence stays with that worker."},
                 "output": {"type":"string","description":"With part_of: what this part hands over, in one sentence"},
                 "why_parallel": {"type":"string","description":"With part_of: what doing it at the same time saves"},
-                "lead": {"type":"boolean","description":"Start a lead instead of a worker, when Settings → Workers allows it: a read-only session on this computer that starts and answers the cloud workers for this one deliverable, then reports. Leave out files, scope, cloud, permission_profile, visual, part_of and review_of."},
+                "lead": {"type":"boolean","description":"Start a lead instead of a worker, when Settings → Workers allows it: a read-only session on this computer that starts and answers the cloud workers for this one deliverable, then reports. Leave out files, scope, cloud, permission_profile, visual, part_of and review_of. An issue or hold_pr goes to the worker that owns the work."},
                 "request_id": {"type":"string","description":"Optional ID of this request. Reuse it when you retry a spawn whose answer you never got: the same worker is returned instead of a second one."},
                 "hold_pr": {"type": "string", "description": "Only for work that must not get a pull request by itself, because the user wants to hold it or another branch takes it in: why, in one short sentence. Otherwise Council opens its PR once its review passes"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
@@ -725,7 +725,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 // user keeps out of the cloud.
                 if g.owner == Owner::Lead && !projects::leads::cloud(st, &project, account.kind.as_str()) {
                     options = asked;
-                    account = crate::orchestration::delegate(st, &project, args, &options)?;
+                    account = crate::orchestration::delegate_blocked(st, &project, args, &mut options)?;
                     if !projects::leads::cloud(st, &project, account.kind.as_str()) {
                         bail!("Your workers run in the cloud. The accounts that may do that are at their usage limit, and the user doesn't let {} work run there. End your turn with a line `{}` that says so", account.kind.as_str(), projects::leads::REPORT);
                     }

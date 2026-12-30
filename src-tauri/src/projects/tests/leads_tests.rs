@@ -687,6 +687,15 @@ async fn a_lead_needs_github_and_leave_to_use_the_cloud() {
         (s.github_enabled, s.cloud_first) = (github, cloud_first);
     };
     let args = json!({"title": "Lead", "task": "Lead it", "backend": "claude", "lead": true});
+    // Only its Codex workers may run in the cloud, and there is no Codex account.
+    for a in r.st.store.accounts().unwrap().iter().filter(|a| a.kind == BackendKind::Codex) {
+        r.st.store.remove_account(&a.id).unwrap();
+    }
+    let p = project(false, true);
+    set(true, false);
+    assert!(!coordinator::prompt(&r.st, &p, "coordinator").contains("lead=true"));
+    r.refused(Owner::Coordinator, "planner", "spawn_worker", args.clone(), "no account of a provider").await;
+    r.st.store.add_account(BackendKind::Codex, "Codex", None).unwrap();
     for (github, cloud_first, web, codex, why) in [
         (false, true, true, false, "GitHub features are off"),
         (true, false, false, false, "Cloud first is off"),
@@ -706,9 +715,6 @@ async fn a_lead_needs_github_and_leave_to_use_the_cloud() {
     r.refused(Owner::Lead, &lead.id, "spawn_worker", owner_args(), "doesn't let claude work run there").await;
     // Only its Claude workers may. With Claude nearly out, the work doesn't move to Codex; it runs on
     // what Claude has left. With Cloud first on it moves.
-    if !r.st.store.accounts().unwrap().iter().any(|a| a.kind == BackendKind::Codex) {
-        r.st.store.add_account(BackendKind::Codex, "Codex", None).unwrap();
-    }
     for (cloud_first, left, provider) in [(false, 1., "claude"), (false, 0., ""), (true, 1., "codex")] {
         project(true, false);
         set(true, false);
@@ -726,6 +732,35 @@ async fn a_lead_needs_github_and_leave_to_use_the_cloud() {
             assert_eq!(r.owner(&lead.id).await.backend, provider, "cloud first {cloud_first}");
         }
     }
+    // Only Codex may, and it is nearly out. A named risk that no rule covers still starts there.
+    project(false, true);
+    set(true, false);
+    let codex = r.st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    for a in r.st.store.accounts().unwrap() {
+        review_routing_tests::weekly_left(&r.st, &a, if a.id == codex.id { 1. } else { 50. });
+    }
+    let lead = r.lead(json!({"title": "Lead a risk"})).await;
+    let mut risky = owner_args();
+    (risky["backend"], risky["risk"]) = (json!("codex"), json!("high"));
+    let row = r.call(Owner::Lead, &lead.id, "spawn_worker", risky).await.unwrap();
+    assert_eq!(r.st.store.thread(row["id"].as_str().unwrap()).unwrap().backend, "codex");
+}
+
+/// The coordinator holds the work when it starts the lead. The worker that owns it has the hold from
+/// its start; a part and the lead have none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_given_to_a_lead_is_on_the_worker_that_owns_the_work() {
+    let r = rig();
+    let args = json!({"title": "Lead", "task": "Lead it", "backend": "claude", "lead": true, "hold_pr": " "});
+    r.refused(Owner::Coordinator, "planner", "spawn_worker", args, "says why").await;
+    let lead = r.lead(json!({"hold_pr": "the user wants to look first"})).await;
+    assert!(auto_publish::held(&r.st, &lead.id).is_none());
+    let owner = r.owner(&lead.id).await;
+    assert_eq!(auto_publish::held(&r.st, &owner.id).as_deref(), Some("the user wants to look first"));
+    // Nobody else's lead has it.
+    let other = r.lead(json!({"title": "Another"})).await;
+    let theirs = r.owner(&other.id).await;
+    assert!(auto_publish::held(&r.st, &theirs.id).is_none());
 }
 
 /// Codex as the lead: a real process that speaks `codex app-server`, from its start to its report.
