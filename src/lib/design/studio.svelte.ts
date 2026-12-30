@@ -33,7 +33,6 @@ export class Studio {
   recent = $state.raw<Place[]>([]);
   /** Per-tab filters, scroll positions and the like. JSON values only. Survives reopening the project. */
   private memory: Record<string, unknown> = {};
-  private history: Place[] = [];
   private run = 0;
   /** The snapshot has to be read again, even by a later load that overtakes the one that asked for it. */
   private outdated = false;
@@ -90,16 +89,8 @@ export class Studio {
       if (place.anchor) this.place = { ...place }; // The same heading again: scroll to it again.
       return;
     }
-    this.history = [...this.history.slice(-49), this.place];
     this.place = place;
     if (place.subject) this.recent = [place, ...this.recent.filter(p => p.subject !== place.subject)].slice(0, 12);
-    this.persist();
-  }
-  back() {
-    const last = this.history.at(-1);
-    if (!last) return;
-    this.history = this.history.slice(0, -1);
-    this.place = last;
     this.persist();
   }
   /** Opens whatever an ID belongs to, on the tab made for it. */

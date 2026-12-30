@@ -193,6 +193,9 @@ class ChatStore {
     return owner.done;
   }
 
+  /** What `open` was last asked for, also while it loads. Only `view` tells when it changes. */
+  get opened() { return { id: this.target, project: this.expectedProject }; }
+
   async open(id: string | null, projectId: string | null = null) {
     this.verificationFailed = false;
     this.expectedProject = projectId;

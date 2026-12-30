@@ -4,6 +4,7 @@
   import { api, onEvent, visualUrl, type Project } from "../../lib/api.svelte";
   import { CATEGORIES, ago, lanesOf, rowsOf, stageOf, tagCounts, tagsOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
   import { docDrafts } from "../../lib/design/drafts.svelte";
+  import { trail } from "../../lib/back.svelte";
   import { planLink } from "../../lib/design/openPlan.svelte";
   import type { Studio } from "../../lib/design/studio.svelte";
   import PlanDetails from "./PlanDetails.svelte";
@@ -140,6 +141,9 @@
 
   // ---- a link from elsewhere in Council
   let part = $state.raw<{ id: string } | null>(null);
+  // The part that is open in the design tree. It closes with the tree.
+  let partOpen = $state<string | null>(null), model = $state<PlanModel>();
+  $effect(() => { if (view !== "model") partOpen = null; });
   $effect(() => {
     const to = planLink.to;
     if (!plan || to?.projectId !== project.id) return;
@@ -147,6 +151,7 @@
       planLink.to = null;
       doc = to.doc ?? null;
       part = to.part ? { id: to.part } : null;
+      partOpen = to.part ?? null;
       view = part ? "model" : doc ? "docs" : "board";
       from = null;
       open = to.card ?? null;
@@ -154,6 +159,31 @@
       const c = cards.find(x => x.id === to.card);
       if (c) reveal(c); else if (view === "board") clear();
     });
+  });
+  // Council's Back button. The filters stay as they are. It goes there before the spot is reported, as in DesignStudio.
+  $effect(() => {
+    const to = trail.toPlan;
+    if (!plan || to?.projectId !== project.id) return;
+    untrack(() => {
+      trail.toPlan = null;
+      const { spot } = to;
+      from = null;
+      doc = spot.doc;
+      open = spot.card;
+      view = spot.view as View;
+      if (spot.part !== partOpen) {
+        part = spot.part ? { id: spot.part } : null;
+        if (!part) model?.leave();
+        partOpen = spot.part;
+      }
+    });
+  });
+  $effect(() => {
+    if (!plan) return;
+    // A doc that is being started has no page to come back to yet. Its text is kept with the unsaved ones.
+    const mine = { projectId: project.id, spot: { view, card: view === "docs" ? null : open, part: view === "model" ? partOpen : null, doc: view === "docs" && !doc?.startsWith("new") ? doc : null } };
+    trail.plan = mine;
+    return () => { if (trail.plan === mine) trail.plan = null; };
   });
   const unsaved = $derived(docDrafts.unsaved(project.id).length);
 </script>
@@ -238,7 +268,7 @@
             {/each}
           </div>{/if}
         {:else if view === "model"}
-          <PlanModel start={part} {plan} {studio} {project} {busy} {change} card={open} oncard={show} onpart={() => { open = null; part = null; }} ondoc={readDoc} onrows={() => { rows = true; view = "board"; }} />
+          <PlanModel bind:this={model} bind:open={partOpen} start={part} {plan} {studio} {project} {busy} {change} card={open} oncard={show} onpart={() => { open = null; part = null; }} ondoc={readDoc} onrows={() => { rows = true; view = "board"; }} />
         {:else if view === "docs"}
           <PlanDocs {plan} {project} {busy} {now} {change} bind:open={doc} oncard={openCard} />
         {:else if view === "activity"}
