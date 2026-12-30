@@ -165,6 +165,16 @@
       if (c) reveal(c); else if (view === "board") clear();
     });
   });
+  /** Whether it is still in the plan. */
+  const has = (kind: "card" | "part" | "doc", id: string | null) => !!plan && (kind === "card" ? plan.cards : kind === "part" ? plan.parts : plan.docs).some(x => x.id === id);
+  $effect(() => { if (read && plan) untrack(() => trail.keep(project.id, has)); });
+  // Whoever opens something in the older copy, before Back got there, stays with that.
+  let before: string | undefined;
+  $effect(() => {
+    const now = JSON.stringify([view, open, partOpen, doc]);
+    if (!read && before !== undefined && before !== now) untrack(() => { if (trail.toPlan?.projectId === project.id) trail.toPlan = null; });
+    before = now;
+  });
   // Council's Back button. The filters stay as they are. It goes there before the spot is reported, as in DesignStudio.
   $effect(() => {
     const to = trail.toPlan;
@@ -186,7 +196,7 @@
   $effect(() => {
     if (!read) return;
     // A doc that is being started has no page to come back to yet. Its text is kept with the unsaved ones.
-    const mine = { projectId: project.id, spot: { view, card: view === "docs" ? null : open, part: view === "model" ? partOpen : null, doc: view === "docs" && !doc?.startsWith("new") ? doc : null } };
+    const mine = { projectId: project.id, spot: { view, card: view !== "docs" && has("card", open) ? open : null, part: view === "model" && has("part", partOpen) ? partOpen : null, doc: view === "docs" && has("doc", doc) ? doc : null } };
     trail.plan = mine;
     return () => { if (trail.plan === mine) trail.plan = null; };
   });
