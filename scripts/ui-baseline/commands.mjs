@@ -6,6 +6,7 @@ const words = text => text.trim().split(/\s+/);
 
 /** Answers from Council's own data or process state. Opening any view may call these. */
 export const READ = words(`
+  dropped_file
   app_info settings_get accounts_list chats_recent chat_info chat_get account_limits
   optimization_snapshot orchestration_get orchestration_preview orchestration_migration_preview orchestration_holds
   orchestration_throughput orchestration_dashboard orchestration_stale project_delivery

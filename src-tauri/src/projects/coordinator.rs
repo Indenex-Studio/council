@@ -283,6 +283,9 @@ fn reply_quote(item: &Item, from: &Thread, to: &Thread) -> String {
     };
     let mut text: String = item.text.trim().chars().take(REPLY_PROMPT).collect();
     if item.text.trim().chars().count() > REPLY_PROMPT { text.push_str("\n[cut off here]"); }
+    let files = sent_files(item);
+    if !files.is_empty() { text.push_str(&format!("\n[with the file {}]", files.join(", "))); }
+    let mut text = text.trim_start().to_string();
     if text.is_empty() { text.push_str("[only pictures, no text]"); }
     let quoted: Vec<String> = text.lines().map(|l| format!("> {l}")).collect();
     format!("[Council] The user is replying to {whose} of {}:\n{}\n\nTheir reply:", crate::backup::chrono_like(item.created_at), quoted.join("\n"))
@@ -290,14 +293,49 @@ fn reply_quote(item: &Item, from: &Thread, to: &Thread) -> String {
 
 /// A message from the user in the project chat.
 pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str) -> Result<()> {
-    chat_send_with(st, sink, project_id, text, &[], None, None, None).await
+    chat_send_with(st, sink, project_id, text, &[], None, None, None, &[]).await
+}
+
+/// A text file the user attached to a message in the project chat.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ChatFile {
+    pub name: String,
+    pub text: String,
+}
+
+const MAX_CHAT_FILES: usize = 10;
+
+/// What a seat reads: the user's words, then each file whole. The seats have no other way to a dropped
+/// file, and one that must be fetched first may be cut short on the way.
+fn with_files(text: &str, files: &[ChatFile]) -> Result<String> {
+    if files.len() > MAX_CHAT_FILES { bail!("At most {MAX_CHAT_FILES} files per message"); }
+    let mut out = text.to_string();
+    for f in files {
+        if f.text.trim().is_empty() { bail!("{} is empty", file_name(f)); }
+        if !out.is_empty() { out.push_str("\n\n"); }
+        let name = file_name(f);
+        out.push_str(&format!("[Council] The user attached the text file \"{name}\" to this message. Its whole text:\n--- start of {name} ---\n{}\n--- end of {name} ---", f.text));
+    }
+    Ok(out)
+}
+
+/// The name on one line, so it can't be mistaken for a line of the message.
+fn file_name(f: &ChatFile) -> String {
+    let name: String = f.name.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
+    if name.trim().is_empty() { "file".into() } else { name.trim().into() }
+}
+
+/// The names of the files sent with a message, for places that show only its text.
+pub(crate) fn sent_files(item: &Item) -> Vec<String> {
+    let files = item.data.as_ref().and_then(|d| d["files"].as_array());
+    files.into_iter().flatten().filter_map(|f| f["name"].as_str().map(String::from)).collect()
 }
 
 /// A message from the user in the project chat, with pasted images (ids from `add_chat_image`).
 /// `reply_to` is the timeline item it answers. Answering the second seat goes to the second seat, as `@reviewer` does.
 #[allow(clippy::too_many_arguments)]
-pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<&str>, reply_to: Option<&str>) -> Result<()> {
-    let prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
+pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<&str>, reply_to: Option<&str>, files: &[ChatFile]) -> Result<()> {
+    let prompt = crate::visuals::chat_prompt(&st.paths.data, &with_files(text, files)?, images)?;
     let project = st.store.project(project_id)?;
     if let Some((lead, second, both)) = expected_seats {
         if project.coordinator_account_id.as_ref() != Some(&lead) || project.reviewer_account_id != second || project.both_reply != both {
@@ -323,15 +361,17 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     let payload = ("project", project_id, text, images, route,
         &project.coordinator_account_id, &project.reviewer_account_id, project.both_reply);
     // An ordinary message binds as it did before replies, so a retry survives the update.
-    match reply_to {
-        Some(id) => attempt.bind(&st.store.conn(), (payload, id))?,
-        None => attempt.bind(&st.store.conn(), payload)?,
+    match (reply_to, files) {
+        (Some(id), []) => attempt.bind(&st.store.conn(), (payload, id))?,
+        (None, []) => attempt.bind(&st.store.conn(), payload)?,
+        _ => attempt.bind(&st.store.conn(), (payload, reply_to, files))?,
     };
     let mut chat = json!({"chat": attempt.id, "delivery": {}});
     if !images.is_empty() { chat["images"] = json!(images); }
+    if !files.is_empty() { chat["files"] = files.iter().map(|f| json!({"name": file_name(f), "chars": f.text.chars().count()})).collect(); }
     if let Some((i, t)) = &reply {
         let from = match (i.kind.as_str(), t.kind.as_str()) { ("user", _) => i.label.as_str(), (_, "reviewer") => "Reviewer", _ => "Coordinator" };
-        chat["reply_to"] = json!({"id": i.id, "from": from, "text": i.text.trim().chars().take(REPLY_SHOWN).collect::<String>()});
+        chat["reply_to"] = json!({"id": i.id, "from": from, "text": (if i.text.trim().is_empty() { sent_files(i).join(", ") } else { i.text.trim().to_string() }).chars().take(REPLY_SHOWN).collect::<String>()});
     }
     for t in &seats { chat["delivery"][&t.kind] = json!("not_attempted"); }
     let me = st.settings().user_name;
@@ -343,7 +383,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
         }
         attempt.deliver(&st.store, &sink, &t.id, &me, text, Some(&chat), async {
             let mut sent = prompt.clone();
-            if let Some((i, from)) = &reply { sent.text = format!("{}\n{text}", reply_quote(i, from, t)); }
+            if let Some((i, from)) = &reply { sent.text = format!("{}\n{}", reply_quote(i, from, t), sent.text); }
             if t.kind == "coordinator" {
                 let mut notes = PendingNotes { st: &st, project: project_id, lines: take_notes(&st, project_id) };
                 if !notes.lines.is_empty() { sent.text = format!("{}\n\n{}", joined(&notes.lines), sent.text); }

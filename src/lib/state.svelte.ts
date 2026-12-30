@@ -134,6 +134,8 @@ export function previewAppearance(settings: Settings | null, projectId = "") {
 }
 
 let lastZoom: number | undefined;
+/** The zoom this window shows now, in percent. */
+export const appliedZoom = () => lastZoom ?? 100;
 function applyLook(t: Typography, zoom: number) {
   const root = document.documentElement;
   const css = typographyCss(t);

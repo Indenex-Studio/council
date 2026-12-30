@@ -39,6 +39,7 @@ mod dbguard;
 pub mod backup;
 pub mod runners;
 pub mod devices;
+mod drops;
 pub mod node;
 pub mod parking;
 pub mod voice;
@@ -103,6 +104,8 @@ pub fn run() {
             });
         })
         .manage(state.clone())
+        .manage(drops::Drops::default())
+        .on_window_event(drops::on_window_event)
         .setup(move |app| {
             user_env::warm();
             let _ = state.sink_cell.set(chats::tauri_sink(app.handle().clone()));
@@ -230,6 +233,7 @@ pub fn run() {
             commands::project_chat_send,
             commands::chat_image_add,
             commands::clipboard_image,
+            commands::dropped_file,
             commands::decision_answer,
             commands::seat_stop,
             commands::seat_interrupt,

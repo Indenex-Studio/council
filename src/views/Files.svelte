@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ask } from "../lib/ask";
+  import { dropProblem } from "../lib/images.svelte";
   import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
@@ -57,7 +58,7 @@
   <p class="muted small">Shared with this project's workers (and its coordinator from milestone 6). Up to 25 MB each.</p>
 
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="drop" class:over ondragover={(e) => { e.preventDefault(); over = true; }} ondragleave={() => (over = false)} ondrop={(e) => { e.preventDefault(); over = false; void upload(e.dataTransfer?.files); }}>
+  <div class="drop" class:over ondragover={(e) => { e.preventDefault(); over = true; }} ondragleave={() => (over = false)} ondrop={(e) => { e.preventDefault(); over = false; void upload(e.dataTransfer?.files); err = dropProblem(e) || err; }}>
     Drop files here, or <label class="pick">choose files<input type="file" multiple onchange={(e) => upload(e.currentTarget.files)} /></label>
     {#if busy}<div class="small muted">{busy}</div>{/if}
   </div>
