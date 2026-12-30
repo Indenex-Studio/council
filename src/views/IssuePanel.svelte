@@ -3,6 +3,7 @@
   import { app } from "../lib/state.svelte";
   import { projects, workerStatus } from "../lib/projects.svelte";
   import { api, type Board, type Card, type Issue, type Project } from "../lib/api.svelte";
+  import { openGithub } from "../lib/openOutside";
   import Markdown from "../lib/Markdown.svelte";
 
   let { project, card, board, onclose, onchanged }: { project: Project; card: Card; board: Board | null; onclose: () => void; onchanged: (b?: Board) => void } = $props();
@@ -53,7 +54,7 @@
 <div class="panel">
   <div class="row head">
     <strong class="grow">{card.number ? `#${card.number} ` : ""}{card.title}</strong>
-    {#if card.url}<button class="ghost small" onclick={() => api.openGithub(card.url!)}>Open on GitHub ↗</button>{/if}
+    {#if card.url}<button class="ghost small" onclick={() => openGithub(card.url!)}>Open on GitHub ↗</button>{/if}
     <button class="ghost" onclick={onclose} aria-label="Close">×</button>
   </div>
   {#if board?.columns.length}

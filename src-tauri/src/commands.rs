@@ -394,7 +394,7 @@ pub fn artifact_export(st: State<'_, Shared>, id: String, n: i64, path: String) 
 /// Write a temporary copy (HTML gets the same no-network policy) and open it with the desktop's
 /// default app.
 #[tauri::command]
-pub fn artifact_open_external(st: State<'_, Shared>, id: String, n: i64) -> R<()> {
+pub async fn artifact_open_external(st: State<'_, Shared>, id: String, n: i64) -> R<()> {
     let arts = st.artifacts();
     let a = arts.get(&id).map_err(err)?;
     let content = arts.read(&id, n).map_err(err)?;
@@ -403,14 +403,7 @@ pub fn artifact_open_external(st: State<'_, Shared>, id: String, n: i64) -> R<()
     paths::private_dir(&dir).map_err(err)?;
     let file = dir.join(format!("{}-v{n}.{}", &a.id[..8], crate::artifacts::extension(&a.kind, a.lang.as_deref())));
     std::fs::write(&file, content).map_err(err)?;
-    std::process::Command::new("xdg-open")
-        .arg(&file)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Couldn't run xdg-open: {e}"))?;
-    Ok(())
+    crate::desktop::open(file).await
 }
 
 /// Open the artifact preview in its own window.
@@ -570,10 +563,9 @@ pub fn file_delete(st: State<'_, Shared>, project_id: String, name: String) -> R
 }
 
 #[tauri::command]
-pub fn file_open_external(st: State<'_, Shared>, project_id: String, name: String) -> R<()> {
+pub async fn file_open_external(st: State<'_, Shared>, project_id: String, name: String) -> R<()> {
     let p = projects::files::path_of(&projects::files::dir(&st.paths.data, &project_id), &name).map_err(err)?;
-    std::process::Command::new("xdg-open").arg(p).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
-    Ok(())
+    crate::desktop::open(p).await
 }
 
 #[derive(Deserialize)]
@@ -1123,22 +1115,20 @@ pub async fn from_issue(st: State<'_, Shared>, project_id: String, number: i64, 
 
 /// Open a validated Claude web session in the user's browser.
 #[tauri::command]
-pub fn open_claude_cloud(session: String) -> R<()> {
+pub async fn open_claude_cloud(session: String) -> R<()> {
     if !crate::backends::claude::cloud::valid_id(&session) {
         return Err("Invalid Claude session".into());
     }
-    std::process::Command::new("xdg-open").arg(format!("https://claude.ai/code/{session}")).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
-    Ok(())
+    crate::desktop::open(format!("https://claude.ai/code/{session}")).await
 }
 
 /// Open a GitHub page in the user's browser (only github.com links).
 #[tauri::command]
-pub fn open_github(url: String) -> R<()> {
+pub async fn open_github(url: String) -> R<()> {
     if !url.starts_with("https://github.com/") || url.contains(char::is_whitespace) {
         return Err("Only github.com links".into());
     }
-    std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
-    Ok(())
+    crate::desktop::open(url).await
 }
 
 #[tauri::command]

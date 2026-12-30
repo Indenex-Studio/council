@@ -5,6 +5,7 @@ import { api, type Project } from "../../lib/api.svelte";
 import type { Lane, Part, Plan, PlanCard } from "../../lib/design/plan";
 import { Studio } from "../../lib/design/studio.svelte";
 import { planLink } from "../../lib/design/openPlan.svelte";
+import { app } from "../../lib/state.svelte";
 import PlanView from "./Plan.svelte";
 
 const project = { id: "p", name: "Sample" } as Project;
@@ -477,4 +478,15 @@ it("doesn't take a new doc or part for the one that is still being saved", async
   expect(savePart.mock.lastCall![1].id).toBeUndefined();
   done(plan());
   await settle();
+});
+it("opens a card on GitHub, and says so when that fails", async () => {
+  const url = "https://github.com/example/sample/issues/1";
+  await show(plan({ cards: [{ ...card(1, "planned", "Rain sounds", null), url }] }));
+  const open = vi.spyOn(api, "openGithub").mockRejectedValue("your desktop couldn't open it");
+  target.querySelector<HTMLElement>(".card button, button.card")!.click();
+  await settle();
+  await press("Open on GitHub");
+  expect(open).toHaveBeenCalledWith(url);
+  expect(app.error).toBe("It didn't open: your desktop couldn't open it");
+  app.error = null;
 });

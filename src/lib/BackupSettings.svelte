@@ -4,6 +4,7 @@
   // Settings → Backup to GitHub: where, how often, back up now, restore.
   import { onMount } from "svelte";
   import { api, isRemote, onEvent, type BackupEntry, type BackupStatus } from "./api.svelte";
+  import { openGithub } from "./openOutside";
 
   let st = $state<BackupStatus | null>(null);
   let err = $state<string | null>(null);
@@ -92,7 +93,7 @@
       <button onclick={now} disabled={busy || st.running}>{st.running || (busy && !list) ? "Backing up…" : "Back up now"}</button>
       <span class="grow">
         {#if st.state.last_error}<span class="bad-text">Last backup failed: {st.state.last_error}</span>
-        {:else if st.state.last_at}Last backup {new Date(st.state.last_at).toLocaleString()} · {st.state.files} files, {size(st.state.bytes)}{#if st.state.last_commit} · <button class="ghost link" onclick={() => api.openGithub(`https://github.com/${st!.repo}/commit/${st!.state.last_commit}`)}>{st.state.last_commit.slice(0, 7)}</button>{/if}
+        {:else if st.state.last_at}Last backup {new Date(st.state.last_at).toLocaleString()} · {st.state.files} files, {size(st.state.bytes)}{#if st.state.last_commit} · <button class="ghost link" onclick={() => openGithub(`https://github.com/${st!.repo}/commit/${st!.state.last_commit}`)}>{st.state.last_commit.slice(0, 7)}</button>{/if}
         {:else}No backup yet.{/if}
       </span>
       {#if !isRemote}<button class="ghost" onclick={browse} disabled={busy}>Restore…</button>{/if}

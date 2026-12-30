@@ -2,6 +2,7 @@
   // One card: where it is and why, who works on it, its docs, and what a person can change.
   import { onMount } from "svelte";
   import { api, type Project } from "../../lib/api.svelte";
+  import { openGithub } from "../../lib/openOutside";
   import { CATEGORIES, LANES, ago, laneName, flat, stageOf, tagsOf, treeOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
   import type { Evidence } from "../../lib/design/types";
   import { openWorker } from "../../lib/threadLinks";
@@ -48,7 +49,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <aside class="details" aria-label="Card" onkeydown={e => { if (e.key === "Escape") { e.stopPropagation(); onclose(); } }}>
   <div class="row"><span class="muted grow">{card.number ? "#" + card.number : card.kind === "draft" ? "Draft on GitHub" : "Not on GitHub yet"}</span>
-    {#if card.url}<button class="ghost" onclick={() => api.openGithub(card.url!)}>Open on GitHub</button>{/if}
+    {#if card.url}<button class="ghost" onclick={() => openGithub(card.url!)}>Open on GitHub</button>{/if}
     <button class="ghost" onclick={onclose}>Close</button></div>
   <h2 bind:this={head} tabindex="-1">{card.title}</h2>
   <p class="where"><strong>{laneName(card.lane)}</strong>{#if card.column && card.column.toLowerCase() !== laneName(card.lane).toLowerCase()}<span class="muted">{` (“${card.column}” on GitHub)`}</span>{/if}{#if card.reason}<br />{card.reason}.{/if}</p>
@@ -89,7 +90,7 @@
   {/if}
   {#if pulls.length}
     <h3>Pull requests</h3>
-    <ul>{#each pulls as url}<li><button class="ghost line" onclick={() => api.openGithub(url)}><span>#{url.split("/").at(-1)}</span><span class="muted">{about(url)}</span></button></li>{/each}</ul>
+    <ul>{#each pulls as url}<li><button class="ghost line" onclick={() => openGithub(url)}><span>#{url.split("/").at(-1)}</span><span class="muted">{about(url)}</span></button></li>{/each}</ul>
   {/if}
   <h3>Design docs</h3>
   {#if docs.length}<ul>{#each docs as d (d.id)}<li><button class="ghost line" onclick={() => ondoc(d.id)}><span>{d.title}</span><span class:warn={d.behind !== null} class="muted">{d.behind !== null ? "To be checked" : "Up to date"}</span></button></li>{/each}</ul>

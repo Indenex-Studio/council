@@ -4,6 +4,7 @@
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
   import { api, isRemote, type Project } from "../lib/api.svelte";
+  import { openFile } from "../lib/openOutside";
 
   let { project }: { project: Project } = $props();
   let over = $state(false);
@@ -69,7 +70,7 @@
           <td><button class="ghost t" onclick={() => show(f.name)}>{f.name}</button></td>
           <td class="muted small">{f.kind}</td>
           <td class="muted small">{size(f.size)}</td>
-          <td class="right">{#if !isRemote}<button class="ghost small" onclick={() => api.fileOpenExternal(project.id, f.name)}>Open</button>{/if}<button class="ghost small danger" onclick={() => remove(f.name)}>Delete</button></td>
+          <td class="right">{#if !isRemote}<button class="ghost small" onclick={() => openFile(project.id, f.name)}>Open</button>{/if}<button class="ghost small danger" onclick={() => remove(f.name)}>Delete</button></td>
         </tr>
       {:else}
         <tr><td class="muted small">No files yet.</td></tr>
