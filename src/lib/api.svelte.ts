@@ -1,6 +1,6 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
 import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
-import type { Category, Lane, NewCard, PartChange, Plan } from "./design/plan";
+import type { Category, Lane, NewCard, PartChange, Plan, Recent } from "./design/plan";
 import type { DesignState, Entry as DesignEntry, EntryDataOf, EntryKind, Evidence, ImportPreview, StoredFile } from "./design/types";
 import type { Left, ProfileCheck, SaveFailure, StartFailure } from "./accountSignin/model";
 import { forgetHistory } from "./historyCache";
@@ -1268,6 +1268,8 @@ export const api = {
   designExport: (path: string, text: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("design_export", { path, text }),
   /** The Plan board: the project's GitHub board, with what Council knows about each card. `refresh` asks GitHub again. */
   designPlan: (projectId: string, refresh = false) => invoke<Plan>("design_plan", { projectId, refresh }),
+  /** The cards that were worked on, completed and pushed in the last minutes, at most a day. Asks GitHub each time. */
+  designPlanRecent: (projectId: string, minutes: number) => invoke<Recent>("design_plan_recent", { projectId, minutes }),
   /** Turns Council's own upkeep of the board on or off, and says which column each lane uses. */
   designPlanSet: (projectId: string, auto: boolean, lanes: Record<Lane, string | null>) => invoke<Plan>("design_plan_set", { projectId, auto, lanes }),
   /** Makes a GitHub issue with its labels, in Planned. Without a number GitHub couldn't be reached, and Council tries again. */

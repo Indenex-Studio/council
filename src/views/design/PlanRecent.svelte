@@ -1,0 +1,118 @@
+<script lang="ts">
+  // What happened to the cards in the last while: worked on, completed and pushed. It reads again by itself while it is open.
+  import { onMount, untrack } from "svelte";
+  import { api, type Project } from "../../lib/api.svelte";
+  import { MOST_MINUTES, ago, span, type Plan, type PlanCard, type Recent, type RecentItem } from "../../lib/design/plan";
+  import type { Studio } from "../../lib/design/studio.svelte";
+  import { app } from "../../lib/state.svelte";
+
+  let { plan, studio, project, card, oncard }: {
+    plan: Plan; studio: Studio; project: Project; /** The card that is open beside this. */ card: string | null; oncard: (c: PlanCard, from: HTMLElement) => void;
+  } = $props();
+  const TIMES = [15, 30, 60, 240, MOST_MINUTES], EVERY = 60_000;
+  // svelte-ignore state_referenced_locally
+  let minutes = $state(studio.recall("planRecent", 60));
+  $effect(() => studio.remember("planRecent", minutes));
+
+  let recent = $state.raw<Recent | null>(null), failed = $state(""), loading = $state(false), run = 0;
+  /** How long a time the list on screen is about. */
+  let shown = $state(0);
+  async function load() {
+    const mine = ++run, asked = minutes;
+    loading = true;
+    try { const r = await api.designPlanRecent(project.id, asked); if (mine === run) { recent = r; shown = asked; failed = ""; } }
+    catch (e) { if (mine === run) failed = String(e); }
+    finally { if (mine === run) loading = false; }
+  }
+  $effect(() => { void minutes; untrack(() => void load()); });
+  onMount(() => {
+    // A slow answer isn't asked for a second time.
+    const t = setInterval(() => { if (!document.hidden && !loading) void load(); }, EVERY);
+    return () => { run++; clearInterval(t); };
+  });
+
+  /** A number of the reader's own. What isn't one puts the old one back. */
+  function own(e: Event) {
+    const el = e.currentTarget as HTMLInputElement, n = Math.round(Number(el.value));
+    if (el.value.trim() && Number.isFinite(n)) minutes = Math.min(MOST_MINUTES, Math.max(1, n));
+    el.value = String(minutes);
+  }
+
+  type Fact = "worked" | "completed" | "pushed";
+  const FACTS: readonly [Fact, string][] = [["worked", "Worked on"], ["completed", "Completed"], ["pushed", "Pushed"]];
+  let only = $state<Fact | null>(null);
+  const items = $derived(recent?.items ?? []);
+  const list = $derived(only ? items.filter(i => i[only!]) : items);
+  const cardOf = (i: RecentItem) => plan.cards.find(c => c.id === i.card);
+  const partOf = (i: RecentItem) => plan.parts.find(p => p.id === cardOf(i)?.part)?.title;
+  function open(i: RecentItem, from: HTMLElement) {
+    const c = cardOf(i);
+    if (c) oncard(c, from);
+    else if (i.thread) app.view = { kind: "thread", id: i.thread, projectId: project.id };
+  }
+  const pushes = (p: NonNullable<RecentItem["pushed"]>) => [p.merged ? `Merged #${p.merged}` : "", p.times ? `Pushed${p.times > 1 ? ` ${p.times} times` : ""}` : ""].filter(Boolean).join(" · ");
+</script>
+
+<div class="times">
+  <span id="recent-last">In the last</span>
+  <div class="views" role="group" aria-labelledby="recent-last">{#each TIMES as t}<button aria-pressed={minutes === t} onclick={() => (minutes = t)}>{t === 60 ? "1 hour" : span(t)}</button>{/each}</div>
+  <label>or <input type="number" min="1" max={MOST_MINUTES} value={minutes} onchange={own} /> minutes</label>
+</div>
+
+{#if failed}<p class="bad" role="alert">The recent work couldn't be read. {failed} <button class="ghost" onclick={load}>Try again</button></p>{/if}
+{#if recent?.problem}<p class="warn" role="status">{recent.problem}</p>{/if}
+{#if recent}
+  <div class="facts" role="group" aria-label="Show only" class:old={shown !== minutes}>
+    {#each FACTS as [id, name]}<button aria-pressed={only === id} onclick={() => (only = only === id ? null : id)}><strong>{items.filter(i => i[id]).length}</strong>{name}</button>{/each}
+  </div>
+  {#if list.length}
+    <ol class:old={shown !== minutes}>
+      {#each list as i (i.card ?? i.thread)}
+        <li><button class:selected={!!i.card && card === i.card} data-card={i.card} onclick={e => open(i, e.currentTarget)}>
+          <span class="top"><strong>{i.title}</strong><small>{ago(i.at, recent.until)}</small></span>
+          {#if i.worked?.said}<span class="said">{i.worked.said}</span>{/if}
+          <span class="what">
+            {#if i.completed}<span class="chip done" title={i.completed.why}>Completed</span>{/if}
+            {#if i.pushed}<span class="chip pushed">{pushes(i.pushed)}</span>{/if}
+            {#if i.worked}<span class="chip">Worked on by {i.worked.workers.map(n => "T" + n).join(", ")}</span>{/if}
+            <small>{i.card ? [i.number ? "#" + i.number : "", partOf(i)].filter(Boolean).join(" · ") : "Not on the board"}</small>
+          </span></button></li>
+      {/each}
+    </ol>
+  {:else}<p class="none">{items.length ? `Nothing was ${only === "worked" ? "worked on" : only} in the last ${span(shown)}.` : `Nothing happened in the last ${span(shown)}. Choose a longer time to look further back.`}</p>{/if}
+{:else if loading}<p class="none">Looking at what happened…</p>{/if}
+
+<style>
+  button { min-height: 38px; border-radius: 10px; }
+  .times { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 16px; }
+  .views { display: flex; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--surface); }
+  .views button { border: none; border-radius: 0; background: none; padding: 0 14px; white-space: nowrap; }
+  .views button[aria-pressed="true"] { background: var(--nav-active); color: var(--nav-active-text); }
+  .views button:focus-visible { outline-offset: -3px; }
+  label { display: flex; align-items: center; gap: 8px; }
+  input { width: 84px; min-height: 38px; border-radius: 10px; }
+  .bad { color: var(--bad); }
+  .warn { margin: 0 0 14px; color: var(--warn); }
+  .facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 900px; margin-bottom: 16px; }
+  .facts button { display: grid; gap: 2px; padding: 12px 18px 14px; border-radius: 14px; background: var(--surface); text-align: left; color: var(--muted); }
+  .facts strong { font-size: 32px; line-height: 1.1; font-weight: 700; color: var(--text); }
+  .facts button[aria-pressed="true"] { border-color: var(--accent); background: var(--selected); }
+  .old { opacity: 0.55; }
+  ol { max-width: 900px; margin: 0; padding: 0; list-style: none; border: 1px solid var(--border); border-radius: 14px; overflow: hidden; background: var(--surface); }
+  li + li { border-top: 1px solid var(--border); }
+  li button { display: grid; gap: 6px; width: 100%; padding: 13px 18px 14px; border: none; border-radius: 0; background: none; text-align: left; }
+  li button:hover { background: var(--hover); }
+  li button:focus-visible { outline-offset: -3px; }
+  li .selected { background: var(--selected); }
+  .top { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+  .top strong { font-weight: 650; overflow-wrap: anywhere; }
+  small { color: var(--muted); font-size: 13.5px; }
+  .top small { flex: none; }
+  .said { overflow-wrap: anywhere; }
+  .what { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+  .chip { padding: 1px 10px; border-radius: 999px; background: var(--code-bg); font-size: 13px; }
+  .chip.done { background: var(--ok); color: var(--surface); font-weight: 600; }
+  .chip.pushed { background: var(--selected); }
+  .none { max-width: 60ch; margin: 0 6px; color: var(--muted); }
+  @container (max-width: 620px) { .views { flex-wrap: wrap; } .facts button { padding: 10px 12px; } .facts strong { font-size: 26px; } }
+</style>

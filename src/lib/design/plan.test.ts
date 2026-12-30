@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { ago, fits, flat, found, lanesOf, rowsOf, tagCounts, tagsOf, treeOf, type Lane, type Part, type Plan, type PlanCard, type PlanDoc } from "./plan";
+import { ago, fits, flat, found, lanesOf, roadmapOf, rowsOf, span, tagCounts, tagsOf, treeOf, type Lane, type Part, type Plan, type PlanCard, type PlanDoc } from "./plan";
 
 const card = (number: number, lane: Lane | null, part: string | null = null, more: Partial<PlanCard> = {}): PlanCard => ({
   id: "c" + number, number, title: "Card " + number, url: null, kind: "issue", open: true, lane, column: null, reason: "", category: null, tags: [], assignees: [], workers: [], waiting: null, part, updated_at: number, ...more });
@@ -50,4 +50,20 @@ it("gives each part with cards a row, and the rest a last one", () => {
 it("says how long ago in words", () => {
   const now = 10 * 86_400_000;
   expect([ago(now + 5, now), ago(now - 5 * 60_000, now), ago(now - 3 * 3_600_000, now), ago(now - 30 * 3_600_000, now)]).toEqual(["just now", "5 min ago", "3 h ago", "yesterday"]);
+});
+it("puts phases side by side by their number, wherever they are in the tree", () => {
+  const map = roadmapOf(plan({
+    parts: [part("game", null), part("two", "game", "Phase 2: The market"), part("one", "game", "PHASE 1 - First playable"), part("core", "one", "Fishing"), part("deep", "core"), part("nested", "one", "Phase 3: a goal"), part("other", null)],
+    cards: [card(1, "done", "deep"), card(2, "progress", "core"), card(3, "planned", "one"), card(4, "done", "other"), card(5, "done")] }));
+  expect(map.phases.map(p => [p.label, p.title, p.done, p.cards.length])).toEqual([["Phase 1", "First playable", 1, 3], ["Phase 2", "The market", 0, 0]]);
+  expect(map.phases[0].goals.map(g => [g.node?.part.id ?? null, g.cards.map(c => c.number)])).toEqual([["core", [2, 1]], ["nested", []], [null, [3]]]);
+  expect([map.named, map.done, map.total, map.loose.map(c => c.number)]).toEqual([true, 1, 3, [4, 5]]);
+});
+it("shows the parts at the top until there are phases", () => {
+  const map = roadmapOf(plan({ parts: [part("a", null, "Phased array"), part("b", "a"), part("c", null, "Stage 4")].slice(0, 2), cards: [card(1, "done", "b")] }));
+  expect([map.named, map.phases.map(p => [p.label, p.title, p.done])]).toEqual([false, [["", "Phased array", 1]]]);
+  expect(roadmapOf(plan({ parts: [part("a", null, "Phase 1")] })).phases[0]).toMatchObject({ label: "Phase 1", title: "Phase 1" });
+});
+it("says a length of time in words", () => {
+  expect([1, 15, 60, 90, 240].map(span)).toEqual(["minute", "15 minutes", "hour", "90 minutes", "4 hours"]);
 });
