@@ -45,6 +45,7 @@ pass `--base <commit>`, the `origin/main` commit named in the author's report. W
 | Whole app build | The front end and the app build together |
 | Rust, coordinator and worker, and device tests | Unit tests, then a coordinator running workers through the real `council mcp` helper, and a worker on another computer. The CLIs are stand-ins |
 | Orchestration without the desktop | The queue contract, the library built without Tauri, and the tests that only that build has. See "One library, two builds" |
+| A large, busy project | Council keeps moving with 1,159 old workers, a queue full of finished work, launches at the same moment and a merge during one. See "A large, busy project" |
 | Artifact sandbox in the real app | The app window blocks every escape attempt, and the probe does catch a sandbox weakened on purpose |
 | Real app opens, closes and reopens | The window draws on both starts, and Everything (`auto_approve = "all"`) is still set after. Pictures: `src-tauri/target/proof/window-1.png` and `window-2.png` |
 
@@ -70,6 +71,33 @@ or not run fails the check.
 What this gives up: a shared test that fails only against the stand-ins or against the features that crates have
 without Tauri (18 of them differ), neither of which ships, and a second try at catching a test that fails now and
 then. To run them all by hand after a proof, in `src-tauri`: `cargo test --manifest-path target/core/Cargo.toml --lib`.
+
+## A large, busy project
+
+Most tests use a small, new project. Several speed-ups passed them and then met a limit that only a large project
+reaches. `src-tauri/tests/busy.rs` makes a project of the size of a real one, from made-up data only, and works in it as
+the app does. It takes less than a minute and runs in every proof, so also in the one of each release.
+
+| Step | What it would have caught |
+|---|---|
+| The coordinator asks for its workers and gets the list within 5 seconds | The list took 70 to 900 seconds with 1,159 workers |
+| It rests after an answer that comes when its turn has ended, and hears the next note | It stayed on "working" for 14.5 hours |
+| Four cloud workers started at once all launch, with 300 entries of finished work in the queue | Nothing that had to queue started once 256 entries were open |
+| Something is merged while the first of them downloads the repository | That launch failed for good |
+| One full heartbeat ends within 10 seconds | It took 17 seconds here in 0.7.0, and comes every 30 |
+
+The report shows how long each step took. A time that creeps up towards its limit is a warning before it fails.
+Every step runs even when an earlier one failed, so one run names everything that is wrong.
+
+On Council 0.7.0 it fails on all four of these setbacks at once. To see that again, copy `busy.rs` and the two stand-ins it
+uses (`fake_busy_coordinator.py`, `fake_claude_cloud.py`) into a checkout of `v0.7.0`.
+
+**When you add something whose cost or limit depends on how much there is, make the project in `busy.rs` hold that much
+of it.** When a real project outgrows the numbers in `BUSY`, raise them.
+
+It shows nothing about real GitHub, Claude or Codex, which are stand-ins here, or about how a merge robot of the project's
+own treats a pull request. Its times are of a debug build. To run it alone, in `src-tauri`:
+`cargo test --locked --test busy -- --nocapture`.
 
 ## When the connection drops
 
