@@ -3,7 +3,9 @@
   import { onMount, untrack } from "svelte";
   import { api, type Project } from "../../lib/api.svelte";
   import { MOST_MINUTES, ago, span, type Plan, type PlanCard, type Recent, type RecentItem } from "../../lib/design/plan";
+  import { summarize, summaries } from "../../lib/design/planSummary.svelte";
   import type { Studio } from "../../lib/design/studio.svelte";
+  import Markdown from "../../lib/Markdown.svelte";
   import { app } from "../../lib/state.svelte";
 
   let { plan, studio, project, card, oncard }: {
@@ -38,11 +40,14 @@
     el.value = String(minutes);
   }
 
-  type Fact = "worked" | "completed" | "pushed";
-  const FACTS: readonly [Fact, string][] = [["worked", "Worked on"], ["completed", "Completed"], ["pushed", "Pushed"]];
+  type Fact = "worked" | "completed" | "merged" | "pushed";
+  const FACTS: readonly [Fact, string][] = [["worked", "Worked on"], ["completed", "Completed"], ["merged", "Merged"], ["pushed", "Pushed"]];
+  /** A merge doesn't complete a card by itself, so it has a number of its own. */
+  const did = (i: RecentItem, f: Fact) => f === "merged" ? !!i.pushed?.merged : !!i[f];
   let only = $state<Fact | null>(null);
+  const written = $derived(summaries[project.id]);
   const items = $derived(recent?.items ?? []);
-  const list = $derived(only ? items.filter(i => i[only!]) : items);
+  const list = $derived(only ? items.filter(i => did(i, only!)) : items);
   const cardOf = (i: RecentItem) => plan.cards.find(c => c.id === i.card);
   const partOf = (i: RecentItem) => plan.parts.find(p => p.id === cardOf(i)?.part)?.title;
   function open(i: RecentItem, from: HTMLElement) {
@@ -63,8 +68,22 @@
 {#if recent?.problem}<p class="warn" role="status">{recent.problem}</p>{/if}
 {#if recent}
   <div class="facts" role="group" aria-label="Show only" class:old={shown !== minutes}>
-    {#each FACTS as [id, name]}<button aria-pressed={only === id} onclick={() => (only = only === id ? null : id)}><strong>{items.filter(i => i[id]).length}</strong>{name}</button>{/each}
+    {#each FACTS as [id, name]}<button aria-pressed={only === id} onclick={() => (only = only === id ? null : id)}><strong>{items.filter(i => did(i, id)).length}</strong>{name}</button>{/each}
   </div>
+  {#if items.length || written}
+    <section class="summary" aria-label="Summary" aria-busy={!!written?.busy}>
+      <div class="ask">
+        <button disabled={!!written?.busy || !items.length} onclick={() => summarize(project.id, minutes)}>{written?.busy ? "Summarizing…" : `Summarize the last ${span(minutes)}`}</button>
+        <small role="status">{#if written?.busy}Reading the work of the last {span(written.busy)}. This can take a minute.{:else if written?.done}The last {span(written.minutes)}, written {ago(written.done.until, recent.until)} by {written.done.account}{:else}A model on your account reads the work and tells you what happened. Only when you ask.{/if}</small>
+      </div>
+      {#if written?.failed}<p class="bad" role="alert">The summary couldn't be written. {written.failed}</p>{/if}
+      {#if written?.done}
+        <div class="text" class:old={!!written.busy}><Markdown text={written.done.text} projectId={project.id} /></div>
+        {#if written.done.left_out}<p class="warn">It covers the newest {written.done.cards} cards. {written.done.left_out} older ones didn't fit, so choose a shorter time for those.</p>{/if}
+        {#if written.done.problem}<p class="warn">{written.done.problem}</p>{/if}
+      {/if}
+    </section>
+  {/if}
   {#if list.length}
     <ol class:old={shown !== minutes}>
       {#each list as i (i.card ?? i.thread)}
@@ -93,10 +112,16 @@
   input { width: 84px; min-height: 38px; border-radius: 10px; }
   .bad { color: var(--bad); }
   .warn { margin: 0 0 14px; color: var(--warn); }
-  .facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 900px; margin-bottom: 16px; }
+  .facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; max-width: 900px; margin-bottom: 16px; }
   .facts button { display: grid; gap: 2px; padding: 12px 18px 14px; border-radius: 14px; background: var(--surface); text-align: left; color: var(--muted); }
   .facts strong { font-size: 32px; line-height: 1.1; font-weight: 700; color: var(--text); }
   .facts button[aria-pressed="true"] { border-color: var(--accent); background: var(--selected); }
+  .summary { max-width: 900px; margin-bottom: 16px; }
+  .ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+  .text { margin-top: 12px; padding: 14px 20px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); overflow-wrap: anywhere; }
+  .text :global(.md > :first-child) { margin-top: 0; }
+  .text :global(.md > :last-child) { margin-bottom: 0; }
+  .summary .warn, .summary .bad { margin: 10px 0 0; }
   .old { opacity: 0.55; }
   ol { max-width: 900px; margin: 0; padding: 0; list-style: none; border: 1px solid var(--border); border-radius: 14px; overflow: hidden; background: var(--surface); }
   li + li { border-top: 1px solid var(--border); }
@@ -114,5 +139,5 @@
   .chip.done { background: var(--ok); color: var(--surface); font-weight: 600; }
   .chip.pushed { background: var(--selected); }
   .none { max-width: 60ch; margin: 0 6px; color: var(--muted); }
-  @container (max-width: 620px) { .views { flex-wrap: wrap; } .facts button { padding: 10px 12px; } .facts strong { font-size: 26px; } }
+  @container (max-width: 620px) { .views { flex-wrap: wrap; } .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts button { padding: 10px 12px; } .facts strong { font-size: 26px; } }
 </style>
