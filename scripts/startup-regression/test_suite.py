@@ -101,6 +101,10 @@ SPURIOUS = ("            if running(app) and ready():\n", '            if runnin
 WITHOUT_DISTROBOX = ('["distrobox", "enter", box, "--", app]', '["podman", "exec", *(f"--env={n}={os.environ[n]}" for n in ("DISPLAY", "XDG_RUNTIME_DIR")), box, app]')
 SERIAL = [('        p.error("a box name and an absolute path")\n', '        p.error("a box name and an absolute path")\n    turn = os.open(RUNTIME, os.O_RDONLY)\n    fcntl.flock(turn, fcntl.LOCK_EX)\n'),
           ("            child = launch(a.box, a.app)\n", "            child = launch(a.box, a.app)\n            fcntl.flock(turn, fcntl.LOCK_UN)\n")]
+TEST = '    code, out = ask("podman", "exec", box, "test"'
+HALF = ["launcher.log.tmp.{os.getpid()}", "launcher.log.tmp-123", "launcher.log.partial", "launcher.log.{os.getpid()}", ".launcher.log.tmp"]
+# The next launcher would write over a fixed name and clean it up. With its own number in it, nobody does.
+KILLED = ["launcher.log.tmp.{os.getpid()}", "launcher.log.partial-{os.getpid()}", "launcher.log.{os.getpid()}"]
 TOLD = """    text = f"Council didn't open."""
 WORDS, PAGE, ABOUT, LOG = ("the words on the screen name this cause", "the window shows its diagnostics", "its diagnostics are about this cause", "log names the cause")
 GAPS = {
@@ -123,7 +127,11 @@ GAPS = {
     "T725 a killed launcher leaves a runtime file": ([(START, 'mark = RUNTIME / f"attempt-{os.getpid()}"; mark.touch(); ' + START),
                                                       ('    code, out = ask("podman", "exec", box, "test"', '    (RUNTIME / f"attempt-{os.getpid()}").unlink(missing_ok=True)\n    code, out = ask("podman", "exec", box, "test"')],
                                                      None, ["after_a_launcher_killed_during_setup"], "no runtime files left"),
-    "T725 leaves half a log": ([(START, '(STATE / ".launcher.log.tmp").touch(); ' + START)], None, ["cold_after_reboot"], "no half-written files left"),
+    **{f"T806 leaves {name} after a launch": ([(START, f'(STATE / f"{name}").write_text("half\\n"); ' + START)], None, ["cold_after_reboot"], "only finished logs left")
+       for name in HALF},
+    **{f"T806 leaves {name} when killed": ([(START, f'(STATE / f"{name}").write_text("half\\n"); ' + START),
+                                            (TEST, f'    (STATE / f"{name}").unlink(missing_ok=True)\n' + TEST)], None, ["after_a_launcher_killed_during_setup"], "only finished logs left")
+       for name in KILLED},
     "R3 a window although it did without distrobox": ([SPURIOUS, WITHOUT_DISTROBOX], None, ["distrobox_missing"], "no needless dialog"),
 }
 
@@ -403,6 +411,25 @@ sys.exit({0: 10, 2: 0}.get(code, 1))
             program.write_text(window.replace("FIRST", "Council is missing.").replace("SECOND", page.replace("Container paused", "App missing")))
             r = run.one("retry", scenarios.ALL["retry_after_the_app_is_back"], run.CONTROLS["reference"], BOUNDS, dialog=program)
             self.assertEqual(r["verdict"], "PASS", r)
+
+    def test_the_log_folder_holds_only_finished_logs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def other(files):
+                for p in Path(folder).iterdir():
+                    p.unlink()
+                for name, text in files.items():
+                    (Path(folder) / name).write_text(text)
+                return fakehost.not_logs(Path(folder))
+            self.assertEqual(fakehost.not_logs(Path(folder) / "none"), [])
+            own = ["startup-20261231T101112-000001-77.log", "startup-20261231T101113-000002-78-2.log"]  # one for each launch, as T582 does it
+            for good in (["launcher.log"], ["launcher.log", "launcher.log.1"], ["launcher.log", *(f"launcher.log.{i}" for i in range(1, 12))], own):
+                self.assertEqual(other(dict.fromkeys(good, "a line\n")), [], good)
+            for bad in ("launcher.log.tmp.77", "launcher.log.tmp-123", "launcher.log.partial", "launcher.log.77", "launcher.log.2", "launcher.log.0", "launcher.log.01",
+                        ".launcher.log.tmp", ".launcher.log", "launcher.log~", "launcher.tmp.log", "launcher.log.1.tmp", "tmpab12cd", "launcher.log.new", "launcher.json"):
+                self.assertEqual(other({"launcher.log": "a line\n", bad: "a line\n"}), [bad])
+            for text in ("", "a line\nhalf a l"):
+                self.assertEqual(other({"launcher.log": text}), ["launcher.log"])
+            self.assertEqual(other({"launcher.log.1": "a line\n"}), ["launcher.log.1"])
 
     def test_the_next_launch_waits_for_the_last_one(self):
         """Processes that end late are waited for. One that stays, or a socket that answers, is reported in time."""

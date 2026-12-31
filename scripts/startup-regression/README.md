@@ -76,9 +76,13 @@ When nothing failed, nobody may be told so. That is checked in every scenario th
 several clicks share gets one window, also after the user closed it. Without a window program, the message has to lead to a log that the
 user can read, that names the cause and holds no secrets.
 
-Council gets no arguments. After it closed, the runtime folder holds its own socket and at most one lock, and the log folder no
-half-written file. After a crash, a scenario launches again only when every process of the last launch is gone and its socket is dead, and
-gives that five seconds. After an update the menu entry is written anew and launched, first beside the open Council, then after it closed.
+Council gets no arguments. After it closed, the runtime folder holds its own socket and at most one lock, and the log folder
+only finished logs: `NAME.log`, whole to the last line, and its rotations `NAME.log.1`, `.2` and so on without a gap. Anything
+else there fails the run, whatever its name, also when a launcher that was killed during setup left it.
+
+After a crash, a scenario launches again only when every process of the last launch is gone and its socket is dead, and gives
+that five seconds. After an update the menu entry is written anew and launched, first beside the open Council, then after it
+closed.
 
 A desktop message counts only when a person would have seen it: a call that shows a text about Council, with a display,
 from a tool that could draw. A menu entry counts only when KDE lists it.

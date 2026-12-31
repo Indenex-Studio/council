@@ -98,6 +98,20 @@ def specific(text):
     return " ".join(x for x in (x.strip() for x in re.split(r"[.!?](?:\s+|$)|\n+", text)) if x and not GENERIC.fullmatch(x))
 
 
+def not_logs(folder):
+    """What is in the log folder and is no finished log. A log is NAME.log, plain text with a whole last line. Its rotations
+    are NAME.log.1, .2 and so on without a gap, so a number that is really a process ID is none."""
+    other = []
+    names = {p.name for p in folder.iterdir()} if folder.is_dir() else set()
+    for name in sorted(names):
+        kind, path = re.fullmatch(r"([\w-]+\.log)(?:\.([1-9]\d*))?", name, re.A), folder / name
+        whole = kind and not path.is_symlink() and path.is_file() and path.read_bytes().endswith(b"\n")
+        before = f"{kind[1]}.{int(kind[2]) - 1}".removesuffix(".0") if kind and kind[2] else name
+        if not whole or before not in names:
+            other.append(name)
+    return other
+
+
 def parent(pid):
     try:
         return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
@@ -431,8 +445,8 @@ class Host:
         run = [p.relative_to(self.fix / "run").as_posix() for p in (self.fix / "run").rglob("*") if p.is_symlink() or not p.is_dir()]
         left = sorted(set(run) - {"council/mcp.sock"})
         self.check(not left or len(left) == 1 and left[0].endswith(".lock"), "no runtime files left", left)
-        half = [p.name for p in (self.state / "council").rglob("*") if p.name.startswith(".") or re.search(r"[.~](tmp|part|new|swp)?$|^tmp", p.name)]
-        self.check(not half, "no half-written files left", half)
+        other = not_logs(self.logs)
+        self.check(not other, "only finished logs left", other)
         self.logs_ok()
         return self
 
