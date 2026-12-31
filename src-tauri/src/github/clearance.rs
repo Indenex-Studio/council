@@ -2,8 +2,9 @@
 //! review passed on the exact commit at the head. Council adds it only from its own publication
 //! step, only where the repository already has that label, and takes it off again when it no longer
 //! holds. It never merges, and no tool or worker can ask for the label.
-use super::{a, check_pr_url, enabled, gh, names, verify_pr};
+use super::{a, check_pr_url, enabled, gh, names, robot, verify_pr};
 use crate::state::AppState;
+use crate::store::now_ms;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
@@ -18,6 +19,27 @@ pub(crate) enum Clearance {
     Kept,
     /// The repository has no `cleared` label, so it doesn't merge by it. Council never creates it.
     Unused,
+    /// The repository's robot refuses a label on a commit pushed less than `minutes` ago, and then
+    /// wants another review. So the label isn't on yet: it may go on from `until` (milliseconds).
+    Waits { until: i64, minutes: i64 },
+}
+
+const MINUTE: i64 = 60_000;
+/// Waited on top, for a clock that differs a little from GitHub's.
+const MARGIN: i64 = MINUTE;
+
+/// The wait that the repository's robot still wants for this commit. `waited`: Council has already
+/// waited for it once, so a push that GitHub's log still doesn't show no longer counts as a new one.
+async fn wait(st: &AppState, repo: &str, branch: &str, sha: &str, waited: bool) -> Result<Option<Clearance>> {
+    let Some(minutes) = robot::clear_window(st, repo).await? else { return Ok(None) };
+    let now = now_ms();
+    let pushed = match robot::pushed_at(st, repo, branch, sha).await? {
+        Some(at) => at,
+        None if waited => return Ok(None),
+        None => now,
+    };
+    let until = pushed + minutes * MINUTE + MARGIN;
+    Ok((now < until).then_some(Clearance::Waits { until, minutes }))
 }
 
 fn number(repo: &str, url: &str) -> Result<u64> {
@@ -61,18 +83,29 @@ pub(crate) async fn look(st: &AppState, repo: &str, url: &str) -> Result<Seen> {
     })
 }
 
-/// The repository's open pull requests by URL, and whether each is labelled and held now. None when
+/// An open pull request, as [`open_now`] reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenPr {
+    pub head: String,
+    pub labelled: bool,
+    pub held: bool,
+}
+
+/// The repository's open pull requests by URL. None when
 /// there are more than one read returns, so that a missing one isn't taken for closed.
-pub(crate) async fn open_now(st: &AppState, repo: &str) -> Result<Option<std::collections::HashMap<String, (bool, bool)>>> {
+pub(crate) async fn open_now(st: &AppState, repo: &str) -> Result<Option<std::collections::HashMap<String, OpenPr>>> {
     const MOST: usize = 300;
     enabled(st)?;
     super::check_repo(repo)?;
-    let args = a(&["pr", "list", "--repo", repo, "--state", "open", "--limit", &MOST.to_string(), "--json", "url,labels"]);
+    let args = a(&["pr", "list", "--repo", repo, "--state", "open", "--limit", &MOST.to_string(), "--json", "url,labels,headRefOid"]);
     let found: Vec<Value> = serde_json::from_str(&super::gh_within(st, &args, std::time::Duration::from_secs(15)).await?)?;
     if found.len() >= MOST {
         return Ok(None);
     }
-    Ok(Some(found.iter().filter_map(|v| Some((v["url"].as_str()?.to_owned(), (labelled(v), on_hold(v))))).collect()))
+    Ok(Some(found.iter().filter_map(|v| {
+        let head = v["headRefOid"].as_str().unwrap_or_default().to_owned();
+        Some((v["url"].as_str()?.to_owned(), OpenPr { head, labelled: labelled(v), held: on_hold(v) }))
+    }).collect()))
 }
 
 fn on_hold(pr: &Value) -> bool {
@@ -106,8 +139,10 @@ pub(crate) async fn put_back_to_draft(st: &AppState, repo: &str, url: &str) -> R
 
 /// Label the open pull request as cleared at `sha`. GitHub can't tie a label to a commit, so the
 /// head and the review (`check`) are read again afterwards. On any failure the label comes off, also
-/// one that was already on, and the error says whether that worked.
-pub(crate) async fn add(st: &AppState, repo: &str, url: &str, branch: &str, base: &str, sha: &str, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<Clearance> {
+/// one that was already on, and the error says whether that worked. When the repository's robot would
+/// refuse the label because the commit is too new, it isn't put on (see [`Clearance::Waits`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn add(st: &AppState, repo: &str, url: &str, branch: &str, base: &str, sha: &str, waited: bool, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<Clearance> {
     enabled(st)?;
     let number = number(repo, url)?;
     let done: Result<Clearance> = async {
@@ -115,6 +150,12 @@ pub(crate) async fn add(st: &AppState, repo: &str, url: &str, branch: &str, base
             return Ok(Clearance::Unused);
         }
         let had = look(st, repo, url).await?.labelled;
+        if !had {
+            if let Some(waits) = wait(st, repo, branch, sha, waited).await? {
+                check()?;
+                return Ok(waits);
+            }
+        }
         verify_pr(st, repo, branch, base, url, sha).await?;
         check()?;
         if !had {

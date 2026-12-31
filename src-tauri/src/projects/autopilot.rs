@@ -173,8 +173,46 @@ pub(super) fn unsettle(st: &AppState, thread: &str, sha: &str) {
     release(st, thread, sha, "clear");
 }
 
+const CLEAR_WAIT: &str = "clear-wait";
+
+/// A commit that has passed everything and gets `cleared` once the repository's robot accepts it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct ClearWait {
+    /// When its evidence was about to be checked. What the worker is asked from then on may change it.
+    pub at: i64,
+    pub until: i64,
+    /// Decided while Council could write to GitHub by itself, so it needs that still. Otherwise the
+    /// user or the coordinator published exactly this commit.
+    pub unattended: bool,
+    /// The user's own click, which also counts in a paused project.
+    pub by_user: bool,
+    /// The newer thread that already replaced or continued this work when that was decided.
+    pub successor: Option<String>,
+}
+
+/// Remember it, also across a restart: `clear_sweep` puts the label on.
+pub(super) fn wait_to_clear(st: &AppState, thread: &str, sha: &str, wait: &ClearWait) -> Result<()> {
+    let c = st.store.conn();
+    init(&c)?;
+    c.execute(
+        "INSERT OR REPLACE INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,?3,?4,?5,1)",
+        params![thread, sha, CLEAR_WAIT, serde_json::to_string(wait)?, wait.at],
+    )?;
+    Ok(())
+}
+
+pub(super) fn clear_wait(st: &AppState, thread: &str, sha: &str) -> Option<ClearWait> {
+    let detail: String = st.store.conn().query_row(
+        "SELECT detail FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action=?3",
+        params![thread, sha, CLEAR_WAIT],
+        |r| r.get(0),
+    ).ok()?;
+    serde_json::from_str(&detail).ok()
+}
+
 /// This commit was cleared.
 pub(super) fn settle(st: &AppState, thread: &str, sha: &str) {
+    release(st, thread, sha, CLEAR_WAIT);
     let _ = claim(st, thread, sha, "clear", None);
     complete(st, thread, sha, "clear");
 }
@@ -209,7 +247,7 @@ pub(super) fn turn_down(st: &AppState, thread: &str, sha: &str, kind: &str) {
         params![thread, sha, format!("clear-refused:{kind}"), entry, now_ms()],
     );
     // Council takes its own label off, so once the commit has passed again it can go back on.
-    let _ = c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action='clear'", params![thread, sha]);
+    let _ = c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action IN ('clear',?3)", params![thread, sha, CLEAR_WAIT]);
 }
 
 pub(super) fn turned_down(st: &AppState, thread: &str, sha: &str) -> bool {
