@@ -847,15 +847,22 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     if !pending.join("council.db").exists() && !pending.join(MOVED).exists() {
         return Ok(None);
     }
-    let named = fs::read_to_string(pending.join(KEEP)).ok().filter(|n| n.starts_with("before-") && !n.contains('/') && paths.data.join(n).is_dir());
-    let name = match named {
+    let name = match kept_in(paths, &pending) {
         Some(n) => n,
         None => {
             let kind = if pending.join(".sync").exists() { "before-sync" } else { "before-restore" };
             let now = chrono_like(crate::store::now_ms()).replace([' ', ':'], "-");
             let n = unused(&paths.data, &format!("{kind}-{now}"));
-            crate::paths::private_dir(&paths.data.join(&n))?;
-            write_through(&pending.join(KEEP), &n)?;
+            let keep = paths.data.join(&n);
+            if let Err(e) = crate::paths::private_dir(&keep).and_then(|_| write_through(&pending.join(KEEP), &n)) {
+                // Nothing has moved yet. As below: a sync pull never waits for a later start.
+                let _ = fs::remove_file(pending.join(KEEP));
+                let _ = fs::remove_dir(&keep);
+                if pending.join(".sync").exists() {
+                    let _ = drop_pull(&pending);
+                }
+                return Err(e);
+            }
             n
         }
     };
@@ -888,6 +895,12 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     Ok(Some(keep))
 }
 
+/// The folder a swap under way moves this computer's data to. None: no swap has begun (`.keep` can be
+/// there without its text, when the disk was full).
+fn kept_in(paths: &Paths, pending: &Path) -> Option<String> {
+    fs::read_to_string(pending.join(KEEP)).ok().filter(|n| n.starts_with("before-") && !n.contains('/') && paths.data.join(n).is_dir())
+}
+
 /// A sync pull is swapped in right after it is fetched. One that waits at start-up, with its swap not begun,
 /// is what Council 0.11 couldn't swap in: work done here since may be newer, backed up or not. Drop it;
 /// `sync_on_start` looks again. Without a database here, 0.11 stopped halfway, and the pull still has to
@@ -895,7 +908,7 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
 fn drop_left_pull(paths: &Paths) -> Result<()> {
     let pending = pending_dir(paths);
     let has = |f: &str| pending.join(f).exists();
-    if has(".sync") && !has(KEEP) && !has(MOVED) && paths.db().exists() {
+    if has(".sync") && kept_in(paths, &pending).is_none() && !has(MOVED) && paths.db().exists() {
         drop_pull(&pending)?;
     }
     Ok(())
@@ -1924,6 +1937,27 @@ mod tests {
             assert_eq!(fs::read(p.db()).unwrap(), if stays { b"HERE" } else { b"LEFT" }, "{dirty} {sync} {here}");
             assert_eq!(load_state(&p).dirty, stays && dirty);
         }
+    }
+
+    /// The disk was full as a swap began: `.keep` has no text, or can't be there at all.
+    #[test]
+    fn a_pull_whose_swap_could_not_begin_is_dropped() {
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths::under(t.path());
+        p.ensure().unwrap();
+        put(&p.db(), "HERE");
+        pull(&p, "LEFT");
+        put(&pending_dir(&p).join(KEEP), "");
+        save_state(&p, &BackupState { base: Some("aaaaaaaa".into()), dirty: true, ..Default::default() });
+        startup_settings(&p);
+        assert!(!pending_dir(&p).exists() && load_state(&p).dirty);
+
+        pull(&p, "LEFT");
+        put(&pending_dir(&p).join(KEEP).join("in the way"), "");
+        assert!(apply_pending(&p).is_err());
+        assert!(!pending_dir(&p).exists());
+        assert_eq!(fs::read(p.db()).unwrap(), b"HERE");
+        assert!(!fs::read_dir(&p.data).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("before-")));
     }
 
     /// The newer work was backed up before that start, with and without sync.
