@@ -1,6 +1,6 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
 import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
-import type { Category, Lane, NewCard, PartChange, Plan, Recent } from "./design/plan";
+import type { Category, Lane, NewCard, PartChange, Plan, Recent, Summary } from "./design/plan";
 import type { DesignState, Entry as DesignEntry, EntryDataOf, EntryKind, Evidence, ImportPreview, StoredFile } from "./design/types";
 import type { Left, ProfileCheck, SaveFailure, StartFailure } from "./accountSignin/model";
 import { forgetHistory } from "./historyCache";
@@ -570,7 +570,7 @@ export interface ProjectChat {
   coordinator_running: boolean;
   reviewer_running: boolean;
   /** While no account can take the coordinator's next turn: when one can again (unix ms), if known. */
-  out_of_usage?: { until: number | null } | null;
+  out_of_usage?: { until: number | null; paused?: boolean } | null;
   items: Item[];
   decisions: Decision[];
 }
@@ -1272,6 +1272,8 @@ export const api = {
   designPlan: (projectId: string, refresh = false) => invoke<Plan>("design_plan", { projectId, refresh }),
   /** The cards that were worked on, completed and pushed in the last minutes, at most a day. Asks GitHub each time. */
   designPlanRecent: (projectId: string, minutes: number) => invoke<Recent>("design_plan_recent", { projectId, minutes }),
+  /** A few sentences about the same work, written by a model. It uses the person's account: only when they ask. */
+  designPlanSummary: (projectId: string, minutes: number) => invoke<Summary>("design_plan_summary", { projectId, minutes }),
   /** Turns Council's own upkeep of the board on or off, and says which column each lane uses. */
   designPlanSet: (projectId: string, auto: boolean, lanes: Record<Lane, string | null>) => invoke<Plan>("design_plan_set", { projectId, auto, lanes }),
   /** Makes a GitHub issue with its labels, in Planned. Without a number GitHub couldn't be reached, and Council tries again. */

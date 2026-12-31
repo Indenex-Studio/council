@@ -16,9 +16,11 @@ vi.mock("@tauri-apps/api/core", async original => ({
   ...await original<typeof import("@tauri-apps/api/core")>(), invoke: vi.fn(),
 }));
 let threadEvent: (event: { payload: ThreadEvent }) => void;
+let projectsChanged: () => void;
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, cb: typeof threadEvent) => {
     if (name === "thread-event") threadEvent = cb;
+    if (name === "projects-changed") projectsChanged = () => (cb as (event: { payload: unknown }) => void)({ payload: {} });
     return () => {};
   },
 }));
@@ -608,6 +610,16 @@ it("says that the coordinator is out of usage, when it is back and what goes on 
   expect(out()).toContain("The coordinator is out of usage");
   expect(out()).toContain(`around ${new Date(until).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`);
   expect(out()).toContain("Workers: 2 running, 1 queued. They go on without it.");
+  // A paused project's coordinator doesn't come back by itself.
+  view.out_of_usage = { until, paused: true };
+  projectsChanged();
+  await settle();
+  expect(out()).toContain("This project is paused. The coordinator comes back once you resume it");
+  expect(out()).not.toMatch(/by itself|go on without it/);
+  view.out_of_usage = { until, paused: false };
+  projectsChanged();
+  await settle();
+  expect(out()).toContain("It comes back by itself");
   // It goes away at that time, also when nothing else happens.
   await vi.advanceTimersByTimeAsync(91 * 60_000);
   expect(out()).toBe("");

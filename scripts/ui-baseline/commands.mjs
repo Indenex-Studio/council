@@ -31,7 +31,7 @@ export const LAUNCH = words(`
   setup_test_prompt ask_send reply_stop reply_retry group_start group_post group_run group_stop group_summarize
   project_group_start project_group_to_coordinator project_chat_send seat_stop seat_interrupt
   thread_create thread_send thread_cloud_recover thread_interrupt thread_stop thread_resume thread_switch thread_rerun_denied project_pause project_resume
-  from_issue knowledge_ask parked_scan index_backfill voice_arm voice_transcribe
+  from_issue knowledge_ask design_plan_summary parked_scan index_backfill voice_arm voice_transcribe
   design_plan_start design_plan_arrange
 `);
 
