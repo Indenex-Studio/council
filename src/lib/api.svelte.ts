@@ -570,7 +570,7 @@ export interface ProjectChat {
   coordinator_running: boolean;
   reviewer_running: boolean;
   /** While no account can take the coordinator's next turn: when one can again (unix ms), if known. */
-  out_of_usage?: { until: number | null } | null;
+  out_of_usage?: { until: number | null; paused?: boolean } | null;
   items: Item[];
   decisions: Decision[];
 }
