@@ -500,7 +500,7 @@ Per-project knowledge base (`knowledge`, `knowledge_files`, FTS5 `knowledge_fts`
 
 ### Backup to GitHub (v0.1.21)
 
-`backup.rs`: the database in parts (`backup/archive.rs`: every table but `thread_items` as a SQLite file cut in parts, `thread_items` as JSON lines in blocks of 2000 row numbers, and of `events` only the lines Council reads back) + redacted settings + project files/visuals/artifacts, mirrored into a local clone (data/backup/repo, partial clone) and pushed as one commit per backup. The repo must be private (checked through `gh api` every time). Restore = checkout into data/restore-pending + restart; `apply_pending` swaps it in before the database opens and keeps the old data. Configuration and restore are desktop-only.
+`backup/mod.rs`: the database in parts (`backup/archive.rs`: every table but `thread_items` as a SQLite file cut in parts, `thread_items` as JSON lines in blocks of 2000 row numbers, and of `events` only the lines Council reads back) + redacted settings + project files/visuals/artifacts, mirrored into a local clone (data/backup/repo, partial clone) and pushed as one commit per backup. The repo must be private (checked through `gh api` every time). Restore = checkout into data/restore-pending + restart; `apply_pending` swaps it in before the database opens and keeps the old data. Configuration and restore are desktop-only.
 
 ### Clone from GitHub (v0.1.21)
 
@@ -524,7 +524,7 @@ Settings is split into sections with a sticky save bar. Chats open at the bottom
 
 ### Sync and devices (v0.1.26–27)
 
-Sync: `backup.rs` tracks changes (`Store::change_count`), syncs 40 s after things go quiet (or every 5 min while busy) and on exit, and pulls newer data at start-up before the database opens (`sync_on_start`) when this computer has no unsynced changes; otherwise it records a conflict the user settles (`sync_resolve`). Per-computer settings (paths, Remote, devices, name) never travel.
+Sync: `backup/mod.rs` tracks changes (`Store::change_count`), syncs 40 s after things go quiet (or every 5 min while busy) and on exit, and pulls newer data at start-up before the database opens (`sync_on_start`) when this computer has no unsynced changes; otherwise it records a conflict the user settles (`sync_resolve`). Per-computer settings (paths, Remote, devices, name) never travel.
 
 Approval policy: `auto_approve` and `github_confirm_writes` are decided on each computer. `redacted_settings` writes the defaults in their place, and `keep_local` (called by `apply_pending`, which every restore, start-up pull and "use the other computer's" goes through) keeps the values here (including "all") and ignores what older backups hold. Defaults apply only where no choice has been saved, as on a new computer; a settings file that can't be read is left as it is. Updates and restarts don't rewrite settings (`startup_settings`). A new setting that widens what runs without asking belongs in both functions.
 
