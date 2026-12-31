@@ -724,6 +724,8 @@ export interface KnowledgeAnswer {
   account: string;
 }
 
+/** How much a backup, or this computer, holds. */
+export interface BackupContents { projects: number; chats: number; threads: number; entries: number }
 export interface BackupState {
   last_at: number | null;
   last_commit: string | null;
@@ -734,11 +736,11 @@ export interface BackupState {
   restored_from: string | null;
   base?: string | null;
   dirty?: boolean;
-  conflict?: { commit: string; message: string; first: boolean } | null;
+  conflict?: { commit: string; message: string; first: boolean; there?: BackupContents | null; here?: BackupContents | null; much_less?: boolean } | null;
   pulled?: string | null;
 }
-export interface BackupStatus { state: BackupState; running: boolean; repo: string; hours: number; media: boolean; sync: boolean; device: string; device_name: string }
-export interface BackupEntry { commit: string; at: number; message: string }
+export interface BackupStatus { problem?: string | null; state: BackupState; running: boolean; repo: string; hours: number; media: boolean; sync: boolean; device: string; device_name: string }
+export interface BackupEntry { commit: string; at: number; message: string; much_less?: boolean; unknown?: boolean }
 
 export interface VoiceStatus { ready: boolean; downloading: boolean; progress: number; error: string | null; model_bytes: number; loaded: boolean }
 

@@ -1446,12 +1446,16 @@ pub struct BackupStatus {
     sync: bool,
     device: String,
     device_name: String,
+    /// Why Council's data isn't backed up as asked; None when it is.
+    problem: Option<String>,
 }
 
 #[tauri::command]
 pub fn backup_status(st: State<'_, Shared>) -> R<BackupStatus> {
     let s = st.settings();
-    Ok(BackupStatus { state: crate::backup::load_state(&st.paths), running: crate::backup::is_running(), device: crate::backup::device_name(&s), device_name: s.device_name.clone(), repo: s.backup_repo, hours: s.backup_hours, media: s.backup_media, sync: s.sync })
+    let (state, running) = (crate::backup::load_state(&st.paths), crate::backup::is_running());
+    let problem = crate::backup::problem(&state, &s, running, crate::store::now_ms());
+    Ok(BackupStatus { state, running, problem, device: crate::backup::device_name(&s), device_name: s.device_name.clone(), repo: s.backup_repo, hours: s.backup_hours, media: s.backup_media, sync: s.sync })
 }
 
 #[tauri::command]
