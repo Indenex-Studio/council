@@ -336,19 +336,27 @@ pub(crate) fn sent_files(item: &Item) -> Vec<String> {
 #[allow(clippy::too_many_arguments)]
 pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<&str>, reply_to: Option<&str>, files: &[ChatFile]) -> Result<()> {
     let prompt = crate::visuals::chat_prompt(&st.paths.data, &with_files(text, files)?, images)?;
-    let project = st.store.project(project_id)?;
+    let mut project = st.store.project(project_id)?;
     if let Some((lead, second, both)) = expected_seats {
         if project.coordinator_account_id.as_ref() != Some(&lead) || project.reviewer_account_id != second || project.both_reply != both {
             bail!("Project seats changed. Check the recipients before attaching images again.");
         }
     }
+    let attempt = crate::outgoing::Attempt::begin(send_id)?;
+    // A coordinator that is moving to another account or starting takes this message right after.
+    let _start = start_lock(project_id).await;
+    let now = st.store.project(project_id)?;
+    if now.reviewer_account_id != project.reviewer_account_id || now.both_reply != project.both_reply {
+        bail!("Project seats changed. Check the recipients before sending again.");
+    }
+    project = now;
+    if let Some(c) = st.store.seat_thread(project_id, "coordinator")? { settle_summary(&st, &c); }
     let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
     let reply = reply_to.map(|id| replied_to(&st, project_id, id)).transpose()?;
     let for_reviewer = mentions_reviewer(text, reviewer_name.as_deref())
         || reply.as_ref().is_some_and(|(i, t)| i.kind == "assistant" && t.kind == "reviewer");
     let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || for_reviewer);
     let to_coordinator = project.both_reply || !to_reviewer;
-    let attempt = crate::outgoing::Attempt::begin(send_id)?;
     let mut seats = vec![];
     for (role, selected) in [("coordinator", to_coordinator), ("reviewer", to_reviewer)] {
         if selected {
@@ -381,16 +389,18 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
             (project.coordinator_account_id.clone(), project.reviewer_account_id.clone(), project.both_reply) {
             bail!("Project seats changed. Check delivery history before retrying.");
         }
+        // Read before this message is in the timeline too.
+        let summary = (t.kind == "coordinator" && has_summary(&st, project_id)).then(|| super::seat_move::Handover::read(&st, t)).transpose()?;
         attempt.deliver(&st.store, &sink, &t.id, &me, text, Some(&chat), async {
             let mut sent = prompt.clone();
             if let Some((i, from)) = &reply { sent.text = format!("{}\n{}", reply_quote(i, from, t), sent.text); }
             if t.kind == "coordinator" {
                 let mut notes = PendingNotes { st: &st, project: project_id, lines: take_notes(&st, project_id) };
-                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{}", joined(&notes.lines), sent.text); }
-                if moved_here(&notes.lines) {
+                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{}", joined(&notes.lines, summary.as_ref()), sent.text); }
+                if let Some(s) = summary.as_ref().filter(|_| moved_here(&notes.lines)) {
                     // The user's own pictures for this message come first.
                     let room = 10usize.saturating_sub(sent.images.len());
-                    sent.images.extend(super::seat_move::images(&st, t).into_iter().take(room));
+                    sent.images.extend(s.images.iter().take(room).cloned());
                 }
                 enqueue(&st, &sink, t, sent).await?;
                 let taken = std::mem::take(&mut notes.lines);
@@ -571,6 +581,11 @@ pub(crate) fn has_notes(st: &AppState, project_id: &str) -> bool {
 
 /// The coordinator took these notes.
 fn delivered(st: &AppState, project_id: &str, notes: &[PendingNote]) {
+    // A new session's summary counts once that session works (see [settle_summary]).
+    let (summary, notes): (Vec<&PendingNote>, Vec<&PendingNote>) = notes.iter().partition(|n| super::seat_move::is_summary(&n.text));
+    if let Some(s) = summary.first() {
+        st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default().handed = Some((*s).clone());
+    }
     let seqs: Vec<i64> = notes.iter().filter_map(|n| n.seq).collect();
     if let Err(e) = st.store.deliver_coordinator_notes(&seqs) {
         eprintln!("council: couldn't record the coordinator's notes as delivered: {e:#}");
@@ -612,6 +627,8 @@ pub(crate) struct Delivery {
     out_told: bool,
     /// See [pass_over].
     passed_over: Vec<String>,
+    /// The summary a new session was started with, until it works.
+    handed: Option<PendingNote>,
 }
 
 #[cfg(test)]
@@ -668,7 +685,7 @@ fn reached(st: &AppState, project_id: &str) {
         }
         // A restart of a failed coordinator counts as delivered; keep its backoff and count until
         // it ends a turn normally (on_status).
-        *d = Delivery { failed_restarts: d.failed_restarts, cut_offs: d.cut_offs, cut_tried: d.cut_tried, cut_since: d.cut_since, cut_told: d.cut_told, retry_at: d.retry_at, ..Default::default() };
+        *d = Delivery { handed: d.handed.take(), failed_restarts: d.failed_restarts, cut_offs: d.cut_offs, cut_tried: d.cut_tried, cut_since: d.cut_since, cut_told: d.cut_told, retry_at: d.retry_at, ..Default::default() };
     }
 }
 
@@ -698,10 +715,43 @@ pub(super) fn moved(st: &AppState, project_id: &str, seq: i64, summary: String) 
         *held = keep;
         stale.iter().filter_map(|n| n.seq).collect()
     };
+    let before = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id);
+    let stale: Vec<i64> = stale.into_iter().chain(before.and_then(|d| d.handed).and_then(|n| n.seq)).collect();
     if let Err(e) = st.store.drop_coordinator_notes(&stale) {
         eprintln!("council: couldn't forget the notes of the coordinator's old session: {e:#}");
     }
-    st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id);
+}
+
+/// Is a summary waiting for the coordinator's new session?
+fn has_summary(st: &AppState, project_id: &str) -> bool {
+    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).get(project_id).is_some_and(|n| moved_here(n))
+}
+
+/// The summary went to a new session. Once that works, the summary has arrived. When it ended
+/// before that, the summary waits again for the next start. True if it does.
+pub(super) fn settle_summary(st: &AppState, c: &Thread) -> bool {
+    let arrived = matches!(c.status.as_str(), "working" | "waiting_for_you" | "idle") && c.session_id.as_deref().is_some_and(|s| !s.is_empty());
+    if !arrived && status::RUNNING.contains(&c.status.as_str()) {
+        return false;
+    }
+    let handed = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&c.project_id).and_then(|d| d.handed.take());
+    let Some(note) = handed else { return false };
+    if arrived {
+        if let Err(e) = st.store.deliver_coordinator_notes(&note.seq.into_iter().collect::<Vec<_>>()) {
+            eprintln!("council: couldn't record the coordinator's summary as delivered: {e:#}");
+        }
+        return false;
+    }
+    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(c.project_id.clone()).or_default().insert(0, note);
+    true
+}
+
+/// One at a time for each project: a move to another account, a start with waiting notes, or a
+/// message from the user. Otherwise a message can find the coordinator half started and fail.
+async fn start_lock(project_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = std::sync::LazyLock::new(Default::default);
+    let lock = LOCKS.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default().clone();
+    lock.lock_owned().await
 }
 
 /// Accounts with usage left that the coordinator can't move to: they aren't signed in.
@@ -726,8 +776,12 @@ fn tell_out(st: &AppState, sink: &Sink, c: &Thread) {
     notify_desktop(st, "Coordinator is out of usage", text);
 }
 
-fn joined(notes: &[PendingNote]) -> String {
-    notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n")
+/// `summary` is what a new session reads in place of the waiting line about its move.
+fn joined(notes: &[PendingNote], summary: Option<&super::seat_move::Handover>) -> String {
+    notes.iter().map(|n| match summary.filter(|_| super::seat_move::is_summary(&n.text)) {
+        Some(s) => format!("{}{}", n.text, s.text),
+        None => n.text.clone(),
+    }).collect::<Vec<_>>().join("\n")
 }
 
 // A failed or cancelled enqueue returns the reserved notes ahead of newer ones.
@@ -849,9 +903,15 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     if super::pause::is(st, &c.project_id) {
         return;
     }
+    let _start = start_lock(&c.project_id).await;
+    if let Ok(t) = st.store.thread(&c.id) {
+        settle_summary(st, &t);
+    }
     // Out of usage with something to do: another account takes over, or the user hears that none can.
     if let Some(t) = st.store.thread(&c.id).ok().filter(|t| super::seat_move::spent(st, t)) {
-        if t.status == "usage_limit" || has_notes(st, &t.project_id) || notices::pending(st, &t.project_id) {
+        // Council starts an idle one only if it was used before and the heartbeat is on.
+        let may_start = has_summary(st, &t.project_id) || (st.settings().heartbeat_minutes > 0 && t.session_id.as_deref().is_some_and(|s| !s.is_empty()));
+        if t.status == "usage_limit" || (may_start && (has_notes(st, &t.project_id) || notices::pending(st, &t.project_id))) {
             match super::seat_move::go(st, sink, &t).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -904,7 +964,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     // replayed), a few times in a row and with a backoff, before Council waits for the user.
     let restart_failed = t.status == "failed" && !legacy_start && (waiting || cut);
     // One that just moved to another account was in use, and goes on whatever the heartbeat.
-    let moved = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).get(&t.project_id).is_some_and(|n| moved_here(n));
+    let moved = has_summary(st, &t.project_id);
     if !moved && (t.session_id.as_deref().unwrap_or("").is_empty() || st.settings().heartbeat_minutes == 0) {
         // Council never starts a coordinator nobody has used, or with the heartbeat off.
         if waiting {
@@ -942,11 +1002,10 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         // Preparing takes a while: a request may have been answered meanwhile.
         notes = retain_current(st, std::mem::take(&mut notes));
         page = notices::take(st, sink, &t);
-        let Some(prompt) = combined_prompt(&notes, &page) else { return Ok(()) };
+        let summary = moved_here(&notes).then(|| super::seat_move::Handover::read(st, &t)).transpose()?;
+        let Some(prompt) = combined_prompt(&notes, summary.as_ref(), &page) else { return Ok(()) };
         let mut prompt: crate::backends::Prompt = prompt.into();
-        if moved_here(&notes) {
-            prompt.images = super::seat_move::images(st, &t);
-        }
+        prompt.images = summary.map(|s| s.images).unwrap_or_default();
         super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(prompt)).await
     }
     .await;
@@ -965,9 +1024,10 @@ pub(crate) fn take_for_tool(st: &AppState, sink: &Sink, coordinator_id: &str) ->
     if notes.is_empty() {
         return None;
     }
+    let summary = moved_here(&notes).then(|| super::seat_move::Handover::read(st, &t).ok()).flatten();
     delivered(st, &t.project_id, &notes);
     show(st, sink, &t.id, &notes);
-    Some(joined(&notes))
+    Some(joined(&notes, summary.as_ref()))
 }
 
 /// `cut`: its last turn lost its connection, so it is told to go on (see [cut_off]).
@@ -992,16 +1052,18 @@ pub(super) async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &T
         notes.insert(0, PendingNote::plain(CUT_OFF.into()));
     }
     let page = notices::take(st, sink, coordinator);
-    let Some(prompt) = combined_prompt(&notes, &page) else { return };
+    let summary = moved_here(&notes).then(|| super::seat_move::Handover::read(st, coordinator).ok()).flatten();
+    let Some(prompt) = combined_prompt(&notes, summary.as_ref(), &page) else { return };
     let sent = super::send_local_registered(st, coordinator, seat, prompt.into());
     finish_notes(st, sink, coordinator, notes, page, sent);
 }
 
-fn combined_prompt(notes: &[PendingNote], page: &Option<notices::Dispatch>) -> Option<String> {
+fn combined_prompt(notes: &[PendingNote], summary: Option<&super::seat_move::Handover>, page: &Option<notices::Dispatch>) -> Option<String> {
     if notes.is_empty() && page.is_none() {
         return None;
     }
-    Some(notes.iter().map(|n| n.text.as_str()).chain(page.iter().map(|p| p.prompt.as_str())).collect::<Vec<_>>().join("\n"))
+    let notes = (!notes.is_empty()).then(|| joined(notes, summary));
+    Some(notes.into_iter().chain(page.iter().map(|p| p.prompt.clone())).collect::<Vec<_>>().join("\n"))
 }
 
 // Both registration and channel send return errors only before acceptance.
@@ -1103,6 +1165,9 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     let is_running = status::RUNNING.contains(&ch.new.as_str());
     if was_running && ch.new == "idle" && (t.kind == "worker" || t.kind == "coordinator") && !t.cloud {
         crate::parking::trigger(st, Some(&t.project_id), "thread", &t.id, std::time::Duration::from_secs(5));
+    }
+    if t.kind == "coordinator" {
+        settle_summary(st, &t);
     }
     match t.kind.as_str() {
         "worker" => {
@@ -1371,6 +1436,9 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     let t = st.store.thread(&d.thread_id)?;
     let it = st.store.add_item(&t.id, "note", "Council", &msg, None, None, None)?;
     emit_item(&sink, &it);
+    let _start = if t.kind == "coordinator" { Some(start_lock(&t.project_id).await) } else { None };
+    // It may have moved to another account meanwhile.
+    let t = st.store.thread(&t.id)?;
     enqueue(&st, &sink, &t, msg.into()).await
 }
 

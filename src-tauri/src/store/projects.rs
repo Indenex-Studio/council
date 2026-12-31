@@ -2163,6 +2163,14 @@ impl Store {
         if (project, thread) != (1, 1) {
             return Ok(None);
         }
+        // Worker news still waiting was addressed to the old account. A store that never had
+        // automatic handoffs on has no such tables.
+        for table in ["optimization_notice", "optimization_delivery"] {
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get::<_, bool>(0))? {
+                tx.execute(&format!("UPDATE {table} SET recipient=?1 WHERE project=?2 AND seat=?3 AND recipient=?4"),
+                    params![to.id, seen.project_id, seen.id, seen.account_id])?;
+            }
+        }
         let seq = super::coordinator_notes::insert_coordinator_note(&tx, &seen.project_id, summary)?;
         tx.commit()?;
         Ok(Some(seq))

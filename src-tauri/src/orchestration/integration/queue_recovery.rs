@@ -914,6 +914,7 @@ async fn busy_coordinator_recovers_a_single_batch_after_restart() {
     st.store
         .set_run_status(&c.id, c.generation, "idle", None)
         .unwrap();
+    st.store.set_thread_session(&c.id, Some("used-before")).unwrap();
     // Every account is out, so none can take over (see `projects::seat_move`).
     for a in st.store.accounts().unwrap() {
         crate::chats::set_limit(&st, &st.sink(), &a.id, true, None);

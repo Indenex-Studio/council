@@ -116,12 +116,12 @@ A coordinator whose account is out of usage moves to one with more than 5% left
 - **Which account.** One of the same provider first, then the other provider, and the second seat's account
   last. Account rules hold. An account that is signed out, or signed in with an API key, is passed over.
 - **What it knows.** Its session can't move. The new one starts with a summary of the project chat, the
-  recent notes and tool calls and the open questions. It waits with the other notes, so a restart or a failed start
-  doesn't lose it. Text files from the chat aren't in it.
+  recent notes and tool calls and the open questions. It counts as delivered only once that session works, so a
+  restart or a failed start doesn't lose it. Text files from the chat aren't in it, nor messages that failed to send.
 - **Afterwards** it stays on the new account until that one runs out. The chat says that it moved, and Seats shows where.
 - **No account left.** It keeps its session and continues once its limit is over, or moves as soon as another
   account has usage again. Meanwhile the project chat shows that, the time if known, and what the workers are doing.
-- A paused project's coordinator stays where it is. The second seat never moves.
+- An idle coordinator that was never used stays where it is, as does any idle one with the heartbeat off, or in a paused project. The second seat never moves.
 
 ## Crashes
 

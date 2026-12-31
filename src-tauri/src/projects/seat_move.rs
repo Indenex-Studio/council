@@ -1,8 +1,8 @@
 //! A coordinator whose account is out of usage goes on with an account that has some left.
 //!
-//! Its session can't move, so the new one starts with a summary of the project chat. That summary
-//! waits like any other note for the coordinator (`coordinator::hold`): it survives a restart, goes
-//! ahead of the notes behind it, and is tried again when a start fails. The account it moves to
+//! Its session can't move, so the new one starts with a summary of the project chat (`Handover`). A
+//! line that says so waits like any other note for the coordinator, ahead of the others, until the new
+//! session works (`coordinator::settle_summary`). So a restart or a failed start doesn't lose it. The account it moves to
 //! becomes the project's coordinator account, as if the user had picked it in Seats. It stays there
 //! until that one runs out too. With no account left it keeps its session and waits, and the
 //! project chat says so (`Out`).
@@ -14,7 +14,7 @@ use anyhow::Result;
 use serde::Serialize;
 use std::sync::Arc;
 
-/// How the summary starts. It is found again by this, also after a restart.
+/// How the waiting line starts. It is found again by this, also after a restart.
 const OPENING: &str = "[Council] You are taking over as this project's coordinator from ";
 /// How much of the chat the summary carries, in characters, newest first.
 const CHAT_CHARS: usize = 24_000;
@@ -100,7 +100,11 @@ pub(super) async fn go(st: &Arc<AppState>, sink: &Sink, c: &Thread) -> Result<bo
     }
     super::wait_stopped(st, &c.id, super::STOP_CONFIRM).await?;
     let old = st.store.account(&from).map(|a| a.name).unwrap_or_else(|_| "another account".into());
-    let text = summary(st, c, &old)?;
+    let text = format!(
+        "{OPENING}{old}. That account is out of usage and its session can't be moved, so this is what you need to go on. \
+         Its workers, reviews, queue, follow-ups and Knowledge are all still there and are yours now.{}",
+        if c.status == "usage_limit" { " Its last turn was cut off in the middle." } else { "" }
+    );
     {
         let workers = st.workers.lock().await;
         if workers.contains_key(&c.id) {
@@ -123,21 +127,28 @@ fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.to_string() } else { format!("{} [cut off here]", text.chars().take(max).collect::<String>()) }
 }
 
-/// The pictures of the user's last message, which go along with the summary.
-pub(super) fn images(st: &AppState, c: &Thread) -> Vec<std::path::PathBuf> {
-    let items = st.store.items(&c.id, None).unwrap_or_default();
-    let ids: Vec<String> = items.iter().rfind(|i| i.kind == "user").and_then(|i| i.data.as_ref())
-        .and_then(|d| serde_json::from_value(d["images"].clone()).ok()).unwrap_or_default();
-    crate::visuals::attachment_paths(&st.paths.data, &ids).unwrap_or_default()
+/// What a session that wasn't there reads: the project chat and what went on since. Written from
+/// the timeline without a model, only as it is sent, so it is right after a failed start too.
+pub(super) struct Handover {
+    pub text: String,
+    /// The pictures of the user's last message.
+    pub images: Vec<std::path::PathBuf>,
 }
 
-/// The project chat for a session that wasn't there. Written from the timeline, without a model.
-fn summary(st: &AppState, c: &Thread, old: &str) -> Result<String> {
-    let items = st.store.items(&c.id, None)?;
-    let mut s = format!(
-        "{OPENING}{old}. That account is out of usage and its session can't be moved, so this is what you need to go on. \
-         Its workers, reviews, queue, follow-ups and Knowledge are all still there and are yours now.\n\nThe project chat so far, oldest first (you are \"Coordinator\"):\n"
-    );
+impl Handover {
+    pub(super) fn read(st: &AppState, c: &Thread) -> Result<Self> {
+        let mut items = st.store.items(&c.id, None)?;
+        // The user was told that these didn't go through, and may send them again.
+        items.retain(|i| !(i.kind == "user" && i.status.as_deref() == Some("failed")));
+        let ids: Vec<String> = items.iter().rfind(|i| i.kind == "user").and_then(|i| i.data.as_ref())
+            .and_then(|d| serde_json::from_value(d["images"].clone()).ok()).unwrap_or_default();
+        let images = crate::visuals::attachment_paths(&st.paths.data, &ids).unwrap_or_default();
+        Ok(Self { text: summary(st, c, &items)?, images })
+    }
+}
+
+fn summary(st: &AppState, c: &Thread, items: &[Item]) -> Result<String> {
+    let mut s = "\n\nThe project chat so far, oldest first (you are \"Coordinator\"):\n".to_string();
     let mut left = CHAT_CHARS;
     let mut lines = vec![];
     for i in items.iter().rev().filter(|i| matches!(i.kind.as_str(), "user" | "assistant")) {
@@ -176,9 +187,6 @@ fn summary(st: &AppState, c: &Thread, old: &str) -> Result<String> {
         s.push_str(&format!("\nQuestions the user still has open. The answers come to you, so don't ask again:\n{}", asked.concat()));
     }
     s.push_str("\nCheck where the work stands (list_workers), then go on. What is listed above as done stands: don't do it twice.");
-    if c.status == "usage_limit" {
-        s.push_str(" The last turn was cut off in the middle.");
-    }
     s.push_str(" If the user's last message has no full answer above, answer it.");
     Ok(s)
 }
