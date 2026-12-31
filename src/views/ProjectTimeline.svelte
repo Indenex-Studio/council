@@ -25,7 +25,7 @@
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
-  import { api, type Item, type Project, type ProjectInput, type SentFile } from "../lib/api.svelte";
+  import { api, onEvent, type Item, type Project, type ProjectInput, type SentFile } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import ThreadText from "../lib/ThreadText.svelte";
@@ -197,6 +197,11 @@
     if (limited === seenLimits) return;
     seenLimits = limited;
     untrack(() => void timeline.refresh());
+  });
+  // So can pausing the project, and resuming it.
+  onMount(() => {
+    const off = onEvent("projects-changed", () => { if (outOfUsage) void timeline.refresh(); });
+    return () => void off.then(f => f());
   });
   const reviewer = $derived(!changingSeat && project.reviewer_account_id && c?.reviewer?.account_id === project.reviewer_account_id ? c.reviewer : null);
   const currentSeat = (id: string) => coordinator?.id === id || reviewer?.id === id;
@@ -612,7 +617,7 @@
     {#if c}<JumpNav {scroller} {visit} rows={items} history={() => historyOf(timeline.loading, timeline.verified, hasOlder)} reveal={() => void timeline.older(true)} />{/if}
   </div>
 
-  {#if outOfUsage}<OutOfUsage projectId={project.id} until={outOfUsage.until} {now} />{/if}
+  {#if outOfUsage}<OutOfUsage projectId={project.id} until={outOfUsage.until} paused={!!outOfUsage.paused} {now} />{/if}
   {#if openDecisions.length}
     <ChatDecisions decisions={openDecisions} canAnswer={() => timeline.canAct} />
   {/if}

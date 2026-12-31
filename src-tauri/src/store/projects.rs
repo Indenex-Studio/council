@@ -2146,8 +2146,8 @@ impl Store {
         Ok(())
     }
     /// Give the project's coordinator another account and leave `summary` for its new session, all or
-    /// nothing. None when the coordinator, or the account the user picked for it, isn't as in `seen`.
-    pub(crate) fn move_coordinator(&self, seen: &Thread, to: &crate::backends::Account, model: Option<&str>, summary: &str) -> Result<Option<i64>> {
+    /// nothing. The waiting note `stale` is about the old session, so it goes. None when the coordinator, or the account the user picked for it, isn't as in `seen`.
+    pub(crate) fn move_coordinator(&self, seen: &Thread, to: &crate::backends::Account, model: Option<&str>, summary: &str, stale: &str) -> Result<Option<i64>> {
         let mut c = self.conn();
         let tx = c.transaction()?;
         let now = now_ms();
@@ -2171,6 +2171,7 @@ impl Store {
                     params![to.id, seen.project_id, seen.id, seen.account_id])?;
             }
         }
+        tx.execute("DELETE FROM coordinator_notes WHERE project_id=?1 AND text=?2", params![seen.project_id, stale])?;
         let seq = super::coordinator_notes::insert_coordinator_note(&tx, &seen.project_id, summary)?;
         tx.commit()?;
         Ok(Some(seq))
