@@ -729,13 +729,19 @@ fn has_summary(st: &AppState, project_id: &str) -> bool {
 
 /// The summary went to a new session. Once that works, the summary has arrived. When it ended
 /// before that, the summary waits again for the next start. True if it does.
-pub(super) fn settle_summary(st: &AppState, c: &Thread) -> bool {
+///
+/// `seen` can be old: a heartbeat pass waits for GitHub after it read the coordinator, which may have
+/// moved since. So it is read again, under the lock that a start needs to record its summary.
+pub(super) fn settle_summary(st: &AppState, seen: &Thread) -> bool {
+    let mut deliveries = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(d) = deliveries.get_mut(&seen.project_id).filter(|d| d.handed.is_some()) else { return false };
+    let Ok(c) = st.store.thread(&seen.id) else { return false };
     let arrived = matches!(c.status.as_str(), "working" | "waiting_for_you" | "idle") && c.session_id.as_deref().is_some_and(|s| !s.is_empty());
     if !arrived && status::RUNNING.contains(&c.status.as_str()) {
         return false;
     }
-    let handed = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&c.project_id).and_then(|d| d.handed.take());
-    let Some(note) = handed else { return false };
+    let Some(note) = d.handed.take() else { return false };
+    drop(deliveries);
     if arrived {
         if let Err(e) = st.store.deliver_coordinator_notes(&note.seq.into_iter().collect::<Vec<_>>()) {
             eprintln!("council: couldn't record the coordinator's summary as delivered: {e:#}");

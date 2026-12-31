@@ -3362,6 +3362,30 @@ done
         end(&st, &c.id).await;
     }
 
+    /// A heartbeat pass can hold a reading of the coordinator from before it moved.
+    #[tokio::test]
+    async fn an_old_reading_does_not_settle_the_summary() {
+        for old in ["idle", "usage_limit"] {
+            let (_t, st, sink, _ev, proj, c, _) = coordinator_with_spare();
+            st.store.set_thread_status(&c.id, old, None).unwrap();
+            let seen = st.store.thread(&c.id).unwrap();
+            assert!(seat_move::go(&st, &sink, &seen).await.unwrap());
+            let mut rx = capture(&st, &st.store.thread(&c.id).unwrap()).await;
+            coordinator::chat_send(st.clone(), sink.clone(), &proj.id, "Are you there?").await.unwrap();
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Send(_))));
+            // The new session is still starting.
+            st.store.set_thread_status(&c.id, "starting", None).unwrap();
+            let kept = || st.store.coordinator_notes().unwrap().iter().filter(|n| seat_move::is_summary(&n.text)).count();
+            assert!(!coordinator::settle_summary(&st, &seen), "{old}: not sent again");
+            assert!(!coordinator::has_notes(&st, &proj.id), "{old}: not sent again");
+            assert_eq!(kept(), 1, "{old}: kept until the session works");
+            st.store.set_thread_session(&c.id, Some("new")).unwrap();
+            st.store.set_thread_status(&c.id, "working", None).unwrap();
+            assert!(!coordinator::settle_summary(&st, &seen));
+            assert_eq!(kept(), 0, "{old}: arrived");
+        }
+    }
+
     /// Council never starts a coordinator that nobody has used, or an idle one with the heartbeat off.
     #[tokio::test]
     async fn an_unused_coordinator_or_one_without_heartbeat_stays() {
