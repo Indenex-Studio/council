@@ -2076,8 +2076,9 @@ const COMPLETION_GRACE: std::time::Duration = std::time::Duration::from_millis(2
 /// After Stop, output is read until none has come for this long. What the launcher had already
 /// written arrives well within it, also when Council was too busy to have read it yet.
 const STOP_QUIET: std::time::Duration = std::time::Duration::from_millis(50);
-/// A launcher that keeps writing can't hold off Stop for longer than this.
-const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// A launcher that keeps writing can't hold off Stop for longer than this. With the two waits of
+/// 2 seconds that can follow, a stop stays within the 5 seconds its callers give it.
+const STOP_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// None means Stop won before spawn, or found a completion that is now
 /// recorded, read or still waiting to be. Any other stop after spawn leaves delivery uncertain. The
@@ -2385,9 +2386,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Some(Cmd::Send(_) | Cmd::CloudWake | Cmd::CloudRelease) => {},
                 Some(Cmd::Stop) | None => {
                     stopping = true;
-                    if completion.is_some() { break; }
-                    // The result may be written but not read yet. Read what is waiting
-                    // before ending the launcher, whose output then says nothing more.
+                    // The result, or a task ID that contradicts it, may be written but not read yet.
+                    // Read what is waiting before ending the launcher, whose output then says nothing more.
                     stop_by = tokio::time::Instant::now() + STOP_LIMIT;
                 }
                 Some(Cmd::Interrupt) => {
@@ -2398,14 +2398,10 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         }
     }
     if stopping {
-        if eof && exit.is_some() {
-            // Nothing of it is left, and its process ID may be another's by now.
-            group.0 = None;
-        } else {
-            // A launcher that ignores SIGTERM must not hold the seat.
-            // Dropping the group then kills whatever is left.
-            terminate(pid);
-        }
+        // Also when the launcher has just exited: it can leave processes behind.
+        // One that ignores SIGTERM must not hold the seat. Dropping the group
+        // then kills whatever is left.
+        terminate(pid);
         if completion.is_none() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
             ctx.flush_raw();

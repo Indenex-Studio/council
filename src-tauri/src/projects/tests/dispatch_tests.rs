@@ -532,39 +532,71 @@ async fn codex_cloud_stop_reads_a_waiting_result_first() {
         ("stopped-with-result", "cloud_sent", "completed"),
         // A second task ID in what is waiting still rules the result out.
         ("stopped-with-conflict", "cloud_uncertain", "failed"),
+        // Also when Council had read the result, and was about to record it.
+        ("stopped-after-result", "cloud_uncertain", "failed"),
+        // The launcher exits by itself as it is stopped, and leaves a process behind.
+        ("stopped-as-it-exits", "cloud_sent", "completed"),
         // Endless output holds no result, and doesn't hold off Stop.
         ("stopped-while-writing", "cloud_uncertain", "stopped"),
     ] {
-        let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
-        fake_launcher(dir.path());
-        let launch = worker::CloudLaunch {
-            program: fake("fake_codex_cloud.sh").into(),
-            account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
-            cwd: dir.path().to_owned(), env: None, model: None,
-        };
-        worker::spawn_cloud(st.clone(), sink, t.id.clone(), t.generation,
-            launch, Some(prompt.into()), false).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !dir.path().join("started").exists() { tokio::time::sleep(Duration::from_millis(5)).await; }
-        }).await.unwrap();
-        {
-            // This test has one thread. Until the next await, the worker's loop can't run.
-            let workers = st.workers.lock().await;
-            fs::write(dir.path().join("go"), "").unwrap();
-            let waited = std::time::Instant::now();
-            while !dir.path().join("written").exists() {
-                assert!(waited.elapsed() < Duration::from_secs(5), "{prompt}: nothing was written");
-                std::thread::sleep(Duration::from_millis(5));
+        let mut tries = 0;
+        loop {
+            let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+            fake_launcher(dir.path());
+            let launch = worker::CloudLaunch {
+                program: fake("fake_codex_cloud.sh").into(),
+                account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+                cwd: dir.path().to_owned(), env: None, model: None,
+            };
+            worker::spawn_cloud(st.clone(), sink, t.id.clone(), t.generation,
+                launch, Some(prompt.into()), false).await.unwrap();
+            let mut before = std::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !dir.path().join("started").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    if !dir.path().join("started").exists() { before = std::time::Instant::now(); }
+                }
+            }).await.unwrap();
+            // Time to read the result. When it isn't enough, the case is the one before it.
+            if prompt == "stopped-after-result" { tokio::time::sleep(Duration::from_millis(30)).await; }
+            {
+                // This test has one thread. Until the next await, the worker's loop can't run.
+                let workers = st.workers.lock().await;
+                fs::write(dir.path().join("go"), "").unwrap();
+                let waited = std::time::Instant::now();
+                while !dir.path().join("written").exists() {
+                    assert!(waited.elapsed() < Duration::from_secs(5), "{prompt}: nothing was written");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if prompt == "stopped-after-result" && before.elapsed() > Duration::from_millis(150) {
+                    // A slow computer: Council can be due to record the result by now. Try again.
+                    drop(workers);
+                    stop_and_wait(&st, &t.id).await;
+                    tries += 1;
+                    assert!(tries < 50, "{prompt}: the result was always due first");
+                    continue;
+                }
+                workers[&t.id].send(worker::Cmd::Stop).unwrap();
             }
-            workers[&t.id].send(worker::Cmd::Stop).unwrap();
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while is_running(&st, &t.id).await { tokio::time::sleep(Duration::from_millis(10)).await; }
+            }).await.unwrap_or_else(|_| panic!("{prompt}: Stop was held off"));
+            wait_for_delivery(&st, &t.id, prompt, delivery).await;
+            let ended: Option<String> = st.store.conn().query_row("SELECT end FROM codex_turns", [], |r| r.get(0)).unwrap();
+            assert_eq!(ended.as_deref(), Some(end), "{prompt}");
+            assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap().lines().count(), 1);
+            if let Ok(pid) = fs::read_to_string(dir.path().join("descendant")) {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    // A killed orphan can stay a zombie until its new parent reaps it.
+                    while fs::read_to_string(format!("/proc/{}/stat", pid.trim())).is_ok_and(|s|
+                        !s.rsplit(") ").next().unwrap_or_default().starts_with(['Z', 'X']))
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap_or_else(|_| panic!("{prompt}: a process was left behind"));
+            }
+            break;
         }
-        tokio::time::timeout(Duration::from_secs(4), async {
-            while is_running(&st, &t.id).await { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.unwrap_or_else(|_| panic!("{prompt}: Stop was held off"));
-        wait_for_delivery(&st, &t.id, prompt, delivery).await;
-        let ended: Option<String> = st.store.conn().query_row("SELECT end FROM codex_turns", [], |r| r.get(0)).unwrap();
-        assert_eq!(ended.as_deref(), Some(end), "{prompt}");
-        assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap().lines().count(), 1);
     }
 }
 
