@@ -40,12 +40,14 @@
     el.value = String(minutes);
   }
 
-  type Fact = "worked" | "completed" | "pushed";
-  const FACTS: readonly [Fact, string][] = [["worked", "Worked on"], ["completed", "Completed"], ["pushed", "Pushed"]];
+  type Fact = "worked" | "completed" | "merged" | "pushed";
+  const FACTS: readonly [Fact, string][] = [["worked", "Worked on"], ["completed", "Completed"], ["merged", "Merged"], ["pushed", "Pushed"]];
+  /** A merge doesn't complete a card by itself, so it has a number of its own. */
+  const did = (i: RecentItem, f: Fact) => f === "merged" ? !!i.pushed?.merged : !!i[f];
   let only = $state<Fact | null>(null);
   const written = $derived(summaries[project.id]);
   const items = $derived(recent?.items ?? []);
-  const list = $derived(only ? items.filter(i => i[only!]) : items);
+  const list = $derived(only ? items.filter(i => did(i, only!)) : items);
   const cardOf = (i: RecentItem) => plan.cards.find(c => c.id === i.card);
   const partOf = (i: RecentItem) => plan.parts.find(p => p.id === cardOf(i)?.part)?.title;
   function open(i: RecentItem, from: HTMLElement) {
@@ -66,7 +68,7 @@
 {#if recent?.problem}<p class="warn" role="status">{recent.problem}</p>{/if}
 {#if recent}
   <div class="facts" role="group" aria-label="Show only" class:old={shown !== minutes}>
-    {#each FACTS as [id, name]}<button aria-pressed={only === id} onclick={() => (only = only === id ? null : id)}><strong>{items.filter(i => i[id]).length}</strong>{name}</button>{/each}
+    {#each FACTS as [id, name]}<button aria-pressed={only === id} onclick={() => (only = only === id ? null : id)}><strong>{items.filter(i => did(i, id)).length}</strong>{name}</button>{/each}
   </div>
   {#if items.length || written}
     <section class="summary" aria-label="Summary" aria-busy={!!written?.busy}>
@@ -110,7 +112,7 @@
   input { width: 84px; min-height: 38px; border-radius: 10px; }
   .bad { color: var(--bad); }
   .warn { margin: 0 0 14px; color: var(--warn); }
-  .facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 900px; margin-bottom: 16px; }
+  .facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; max-width: 900px; margin-bottom: 16px; }
   .facts button { display: grid; gap: 2px; padding: 12px 18px 14px; border-radius: 14px; background: var(--surface); text-align: left; color: var(--muted); }
   .facts strong { font-size: 32px; line-height: 1.1; font-weight: 700; color: var(--text); }
   .facts button[aria-pressed="true"] { border-color: var(--accent); background: var(--selected); }
@@ -137,5 +139,5 @@
   .chip.done { background: var(--ok); color: var(--surface); font-weight: 600; }
   .chip.pushed { background: var(--selected); }
   .none { max-width: 60ch; margin: 0 6px; color: var(--muted); }
-  @container (max-width: 620px) { .views { flex-wrap: wrap; } .facts button { padding: 10px 12px; } .facts strong { font-size: 26px; } }
+  @container (max-width: 620px) { .views { flex-wrap: wrap; } .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts button { padding: 10px 12px; } .facts strong { font-size: 26px; } }
 </style>

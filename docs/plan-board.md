@@ -78,6 +78,7 @@ again with its form. Saving and Cancel end it, and so does closing or reloading 
 | --- | --- |
 | Worked on | A worker on the card wrote or used a tool in that time. A Claude web worker counts when it checks in, because Council can't read its session. Its reviewer and the workers on its parts count too |
 | Completed | The card moved to Completed in that time, or its issue was closed on GitHub as completed, and it is still in Completed |
+| Merged | The pull request of one of its workers was merged in that time. These are among the pushed ones too. It counts cards, and workers without a card, not pull requests: two merged pull requests on one card show as 1 |
 | Pushed | A push to the branch of one of its workers, or the merge of its pull request, as GitHub lists them |
 
 - The line below a title is the first line of the last thing its worker said.
@@ -86,7 +87,8 @@ again with its form. Saving and Cancel end it, and so does closing or reloading 
   the coordinator's account first, with Claude's small model or ChatGPT's low effort, and another account when that one is at its
   limit. It reads up to four of the last messages of each worker on a card, 60,000 characters in all, and runs without tools.
   The text stays until you write a new one or close Council. A model can get things wrong, so the cards stay below it.
-- Work without a card is listed as **Not on the board**, and opens its worker.
+- A merge completes a card only while **Council keeps this board up to date** is on, or when it closes the card's issue. Otherwise merged work can still be in Planned.
+- Work without a card can be merged, but never completed. It is listed as **Not on the board**, and opens its worker.
 - When GitHub can't be asked, the rest is still shown, with a line that says what may be missing.
 - A card that someone drags to Done on GitHub itself, without closing its issue, isn't listed as completed: GitHub doesn't say when that happened.
 - When Council was closed for a while, a card counts as completed when Council noticed, unless its merge is in the chosen time too.

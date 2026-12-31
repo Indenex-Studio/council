@@ -510,6 +510,14 @@ pub(crate) fn round(store: &Store, reviewer: &str) -> Result<Option<Round>> {
         |r| Ok(Round { target: r.get(0)?, sha: r.get(1)?, focused: r.get::<_, String>(2)? == "focused", since: r.get(3)? })).optional()?)
 }
 
+/// Every reviewer that was started for a round, with the worker it looks at.
+pub(crate) fn round_targets(store: &Store) -> Result<Vec<(String, String)>> {
+    let c = store.conn();
+    let mut q = c.prepare("SELECT reviewer_id,thread_id FROM review_rounds")?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Reviewers of this worker at `sha`, oldest first.
 pub(crate) fn reviewers_at(store: &Store, thread: &str, sha: &str) -> Result<Vec<String>> {
     let c = store.conn();

@@ -554,15 +554,19 @@ it("sums up what was worked on, completed and pushed in the time that was chosen
     item({ card: "c1", number: 1, title: "Rain sounds", worked: { at: 1, workers: [4, 6], said: "It rains now" }, pushed: { at: 1, times: 3, merged: null } }),
     item({ card: "c2", number: 2, title: "Reed baskets", completed: { at: 1, why: "Pull request 9 was merged" }, pushed: { at: 1, times: 0, merged: 9 } }),
     item({ thread: "t9", title: "Look around", worked: { at: 1, workers: [9], said: "" } }),
+    item({ thread: "t8", title: "Faster checks", pushed: { at: 1, times: 1, merged: 12 } }),
   ], "GitHub is slow"));
   await press("Recent work");
   expect(read).toHaveBeenLastCalledWith("p", 60);
-  expect([...target.querySelectorAll(".facts button")].map(b => b.textContent)).toEqual(["2Worked on", "1Completed", "2Pushed"]);
+  expect([...target.querySelectorAll(".facts button")].map(b => b.textContent)).toEqual(["2Worked on", "1Completed", "2Merged", "3Pushed"]);
   const text = target.querySelector("ol")!.textContent!;
   for (const t of ["It rains now", "Pushed 3 times", "T4, T6", "#1 · The marsh", "Merged #9", "Not on the board"]) expect(text).toContain(t);
   expect(target.querySelector(".warn")!.textContent).toBe("GitHub is slow");
   target.querySelectorAll<HTMLElement>(".facts button")[1].click(); await settle();
   expect([...target.querySelectorAll("ol .top strong")].map(e => e.textContent)).toEqual(["Reed baskets"]);
+  // Merged work counts there whether or not its card is completed.
+  target.querySelectorAll<HTMLElement>(".facts button")[2].click(); await settle();
+  expect([...target.querySelectorAll("ol .top strong")].map(e => e.textContent)).toEqual(["Reed baskets", "Faster checks"]);
   await press("15 minutes");
   expect(read).toHaveBeenLastCalledWith("p", 15);
   const own = target.querySelector<HTMLInputElement>(".times input")!;

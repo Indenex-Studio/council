@@ -147,7 +147,9 @@ pub async fn get(st: &AppState, project: &str, minutes: i64) -> Result<Recent> {
     // What belongs to one card, or to one worker without a card.
     let threads: Vec<_> = st.store.threads(Some(project))?.into_iter().filter(|t| t.kind == "worker").collect();
     let by_id: HashMap<&str, &crate::store::Thread> = threads.iter().map(|t| (t.id.as_str(), t)).collect();
-    let targets = st.store.review_targets()?;
+    let mut targets = st.store.review_targets()?;
+    // A review on this computer can be missing there. Its round names the worker too.
+    targets.extend(crate::projects::delivery::round_targets(&st.store)?);
     let mut card_by_worker: HashMap<&str, usize> = HashMap::new();
     let mut card_by_number: HashMap<i64, usize> = HashMap::new();
     for (i, c) in plan.cards.iter().enumerate() {
