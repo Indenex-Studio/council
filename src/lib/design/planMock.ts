@@ -116,10 +116,28 @@ function recent(minutes: number): Recent {
   }).sort((a, b) => b.at - a.at);
   return { since, until, items, problem: null };
 }
+const SUMMARY = `Fishing works for the first time: the float dips and the line can break. One question about the herons waits for you.
+
+**Needs you**
+- Should herons fly off when the player runs, or only when they come close? Their animations wait for your answer. (#36)
+
+**Finished**
+- Reed baskets hold ten items, and old saves keep what is in them. (#31)
+
+**Still being worked on**
+- Bees leave at first light and come back before the rain. The change is being reviewed. (#35)
+- Stall prices no longer jump after loading. It is checked and waits to be merged. (#33)
+- Fishing with a hand line can be tried, and is still being tuned. (#39)
+- Recording rain sounds waits for other work. (#40)`;
 const SAID: Record<number, string> = { 39: "The float dips now, and the line breaks when you pull too early.", 36: "Should herons fly off when the player runs, or only when they come close?", 35: "Bees leave at first light and are back before the rain.", 33: "Prices are saved with the day they belong to, so loading no longer rolls them again.", 31: "Reed baskets hold ten items, and old saves keep what is in them." };
 export async function mockPlan(cmd: string, a: Record<string, unknown>, changed: () => void): Promise<unknown> {
   switch (cmd) {
     case "design_plan": return plan;
+    case "design_plan_summary": {
+      await new Promise(done => setTimeout(done, 1500));
+      const r = recent(Number(a.minutes));
+      return { text: SUMMARY, account: "Claude", since: r.since, until: r.until, cards: r.items.length, left_out: 0, problem: null };
+    }
     case "design_plan_recent": return recent(Number(a.minutes));
     case "design_plan_set": plan = { ...plan, auto: !!a.auto, lanes: a.lanes as Plan["lanes"] ?? plan.lanes }; return plan;
     case "design_plan_add": {

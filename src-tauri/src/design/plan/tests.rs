@@ -677,6 +677,13 @@ async fn recent_work_counts_a_review_for_what_it_reviews_and_does_without_github
     let r = recent::get(&f.st, &f.p, 60).await.unwrap();
     let worked = r.items[0].worked.as_ref().unwrap();
     assert_eq!((worked.said.as_str(), worked.workers.as_slice()), ("Fixed both", &[1, 2][..]));
+    // A review on this computer: its task names no worker, only its round does.
+    let local = f.worker("Review Fishing again", None, "read_only");
+    f.st.store.conn().execute("INSERT INTO orchestration_tasks(id,body) VALUES(?1,'{}')", [&local]).unwrap();
+    f.st.store.conn().execute("INSERT INTO review_rounds VALUES(?1,?2,'abc','full',NULL,1)", params![local, w]).unwrap();
+    f.said(&local, "assistant", "Both are fixed", 1);
+    let r = recent::get(&f.st, &f.p, 60).await.unwrap();
+    assert_eq!((r.items.len(), r.items[0].worked.as_ref().unwrap().workers.as_slice()), (1, &[1, 2, 3][..]));
 }
 
 #[tokio::test]
@@ -1027,4 +1034,102 @@ async fn what_a_person_closed_or_completed_stays_so() {
     f.pass().await;
     f.pass().await;
     assert_eq!(f.card(whole).await.lane, Some("done"));
+}
+
+#[tokio::test]
+async fn a_summary_reads_what_happened_and_runs_a_small_model() {
+    use crate::backends::turn::tests::fake_cli;
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.is(&w, "working");
+    f.pass().await;
+    f.said(&w, "assistant", "An old word", 90);
+    f.said(&w, "assistant", "The first try didn't work", 30);
+    f.said(&w, "assistant", &format!("The line breaks now. {}", "z".repeat(9_000)), 20);
+    f.said(&w, "tool", "secret tool output", 10);
+    // Merged, while the card stays where it is: the board may be moved by hand only.
+    f.set(&w, "pr_url", "https://github.com/X/H/pull/52");
+    f.change(|v| v["closed"] = json!([{"number": 52, "closed_at": recent::iso(now_ms()), "pull_request": {"html_url": "https://github.com/X/H/pull/52", "merged_at": recent::iso(now_ms() - 60_000)}}]));
+    let Fix { dir, st, p } = f;
+    let sample = format!("{}/../docs/samples/claude-chat.jsonl", env!("CARGO_MANIFEST_DIR"));
+    let seen = dir.path().join("seen");
+    let claude = fake_cli(dir.path(), "claude", &format!("printf '%s\\n' \"$@\" > '{0}.args'; cat > '{0}'; cat '{sample}'", seen.display()));
+    st.settings.write().unwrap().claude_path = claude.display().to_string();
+    let name = st.store.accounts().unwrap()[0].name.clone();
+    let st = Arc::new(st);
+    let s = summary::get(&st, &p, 60).await.unwrap();
+    assert_eq!((s.account.as_str(), s.cards, s.left_out, s.problem), (name.as_str(), 1, 0, None));
+    assert!(!s.text.is_empty());
+    let (args, read) = (std::fs::read_to_string(dir.path().join("seen.args")).unwrap(), std::fs::read_to_string(&seen).unwrap());
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[args.iter().position(|a| *a == "--model").unwrap() + 1], "haiku");
+    assert!(!args.contains(&"--effort"));
+    let at = |t: &str| read.find(t).unwrap_or_else(|| panic!("{t:?} isn't in: {read}"));
+    assert!(at("State now: In progress") < at("Its changes were merged in this time\n") && at("Its changes were merged in this time\n") < at("The line breaks now.") && at("The line breaks now.") < at("The first try didn't work"));
+    assert!(read.contains(&format!("#{n} Fishing line")) && !read.contains("An old word") && !read.contains("secret tool output"));
+    assert!(read.matches('z').count() < 2_000, "long messages are cut");
+    // Nothing happened, so no model is started.
+    std::fs::remove_file(&seen).unwrap();
+    assert!({ st.store.conn().execute("DELETE FROM thread_items", []).unwrap(); std::fs::write(dir.path().join("fail-api"), "").unwrap(); summary::get(&st, &p, 5).await }.unwrap_err().to_string().contains("Nothing happened"));
+    assert!(!seen.exists());
+}
+
+/// A stand-in for Claude that keeps what it was asked, and the notes in it.
+async fn notes(f: Fix, minutes: i64) -> (summary::Summary, String) {
+    let sample = format!("{}/../docs/samples/claude-chat.jsonl", env!("CARGO_MANIFEST_DIR"));
+    let seen = f.path().join("seen");
+    let claude = crate::backends::turn::tests::fake_cli(f.path(), "claude", &format!("cat > '{}'; cat '{sample}'", seen.display()));
+    f.st.settings.write().unwrap().claude_path = claude.display().to_string();
+    let Fix { dir: _dir, st, p } = f;
+    let s = summary::get(&Arc::new(st), &p, minutes).await.unwrap();
+    let all = std::fs::read_to_string(seen).unwrap();
+    (s, all[all.find("<notes>\n").unwrap() + 8..all.find("\n</notes>").unwrap()].to_string())
+}
+
+#[tokio::test]
+async fn a_summary_hears_every_open_question_and_approval() {
+    // The board may be moved by hand, and the turn that asked may have ended.
+    for (auto, status) in [(true, "waiting_for_you"), (false, "waiting_for_you"), (true, "idle")] {
+        let f = fix(&FOUR);
+        f.on().await;
+        let n = f.feature().await;
+        if !auto { set(&f.st, &f.p, false, Columns::new()).await.unwrap(); }
+        let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+        f.said(&w, "assistant", "The rod is drawn", 20);
+        // It did nothing in this time, but it still waits.
+        let old = f.worker("Herons", None, "edit_in_worktree");
+        let boss = f.st.store.create_thread_kind(&f.p, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap().id;
+        let ask = |t: &str, q: &str| f.st.store.add_decision(&f.p, t, "x", q, &["Yes".into(), "No".into()], None).unwrap();
+        ask(&w, "Should the line\nbreak?");
+        ask(&old, "Do herons fly off?");
+        ask(&boss, "Which comes first?");
+        let answered = ask(&w, "Is it answered?");
+        f.st.store.answer_decision(&answered.id, "Yes").unwrap();
+        f.st.store.add_item(&old, "approval", "Bash", "curl -H 'token: hush'", None, Some("open"), Some("r")).unwrap();
+        f.is(&w, status);
+        f.pass().await;
+        let (_, read) = notes(f, 60).await;
+        let (waits, work) = read.split_once("## The work").unwrap();
+        for line in [format!("- #{n} Fishing line asks: Should the line break?"), "Herons asks: Do herons fly off?".into(), "- The coordinator asks: Which comes first?".into(), "Herons asks for permission to use Bash".into()] {
+            assert!(waits.contains(&line), "{line:?} isn't in: {read}");
+        }
+        assert!(work.contains("The rod is drawn") && !read.contains("hush") && !read.contains("Is it answered?"), "{read}");
+    }
+}
+
+#[tokio::test]
+async fn a_summary_keeps_to_its_size() {
+    let f = fix(&FOUR);
+    f.on().await;
+    for i in 0..160 {
+        let w = f.worker(&format!("{i} {}", "t".repeat(110)), None, "edit_in_worktree");
+        for m in 1..5 { f.said(&w, "assistant", &"w".repeat(3000), m); }
+        f.st.store.add_decision(&f.p, &w, "x", &"q".repeat(900), &["Yes".into(), "No".into()], None).unwrap();
+    }
+    let (s, read) = notes(f, 60).await;
+    let size = read.chars().count();
+    assert!(size <= 60_100 && size > 50_000, "{size}");
+    assert!(read.contains(" more\n") && s.cards + s.left_out == 160 && s.left_out > 0, "{} {}", s.cards, s.left_out);
 }

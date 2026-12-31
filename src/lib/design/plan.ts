@@ -173,6 +173,8 @@ export interface RecentItem {
   at: number;
 }
 export interface Recent { since: number; until: number; items: RecentItem[]; problem: string | null }
+/** A model's words about the same work, in Markdown. The shape is the one in src-tauri/src/design/plan/summary.rs. */
+export interface Summary { text: string; account: string; since: number; until: number; cards: number; left_out: number; problem: string | null }
 export const MOST_MINUTES = 1440;
 /** "45 minutes", "2 hours", "hour". It follows "in the last". */
 export function span(minutes: number): string {

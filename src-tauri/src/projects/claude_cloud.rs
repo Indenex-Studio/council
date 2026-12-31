@@ -310,22 +310,39 @@ fn clean(dir: &Path, repo: &str, base: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
+/// Downloads for one launch attempt while merges keep landing on the base. After these the launch
+/// goes back to the queue.
+const MOVED_TRIES: usize = 2;
+
 /// A fresh checkout of the base on GitHub to launch from, and its commit. Only reads GitHub.
+///
+/// The download takes minutes in a large repository, and a merge may land on the base meanwhile.
+/// The session starts from GitHub's newest commit and is told to stop on any other, so an outdated
+/// download is made again. It used to fail the launch for good, more often the more was merged.
 async fn checkout(st: &AppState, slot: &LaunchSlot, repo: &str, base: &str, branch: &str, continues: bool) -> Result<(tempfile::TempDir, String)> {
-    let dir = slot.fresh()?;
-    let path = dir.path().to_str().context("Invalid launcher path")?;
-    let clone = ["repo", "clone", repo, path, "--", "--depth", "1", "--single-branch", "--branch", base].map(String::from);
-    github::gh_within(st, &clone, CLONE_LIMIT).await?;
-    let expected = github::branch_head(st, repo, base)
-        .await?
-        .filter(|v| sha(v))
-        .context("Missing GitHub base commit")?;
-    ensure!(
-        continues || github::branch_head(st, repo, branch).await?.is_none(),
-        "Claude worker branch already exists on GitHub"
-    );
-    Ok((dir, expected))
+    for _ in 0..MOVED_TRIES {
+        let dir = slot.fresh()?;
+        let path = dir.path().to_str().context("Invalid launcher path")?;
+        let clone = ["repo", "clone", repo, path, "--", "--depth", "1", "--single-branch", "--branch", base].map(String::from);
+        github::gh_within(st, &clone, CLONE_LIMIT).await?;
+        let expected = github::branch_head(st, repo, base)
+            .await?
+            .filter(|v| sha(v))
+            .context("Missing GitHub base commit")?;
+        ensure!(
+            continues || github::branch_head(st, repo, branch).await?.is_none(),
+            "Claude worker branch already exists on GitHub"
+        );
+        if git::git(dir.path(), &["rev-parse", "HEAD"])?.trim() == expected {
+            return Ok((dir, expected));
+        }
+    }
+    // `autopilot::may_pass` knows these words.
+    anyhow::bail!("{base} {BASE_MOVED} while it was being downloaded for this launch")
 }
+
+/// Nothing is wrong with the launch: it only has to be tried again.
+pub(super) const BASE_MOVED: &str = "kept moving on GitHub";
 
 pub async fn create(
     st: &AppState,
