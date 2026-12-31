@@ -84,7 +84,7 @@ the app does. It takes less than a minute and runs in every proof, so also in th
 | It rests after an answer that comes when its turn has ended, and hears the next note | It stayed on "working" for 14.5 hours |
 | Four cloud workers started at once all launch, with 300 entries of finished work in the queue | Nothing that had to queue started once 256 entries were open |
 | Something is merged while the first of them downloads the repository | That launch failed for good |
-| One full heartbeat ends within 10 seconds | It took 17 seconds here in 0.7.0, and comes every 30 |
+| One full heartbeat ends within 15 seconds | It took 16 to 24 seconds in 0.7.0, and comes every 30 |
 
 The report shows how long each step took. A time that creeps up towards its limit is a warning before it fails.
 Every step runs even when an earlier one failed, so one run names everything that is wrong.

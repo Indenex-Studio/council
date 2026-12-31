@@ -96,7 +96,12 @@ async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
     // What each card's own workers and pull requests say. None: not known yet, so it isn't moved on a guess.
     let mut said: HashMap<i64, Option<(&'static str, String)>> = HashMap::new();
     let mut due: Vec<Due> = vec![];
-    for (number, workers) in work {
+    for (number, mut workers) in work {
+        // An archived worker whose pull request was closed too was given up.
+        workers.retain(|w| !w.archived || w.pr_url.as_ref().and_then(|u| pulls.get(u)).is_none_or(|s| s != "CLOSED"));
+        if workers.is_empty() {
+            continue;
+        }
         let list: Vec<lanes::Work> = workers.iter().map(|w| lanes::Work { number: w.number, stage: w.stage.clone(), pr_url: w.pr_url.clone(), read_only: w.read_only }).collect();
         // By its labels, the kind says whether a card can be completed without code.
         let labels = on_board(number).map(|c| &c.labels).or(rows.iter().find(|r| r.number == Some(number)).map(|r| &r.labels));
@@ -200,6 +205,7 @@ const REOPENED: i64 = 3;
 async fn undo_closing(st: &AppState, p: &Place, board: &mut Board, rows: &[Row], open: &Open, cards: &HashMap<i64, Vec<Option<&'static str>>>) -> Result<bool> {
     let columns = lanes::columns(&kept(st, &p.project.id)?.lanes, &names(board));
     let mut any = false;
+    let mut opened: Vec<&Row> = rows.iter().filter(|r| r.closed == Some(REOPENED) && r.retry_at <= now_ms()).collect();
     for i in 0..board.cards.len() {
         let c = board.cards[i].clone();
         let Some(r) = rows.iter().find(|r| r.number.is_some() && r.number == c.number).filter(|_| c.kind == "issue" && in_repo(&c, &p.repo)) else { continue };
@@ -216,9 +222,10 @@ async fn undo_closing(st: &AppState, p: &Place, board: &mut Board, rows: &[Row],
         if r.retry_at > now_ms() || !(late || (shut && !leave && matches!(r.closed, None | Some(REOPENED)))) {
             continue;
         }
+        opened.retain(|o| o.id != r.id);
         let done = async {
             if shut && !github::closed_by_code(st, &p.repo, number).await? {
-                st.store.conn().execute("UPDATE plan_cards SET closed=2 WHERE id=?1", [&r.id])?;
+                st.store.conn().execute("UPDATE plan_cards SET closed=2, error=NULL, retry_at=0, tries=0 WHERE id=?1", [&r.id])?;
                 return anyhow::Ok(false);
             }
             // GitHub may have moved it to its last column too. It goes back before the issue is opened: while that is
@@ -232,7 +239,7 @@ async fn undo_closing(st: &AppState, p: &Place, board: &mut Board, rows: &[Row],
                 p.going(st)?;
                 github::reopen_issue(st, &p.repo, number).await?;
             }
-            st.store.conn().execute("UPDATE plan_cards SET closed=?2 WHERE id=?1", params![r.id, shut.then_some(REOPENED)])?;
+            st.store.conn().execute("UPDATE plan_cards SET closed=?2, error=NULL, retry_at=0, tries=0 WHERE id=?1", params![r.id, shut.then_some(REOPENED)])?;
             Ok(back || shut)
         };
         match done.await {
@@ -251,6 +258,10 @@ async fn undo_closing(st: &AppState, p: &Place, board: &mut Board, rows: &[Row],
                 failed(st, &r.id, &e);
             }
         }
+    }
+    // Its work was finished meanwhile, or it left the board: there is nothing to look out for any more.
+    for r in opened {
+        st.store.conn().execute("UPDATE plan_cards SET closed=NULL WHERE id=?1", [&r.id])?;
     }
     Ok(any)
 }

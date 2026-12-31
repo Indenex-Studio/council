@@ -40,6 +40,9 @@ pub struct Worker {
     pub pr_url: Option<String>,
     #[serde(skip)]
     pub read_only: bool,
+    /// Put away by a person. Only its pull request still counts, and the card doesn't show it.
+    #[serde(skip)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -332,10 +335,11 @@ fn workers(st: &AppState, project: &str, rows: &[Row]) -> Result<HashMap<i64, Ve
     let threads = st.store.threads(Some(project))?;
     let cards: HashMap<&str, i64> = rows.iter().filter_map(|r| Some((r.thread_id.as_deref()?, r.number?))).collect();
     let mut out: HashMap<i64, Vec<Worker>> = HashMap::new();
-    for t in tasks.into_iter().filter(|t| !t.archived && t.review_of.is_none()) {
+    // Putting a worker away doesn't change what became of it: one that came to nothing still gives way to a later one.
+    for t in tasks.into_iter().filter(|t| (!t.archived || t.pr_url.is_some()) && t.review_of.is_none()) {
         let Some(thread) = threads.iter().find(|x| x.id == t.id && !is_review(x)) else { continue };
         if let Some(n) = thread.issue.or_else(|| cards.get(t.id.as_str()).copied()) {
-            out.entry(n).or_default().push(Worker { id: t.id, number: t.number, title: t.title, stage: t.stage.into(), pr_url: t.pr_url, read_only: thread.profile == "read_only" });
+            out.entry(n).or_default().push(Worker { id: t.id, number: t.number, title: t.title, stage: if t.archived && !matches!(t.stage, "failed" | "stopped") { "done" } else { t.stage }.into(), pr_url: t.pr_url, read_only: thread.profile == "read_only", archived: t.archived });
         }
     }
     Ok(out)
@@ -460,6 +464,7 @@ pub async fn get(st: &AppState, project: &str, refresh: bool) -> Result<Plan> {
     let pulls = |n: Option<i64>| outside.iter().filter(|o| n.is_some() && o.card == n).map(|o| o.url.clone()).collect::<Vec<_>>();
     // A pull request that already belongs to a card isn't a card of its own.
     let shown: Vec<&Card> = b.cards.iter().filter(|c| c.kind != "pull_request" || !c.url.as_deref().is_some_and(|u| own.contains(u))).collect();
+    workers.values_mut().for_each(|w| w.retain(|w| !w.archived));
     let mut cards: Vec<PlanCard> = vec![];
     for c in shown {
         let number = c.number.filter(|_| in_repo(c, &p.repo));
