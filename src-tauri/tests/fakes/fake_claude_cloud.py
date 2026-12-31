@@ -76,6 +76,11 @@ elif a[:2]==['repo','clone'] and (root/'slow-clones').exists() and int((root/'sl
 elif a[:2]==['repo','clone']:
     git('clone','-q',str(root/'repo'),a[3])
     git('-C',a[3],'remote','set-url','origin','https://github.com/org/demo.git')
+    # "main-moves": during this many downloads, something is merged to main.
+    moves = int((root/'main-moves').read_text()) if (root/'main-moves').exists() else 0
+    if moves:
+        (root/'main-moves').write_text(str(moves-1))
+        git('-C',str(root/'repo'),'-c','user.name=t','-c','user.email=t@t','commit','-q','--allow-empty','-m','merged meanwhile')
 elif a[0]=='issue' or a[:2]==['label','create']:
     pass
 elif a[:2]==['label','list']:
