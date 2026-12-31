@@ -1,10 +1,11 @@
 //! Bind confirmation, publication and the final timeline entry to the same reviewed snapshot.
+use super::autopilot::ClearWait;
 use super::{current_head, emit, emit_item, git, note, verify_review_sha};
 use crate::{
     chats::Sink,
     github::{self, clearance::Clearance, publication::Destination},
     state::AppState,
-    store::{Item, Thread},
+    store::{now_ms, Item, Thread},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
@@ -330,12 +331,41 @@ pub(super) async fn try_clear(st: &AppState, t: &Thread, repo: &str, url: &str, 
     check()?;
     super::player_reports::ensure_may_merge(st, t)?;
     github::mark_ready(st, repo, url).await?;
-    github::clearance::add(st, repo, url, branch, base, sha, check).await
+    github::clearance::add(st, repo, url, branch, base, sha, waited(st, t, sha), check).await
+}
+
+/// Whether Council has already waited until the repository's robot accepts this commit.
+fn waited(st: &AppState, t: &Thread, sha: &str) -> bool {
+    super::autopilot::clear_wait(st, &t.id, sha).is_some_and(|w| w.until <= now_ms())
+}
+
+/// The reviewed commit is too new for the repository's robot: `clear_sweep` clears it in time.
+pub(super) fn clear_later(st: &AppState, t: &Thread, url: &str, sha: &str, minutes: i64, mut wait: ClearWait) -> Result<String> {
+    // Asked for again meanwhile: the wait that is under way goes on.
+    if let Some(before) = super::autopilot::clear_wait(st, &t.id, sha) {
+        wait.until = wait.until.min(before.until);
+    }
+    super::autopilot::wait_to_clear(st, &t.id, sha, &wait)?;
+    let left = ((wait.until - now_ms()).max(0) + 59_999) / 60_000;
+    Ok(format!("{url} passed at {sha}. The repository's merge robot refuses `cleared` on a commit pushed less than {minutes} minutes ago, so Council adds it by itself in about {left} minutes. It needs no new review, commit or open_pr."))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Who {
+    Council,
+    Coordinator,
+    User,
 }
 
 /// Mark a verified pull request ready and, where the repository merges by the `cleared` label, add
 /// it. The caller has just matched the review with `sha`; `check` repeats that around the write.
-async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sha: &str, check: &(dyn Fn() -> Result<()> + Sync)) -> String {
+/// `who`: whose decision that is.
+#[allow(clippy::too_many_arguments)]
+async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sha: &str, who: Who, check: &(dyn Fn() -> Result<()> + Sync)) -> String {
+    // Before the first check: what comes in from here on is looked at again when a wait is over.
+    let at = now_ms();
+    // Council itself never clears work that a newer thread replaces.
+    let known = if who == Who::Council { Ok(None) } else { super::web_watch::successor(&st.store, t) };
     // Somebody took the label off this commit after Council had put it on: that is a hold.
     if super::autopilot::completed_at(st, &t.id, sha, "clear").is_some() {
         let left = match github::clearance::look(st, repo, url).await {
@@ -384,8 +414,16 @@ async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sh
                 return text;
             }
         }
-        match github::clearance::add(st, repo, url, branch, base, sha, check).await {
+        match github::clearance::add(st, repo, url, branch, base, sha, waited(st, t, sha), check).await {
             Ok(Clearance::Unused) => return "It's ready for review.".into(),
+            Ok(Clearance::Waits { until, minutes }) => match known.and_then(|next| {
+                let by_user = who == Who::User;
+                let unattended = !by_user && super::clear_sweep::allowed(st);
+                clear_later(st, t, url, sha, minutes, ClearWait { at, until, unattended, by_user, successor: next.map(|n| n.id) })
+            }) {
+                Ok(text) => text,
+                Err(e) => format!("{url} is too new for the repository's merge robot, and Council couldn't note to clear it later ({e:#}). Call open_pr again in {minutes} minutes."),
+            },
             Ok(Clearance::Kept) => {
                 super::autopilot::settle(st, &t.id, sha);
                 return format!("It has the `cleared` label at {sha}, so GitHub can merge it once its checks pass.");
@@ -446,7 +484,7 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
     github::verify_pr(st, destination.canonical(), t.branch.as_deref().unwrap_or_default(), t.base.as_deref().unwrap_or_default(), &url, &approved.commit).await?;
     let check = || super::auto_publish::not_held(st, &t.id).and_then(|_| super::pause::going(st, &t.project_id)).and_then(|_| approved.check(st, &t, None).map(|_| ()));
     check()?;
-    Ok(clear(st, sink, &t, destination.canonical(), &url, &approved.commit, &check).await)
+    Ok(clear(st, sink, &t, destination.canonical(), &url, &approved.commit, Who::Council, &check).await)
 }
 
 /// Why a commit no longer has the evidence it was cleared on.
@@ -660,6 +698,8 @@ pub(crate) async fn publish_reviewed(
                 .map(|i| i.text)
                 .unwrap_or_default();
             let closes = closes || super::player_reports::fixes_report(st, t)?;
+            // Its card has others in it that aren't completed: Council closes that issue after the last one.
+            let closes = closes && !t.issue.is_some_and(|n| crate::design::plan::holds_open(st, &t.project_id, n).unwrap_or(false));
             let body = github::pr_body(&t.backend, t.issue, closes, &summary);
             let title = if title.trim().is_empty() {
                 &t.title
@@ -688,7 +728,8 @@ pub(crate) async fn publish_reviewed(
         // commit, checked just above: ready for review, and cleared for a repository that merges by
         // itself. Council still never merges.
         let saved = Thread { pr_url: Some(url.clone()), ..t.clone() };
-        let merging = clear(st, sink, &saved, repo, &url, sha, &|| wanted().and_then(|_| approved.check(st, &saved, None).map(|_| ()))).await;
+        let who = if approved.by_user { Who::User } else if approved.unattended { Who::Council } else { Who::Coordinator };
+        let merging = clear(st, sink, &saved, repo, &url, sha, who, &|| wanted().and_then(|_| approved.check(st, &saved, None).map(|_| ()))).await;
         emit(sink, &t.id, "pr", json!({"url": url}));
         Ok(Published { url, merging })
     }

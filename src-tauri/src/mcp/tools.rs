@@ -232,7 +232,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("plan_feature", "Plan something the user asked for: makes a GitHub issue with its labels and puts it in Planned. Returns its number. Pass that as `issue` to spawn_worker, so that Council can move the card. While Council keeps the board up to date, it doesn't ask the user about this.", json!({
             "title": {"type": "string", "description": "Short, in the user's words"},
             "description": {"type": "string", "description": "What the player gets, and how to tell that it is done"},
-            "kind": kind, "tags": {"type": "array", "items": {"type": "string"}, "description": "A few, such as the system or place it belongs to. Use the ones already in use where they fit"}, "part": {"type": "string", "description": "The part of the design model it belongs to: its title or ID"}
+            "kind": kind, "tags": {"type": "array", "items": {"type": "string"}, "description": "A few, such as the system or place it belongs to. Use the ones already in use where they fit"}, "part": {"type": "string", "description": "The part of the design model it belongs to: its title or ID"},
+            "under": {"type": "integer", "description": "For a piece of a larger request: the number of the card it goes into. That card is completed only when every card in it is"}
         }), &["title", "description", "kind"]));
         t.push(tool("design_part", "Add, change or remove a part of the design model, the tree of the game's systems, places, characters, chapters and so on. Without id it adds one. Removing one moves what is in it up. plan_board shows the tree.", json!({
             "id": {"type": "string", "description": "The part to change: its ID, or its title if only one has it"}, "title": {"type": "string"}, "kind": {"type": "string", "enum": crate::design::plan::parts::KINDS},
@@ -285,7 +286,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
             &["kind", "command", "outcome", "commit"],
         ));
         t.push(tool("tag_card", "Change a card on the plan board: its kind, its tags and the part of the design it belongs to. Leave out what stays. A worker can do this only for its own card.", json!({
-            "number": {"type": "integer", "description": "The card's issue number"}, "kind": {"type": "string", "enum": crate::design::plan::CATEGORIES}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags to add"}, "remove": {"type": "array", "items": {"type": "string"}, "description": "Tags to take off"}, "part": {"type": "string", "description": "Title or ID of a part of the design model"}
+            "number": {"type": "integer", "description": "The card's issue number"}, "kind": {"type": "string", "enum": crate::design::plan::CATEGORIES}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags to add"}, "remove": {"type": "array", "items": {"type": "string"}, "description": "Tags to take off"}, "part": {"type": "string", "description": "Title or ID of a part of the design model"},
+            "under": {"type": "integer", "description": "The number of the card it goes into. 0 takes it out. Only the coordinator can change this"}
         }), &["number"]));
         t.push(tool("write_design_doc", "Write a design doc, or a new version of one, and link it to cards on the plan board. Without id it makes a new doc, so look at list_artifacts first. Say what the player does and gets, the rules, the numbers and where each comes from, and what is still open. Mark guesses as guesses.", json!({
             "id": {"type": "string", "description": "The doc to change"}, "title": {"type": "string"}, "content": {"type": "string", "description": "The whole doc, in Markdown"},
@@ -1557,7 +1559,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !crate::design::plan::auto(st, &g.project_id) && !confirm(st, g, &format!("Create issue “{title}” in {} and put it on the board", repo_of(st, g)?)).await? {
                 return Ok("The user declined; nothing was planned.".into());
             }
-            let card = crate::design::plan::NewCard { title: title.into(), body: args["description"].as_str().unwrap_or("").into(), category: args["kind"].as_str().map(Into::into), tags: texts(&args["tags"]), part: args["part"].as_str().map(Into::into) };
+            let card = crate::design::plan::NewCard { title: title.into(), body: args["description"].as_str().unwrap_or("").into(), category: args["kind"].as_str().map(Into::into), tags: texts(&args["tags"]), part: args["part"].as_str().map(Into::into), under: args["under"].as_i64().filter(|n| *n > 0) };
             match crate::design::plan::add(st, &g.project_id, card, "Coordinator", "Planned by the coordinator").await? {
                 Some(n) => Ok(format!("Planned as #{n}. Pass issue: {n} to spawn_worker for the workers you start for it.")),
                 None if projects::pause::is(st, &g.project_id) => Ok("The card is saved, but the project was paused meanwhile, so it isn't finished on GitHub. Council finishes it by itself after the resume: don't plan it a second time.".into()),
@@ -1581,6 +1583,14 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let tags = texts(&args["tags"]);
             if let Some(part) = args["part"].as_str() {
                 crate::design::plan::parts::file_card(st, &g.project_id, n, part)?;
+            }
+            if let Some(under) = args["under"].as_i64() {
+                anyhow::ensure!(g.owner == Owner::Coordinator, "Only the coordinator puts cards into other cards");
+                let ask = if under > 0 { format!("Put #{n} into #{under}") } else { format!("Take #{n} out of the card it is in") };
+                if !crate::design::plan::auto(st, &g.project_id) && !confirm(st, g, &ask).await? {
+                    return Ok("The user declined; nothing was changed.".into());
+                }
+                crate::design::plan::nest(st, &g.project_id, n, Some(under).filter(|u| *u > 0), "Coordinator").await?;
             }
             if args["kind"].is_null() && tags.is_empty() && args["remove"].is_null() {
                 return Ok(format!("Filed #{n}."));

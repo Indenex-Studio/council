@@ -3,14 +3,14 @@
   import { onMount } from "svelte";
   import { api, type Project } from "../../lib/api.svelte";
   import { openGithub } from "../../lib/openOutside";
-  import { CATEGORIES, LANES, ago, laneName, flat, stageOf, tagsOf, treeOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
+  import { CATEGORIES, LANES, ago, inCard, laneName, flat, stageOf, tagsOf, treeOf, wholeOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
   import type { Evidence } from "../../lib/design/types";
   import { openWorker } from "../../lib/threadLinks";
 
-  let { card, plan, project, busy, now, change, move, begin, onclose, ondoc, onnewdoc, onboard }: {
+  let { card, plan, project, busy, now, change, move, begin, onclose, oncard, ondoc, onnewdoc, onboard }: {
     card: PlanCard; plan: Plan; project: Project; busy: boolean; now: number;
     change: (what: () => Promise<Plan>) => Promise<boolean>; move: (c: PlanCard, lane: Lane) => Promise<boolean>; begin: (number: number) => Promise<boolean>;
-    onclose: () => void; ondoc: (id: string) => void; onnewdoc: () => void; onboard?: () => void;
+    onclose: () => void; oncard: (c: PlanCard) => void; ondoc: (id: string) => void; onnewdoc: () => void; onboard?: () => void;
   } = $props();
   let head = $state<HTMLElement>();
   onMount(() => head?.focus());
@@ -18,7 +18,14 @@
   const busyWorker = $derived(card.workers.filter(w => w.stage !== "done" && w.stage !== "finished").at(-1));
   const docs = $derived(plan.docs.filter(d => card.number !== null && d.cards.includes(card.number)));
   const moves = $derived(plan.log.filter(m => card.number !== null && m.number === card.number));
-  const pulls = $derived([...new Set(card.workers.flatMap(w => w.pr_url ?? []))]);
+  const pulls = $derived([...new Set([...card.workers.flatMap(w => w.pr_url ?? []), ...(card.pulls ?? [])])]);
+  const inner = $derived(inCard(plan.cards, card)), whole = $derived(wholeOf(plan.cards, card));
+  let piece = $state("");
+  async function split(e: SubmitEvent) {
+    e.preventDefault();
+    const title = piece.trim();
+    if (title && await change(async () => (await api.designPlanAdd(project.id, { title, body: "", category: null, tags: [], under: card.number! })).plan)) piece = "";
+  }
   // Merged is not released: only GitHub's published builds can say that.
   let seen = $state.raw<Evidence[]>([]);
   $effect(() => {
@@ -53,6 +60,7 @@
     <button class="ghost" onclick={onclose}>Close</button></div>
   <h2 bind:this={head} tabindex="-1">{card.title}</h2>
   <p class="where"><strong>{laneName(card.lane)}</strong>{#if card.column && card.column.toLowerCase() !== laneName(card.lane).toLowerCase()}<span class="muted">{` (“${card.column}” on GitHub)`}</span>{/if}{#if card.reason}<br />{card.reason}.{/if}</p>
+  {#if whole}<p>In <button class="link" onclick={() => oncard(whole)}>#{whole.number} {whole.title}</button></p>{/if}
   {#if onboard}<button onclick={onboard}>Show on the board</button>{/if}
   {#if card.waiting}<p class="bad">{card.waiting}</p>{/if}
   {#if card.kind === "waiting"}<button disabled={busy} onclick={async () => { if (await change(() => api.designPlanDrop(project.id, card.id))) onclose(); }}>Don't add it</button>{#if card.number}<p class="muted small">Its issue #{card.number} stays on GitHub.</p>{/if}{/if}
@@ -71,6 +79,14 @@
   {#if card.number}
     <label class="move">Part of<select value={card.part ?? ""} disabled={busy || !plan.parts.length} onchange={e => { const el = e.currentTarget; void change(() => api.designPlanFile(project.id, { number: card.number! }, el.value || null)).then(ok => { if (!ok) el.value = card.part ?? ""; }); }}>
       <option value="">{plan.parts.length ? "No part yet" : "The design tree has no parts yet"}</option>{#each flat(treeOf(plan)) as n (n.part.id)}<option value={n.part.id}>{"\u2003".repeat(n.path.length)}{n.part.title}</option>{/each}</select></label>
+  {/if}
+
+  {#if card.number && card.kind === "issue"}
+    <h3>Cards in it{#if inner.length}<span class="muted">{` ${inner.filter(c => c.lane === "done").length} of ${inner.length} completed`}</span>{/if}</h3>
+    {#if inner.length}<ul>{#each inner as c (c.id)}<li><button class="ghost line" onclick={() => oncard(c)}><span>{c.number ? `#${c.number} ` : ""}{c.title}</span><span class="muted">{laneName(c.lane)}</span></button></li>{/each}</ul>
+      {#if plan.auto}<p class="muted small">Council completes this card when all of them are completed.</p>{/if}
+    {:else}<p class="muted">None. Split it when pieces can be built on their own.</p>{/if}
+    <form class="split" onsubmit={split}><input type="text" maxlength="200" bind:value={piece} aria-label="A card to put in it" placeholder="Add a card in it" autocomplete="off" /><button disabled={busy || !piece.trim()}>Add</button></form>
   {/if}
 
   <h3>Kind and tags</h3>
@@ -120,6 +136,8 @@
   .line span:last-child { font-size: 13.5px; text-align: right; }
   .tag { padding: 0 9px; border-radius: 999px; background: var(--code-bg); font-size: 13px; }
   form { display: grid; gap: 8px; }
+  .split { grid-template-columns: minmax(0, 1fr) auto; margin-top: 6px; }
+  .link { min-height: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; text-decoration: underline; cursor: pointer; }
   .warn { color: var(--warn); }
   .bad { color: var(--bad); }
 </style>

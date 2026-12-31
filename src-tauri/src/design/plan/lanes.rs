@@ -110,6 +110,30 @@ fn part(w: &Work, pulls: &HashMap<String, String>) -> Option<(&'static str, Stri
     })
 }
 
+/// Whether a worker is still at it, or will be. One that came to nothing, or whose work was merged, isn't.
+pub fn unfinished(w: &Work, pulls: &HashMap<String, String>) -> bool {
+    if active(&w.stage) || waits(&w.stage) {
+        return true;
+    }
+    match part(w, pulls) {
+        // Nobody knows yet what became of its pull request.
+        None => w.pr_url.is_some(),
+        Some((TESTING, _)) => true,
+        Some((PROGRESS, _)) => w.stage == "review_failed" && w.pr_url.as_ref().is_none_or(|u| pulls.get(u).is_some_and(|s| s != "CLOSED")),
+        Some(_) => false,
+    }
+}
+
+/// It hasn't started.
+fn waits(stage: &str) -> bool {
+    matches!(stage, "ready" | "blocked")
+}
+
+/// The same for work from before Council kept the board. What became of its pull requests isn't asked.
+pub fn going(stage: &str) -> bool {
+    active(stage) || waits(stage) || matches!(stage, "awaiting_review" | "in_review")
+}
+
 /// Where a card stands, from all of its workers. None: no workers, or not known yet. `words` is whether the card
 /// asks only for words, such as a design. Otherwise a worker that only looked into it has built nothing.
 pub fn place(work: &[Work], pulls: &HashMap<String, String>, words: bool) -> Option<(&'static str, String)> {
@@ -139,6 +163,62 @@ pub fn place(work: &[Work], pulls: &HashMap<String, String>, words: bool) -> Opt
         Some(p) => Some(p),
         None => newest(DONE),
     }
+}
+
+/// A pull request that no worker of Council made.
+#[derive(Debug, Clone)]
+pub struct Outside {
+    pub number: i64,
+    /// OPEN | DRAFT | MERGED | CLOSED
+    pub state: String,
+    /// It says that it closes the card, or it is the card. Otherwise it is only a part of it.
+    pub whole: bool,
+}
+
+/// Where a card stands with the pull requests from outside too. `own` is what its workers say, if it has any.
+pub fn with_outside(own: Option<(&'static str, String)>, prs: &[Outside]) -> Option<(&'static str, String)> {
+    let mut all: Vec<(&'static str, String)> = prs.iter().filter_map(|p| {
+        let pr = format!("Pull request {}", p.number);
+        match p.state.as_str() {
+            "OPEN" => Some((TESTING, format!("{pr} isn't merged yet"))),
+            "DRAFT" => Some((PROGRESS, format!("{pr} is still a draft"))),
+            "MERGED" if p.whole => Some((DONE, format!("{pr} was merged"))),
+            _ => None,
+        }
+    }).collect();
+    // Nobody has built anything for it here, but somebody did elsewhere.
+    all.extend(own.clone().filter(|o| all.is_empty() || o.0 != PLANNED));
+    for lane in [PROGRESS, TESTING, PLANNED, DONE] {
+        if let Some(p) = all.iter().find(|p| p.0 == lane) {
+            return Some(p.clone());
+        }
+    }
+    // Only a part of it was merged, or it came to nothing. Neither completes it.
+    prs.iter().max_by_key(|p| p.number).map(|p| (PROGRESS, if p.state == "MERGED" { format!("Pull request {}, a part of it, was merged", p.number) } else { format!("Pull request {} was closed without being merged", p.number) }))
+}
+
+/// Where a card stands that has cards in it. It is completed when all of them are, and never before. `own` is
+/// what its own workers say, unless they only looked into it. `cards` holds the lane of each card in it. None: not known, so not completed.
+pub fn whole(own: Option<(&'static str, String)>, cards: &[Option<&'static str>]) -> (&'static str, String) {
+    let all = cards.len();
+    let done = cards.iter().filter(|c| **c == Some(DONE)).count();
+    if done == all {
+        let every = if all == 1 { "The card in it is completed".to_string() } else { format!("All {all} cards in it are completed") };
+        return match own {
+            // Such as the worker that puts the pieces together.
+            Some((PLANNED, why)) => (PROGRESS, format!("{every}. {why}")),
+            Some(o) if o.0 != DONE => o,
+            _ => (DONE, every),
+        };
+    }
+    let waiting = own.as_ref().is_some_and(|o| o.0 == PLANNED);
+    let own = own.filter(|o| o.0 != PLANNED);
+    if let Some(o) = own.clone().filter(|o| o.0 == PROGRESS) {
+        return o;
+    }
+    let said = format!("{done} of {all} {} in it {} completed", if all == 1 { "card" } else { "cards" }, if done == 1 { "is" } else { "are" });
+    let rest = |lane: &str| cards.iter().filter(|c| **c != Some(DONE)).all(|c| c.unwrap_or(PLANNED) == lane);
+    (if rest(TESTING) && !waiting { TESTING } else if rest(PLANNED) && done == 0 && own.is_none() { PLANNED } else { PROGRESS }, said)
 }
 
 #[cfg(test)]
@@ -215,6 +295,45 @@ mod tests {
         // A design is finished when its worker is, and closing the worker afterwards changes nothing.
         assert_eq!(lane(&[r(1, "finished")], &[]), Some(DONE));
         assert_eq!(lane(&[r(1, "done")], &[]), None);
+    }
+
+    #[test]
+    fn a_whole_waits_for_every_card_in_it() {
+        let (p, w, t, d) = (Some(PLANNED), Some(PROGRESS), Some(TESTING), Some(DONE));
+        for (cards, lane) in [(vec![p, p], PLANNED), (vec![p, w], PROGRESS), (vec![d, p], PROGRESS), (vec![t, p], PROGRESS), (vec![t, d], TESTING), (vec![d, None], PROGRESS), (vec![d, d], DONE), (vec![d], DONE)] {
+            assert_eq!(whole(None, &cards).0, lane, "{cards:?}");
+        }
+        assert_eq!(whole(None, &[d, p, d]).1, "2 of 3 cards in it are completed");
+        // Its own worker's merge doesn't complete it, and its own unfinished work holds it.
+        assert_eq!(whole(Some((DONE, "merged".into())), &[p, p]).0, PROGRESS);
+        assert_eq!(whole(Some((TESTING, "in review".into())), &[d, d]), (TESTING, "in review".into()));
+        assert_eq!(whole(Some((PLANNED, "T3 is ready to start".into())), &[d]), (PROGRESS, "The card in it is completed. T3 is ready to start".into()));
+        assert_eq!(whole(Some((PLANNED, String::new())), &[p]).0, PLANNED);
+        assert_eq!(whole(Some((PLANNED, String::new())), &[t]).0, PROGRESS);
+    }
+
+    #[test]
+    fn who_is_still_at_it() {
+        let open = |stage: &str, pr: Option<i64>, state: &str| unfinished(&w(1, stage, pr), &HashMap::from([("https://github.com/X/H/pull/5".to_string(), state.to_string())]));
+        for (stage, pr, state, yes) in [("running", None, "", true), ("ready", None, "", true), ("in_review", None, "", true), ("review_failed", None, "", true), ("done", Some(5), "OPEN", true),
+            ("running", Some(5), "MERGED", true), ("done", Some(6), "", true), ("done", Some(5), "MERGED", false), ("verified", Some(5), "MERGED", false), ("done", Some(5), "CLOSED", false),
+            ("failed", None, "", false), ("stopped", None, "", false), ("done", None, "", false), ("finished", None, "", false)] {
+            assert_eq!(open(stage, pr, state), yes, "{stage} {pr:?} {state}");
+        }
+    }
+
+    #[test]
+    fn pull_requests_from_outside() {
+        let o = |number, state: &str, whole| Outside { number, state: state.into(), whole };
+        let lane = |own: Option<&'static str>, prs: &[Outside]| with_outside(own.map(|l| (l, String::new())), prs).map(|p| p.0);
+        assert_eq!(lane(None, &[]), None);
+        for (state, whole, l) in [("DRAFT", true, PROGRESS), ("OPEN", true, TESTING), ("MERGED", true, DONE), ("MERGED", false, PROGRESS), ("CLOSED", true, PROGRESS)] {
+            assert_eq!(lane(None, &[o(5, state, whole)]), Some(l), "{state} {whole}");
+        }
+        assert_eq!(lane(Some(PLANNED), &[o(5, "MERGED", true)]), Some(DONE));
+        assert_eq!(lane(Some(DONE), &[o(5, "MERGED", false)]), Some(DONE));
+        assert_eq!(lane(Some(PROGRESS), &[o(5, "MERGED", true)]), Some(PROGRESS));
+        assert_eq!(lane(None, &[o(5, "MERGED", true), o(6, "OPEN", false)]), Some(TESTING));
     }
 
     #[test]

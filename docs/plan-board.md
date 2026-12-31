@@ -33,12 +33,45 @@ coordinator asked for is tried again when GitHub couldn't be reached. Once it is
 - When GitHub refuses one card, the others go on. Activity says which one and why.
 - When the project gets another GitHub board, the cards that aren't completed go there as they stand.
 
+- A card with cards in it is completed only when all of them are. See "One request, several cards".
+- Pull requests that no worker made come onto the board. See "Pull requests from elsewhere".
+- The issue of a completed card is closed, and opened again when more work starts on it. That holds for issues that Council
+  made, for a card with cards in it, and for those cards. An issue that somebody else wrote is left open.
+
 A board without a column for Testing keeps those cards in its column for work in progress. Council then shows them in Testing.
 
 The coordinator is told to plan each request as cards with a kind and tags, to pass the card's number to its workers, to
 keep the tree in order and to write the design docs. Its tools are `plan_board`, `plan_feature`, `tag_card`, `design_part`
 and `write_design_doc`. A worker has only `tag_card`, for its own card, and `write_design_doc`.
 Labels that steer Council or the repository's merging (`claimed`, `cleared`, `hold`, `lane:…`) can't be set as tags.
+
+## One request, several cards
+
+You ask for something, and it gets a card at once, before there is any code: a pull request needs a commit first. When a
+worker opens one, it hangs on that card.
+
+- A request that is too large for one worker, or that can be built in pieces at the same time, keeps its card as the whole.
+  Each piece gets a card in it, with its own worker and pull request. On GitHub these are sub-issues.
+- The coordinator splits it (`plan_feature` with `under`, or `tag_card` with `under` for a card that is there already). You can
+  too: open a card and use **Add a card in it**. Sub-issues that you make on GitHub count as well.
+- The whole is **Planned** until something in it starts, **Testing** when all that is left is in testing, and **Completed**
+  when every card in it is completed. Its own pull request, if it has one, has to be merged too. One merged piece never completes it.
+- A card added later takes the whole back to In progress. A card whose issue was closed on GitHub without being completed no longer counts.
+  It still counts while a worker or an open pull request is at it, unless you complete it in Council.
+- A merge that says "Closes #n" closes that issue on GitHub, also when others are still at the card or at cards in it. Council
+  opens the issue again and puts the card back. An issue that a person closed stays closed.
+- Council reads the board again just before it completes a card, so a sub-issue made a moment ago counts.
+- A sub-issue that isn't on the board isn't counted. Families of issues that Council never had anything to do with stay as they are.
+
+## Pull requests from elsewhere
+
+Every two minutes or so Council also reads the pull requests that none of its workers made, such as those from a Claude chat.
+
+- One that says "Closes #n", "Fixes #n" or "Resolves #n" belongs to that card and completes it when it is merged. One that says
+  "Part of #n" belongs to it too, but its merge alone doesn't complete the card.
+- Any other becomes a card itself: **In progress** as a draft, **Testing** when it is open, **Completed** when it is merged.
+- The first time, only the open ones are added. What was merged before stays out of the board.
+- Pull requests by bots, and from copies of the repository, are left out.
 
 ## Links from the rest of Council
 

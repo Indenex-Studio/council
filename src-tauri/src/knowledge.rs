@@ -244,8 +244,8 @@ async fn quick_on(st: &std::sync::Arc<AppState>, preferred: Option<&str>, prompt
     use crate::backends::{turn::TurnStatus, BackendKind};
     let accounts = st.store.accounts()?;
     anyhow::ensure!(!accounts.is_empty(), "Add an account first");
-    let now = crate::store::now_ms();
-    let limited = |id: &str| st.limits.lock().unwrap_or_else(|p| p.into_inner()).get(id).map(|l| l.limited && l.resets_at.map(|r| r > now).unwrap_or(true)).unwrap_or(false);
+    // Asked again for each one: it may have hit its limit while the one before it was tried.
+    let limited = |id: &str| crate::chats::limits(st).iter().any(|l| l.account_id == id && l.limited);
     let mut order: Vec<_> = accounts.iter().filter(|a| Some(a.id.as_str()) == preferred).collect();
     order.extend(accounts.iter().filter(|a| Some(a.id.as_str()) != preferred));
     let mut last = anyhow::anyhow!("Every account is at its usage limit right now");

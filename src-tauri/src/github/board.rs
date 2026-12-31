@@ -23,7 +23,7 @@ fragment P on ProjectV2 {
       status: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name optionId } }
       content {
         __typename
-        ... on Issue { number title state url repository { nameWithOwner } assignees(first: 10) { nodes { login } } labels(first: 20) { nodes { name } } }
+        ... on Issue { number title state url parent { number repository { nameWithOwner } } repository { nameWithOwner } assignees(first: 10) { nodes { login } } labels(first: 20) { nodes { name } } }
         ... on PullRequest { number title state url repository { nameWithOwner } assignees(first: 10) { nodes { login } } labels(first: 20) { nodes { name } } }
         ... on DraftIssue { title }
       }
@@ -50,6 +50,9 @@ pub struct Card {
     pub assignees: Vec<String>,
     pub labels: Vec<String>,
     pub status: Option<String>,
+    /// The issue it is a sub-issue of, in the same repository.
+    #[serde(default)]
+    pub parent: Option<i64>,
     pub updated_at: String,
 }
 
@@ -107,6 +110,7 @@ pub fn parse_page(owner: &str, number: u32, v: &Value) -> Result<(Board, Option<
                 assignees: names(&c["assignees"], "login"),
                 labels: names(&c["labels"], "name"),
                 status: n["status"]["name"].as_str().map(String::from),
+                parent: c["parent"]["number"].as_i64().filter(|_| c["parent"]["repository"]["nameWithOwner"] == c["repository"]["nameWithOwner"]),
                 updated_at: n["updatedAt"].as_str().unwrap_or("").into(),
             }
         })

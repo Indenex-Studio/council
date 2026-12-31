@@ -10,6 +10,35 @@ that stopped until someone noticed.
 4. A launch that may have reached Claude or Codex is never repeated by itself, except for a review
    and for a Claude web session that stays silent (below).
 
+## When work stalls
+
+Every rule here answers something that went wrong before. `projects/stall.rs` looks only at the outcome, every
+30 seconds and apart from the heartbeat's other work, so it also notices what nobody foresaw. It says in the
+project chat and in a desktop notification that work has stalled, and why, when for 20 minutes:
+
+- news waited for the coordinator, and it neither took any nor did anything. News that waited longer than
+  that during a turn is fine as long as the turn shows something; or
+- nothing held a queued worker back, and still it didn't start (it then says whether its own queue check, the
+  queue's rules or a launch that never came back is in the way). While other workers start it may only be
+  next in line, so then this takes an hour; or
+- all queued work was held, although neither a worker nor the coordinator was at work that it could wait
+  for (it then names what holds it).
+
+The time counts from when Council first sees this, not from the last start.
+
+A queue that waits for running work, a paused project, a coordinator nobody has used and the time a computer
+slept are no stall. While a stall lasts it is told again every three hours, and its end once. Queued work
+with a known reason is told once for each worker, also to the coordinator. With the heartbeat off nothing is told.
+
+**A coordinator that only looks busy.** Something that arrives after a turn's end can set the chat back to
+"working", and then no news reaches it. After five minutes without a word from its CLI it is idle again and
+gets its news, but only if no turn, message, tool call or request is open. Nothing is stopped by that:
+should the CLI go on after all, the chat is "working" again. A turn that is really open is never cut off,
+however long it is silent. The user hears of it instead.
+
+**Editing work on Codex whose connection was lost** can't report its end, and is never repeated by itself.
+Two hours after its last sign the coordinator is told once to look at its branch and to give the rest to a new worker.
+
 ## Cloud launches
 
 A new cloud worker leaves the queue under `queue_lock` (`claim_cloud_launch`), which makes it count
@@ -51,9 +80,18 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
   [Adding the hook](#adding-the-hook).
 - **Silence.** A session owes an answer when it never pushed, or when its push failed review and it
   was sent something since. After 45 minutes without a push or check-in Council asks once. After 45
-  more it starts a fresh session on the same thread and branch, from the last pushed commit and with
+  more (sooner where check-ins arrive, see below) it starts a fresh session on the same thread and branch, from the last pushed commit and with
   the unanswered messages and findings. Only a finish line answers a message: a checkpoint pushed after
   it doesn't. A session that waits for an answer isn't silent, and what it pushed isn't reviewed yet.
+- **Sooner where check-ins arrive.** When a worker of the project checked in during the last week, silence
+  says more. A session that never gave a sign is asked after 30 minutes and replaced 35 later: the slowest of 168
+  measured sessions took 63 minutes for its first sign. One that did is asked after 45 and replaced 30 later: the longest silence
+  of one that finished was 48.
+- **Reviewers** check in too, under the hash of their thread, because the id signs their verdict. One that
+  shows nothing for 75 minutes is asked for its verdict, and 80 minutes later another review takes its place.
+  No measured reviewer gave a verdict later than 74 minutes without being asked. One that shows
+  something after it was asked has both waits again. Once reviewers' check-ins are
+  known to arrive, the times above hold. One that waits for an answer isn't silent.
 - **No double work.** The new session starts at a new message number, so a finish line or check-in of
   the old one doesn't count. The old one is told to stop. Nobody force-pushes, so neither can overwrite
   the other. A launch that never reached Claude puts the old session back and is tried again. One that
@@ -205,6 +243,15 @@ looks at each repository's cleared pull requests every five minutes and never me
   pass and no update, and the coordinator is told once a day. Somebody who puts it back on a turned-down commit keeps it.
 - A robot whose pass hangs for an hour, that failed three times in a row or that can't be started is
   reported too.
+
+Some robots refuse `cleared` on a commit pushed only minutes before, and then want another review. Council
+reads that time from `CLEAR_WINDOW` in the robot's workflow (`auto-merge.yml` or `automerge.yml`) or in a script it
+runs, on the default branch, each time it clears. A repository without it has no wait. The age of a commit comes from GitHub's log
+of pushes (`repos/…/activity`), as commits carry no push time. A commit that is too new is kept in
+`autopilot_actions` as `clear-wait`, also across a restart, and `projects/clear_sweep.rs` clears it one minute after the
+robot would accept it, for a clock that differs a little. Everything is checked again then: a failed review, a hold, a new commit, a
+message to the worker or a newer thread that replaces the work keeps the label off, from the moment the decision was made.
+Archiving the finished worker doesn't, nor does a pause when the user published it with their own click. `list_workers` gives the reason when a wait can't end by itself.
 
 `update-branch` makes a new commit, and `cleared` stays on. When the commit that Council cleared is turned
 down afterwards, the label comes off the later one too, unless Council cleared that itself. Where a check or proof belongs to one exact commit, it has to run again there.

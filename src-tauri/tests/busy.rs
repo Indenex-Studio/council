@@ -172,6 +172,8 @@ impl Busy {
         let mut db = self.db();
         let tx = db.transaction().unwrap();
         // As the app writes it: whose it is, its own files and, once it was sent, its launch.
+        // Not its `input_revision`, which stays the first launch's: Council would refuse to start one of these. A step
+        // that needs one to start has to let the app queue it.
         let entry = |id: &str, (provider, account): (&str, &str), phase: &str, starts: i64| {
             assert_eq!(tx.execute(
                 "INSERT INTO optimization_work_queue(project,id,definition,generation,phase,starts)
