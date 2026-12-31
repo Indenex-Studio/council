@@ -1,18 +1,47 @@
 // Projects, threads and workers, with live updates from running workers.
-import { api, type Chat, onEvent, type Decision, type FileInfo, type Item, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
+import { api, type Chat, onEvent, type Decision, type FileInfo, type Item, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow, remoteState } from "./api.svelte";
 import { streamEntries, clearStream, idleSnapshot, observeThreads, pauseStream, processSnapshot, streamText, streamVersion } from "./timeline.svelte";
 import { ReplyRecovery } from "./replyRecovery";
 import { endsReply, OpeningThread } from "./openingThread";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
+import { forgetStudio } from "./design/enabled.svelte";
 import { isCodexHistory, isSavedHistory } from "./codexHistory";
+import { matchesRun } from "./historyCache";
 
+/** A worker's latest activity, or the newest run (`generation`) whose activity is over. `request` is the last read
+    begun when it came in: only a read begun after that can already know it. */
+type Activity = { event: Extract<ThreadEvent, { kind: "delta" | "activity" }>; request: number; shown: boolean };
+/** A request for the worker list. `done` also settles when a newer list is shown first, which `release` reports. */
+type WorkerRead = { started: number; cancel: AbortController; done: Promise<void>; release: () => void };
+type Ended = { generation: number; request: number; shown: boolean };
 
+/** How often worker events may refresh the list. */
+const REFRESH_MS = 300;
+/** Applied activity is confirmed by a full read within this time, which also picks up changes that send no event. */
+const CONFIRM_MS = 3000;
+/** After a failed read the next one waits 1, 2, 4 and then 8 seconds each time, whatever events come in. */
+const RETRY_MS = 1000, RETRY_MAX_MS = 8000;
+/** A read without an answer for this long is asked again, and each further one waits this much longer. On a connection
+    that is known to be slow it is twice the time of the last reply. */
+const READ_WAIT_MS = 5000;
+/** The oldest read is given up after this many such waits. Each time makes the wait twice as long, so that a reply
+    gets through however long it takes. */
+const GIVE_UP_WAITS = 12;
+/** The longest such wait. A reply that arrives only after a phone slept for hours says nothing about the connection. */
+const READ_WAIT_MAX_MS = 600_000;
+/** Reads on the way at once, whoever asked and whatever happens to the connection. A read counts until its request
+    has really ended. A browser has six connections to Remote: one carries the events, and one stays free for the
+    chat being opened. */
+const MAX_READS = 4;
 
 function turnFinished(status: Thread["status"]) {
   return status === "idle" || status === "failed" || status === "usage_limit";
 }
+
+/** Waits before asking again for a worker list that failed after a Remote gap. Then it's the next event's turn. */
+const CONFIRM_RETRY = [1_000, 3_000, 10_000, 30_000];
 
 class ProjectStore {
   // These API snapshots are replaced wholesale. Deep proxies for every row
@@ -82,13 +111,22 @@ class ProjectStore {
   openDecisions = $state<Decision[]>([]);
   private started = false;
   private chatTimer: number | null = null;
-  private refreshTimer: number | null = null;
 
   async init() {
     if (this.started) return;
     this.started = true;
     observeThreads((e, prior) => this.onEvent(e, prior));
+    await onEvent<{ stream: boolean }>("remote-lost", ({ stream }) => {
+      this.workersGap(stream);
+      // While the stream stays open, every decision still arrives as an event.
+      if (stream) this.decisionsGap();
+    });
+    await onEvent("remote-reachable", () => this.recoverWorkers());
     await onEvent("remote-reconnected", () => {
+      // Events were missed. Nothing else asks for the workers or the decisions again.
+      this.decisionsGap();
+      this.workersGap(false);
+      this.recoverWorkers();
       // Bind the gap to the visit and the message visible at reconnect.
       // A later delta may already belong to a different reply.
       const view = this.view;
@@ -129,9 +167,20 @@ class ProjectStore {
   }
 
   async load() {
+    const before = this.workerRequest;
     try {
-      this.list = await api.projectsList();
+      const list = await api.projectsList(), have = new Set(list.map((p) => p.id));
+      for (const p of this.list) if (!have.has(p.id)) forgetStudio(p.id);
+      this.list = list;
       for (const p of this.list) void this.loadParked(p.id);
+      // While the stream is down, the workers are asked for when it reopens.
+      if (this.streamDown && this.workersApplied) return;
+      // A request sent since this refresh began covers it too, unless it failed.
+      if (this.workerRequest > before) {
+        const open = this.newestOpen();
+        if (open) return await open;
+        if (this.workersApplied > before && !this.workersStale) return;
+      }
       await this.loadWorkers();
     } catch (e) {
       this.error = String(e);
@@ -140,24 +189,237 @@ class ProjectStore {
 
   private workerRequest = 0;
   private workersApplied = 0;
-  async loadWorkers() {
+  // Reads under way, by request number. Oldest first.
+  private workerReads = new Map<number, WorkerRead>();
+  private readWait = READ_WAIT_MS;
+  private latestRead: Promise<void> = Promise.resolve();
+  // Asked for while too many reads were under way. One read answers them all.
+  private queuedRead: Promise<void> | null = null;
+  private startQueuedRead: (() => void) | null = null;
+  // When the list must be read, and after a failure the earliest time it may.
+  private readDue = Infinity;
+  private retryAt = 0;
+  private readFailures = 0;
+  // The latest activity per thread, oldest first, until a read that began
+  // after it arrives. Until then an older reply may still come in.
+  private activity = new Map<string, Activity>();
+  // The same for activity that is over. Kept apart, so that what a new run
+  // reports can't bring back the old run's activity from an older reply.
+  private ended = new Map<string, Ended>();
+  private refreshTimer: number | null = null;
+  private refreshAt = Infinity;
+  /** Counts the lists read. Activity changes `workers` without confirming the rest of it. */
+  workersRead = $state(0);
+
+  /** Read every worker, in a read that begins after this call. */
+  loadWorkers(): Promise<void> {
+    return this.workerReads.size < MAX_READS ? this.startRead() : this.queueRead();
+  }
+
+  private startRead(): Promise<void> {
     const request = ++this.workerRequest;
-    const workers = await api.workersList();
-    // Apply in order even when sustained activity outpaces the transport.
-    if (request < this.workersApplied) return;
-    this.workersApplied = request;
+    // A newer list that is shown first ends the wait for this one.
+    let release!: () => void;
+    const covered = new Promise<void>((resolve) => (release = resolve));
+    const read: WorkerRead = { started: performance.now(), cancel: new AbortController(), release, done: covered };
+    this.workerReads.set(request, read);
+    // Rust saves a change before it sends the event, so this read covers
+    // everything received until now. If it fails, it is due again.
+    this.readDue = this.confirmDue = Infinity;
+    read.done = this.latestRead = Promise.race([this.readWorkers(request, read), covered]);
+    this.planRefresh();
+    return read.done;
+  }
+
+  private queueRead() {
+    return this.queuedRead ??= new Promise<void>((resolve) => { this.startQueuedRead = () => resolve(this.startRead()); });
+  }
+
+  private async readWorkers(request: number, { started, cancel }: WorkerRead): Promise<void> {
+    // Superseded: a newer list is already shown, or the connection broke since
+    // and the list may name workers that have changed. Failures count the same.
+    const old = () => request < this.workersApplied || request <= this.gapAfter;
+    try {
+      const workers = await api.workersList(cancel.signal);
+      this.readFailures = this.retryAt = 0;
+      this.readWait = Math.min(Math.max(READ_WAIT_MS, 2 * (performance.now() - started)), READ_WAIT_MAX_MS);
+      // While the stream is down, keep the rows already marked Unknown. The list
+      // requested when it reopens replaces them.
+      if (old() || (this.streamDown && this.workersApplied)) return;
+      this.workersApplied = request;
+      if (!this.streamDown) {
+        this.workersStale = false;
+        this.retries = 0;
+        this.confirmDue = Infinity;
+      }
+      for (const [id, a] of this.activity) if (a.request < request) this.activity.delete(id);
+      for (const [id, a] of this.ended) if (a.request < request) this.ended.delete(id);
+      // What came in after this read began may already be on screen.
+      this.showWorkers(this.withActivity(workers, [...this.ended], [...this.activity.values()]));
+      this.workersRead++;
+      this.reviewOf = new Map(workers.flatMap((w) => (w.review_of ? [[w.thread.id, w.review_of] as const] : [])));
+      this.archived = new Set(workers.filter((w) => w.archived).map((w) => w.thread.id));
+      // Nothing older can add to this.
+      for (const [older, read] of this.workerReads) if (older < request) {
+        read.release();
+        read.cancel.abort();
+      }
+    } catch (e) {
+      if (old()) return;
+      // Given up. Whoever asked gets the answer of a read begun since, or of one that takes this place.
+      if (cancel.signal.aborted) return request < this.workerRequest ? this.latestRead : this.queueRead();
+      // This device is no longer paired, and asking again can't change that.
+      // Only a read that works after all, or a reconnect, ends this wait.
+      if (/isn.t paired/.test(String(e))) this.retryAt = Infinity;
+      // A read begun since covers this one, and is asked again itself if it fails.
+      else if (request === this.workerRequest) {
+        const now = performance.now(), failed = this.readFailures++;
+        const wait = Math.min(RETRY_MS * 2 ** failed, RETRY_MAX_MS);
+        // After a gap `confirmLater` asks again, and the first event needn't wait for that.
+        this.retryAt = this.workersStale && !failed ? 0 : now + wait;
+        if (!this.workersStale) this.readDue = now;
+      }
+      throw e;
+    } finally {
+      this.workerReads.delete(request);
+      const start = this.workerReads.size < MAX_READS ? this.startQueuedRead : null;
+      if (start) this.queuedRead = this.startQueuedRead = null;
+      start?.();
+      this.confirmLater();
+      this.planRefresh();
+      this.recoverDecisions();
+    }
+  }
+
+  /** Reads that can still show something new and haven't been given up. Oldest first. */
+  private openReads() {
+    return [...this.workerReads].flatMap(([request, read]) => request > this.workersApplied && !read.cancel.signal.aborted ? [read] : []);
+  }
+
+  private giveUpAt(read: { started: number }) {
+    return read.started + this.readWait * GIVE_UP_WAITS;
+  }
+
+  private giveUp(read: { cancel: AbortController }) {
+    this.readWait = Math.min(this.readWait * 2, READ_WAIT_MAX_MS);
+    read.cancel.abort();
+  }
+
+  private showWorkers(workers: WorkerRow[]) {
     this.workers = workers;
     const by: Record<string, Thread[]> = {};
-    for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
+    for (const w of workers) (by[w.thread.project_id] ??= []).push(w.thread);
     this.threads = by;
-    this.reviewOf = new Map(this.workers.flatMap((w) => (w.review_of ? [[w.thread.id, w.review_of] as const] : [])));
-    this.archived = new Set(this.workers.filter((w) => w.archived).map((w) => w.thread.id));
+  }
+
+  /** Remote only: the workers on screen are from before a gap in the connection. */
+  workersStale = $state(false);
+  /** The last request sent before that gap. Its answer may be just as old, so it is dropped. */
+  private gapAfter = 0;
+  /** Until the stream reopens even a new list can miss what follows it. */
+  private streamDown = false;
+  private retries = 0;
+  /** When to ask again for the list that ends the gap. */
+  private confirmDue = Infinity;
+
+  private workersGap(down: boolean) {
+    this.gapAfter = this.workerRequest;
+    this.workersStale = true;
+    this.streamDown = down;
+    this.confirmDue = Infinity;
+    // Their answers would be dropped, so they give up their places.
+    for (const read of this.workerReads.values()) read.cancel.abort();
+  }
+
+  /** Remote shows a list that no gap has outdated. */
+  get workersCurrent(): boolean {
+    return !this.workersStale && this.workersApplied > 0;
+  }
+
+  /** The newest request, while it is open or queued and was sent after the last gap. */
+  private newestOpen() {
+    return this.queuedRead ?? (this.workerRequest > this.gapAfter ? this.workerReads.get(this.workerRequest)?.done : undefined);
+  }
+
+  /** The request that is expected to end the current gap. */
+  private confirming() {
+    return this.workersStale ? this.newestOpen() : undefined;
+  }
+
+  /** The current workers, from the newest request if it is still on its way. */
+  confirmWorkers(): Promise<void> {
+    return this.newestOpen() ?? this.loadWorkers();
+  }
+
+  /** The connection is back: ask once for everyone who shows workers. */
+  private recoverWorkers() {
+    if (!this.workersStale || this.streamDown || this.confirming()) return;
+    this.retries = this.retryAt = this.readFailures = 0;
+    this.loadWorkers().catch(() => {});
+  }
+
+  // Ask again a few times after a failure, never on a schedule.
+  private confirmLater() {
+    if (!this.workersStale || this.streamDown || this.confirming() || this.confirmDue !== Infinity) return;
+    if (this.retries < CONFIRM_RETRY.length) this.confirmDue = performance.now() + CONFIRM_RETRY[this.retries++];
+  }
+
+  /** Remote only: the open decisions are from before a gap in the connection. One of them may be closed by now. */
+  decisionsStale = $state(false);
+  /** Decisions no longer open. After a gap an open chat still lists them, and it does not read its history again. */
+  decisionsClosed = $state.raw(new Set<string>());
+  private decisionRequest = 0;
+  private decisionsApplied = 0;
+  /** The last request sent before that gap. Its answer may be just as old. */
+  private decisionGap = 0;
+  private decisionTimer: number | null = null;
+  private decisionRetries = 0;
+  private decisionsAsking = false;
+
+  private decisionsGap() {
+    this.decisionGap = this.decisionRequest;
+    this.decisionsStale = true;
+    // A lost stream asks when it reopens.
+    if (this.decisionTimer !== null) window.clearTimeout(this.decisionTimer);
+    this.decisionTimer = null;
+    this.decisionRetries = 0;
+    this.decisionsAsking = false;
   }
 
   async loadDecisions() {
+    const request = ++this.decisionRequest;
     try {
-      this.openDecisions = await api.decisionsOpen();
+      const decisions = await api.decisionsOpen();
+      if (request < this.decisionsApplied || request <= this.decisionGap) return;
+      this.decisionsApplied = request;
+      const open = new Set(decisions.map(d => d.id));
+      this.decisionsClosed = new Set([...this.decisionsClosed, ...this.openDecisions.map(d => d.id)].filter(id => !open.has(id)));
+      this.openDecisions = decisions;
+      if (!this.streamDown) this.decisionsStale = false;
     } catch {}
+  }
+
+  // Follows the worker list. Asked beside it, an answer here would count as a restored
+  // connection when only that list failed, and ask for the workers again at once.
+  private recoverDecisions() {
+    if (!this.decisionsStale || this.streamDown || remoteState.offline || this.confirming()) return;
+    if (this.decisionsAsking || this.decisionTimer !== null) return;
+    void this.confirmDecisions();
+  }
+
+  // Ask again a few times after a failure, never on a schedule.
+  private async confirmDecisions() {
+    this.decisionTimer = null;
+    const gap = this.decisionGap;
+    this.decisionsAsking = true;
+    await this.loadDecisions();
+    if (gap !== this.decisionGap) return;
+    this.decisionsAsking = false;
+    if (this.decisionsStale && this.decisionRetries < CONFIRM_RETRY.length)
+      this.decisionTimer = window.setTimeout(() => {
+        this.decisionTimer = null;
+        if (this.decisionsStale) void this.confirmDecisions();
+      }, CONFIRM_RETRY[this.decisionRetries++]);
   }
 
   // Only navigation invalidates a read. Activity during a slow read queues
@@ -491,7 +753,7 @@ class ProjectStore {
 
   private onEvent(e: ThreadEvent, prior: ReturnType<typeof streamVersion>) {
     const id = e.thread_id;
-    if (e.kind === "cloud_monitor" || e.kind === "status" || e.kind === "activity" || e.kind === "process" || e.kind === "pr") this.scheduleRefresh();
+    if (e.kind === "cloud_monitor" || e.kind === "status" || e.kind === "activity" || e.kind === "process" || e.kind === "pr") this.workerEvent(e);
     let missing: string | undefined;
     const c = this.chat;
     const seat = c?.coordinator?.id === id || c?.reviewer?.id === id;
@@ -600,12 +862,99 @@ class ProjectStore {
     }
   }
 
-  private scheduleRefresh() {
-    if (this.refreshTimer !== null) return;
+  private workerEvent(e: ThreadEvent) {
+    this.readDue = Math.min(this.readDue, performance.now() + REFRESH_MS + (e.kind === "activity" && !this.workersStale ? CONFIRM_MS : 0));
+    if (!e.thread_kind || e.thread_kind === "worker") {
+      this.endActivity(e);
+      if (e.kind === "activity") {
+        this.activity.delete(e.thread_id);
+        this.activity.set(e.thread_id, { event: e, request: this.workerRequest, shown: false });
+      }
+    }
+    this.refreshWithin(REFRESH_MS);
+  }
+
+  /** A turn's end clears its activity, and an event of a run means that every earlier run is over. */
+  private endActivity(e: ThreadEvent) {
+    const id = e.thread_id, known = this.ended.get(id)?.generation ?? -1;
+    // A requeued worker counts its runs from 0 again, below the one that was refused.
+    const over = e.kind === "process" && e.requeued ? Infinity
+      : e.kind === "status" && e.status !== "working" && e.status !== "waiting_for_you" ? e.generation ?? Infinity : null;
+    const generation = over ?? (e.generation ?? 0) - 1;
+    if (over === null && generation <= known) return;
+    this.ended.set(id, { generation: Math.max(generation, known), request: this.workerRequest, shown: false });
+    if ((this.activity.get(id)?.event.generation ?? -1) <= generation) this.activity.delete(id);
+  }
+
+  private refreshWithin(ms: number) {
+    const at = performance.now() + ms;
+    if (ms === Infinity || (this.refreshTimer !== null && this.refreshAt <= at)) return;
+    if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
+    this.refreshAt = at;
     this.refreshTimer = window.setTimeout(() => {
       this.refreshTimer = null;
-      void this.loadWorkers();
-    }, 300);
+      this.refreshWorkers();
+    }, Math.max(0, Math.ceil(ms)));
+  }
+
+  /** Show new activity in its rows, and read the list if it is time to. */
+  private refreshWorkers() {
+    // Rows from before a gap stay as they were until a new list replaces them.
+    if (!this.workersStale) {
+      const ended = [...this.ended].filter(([, a]) => !a.shown), fresh = [...this.activity.values()].filter((a) => !a.shown);
+      if (ended.length || fresh.length) this.showWorkers(this.withActivity(this.workers, ended, fresh));
+    }
+    if (performance.now() < this.nextRead()) this.planRefresh();
+    // A failed read is tried again. Until then the last list stays.
+    else if (this.workerReads.size < MAX_READS) void this.startRead().catch(() => {});
+    // The next one starts in the place of the oldest, once that has ended.
+    else this.giveUp(this.openReads()[0]);
+  }
+
+  private planRefresh() {
+    this.refreshWithin(this.nextRead() - performance.now());
+  }
+
+  /** When the list may next be read. Infinity: nothing to read, or not before a read under way ends. */
+  private nextRead(): number {
+    // A lost stream asks for the workers when it reopens.
+    if ((this.streamDown && this.workersApplied) || this.retryAt === Infinity) return Infinity;
+    const open = this.openReads();
+    if (this.workerReads.size >= MAX_READS)
+      // A read that was given up but hasn't ended yet still has its place.
+      return open.length < MAX_READS ? Infinity : Math.max(this.giveUpAt(open[0]), this.retryAt);
+    // A phone that changes networks can leave a read without an answer.
+    const unanswered = open.length ? open[open.length - 1].started + this.readWait * open.length : Infinity;
+    // After a gap the rows say Unknown, so an event asks at once even beside a slow read.
+    if (this.workersStale) return Math.min(Math.max(this.readDue, this.retryAt), this.confirmDue, unanswered);
+    // Otherwise another read behind a slow one only makes both slower, so wait for it.
+    return Math.max(open.length ? unanswered : this.readDue, this.retryAt);
+  }
+
+  /** Workers report activity on every step, and it changes only these two fields. */
+  private withActivity(workers: WorkerRow[], ended: [string, Ended][], activity: Activity[]): WorkerRow[] {
+    if (!ended.length && !activity.length) return workers;
+    const rows = new Map(workers.map((w, i) => [w.thread.id, i]));
+    const next = workers.slice();
+    // Used only to sort. Counting on from the newest keeps the order of the
+    // events without comparing this device's clock with the computer's.
+    let newest = Math.max(0, ...workers.map((w) => w.thread.updated_at ?? 0));
+    const set = (i: number, last_activity: string | null) => {
+      next[i] = { ...next[i], thread: { ...next[i].thread, last_activity, updated_at: ++newest } };
+    };
+    for (const [id, a] of ended) {
+      a.shown = true;
+      const i = rows.get(id);
+      if (i !== undefined && next[i].thread.last_activity && (next[i].thread.generation ?? 0) <= a.generation) set(i, null);
+    }
+    for (const a of activity) {
+      a.shown = true;
+      const i = rows.get(a.event.thread_id);
+      if (i !== undefined && matchesRun(next[i].thread, a.event)) set(i, a.event.text);
+      // A worker or run this list doesn't have yet, and no read has begun since.
+      else if (a.request === this.workerRequest) this.readDue = 0;
+    }
+    return next;
   }
 
   async run<T>(f: () => Promise<T>): Promise<T | undefined> {

@@ -61,7 +61,7 @@ async fn a_read_only_claude_worker_on_the_branch_can_review_without_routing_evid
     stop_and_wait(&st, &r.id).await;
 }
 
-fn weekly_left(st: &AppState, account: &Account, pct: f64) {
+pub(super) fn weekly_left(st: &AppState, account: &Account, pct: f64) {
     let row = json!({"account_id":account.id,"provider":account.kind.as_str(),"observed_at_ms":crate::store::now_ms(),
         "weekly_remaining_pct":pct,"weekly_reset_at_ms":crate::store::now_ms() + 86_400_000,"thread_id":null});
     st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", rusqlite::params![account.id, row.to_string()]).unwrap();
@@ -205,6 +205,50 @@ async fn a_web_reviewer_without_a_verdict_is_asked_once_then_retired() {
         assert_eq!(verdicts(&st, &t).len(), answers as usize);
         assert_eq!(fs::read_to_string(d.path().join("followups")).unwrap(), sent, "asked once");
     }
+}
+
+/// An ordinary web review gives its verdict in one turn. Nothing public names what signs it before
+/// then, and no status branch stays behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_reviewers_turn_report_gives_nothing_away_and_goes() {
+    use crate::projects::web_watch::public_id;
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    let (turns, branch) = (d.path().join("turns"), r.branch.clone().unwrap());
+    fs::write(&turns, format!("Council-Turn: {} 0 background", public_id(&r))).unwrap();
+    commit(&d, &branch, &"3".repeat(40), &format!("x\n\nCouncil-Done: {}\nCOUNCIL_VERDICT: PASS {head}", public_id(&r)));
+    autopilot::advance(&st, &st.sink(), &r.id).await;
+    assert!(verdicts(&st, &t).is_empty(), "signed by someone who only read the report");
+    commit(&d, &branch, &"4".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(&r, 0)));
+    fs::write(&turns, format!("Council-Turn: {} 0 finished", public_id(&r))).unwrap();
+    autopilot::advance(&st, &st.sink(), &r.id).await;
+    assert_eq!((verdicts(&st, &t).len(), st.store.thread(&r.id).unwrap().status.as_str()), (1, "done"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while turns.exists() {
+        assert!(std::time::Instant::now() < deadline, "the branch was left behind");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// One whose turn ended without a verdict is asked, and then retired, without hours of silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_reviewer_that_stopped_is_asked_without_waiting() {
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    let asked = || fs::read_to_string(d.path().join("followups")).unwrap_or_default().matches("haven't given a verdict").count();
+    for (turn, status) in [(0, "cloud_pending"), (1, "done")] {
+        fs::write(d.path().join("turns"), format!("Council-Turn: {} {turn} finished", crate::projects::web_watch::public_id(&r))).unwrap();
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        assert_eq!((asked(), st.store.thread(&r.id).unwrap().status.as_str()), (turn, "cloud_pending"));
+        super::cloud_autopilot_tests::minutes_pass(&st, &r, 2);
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        assert_eq!((asked(), st.store.thread(&r.id).unwrap().status.as_str()), (1, status));
+    }
+    assert!(verdicts(&st, &t).is_empty());
 }
 
 /// Council's own review on the web, from start to a finished worker.
@@ -377,7 +421,7 @@ async fn work_here_for_lack_of_usage_never_builds_here() {
     // Council's own review of work from this computer.
     let author = st.store.insert_thread(&t.project_id, "Local", "task", "codex", t.account_id.as_deref().unwrap(), None, "edit_in_worktree", "user", "worker", false).unwrap();
     let project = st.store.project(&t.project_id).unwrap();
-    let r = autopilot::start_reviewer(&st, &st.sink(), &project, &author, &head, &account(&st, BackendKind::Claude), false, true).await.unwrap();
+    let r = autopilot::start_reviewer(&st, &st.sink(), &project, &author, &head, &account(&st, BackendKind::Claude), &autopilot::Place::ReadOnly, None).await.unwrap();
     assert!(!r.cloud && autopilot::builds_held(&r));
     assert!(verify(r.id.clone()).await.contains("Codex is out of usage"));
     stop_and_wait(&st, &r.id).await;
@@ -538,4 +582,505 @@ async fn a_stuck_check_is_reported_once() {
         autopilot::step(&st, &st.sink(), &t.id).await;
         assert_eq!(told(), expected);
     }
+}
+
+/// A reviewer once failed a line that the worker was asked for in a later message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_reads_what_the_worker_was_told_after_its_task() {
+    let (_d, st, t, head) = pushed().await;
+    let author = st.store.insert_thread(&t.project_id, "Local", "Write the note", "codex", t.account_id.as_deref().unwrap(), None, "edit_in_worktree", "user", "worker", false).unwrap();
+    let say = |label: &str, text: &str, status: Option<&str>| { st.store.add_item(&author.id, "user", label, text, None, status, None).unwrap(); };
+    say("Coordinator", "Write the note", None);
+    let none = autopilot::later_instructions(&st.store, &author).unwrap();
+    assert_eq!(none, "", "the task itself isn't repeated");
+    say("Council", "Push your branch", None);
+    say("Coordinator", "End it with `maple`.", None);
+    say("You", "Not here yet", Some("cloud_queued"));
+    say("You", RESTARTED, None);
+    // How a message that a Codex cloud worker got is kept.
+    say("Lead", "Make it short.", Some("cloud_sent"));
+
+    let project = st.store.project(&t.project_id).unwrap();
+    let r = autopilot::start_reviewer(&st, &st.sink(), &project, &author, &head, &account(&st, BackendKind::Claude), &autopilot::Place::ReadOnly, None).await.unwrap();
+    stop_and_wait(&st, &r.id).await;
+    assert!(r.task.contains("- Coordinator: End it with `maple`.\n- Lead: Make it short."), "{}", r.task);
+    assert!(!r.task.contains("Push your branch") && !r.task.contains("Not here yet") && !r.task.contains("Council restarted") && !r.task.contains("are left out here"), "{}", r.task);
+
+    // One that may have arrived isn't quoted, but the reviewer hears of it.
+    say("Coordinator", "Perhaps", Some("cloud_uncertain"));
+    let unsure = autopilot::later_instructions(&st.store, &author).unwrap();
+    assert!(unsure.contains("are left out here") && unsure.contains("maple") && !unsure.contains("Perhaps"), "{unsure}");
+
+    // What doesn't fit is left out from the oldest on, and the reviewer hears of it.
+    say("Coordinator", &"x".repeat(11_990), Some("sent"));
+    let much = autopilot::later_instructions(&st.store, &author).unwrap();
+    assert!(much.contains("are left out here") && !much.contains("maple") && !much.contains("Make it short"));
+}
+
+/// [`pushed`], with handoffs on, the worker's turn completed, and a Codex here that isn't the cloud one.
+async fn two_steps() -> (tempfile::TempDir, Arc<AppState>, Thread, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    weekly_left(&st, &account(&st, BackendKind::Codex), 90.);
+    let cli = d.path().join("codex-here");
+    fs::write(&cli, format!("#!/bin/sh\ncase \"$1\" in cloud) exec {} \"$@\";; esac\nexec {} \"$@\"\n", d.path().join("fake").display(), fake("fake_codex_appserver.py"))).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.autonomous_handoffs = true;
+        s.codex_path = cli.display().to_string();
+    }
+    autopilot::sync_enabled(&st);
+    std::thread::sleep(Duration::from_millis(2));
+    let now = crate::store::now_ms();
+    let monitor = crate::store::CloudMonitor { state: "completed".into(), since: now, last_event: Some(now), ..Default::default() };
+    st.store.conn().execute("UPDATE threads SET started_at=?2, cloud_monitor=?3 WHERE id=?1", rusqlite::params![t.id, now, serde_json::to_string(&monitor).unwrap()]).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    (d, st, t, head)
+}
+
+fn council_reviewers(st: &AppState, t: &Thread) -> Vec<Thread> {
+    st.store.threads(Some(&t.project_id)).unwrap().into_iter().filter(autopilot::is_reviewer).collect()
+}
+
+/// The tester's report on `head`, handed in as the web session does.
+async fn tested(d: &tempfile::TempDir, st: &Arc<AppState>, r: &Thread, head: &str, word: &str) {
+    commit(d, r.branch.as_deref().unwrap(), &"8".repeat(40), &format!("Review\n\ncargo test: 12 passed\nExtra test: halfway_restart ok\n\n{}\nCOUNCIL_VERDICT: {word} {head}", claude_cloud::done_line(r, 0)));
+    autopilot::advance(st, &st.sink(), &r.id).await;
+}
+
+/// Claude tests in the cloud, and only then Codex starts here with the results. One pass alone neither
+/// finishes nor publishes the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_reviews_here_once_the_tests_are_in() {
+    let (d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let rs = council_reviewers(&st, &t);
+    assert_eq!(rs.len(), 1, "{:?}", autopilot::history(&st, &t.id));
+    assert!(rs[0].cloud && rs[0].backend == "claude" && rs[0].task.contains(split_review::TESTER), "{:?}", rs[0]);
+
+    tested(&d, &st, &rs[0], &head, "PASS").await;
+    cloud_autopilot_tests::eventually("Codex starts", || council_reviewers(&st, &t).len() == 2).await;
+    assert!(review_gate(&st, &t).await.err().unwrap().to_string().contains("Codex still has to review"));
+    assert!(!autopilot::passed(&st, &t).await.unwrap());
+    let r = council_reviewers(&st, &t).into_iter().find(|r| r.id != rs[0].id).unwrap();
+    assert!(!r.cloud && r.backend == "codex" && r.profile == "read_only", "{r:?}");
+    assert!(r.task.contains("Extra test: halfway_restart ok") && r.task.contains(&head) && !r.task.contains("`verify`"), "{}", r.task);
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: r.id.clone(), project_id: t.project_id.clone() };
+    let refused = crate::mcp::tools::call(&st, &grant, "verify", &json!({"command":"cargo test","commit":head})).await.unwrap_err();
+    assert!(refused.to_string().contains("doesn't build or test here"), "{refused}");
+    assert_ne!(st.store.thread(&t.id).unwrap().status, "done");
+
+    crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":true,"summary":"ok","expected_sha":head})).await.unwrap();
+    cloud_autopilot_tests::eventually("the work is done", || st.store.thread(&t.id).unwrap().status == "done").await;
+    assert_eq!(council_reviewers(&st, &t).len(), 2);
+    stop_and_wait(&st, &r.id).await;
+}
+
+/// A problem the tests found goes back to the author. Codex never starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_is_not_started_when_the_tests_fail() {
+    let (d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    tested(&d, &st, &tester, &head, "FAIL").await;
+    cloud_autopilot_tests::eventually("the correction goes out", || autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action == "correct")).await;
+    assert_eq!(council_reviewers(&st, &t).len(), 1);
+}
+
+/// Codex that can't review after all doesn't hold the work: the first review counts alone, and the
+/// worker's thread says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_codex_the_tested_review_counts_alone() {
+    let (d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    st.store.conn().execute("DELETE FROM orchestration_usage", []).unwrap();
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    tested(&d, &st, &tester, &head, "PASS").await;
+    cloud_autopilot_tests::eventually("the work is done", || st.store.thread(&t.id).unwrap().status == "done").await;
+    assert_eq!(council_reviewers(&st, &t).len(), 1);
+    assert!(texts(&st, &t.id).iter().any(|x| x.contains("Codex doesn't review")), "{:?}", texts(&st, &t.id));
+}
+
+/// A Codex that ends without a verdict gets one more try, then the first review counts alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_without_a_verdict_is_tried_twice() {
+    let (d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    tested(&d, &st, &tester, &head, "PASS").await;
+    for n in 2..=3 {
+        cloud_autopilot_tests::eventually("Codex starts", || council_reviewers(&st, &t).len() == n).await;
+        let r = council_reviewers(&st, &t).into_iter().filter(|r| !r.cloud).max_by_key(|r| r.number).unwrap();
+        cloud_autopilot_tests::eventually("its launch is recorded", || autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.completed && c.detail.as_deref() == Some(r.id.as_str()))).await;
+        mark_done(&st, &st.sink(), &r.id).await.unwrap();
+        autopilot::advance(&st, &st.sink(), &t.id).await;
+    }
+    cloud_autopilot_tests::eventually("the work is done", || st.store.thread(&t.id).unwrap().status == "done").await;
+    assert_eq!(council_reviewers(&st, &t).len(), 3);
+}
+
+/// A tester whose launch an exit cut off is started again, still as the first of two steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tester_whose_launch_was_cut_off_is_started_again() {
+    let (_d, st, t, head) = two_steps().await;
+    split_review::begin(&st, &t.id, &head).unwrap();
+    assert!(autopilot::claim(&st, &t.id, &head, "review:1", None).unwrap());
+    st.store.conn().execute("UPDATE autopilot_actions SET created_at=1 WHERE thread_id=?1 AND action='review:1'", [&t.id]).unwrap();
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let rs = council_reviewers(&st, &t);
+    assert_eq!(rs.len(), 1, "{:?}", autopilot::history(&st, &t.id));
+    assert!(rs[0].cloud && rs[0].backend == "claude" && split_review::active(&st, &t.id, &head));
+}
+
+/// A tester that can't run the checks holds nothing against the worker, and nobody waits for Codex.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_tester_starts_no_codex() {
+    let (d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    tested(&d, &st, &tester, &head, "BLOCKED").await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    cloud_autopilot_tests::eventually("the user hears of it", || autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action == "escalate")).await;
+    assert_eq!(council_reviewers(&st, &t).len(), 1);
+    assert!(!split_review::active(&st, &t.id, &head));
+}
+
+/// Off, or when Codex can't or may not take its part, a review runs as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_in_one_step_when_two_are_off_or_not_allowed() {
+    let (_d, st, t, head) = two_steps().await;
+    let project = st.store.project(&t.project_id).unwrap();
+    let tester = || split_review::tester(&st, &project, &t, &head).unwrap();
+    assert_eq!(tester().unwrap().kind, BackendKind::Claude);
+    let set = |f: fn(&mut crate::settings::Settings)| f(&mut st.settings.write().unwrap());
+    set(|s| s.codex_reviews_here = false);
+    assert!(tester().is_none());
+    set(|s| s.codex_reviews_here = true);
+    set(|s| s.cloud_first = false);
+    assert!(tester().is_none());
+    set(|s| s.cloud_first = true);
+    assert!(tester().is_some());
+    st.store.conn().execute("DELETE FROM orchestration_usage", []).unwrap();
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    assert!(tester().is_none(), "Codex couldn't do its part");
+    st.store.conn().execute("DELETE FROM orchestration_usage", []).unwrap();
+    crate::orchestration::save(&st.store, &json!({"scope": "project", "project_id": project.id, "policy": {"review_providers": ["claude"]}})).unwrap();
+    assert!(tester().is_none(), "the user keeps Codex off reviews");
+}
+
+/// A review that the coordinator started, with its answer.
+async fn coordinators_review(st: &Arc<AppState>, t: &Thread, head: &str, by: &Account, passed: bool) {
+    let kind = if by.kind == BackendKind::Codex { "codex" } else { "claude" };
+    let r = st.store.insert_thread(&t.project_id, "Coordinator's review", "Review it", kind, &by.id, None, "read_only", "coordinator", "worker", false).unwrap();
+    answer(st, t, &r, head, passed, "read only, no tests run").await;
+}
+
+async fn answer(st: &Arc<AppState>, t: &Thread, r: &Thread, head: &str, passed: bool, summary: &str) {
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: r.id.clone(), project_id: t.project_id.clone() };
+    crate::mcp::tools::call(st, &grant, "record_review", &json!({"id":t.id,"passed":passed,"summary":summary,"expected_sha":head})).await.unwrap();
+}
+
+/// Runs enough passes for every step that is due.
+async fn settle(st: &Arc<AppState>, t: &Thread) {
+    for _ in 0..4 {
+        autopilot::advance(st, &st.sink(), &t.id).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+fn codex_reviewer(st: &AppState, t: &Thread) -> Option<Thread> {
+    council_reviewers(st, t).into_iter().filter(|r| !r.cloud && r.backend == "codex").max_by_key(|r| r.number)
+}
+
+/// Reviews by others, whatever they say and whoever gave them, neither start Codex before the tests
+/// are in nor finish the work. Codex then gets the tester's report, not theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_review_stands_in_for_the_tests() {
+    let (d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    let other = st.store.add_account(BackendKind::Claude, "Claude B", Some(Path::new("/tmp/claude-b-two-steps"))).unwrap();
+    coordinators_review(&st, &t, &head, &account(&st, BackendKind::Claude), true).await;
+    coordinators_review(&st, &t, &head, &other, true).await;
+    settle(&st, &t).await;
+    assert_eq!(council_reviewers(&st, &t).len(), 1, "Codex waits for the tests");
+    assert_ne!(st.store.thread(&t.id).unwrap().status, "done");
+    let gate = review_gate(&st, &t).await.err().unwrap().to_string();
+    assert!(gate.contains(&format!("by thread {} that tests", tester.number)), "{gate}");
+
+    tested(&d, &st, &tester, &head, "PASS").await;
+    cloud_autopilot_tests::eventually("Codex starts", || codex_reviewer(&st, &t).is_some()).await;
+    settle(&st, &t).await;
+    let r = codex_reviewer(&st, &t).unwrap();
+    assert!(r.task.contains("Extra test: halfway_restart ok") && !r.task.contains("no tests run"), "{}", r.task);
+    assert_ne!(st.store.thread(&t.id).unwrap().status, "done", "three passes by Claude aren't one by Codex");
+    assert!(review_gate(&st, &t).await.err().unwrap().to_string().contains("Codex still has to review"));
+    answer(&st, &t, &r, &head, true, "ok").await;
+    cloud_autopilot_tests::eventually("the work is done", || st.store.thread(&t.id).unwrap().status == "done").await;
+    stop_and_wait(&st, &r.id).await;
+}
+
+/// The coordinator's own Codex review is a Codex review: no second one starts, but the tests still count.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_codex_review_waits_for_the_tests_too() {
+    for word in ["PASS", "FAIL"] {
+        let (d, st, t, head) = two_steps().await;
+        autopilot::advance(&st, &st.sink(), &t.id).await;
+        let tester = council_reviewers(&st, &t).remove(0);
+        coordinators_review(&st, &t, &head, &account(&st, BackendKind::Codex), true).await;
+        settle(&st, &t).await;
+        assert_ne!(st.store.thread(&t.id).unwrap().status, "done", "the tests still run");
+        assert!(review_gate(&st, &t).await.is_err());
+        tested(&d, &st, &tester, &head, word).await;
+        if word == "PASS" {
+            cloud_autopilot_tests::eventually("the work is done", || st.store.thread(&t.id).unwrap().status == "done").await;
+        } else {
+            cloud_autopilot_tests::eventually("the correction goes out", || autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action == "correct")).await;
+        }
+        assert_eq!(council_reviewers(&st, &t).len(), 1, "{word}");
+    }
+}
+
+/// A tester that can't run the checks ends the two steps, also when somebody else passed the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_tester_ends_the_two_steps_whatever_else_passed() {
+    let (d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    coordinators_review(&st, &t, &head, &account(&st, BackendKind::Claude), true).await;
+    tested(&d, &st, &tester, &head, "BLOCKED").await;
+    settle(&st, &t).await;
+    assert!(!split_review::active(&st, &t.id, &head));
+    assert_eq!(council_reviewers(&st, &t).len(), 1);
+    assert!(texts(&st, &t.id).iter().any(|x| x.contains("Codex doesn't review") && x.contains("can't run")), "{:?}", texts(&st, &t.id));
+    // The other review counts alone, as it does without two steps.
+    cloud_autopilot_tests::eventually("the work is done", || st.store.thread(&t.id).unwrap().status == "done").await;
+}
+
+/// A start that fails for lack of a connection is tried again for a while, not for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_without_a_connection_is_not_tried_for_good() {
+    let (_d, st, t, head) = two_steps().await;
+    let place = autopilot::Place::AfterTests(String::new());
+    assert!(split_review::again(&st, &t.id, &head, &place).unwrap());
+    assert!(split_review::again(&st, &t.id, &head, &place).unwrap());
+    st.store.conn().execute("UPDATE autopilot_actions SET created_at=1 WHERE thread_id=?1 AND action LIKE 'codex-after-tests-offline%'", [&t.id]).unwrap();
+    assert!(!split_review::again(&st, &t.id, &head, &place).unwrap());
+    assert!(split_review::again(&st, &t.id, &head, &autopilot::Place::CloudBeforeCodex).unwrap(), "the other step has its own time");
+}
+
+/// A correction goes through both steps again: the old commit's tests and passes say nothing about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrected_commit_takes_both_steps_again() {
+    let (d, st, t, head) = two_steps().await;
+    let session = t.session_id.clone();
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let first = council_reviewers(&st, &t).remove(0);
+    tested(&d, &st, &first, &head, "PASS").await;
+    cloud_autopilot_tests::eventually("Codex starts", || codex_reviewer(&st, &t).is_some()).await;
+    let r = codex_reviewer(&st, &t).unwrap();
+    answer(&st, &t, &r, &head, false, "the design is wrong").await;
+    cloud_autopilot_tests::eventually("the correction goes out", || autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action == "correct" && c.completed)).await;
+    stop_and_wait(&st, &r.id).await;
+
+    let work = d.path().join("cloud");
+    fs::write(work.join("fix"), "y").unwrap();
+    git::git(&work, &["add", "."]).unwrap();
+    git::git(&work, &["-c", "user.name=W", "-c", "user.email=w@example.invalid", "commit", "-qm", "fix"]).unwrap();
+    git::git(&work, &["push", "-q", "origin", "HEAD:refs/heads/codex/work"]).unwrap();
+    let next = git::git(&work, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+    fs::write(d.path().join("head"), &next).unwrap();
+    fs::write(d.path().join("branches/codex+work"), &next).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let now = crate::store::now_ms();
+    let monitor = crate::store::CloudMonitor { state: "completed".into(), since: now, last_event: Some(now), ..Default::default() };
+    st.store.conn().execute("UPDATE threads SET status='idle', session_id=?4, cloud_monitor=?2, updated_at=?3 WHERE id=?1", rusqlite::params![t.id, serde_json::to_string(&monitor).unwrap(), now, session]).unwrap();
+    // The fake Codex takes no follow-up, so its turn is written down here as delivered and finished.
+    st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE thread_id=?1 AND status='cloud_pending'", [&t.id]).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+
+    settle(&st, &t).await;
+    let again: Vec<Thread> = council_reviewers(&st, &t).into_iter().filter(|r| r.task.contains(&next)).collect();
+    assert_eq!(again.len(), 1, "only the tester starts: {:?}", autopilot::history(&st, &t.id));
+    assert!(again[0].cloud && again[0].backend == "claude" && again[0].id != first.id);
+    assert!(split_review::active(&st, &t.id, &next));
+    tested(&d, &st, &again[0], &next, "PASS").await;
+    cloud_autopilot_tests::eventually("Codex starts again", || codex_reviewer(&st, &t).is_some_and(|r| r.task.contains(&next))).await;
+    let r = codex_reviewer(&st, &t).unwrap();
+    assert_ne!(st.store.thread(&t.id).unwrap().status, "done");
+    answer(&st, &t, &r, &next, true, "ok").await;
+    cloud_autopilot_tests::eventually("the work is done", || st.store.thread(&t.id).unwrap().status == "done").await;
+    stop_and_wait(&st, &r.id).await;
+}
+
+/// While one step runs, the coordinator can't start another review of the same commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_coordinator_starts_no_review_beside_a_running_step() {
+    let (d, st, t, head) = two_steps().await;
+    st.store.conn().execute("INSERT INTO deliveries(thread_id,created_at) VALUES(?1,1)", [&t.id]).unwrap();
+    crate::projects::delivery::mark_ready(&st.store, &t, &head, "the test").unwrap();
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    let why = || autopilot::needless_review(&st, &t, &head).unwrap();
+    assert!(why().is_some_and(|w| w.contains("already under way")), "{:?}", why());
+    tested(&d, &st, &tester, &head, "PASS").await;
+    cloud_autopilot_tests::eventually("Codex starts", || codex_reviewer(&st, &t).is_some()).await;
+    settle(&st, &t).await;
+    // The fake one is quickly through its turn.
+    let r = codex_reviewer(&st, &t).unwrap();
+    st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&r.id]).unwrap();
+    assert!(why().is_some_and(|w| w.contains("already under way")), "{:?}", why());
+    stop_and_wait(&st, &r.id).await;
+}
+
+/// Codex that runs out of usage in the middle of its review, is signed out or isn't installed ends
+/// its part: the tested review counts alone, and the worker's thread says why. Nothing waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_that_cannot_work_holds_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    for (case, error) in [("out of usage", "You've hit your usage limit"), ("signed out", "Not logged in"), ("not installed", "")] {
+        let (d, st, t, head) = two_steps().await;
+        let cli = d.path().join("codex-here");
+        if error.is_empty() {
+            fs::remove_file(&cli).unwrap();
+        } else {
+            let source = fs::read_to_string(fake("fake_codex_appserver.py")).unwrap();
+            let broken = source.replace("if \"lose-me\" in text:", "if True:").replace("stream disconnected before completion", error);
+            assert_ne!(source, broken);
+            fs::write(&cli, broken).unwrap();
+            fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        autopilot::advance(&st, &st.sink(), &t.id).await;
+        let tester = council_reviewers(&st, &t).remove(0);
+        tested(&d, &st, &tester, &head, "PASS").await;
+        for _ in 0..5 {
+            settle(&st, &t).await;
+            for r in council_reviewers(&st, &t) { autopilot::advance(&st, &st.sink(), &r.id).await; }
+        }
+        let seen = format!("{case}: {:?}\n{:?}\n{:?}", council_reviewers(&st, &t).iter().map(|r| (r.number, r.status.clone(), r.error.clone())).collect::<Vec<_>>(), autopilot::history(&st, &t.id).unwrap(), texts(&st, &t.id));
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "done", "{seen}");
+        assert!(texts(&st, &t.id).iter().any(|x| x.contains("Codex doesn't review")), "{seen}");
+    }
+}
+
+/// Two steps whose tests passed while every slot here was busy, so Codex's review waits in the queue.
+/// The last one is the thread in the slot.
+async fn codex_queued() -> (tempfile::TempDir, Arc<AppState>, Thread, String, Thread, Thread) {
+    let (d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    st.settings.write().unwrap().max_workers = 1;
+    let busy = st.store.insert_thread(&t.project_id, "Busy", "Other work", "claude", &account(&st, BackendKind::Claude).id, None, "edit_in_worktree", "user", "worker", false).unwrap();
+    st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&busy.id]).unwrap();
+    tested(&d, &st, &tester, &head, "PASS").await;
+    cloud_autopilot_tests::eventually("Codex waits in the queue", || codex_reviewer(&st, &t).is_some_and(|r| r.status == "queued")).await;
+    settle(&st, &t).await;
+    let r = codex_reviewer(&st, &t).unwrap();
+    assert_eq!(r.status, "queued", "{:?}", texts(&st, &t.id));
+    (d, st, t, head, r, busy)
+}
+
+/// What the queue and the handoffs do over a few heartbeats.
+async fn beats(st: &Arc<AppState>, t: &Thread) {
+    for _ in 0..3 {
+        queue::start_queued(st, &st.sink()).await;
+        settle(st, t).await;
+        for r in council_reviewers(st, t) { autopilot::advance(st, &st.sink(), &r.id).await; }
+    }
+}
+
+fn free(st: &AppState, busy: &Thread) {
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&busy.id]).unwrap();
+}
+
+fn counts_alone(st: &AppState, t: &Thread, head: &str, case: &str) {
+    let seen = format!("{case}: {:?}\n{:?}", autopilot::history(st, &t.id).unwrap(), texts(st, &t.id));
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "done", "{seen}");
+    assert!(!split_review::active(st, &t.id, head) && texts(st, &t.id).iter().any(|x| x.contains("Codex doesn't review")), "{seen}");
+    assert!(council_reviewers(st, t).iter().all(|r| r.status != "queued"), "{seen}");
+}
+
+/// Codex's review waits for a slot, and by the time it could start, Codex can't: nothing waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_codex_that_cannot_work_any_more_holds_nothing() {
+    for case in ["out of usage", "out while the slot is still busy", "taken off reviews", "taken off while the slot is still busy", "not installed"] {
+        let (d, st, t, head, r, busy) = codex_queued().await;
+        match case {
+            "taken off reviews" | "taken off while the slot is still busy" => { crate::orchestration::save(&st.store, &json!({"scope": "project", "project_id": t.project_id, "policy": {"review_providers": ["claude"]}})).unwrap(); }
+            "not installed" => fs::remove_file(d.path().join("codex-here")).unwrap(),
+            _ => {
+                st.store.conn().execute("DELETE FROM orchestration_usage", []).unwrap();
+                weekly_left(&st, &account(&st, BackendKind::Codex), 0.);
+            }
+        }
+        if !case.contains("still busy") { free(&st, &busy); }
+        beats(&st, &t).await;
+        counts_alone(&st, &t, &head, case);
+        // In a free slot the launch itself may say no first.
+        if !matches!(case, "not installed" | "taken off reviews") {
+            assert!(texts(&st, &r.id).iter().any(|x| x.starts_with("Not started:")), "{case}: {:?}", texts(&st, &r.id));
+        }
+    }
+}
+
+/// With another Codex account that has usage, that one takes the review.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_codex_review_moves_to_another_account() {
+    let (_d, st, t, head, r, busy) = codex_queued().await;
+    let first = account(&st, BackendKind::Codex);
+    let other = st.store.add_account(BackendKind::Codex, "Codex B", Some(Path::new("/tmp/codex-b-two-steps"))).unwrap();
+    st.store.conn().execute("DELETE FROM orchestration_usage", []).unwrap();
+    weekly_left(&st, &first, 0.);
+    weekly_left(&st, &other, 90.);
+    settle(&st, &t).await;
+    let next = codex_reviewer(&st, &t).unwrap();
+    assert!(next.id != r.id && next.account_id.as_deref() == Some(other.id.as_str()) && next.status == "queued", "{next:?}");
+    assert_eq!(st.store.thread(&r.id).unwrap().status, "done");
+    assert!(split_review::active(&st, &t.id, &head) && st.store.thread(&t.id).unwrap().status != "done");
+    free(&st, &busy);
+}
+
+/// Waiting for a slot is no reason to go on without Codex, however long it takes. Another hold is, after
+/// half an hour.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_codex_review_keeps_its_turn_but_no_other_hold_for_good() {
+    let (_d, st, t, head, r, busy) = codex_queued().await;
+    let later = || { st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-93600000", []).unwrap(); };
+    later();
+    beats(&st, &t).await;
+    assert!(st.store.thread(&r.id).unwrap().status == "queued" && split_review::active(&st, &t.id, &head));
+
+    st.store.conn().execute_batch(&format!("CREATE TABLE IF NOT EXISTS queue_overtaken(id TEXT PRIMARY KEY); INSERT INTO queue_overtaken(id) VALUES('{}');", r.id)).unwrap();
+    beats(&st, &t).await;
+    assert!(st.store.thread(&r.id).unwrap().status == "queued" && split_review::active(&st, &t.id, &head), "it may pass");
+    // Free again for a moment: the next hold gets its own half hour.
+    st.store.conn().execute("DELETE FROM queue_overtaken", []).unwrap();
+    later();
+    settle(&st, &t).await;
+    st.store.conn().execute("INSERT INTO queue_overtaken(id) VALUES(?1)", [&r.id]).unwrap();
+    settle(&st, &t).await;
+    assert!(split_review::active(&st, &t.id, &head));
+    later();
+    settle(&st, &t).await;
+    counts_alone(&st, &t, &head, "held");
+    free(&st, &busy);
+}
+
+/// A tester that waits in the queue for a Claude account without usage is replaced the ordinary way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_tester_without_usage_ends_the_two_steps() {
+    let (_d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let tester = council_reviewers(&st, &t).remove(0);
+    st.store.conn().execute("UPDATE threads SET status='queued', session_id=NULL WHERE id=?1", [&tester.id]).unwrap();
+    weekly_left(&st, &account(&st, BackendKind::Claude), 0.);
+    settle(&st, &t).await;
+    assert_eq!(st.store.thread(&tester.id).unwrap().status, "done");
+    assert!(!split_review::active(&st, &t.id, &head));
+    let rs = council_reviewers(&st, &t);
+    assert!(rs.iter().any(|r| r.id != tester.id && r.backend == "codex"), "{rs:?}");
 }

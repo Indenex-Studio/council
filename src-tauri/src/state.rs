@@ -46,6 +46,8 @@ pub struct AppState {
     pub(crate) web_sends: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     /// Workers whose reviewed work is being published right now.
     pub(crate) publishing: Mutex<std::collections::HashSet<String>>,
+    /// Finished cloud workers being opened again right now, until their message is out (`reopen`).
+    pub(crate) reopening: Mutex<std::collections::HashSet<String>>,
     /// When each Claude cloud worker's branch was last read from GitHub (autopilot polling).
     pub(crate) claude_polls: Mutex<std::collections::HashMap<String, i64>>,
     /// Least time between two of those reads. Fixed, except in tests.
@@ -80,6 +82,10 @@ pub struct AppState {
     pub(crate) instruction_cursor: Mutex<String>,
     /// Codex cloud launch cooldowns and learned per-account limits (projects::cloud_capacity).
     pub(crate) cloud_capacity: Mutex<crate::projects::cloud_capacity::Book>,
+    /// Keeps work off an account while it is being signed in to.
+    pub(crate) gate: crate::account_gate::Gate,
+    /// The account sign-in under way, if any.
+    pub signin: crate::signin::Desk,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }
@@ -113,6 +119,7 @@ impl AppState {
             autopilot_held: Default::default(),
             web_sends: Default::default(),
             publishing: Default::default(),
+            reopening: Default::default(),
             claude_polls: Default::default(),
             claude_poll_ms: crate::projects::autopilot::CLAUDE_POLL_MS.into(),
             steps: Default::default(),
@@ -129,6 +136,8 @@ impl AppState {
             dispatch_health: Default::default(),
             instruction_cursor: Default::default(),
             cloud_capacity: Default::default(),
+            gate: Default::default(),
+            signin: Default::default(),
             selftest: crate::selftest::mode(),
         }
     }

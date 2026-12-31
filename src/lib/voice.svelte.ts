@@ -3,6 +3,7 @@
 // careful pass produces the text that goes into the box. One recording at a time, from a mic button
 // or Ctrl+Shift+Space in any text box.
 import { api } from "./api.svelte";
+import { openLayer } from "./layers";
 import { projects } from "./projects.svelte";
 
 type Sink = (text: string) => void;
@@ -32,18 +33,23 @@ class Dictation {
   #committed = "";
   #offset = 0;
   #inFlight = false;
+  #closeLayer: (() => void) | undefined;
 
   #hint() {
     return ["Council", ...projects.list.map((p) => p.name)].join(", ") + ".";
   }
 
-  async start(owner: string, sink: Sink) {
+  async start(owner: string, sink: Sink, opener?: HTMLElement) {
     if (this.state !== "idle") return;
     const generation = ++this.#generation;
     this.#inFlight = false;
     this.error = null;
     this.#sink = sink;
     this.owner = owner;
+    // From the request on, not from when the microphone answers: Escape cancels a slow start too, and
+    // whatever opens meanwhile stays on top.
+    this.#closeLayer?.();
+    this.#closeLayer = openLayer({ close: () => this.cancel(), opener });
     try {
       await api.voiceArm();
       if (generation !== this.#generation) return;
@@ -53,15 +59,14 @@ class Dictation {
         return;
       }
       this.#stream = stream;
+      this.#ctx = new AudioContext();
     } catch (e) {
       if (generation !== this.#generation) return;
-      this.#sink = null;
-      this.owner = null;
+      this.cancel();
       this.error = /NotAllowed|denied/i.test(String(e)) ? "Microphone access was refused." : `Can't use the microphone: ${e}`;
       return;
     }
-    const ctx = new AudioContext();
-    this.#ctx = ctx;
+    const ctx = this.#ctx;
     this.#rate = ctx.sampleRate;
     const src = ctx.createMediaStreamSource(this.#stream);
     // ScriptProcessor is old but works everywhere Council runs (WebKitGTK, Safari, Chrome).
@@ -132,6 +137,7 @@ class Dictation {
   }
 
   #release() {
+    this.#closeLayer?.();
     clearInterval(this.#timer);
     this.#stream?.getTracks().forEach((t) => t.stop());
     this.#stream = null;
@@ -187,9 +193,9 @@ class Dictation {
     }
   }
 
-  toggle(owner: string, sink: Sink) {
+  toggle(owner: string, sink: Sink, opener?: HTMLElement) {
     if (this.state === "recording") return this.owner === owner ? this.stop() : undefined;
-    return this.start(owner, sink);
+    return this.start(owner, sink, opener);
   }
 }
 
@@ -240,10 +246,6 @@ export function dictationTarget(field: HTMLTextAreaElement, sink: Sink) {
 /** Ctrl+Shift+Space: dictate into the focused text box (press again to stop, Esc to cancel). */
 export function installShortcut() {
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && dictation.state === "recording" && dictation.owner === "shortcut") {
-      dictation.cancel();
-      return;
-    }
     if (!(e.ctrlKey && e.shiftKey && e.code === "Space")) return;
     e.preventDefault();
     const el = document.activeElement;
@@ -265,6 +267,6 @@ export function installShortcut() {
       field.setRangeText(add, start, field.selectionEnd ?? start, "end");
       field.dispatchEvent(new Event("input", { bubbles: true }));
       field.focus();
-    });
+    }, field);
   });
 }

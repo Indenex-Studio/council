@@ -1,8 +1,10 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
 import type { OrchestrationInput, OrchestrationPolicy, Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import { mockDelivery } from "./deliveryMock";
 import { mockDashboard } from "./dashboardMock";
 import { mockOverview } from "./optimization/mock";
+import { isDesign, mockDesign } from "./design/mock";
 
 const policies = new Map<string, OrchestrationPolicy>();
 let arts: (Artifact & { contents: string[] })[] = [];
@@ -16,7 +18,10 @@ const mockThreads: Thread[] = [
   { ...baseThread, id: "t5", number: 5, title: "Review: Fix login bug", task: "Review T1", backend: "codex", account_id: "a3", profile: "read_only", status: "failed", cloud: true, worktree_path: null, branch: "codex/hw-t5-review-fix-login-bug", started_at: Date.now() - 9_000_000, last_activity: null, plan: null },
   { ...baseThread, id: "t6", number: 6, title: "CI migration · cloud check runner with real exit codes", task: "Move CI", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "idle", worktree_path: "/w/6", branch: "claude/hw-t6-ci-migration", started_at: Date.now() - 900_000, last_activity: null, plan: null },
   { ...baseThread, id: "t7", number: 7, title: "CI migration · verify proof reports", task: "Move CI", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "done", worktree_path: "/w/7", branch: "claude/hw-t7-ci-migration-proof", started_at: Date.now() - 9_900_000, last_activity: null, plan: null },
+  { ...baseThread, id: "t8", number: 8, title: "Review: CI migration", task: "Review T6", backend: "codex", account_id: "a3", profile: "read_only", status: "idle", worktree_path: "/w/8", branch: "codex/hw-t8-review-ci-migration", started_at: Date.now() - 800_000, last_activity: null, plan: null },
 ];
+// Synthetic commits for the Review page: T6 was corrected once and now waits for a look at its status page.
+const REVIEWED = "3f9c1e7ab2d40586c7e1f0a9b8d6c5e4f3a2b1c0", CORRECTED = "b81d0c5e6f7a4932d1e0c9b8a7f6e5d4c3b2a190";
 const card = (n: number, title: string, status: string, labels: string[] = [], assignees: string[] = []) => ({ id: `PVTI_${n}`, kind: "issue" as const, number: n, title, state: "OPEN", url: `https://github.com/Indenex-Studio/Hearthwood/issues/${n}`, repo: "Indenex-Studio/Hearthwood", assignees, labels, status, updated_at: "2026-12-1" + (n % 9) });
 const mockBoard = {
   owner: "Indenex-Studio", number: 1, title: "Team board", url: "https://github.com/orgs/Indenex-Studio/projects/1", project_id: "PVT_1", status_field_id: "F1",
@@ -24,7 +29,8 @@ const mockBoard = {
   cards: [card(5671, "Weapon grip and thumbs along the haft per race", "Todo", ["art"]), card(5605, "Dwarf man playable", "Todo", ["gameplay"], ["Indenex"]), card(5606, "Starter outfits and skin hidden under clothes", "In Progress", ["art", "clothing"]), card(5777, "Draft shared coordination rules", "In Progress", ["process"]), card(5500, "Fix login bug", "Done", ["bug"])],
   fetched_at: 0,
 };
-const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs (T2) go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now() }];
+const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs (T2) go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now(), images: [] as string[], signoff_for: null as string | null, signoff_sha: null as string | null, concept_only: false },
+  { id: "d2", project_id: "p1", thread_id: "t6", asked_by: "Thread 6", question: "Is the status page of the check runner ready to publish?", options: ["Approve", "Ask for changes"], recommended: null, answer: null as string | null, ts: Date.now() - 120_000, images: ["8a1c0000-0000-4000-8000-000000000004"], signoff_for: "t6", signoff_sha: CORRECTED, concept_only: false }];
 const item = (id: string, kind: string, label: string, text: string, extra: object = {}) => ({ id, thread_id: "t1", kind, label, text, data: null, status: null, ref: null, created_at: Date.now(), ...extra }) as Item;
 const mockItems: Item[] = [
   item("i0", "system", "Council", "Started Claude on Claude on branch `claude/hw-t1-fix-login-bug`, profile: edit in worktree."),
@@ -33,6 +39,15 @@ const mockItems: Item[] = [
   item("i3", "tool", "read", "Read src/login.rs", { status: "ok", data: { input: { file_path: "src/login.rs" }, output: "fn login() {\n    todo!()\n}" } }),
   item("i4", "tool", "edit", "Edit src/login.rs", { status: "ok", data: { input: { file_path: "src/login.rs" }, output: "ok" } }),
   item("i5", "tool", "command", "cargo test login", { status: "error", data: { input: { command: "cargo test login" }, output: "error[E0425]: cannot find function" } }),
+  ...[
+    item("v0", "user", "You", "Move CI to the cloud check runner.", { created_at: Date.now() - 900_000 }),
+    item("v1", "review", "Review: CI migration", "R1 [broken_feature] A failed step still ends with exit code 0.", { status: "failed", created_at: Date.now() - 600_000,
+      data: { branch: "claude/hw-t6-ci-migration", commit: REVIEWED, expected_sha: REVIEWED, passed: false, by_thread: "t8", invalidated: false } }),
+    item("v2", "user", "Council", "Correct R1, then push again.", { created_at: Date.now() - 590_000 }),
+    item("v3", "assistant", "Claude", `**Council proof: PASS**\n\nCommit \`${CORRECTED}\`, tree \`9c0d1e2f3a4b5c6d7e8f90a1b2c3d4e5f6a7b8c9\`, on top of origin/main.\n\n| Check | Result | Time |\n|---|---|---|\n| Script tests | pass: 48 tests passed, 0 skipped | 12 s |`, { created_at: Date.now() - 300_000 }),
+    item("v4", "review", "Review: CI migration", "R1 is fixed. Exit codes reach the runner.", { status: "passed", created_at: Date.now() - 200_000,
+      data: { branch: "claude/hw-t6-ci-migration", commit: CORRECTED, expected_sha: CORRECTED, passed: true, by_thread: "t8", invalidated: false } }),
+  ].map(i => ({ ...i, thread_id: "t6" })),
   item("i6", "approval", "Bash", "Run the full test suite", { status: "open", data: { tool: "Bash", input: { command: "./run-all-tests.sh --slow" } } }),
 ];
 function artView(a: Artifact & { contents: string[] }): Artifact {
@@ -123,12 +138,13 @@ function runGroup(chatId: string, rounds: number) {
   next();
 }
 
+let mockPaused = false;
 let settings: Settings = {
   claude_path: "", codex_path: "", max_workers: 3,
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", theme_light: "paper", theme_dark: "navy", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: false, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, autonomous_handoffs: true, cloud_first: true, cloud_overflow: false, cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: false, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, autonomous_handoffs: true, single_owner: true, local_leads: true, cloud_first: true, codex_reviews_here: true, cloud_overflow: false, cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, ui_preferences: {}, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },
@@ -161,9 +177,47 @@ const indexMock: IndexTopic[] = [
   { id: "ix3", project_id: null, source_kind: "chat", source_id: "c1", item_id: null, title: "Can Council transcribe meetings from another computer?", category: "Council", tags: ["voice"], created_at: Date.now() - 90_000_000, updated_at: 0, source_label: "Meeting ideas", project_name: null, open_as: "ask" },
   { id: "ix4", project_id: "p1", source_kind: "chat", source_id: "c2", item_id: null, title: "Boss-only legendary drops: good or frustrating?", category: "Gameplay", tags: ["loot"], created_at: Date.now() - 200_000_000, updated_at: 0, source_label: "Hearthwood: loot debate", project_name: "Hearthwood", open_as: "group" },
 ];
+const chatItems = () => [
+  { ...item("c0", "user", "You", "Fix the login bug and document the save system.", { created_at: Date.now() - 26 * 3_600_000 }), thread_id: "c1" },
+  { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok", created_at: Date.now() - 26 * 3_600_000 + 40_000 }), thread_id: "c1" },
+  { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish.", { created_at: Date.now() - 26 * 3_600_000 + 60_000 }), thread_id: "c1" },
+  { ...item("c3a", "assistant", "Claude", "**The login fix (T1) needs you:** open it and answer its request. The docs (T2) carry on, and threads 2 and 3 don't wait for it.", { created_at: Date.now() - 26 * 3_600_000 + 80_000 }), thread_id: "c1" },
+  { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
+  { ...item("c4i", "image", "Coordinator", "The docs page with the new sidebar.", { data: { visual: "8a1c0000-0000-4000-8000-000000000003", kind: "final", mime: "image/png", before: null, worker: null } }), thread_id: "c1" },
+  { ...item("c4p", "image", "Coordinator", "Bridge railing: cracked stone instead of plain.", { data: { visual: "8a1c0000-0000-4000-8000-000000000002", kind: "progress", mime: "image/png", before: "8a1c0000-0000-4000-8000-000000000001", worker: 2 } }), thread_id: "c1" },
+];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+type Values = Record<string, unknown>;
+const APPEARANCE = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "ui_preferences"];
+const KEPT = ["remote_enabled", "remote_port", "remote_public_host", "backup_repo", "backup_hours", "backup_media", "sync", "device_name", "devices", "ui_preferences", "settings_version"];
+const WITHOUT_BASE = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "user_name", "notifications", "chunked_replies"];
+const sorted = (v: unknown) => JSON.stringify(v, (_, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
+const sameJson = (a: unknown, b: unknown) => sorted(a) === sorted(b);
+function patchPreferences(args: Values) {
+  const [expected, changes, now] = [args.expected as Values, args.changes as Values, settings as unknown as Values];
+  const keys = Object.keys(changes);
+  const other = [...keys, ...Object.keys(expected)].find((k) => !APPEARANCE.includes(k));
+  if (other) throw `"${other}" isn't an appearance setting`;
+  if (!keys.length || !sameJson(keys.sort(), Object.keys(expected).sort())) throw "An appearance change needs the last known value of exactly the settings it changes";
+  const applied = keys.every((k) => sameJson(expected[k], now[k]));
+  if (applied) settings = { ...settings, ...JSON.parse(JSON.stringify(changes)) };
+  return { applied, settings };
+}
+function saveEdits(args: Values) {
+  const [sent, base, now] = [args.settings as Values, args.base as Values | undefined, settings as unknown as Values];
+  const edits = Object.keys(sent).filter((k) => k in now && !KEPT.includes(k) && !sameJson(sent[k], now[k]) && !(base && k in base && sameJson(sent[k], base[k])));
+  const refused = edits.filter((k) => (base ? !sameJson(base[k], now[k]) : !WITHOUT_BASE.includes(k))).map((k) => k.replaceAll("_", " ")).join(", ");
+  if (refused) throw base ? `Nothing was saved, because these settings were changed elsewhere meanwhile: ${refused}. Discard your changes to see the current settings, then change them again` : `Nothing was saved. This page is from an older Council and may show old values of: ${refused}. Reload it, then change them again`;
+  settings = { ...settings, ...JSON.parse(JSON.stringify(Object.fromEntries(edits.map((k) => [k, sent[k]])))) };
+  if (edits.includes("command_allowlist")) settings.command_allowlist = settings.command_allowlist.map((c) => c.trim());
+  return settings;
+}
+
+let signin: { id: string; kind: Account["kind"]; account?: Account; terminal?: boolean } | null = null;
+
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (isDesign(cmd)) return await mockDesign(cmd, args ?? {}, project_id => fire("design-changed", { project_id }), project_id => fire("plan-changed", { project_id })) as T;
   await wait(150);
   function timeline(items: Item[]) {
     const limit = typeof args.limit === "number" ? args.limit : items.length;
@@ -217,8 +271,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (cmd === "orchestration_set") policies.set(key, policy);
         return { policy, models: [], usage: [], agents: [] };
       }
-      case "settings_get": return settings;
-      case "settings_set": settings = args.settings as Settings; return settings;
+      // Copies, as over the real IPC. Both saves follow settings_patch.rs.
+      case "settings_get": return JSON.parse(JSON.stringify(settings));
+      // For tests: settings.toml as another Council or a hand edit left it, with nothing normalized.
+      case "test_settings_file": settings = { ...settings, ...JSON.parse(JSON.stringify(args.changes)) }; return null;
+      case "settings_set": case "preferences_patch": return JSON.parse(JSON.stringify(cmd === "settings_set" ? saveEdits(args) : patchPreferences(args)));
       case "accounts_list": return accounts;
       case "account_add": {
         const a = args.account as { kind: Account["kind"]; name: string; folder: string };
@@ -228,6 +285,22 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "account_rename": accounts = accounts.map((a) => (a.id === args.id ? { ...a, name: String(args.name) } : a)); return accounts.find((a) => a.id === args.id);
       case "account_remove": accounts = accounts.filter((a) => a.id !== args.id); return null;
+      // A sign-in that somebody finishes in the browser after a moment.
+      case "signin_start": signin = { id: String(args.attempt), kind: args.kind as Account["kind"], account: accounts.find((a) => a.id === args.accountId) }; return { state: "waiting" };
+      case "signin_wait": {
+        const id = args.attempt;
+        const email = signin?.kind === "claude" ? "new@example.com" : null;
+        return new Promise((done) => setTimeout(() => done(signin?.id === id && !signin?.terminal ? { state: "checked", check: { result: "fresh", email, previous_email: null, environment: [], same_as: null, folder: signin?.account ? null : `/home/user/.${signin?.kind}-council-1` } } : { state: "stopped" }), 4000));
+      }
+      case "signin_cancel": { const left = signin?.account ? { state: "kept" } : null; signin = null; return { gone: true, left }; }
+      case "signin_terminal": if (signin) signin.terminal = true; return `env CLAUDE_CONFIG_DIR=/home/user/.claude-council-1 /home/user/.local/bin/claude auth login`;
+      case "signin_check": return { result: signin?.account ? "unchanged" : "not_signed_in" };
+      case "signin_save": {
+        const acc = signin?.account ?? { id: crypto.randomUUID(), kind: signin!.kind, name: String(args.name), folder: `/home/user/.${signin!.kind}-council-1` };
+        if (!signin?.account) accounts = [...accounts, acc];
+        signin = null;
+        return { state: "saved", account_id: acc.id };
+      }
       case "setup_status": return {
         clis: [
           { kind: "claude", path: "/home/user/.local/bin/claude", version: "2.1.351 (Claude Code)", error: null, fix: null },
@@ -277,6 +350,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "parked_add": { const p = { id: crypto.randomUUID(), project_id: String(args.projectId), title: String(args.title), detail: String(args.detail), status: "parked", source_kind: args.sourceKind ?? null, source_id: args.sourceId ?? null, source_item: args.sourceItem ?? null, by_label: "You", created_at: Date.now(), updated_at: Date.now() } as Parked; parkedMock.unshift(p); return p; }
       case "parked_update": { const p = parkedMock.find((x) => x.id === args.id)!; Object.assign(p, { title: args.title, detail: args.detail, status: args.status, updated_at: Date.now() }); return { ...p }; }
       case "parked_delete": parkedMock.splice(parkedMock.findIndex((x) => x.id === args.id), 1); return null;
+      case "parked_move_many": {
+        const moved = parkedMock.filter((x) => (args.ids as string[]).includes(x.id) && x.project_id === args.projectId && x.status !== args.status);
+        for (const p of moved) Object.assign(p, { status: args.status, updated_at: Date.now() });
+        return moved.length;
+      }
+      case "parked_delete_many": {
+        const before = parkedMock.length;
+        const kept = parkedMock.filter((x) => !(args.ids as string[]).includes(x.id) || x.project_id !== args.projectId);
+        parkedMock.splice(0, before, ...kept);
+        return before - kept.length;
+      }
       case "parked_scan": return 1;
       case "index_list": {
         const f = args.filter as { q: string; category?: string | null; tag?: string | null };
@@ -310,11 +394,12 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "knowledge_ask": return { answer: "Loot rarity rolls once per drop, weighted by zone level [1]. Legendaries need a boss kill [2].", sources: [{ n: 1, id: kn[0].id, kind: kn[0].kind, title: kn[0].title }, { n: 2, id: kn[1].id, kind: kn[1].kind, title: kn[1].title }], account: "Claude" };
       case "visuals_list": return [
         { id: "8a1c0000-0000-4000-8000-000000000001", project_id: "p1", thread_id: "t2", kind: "concept", caption: "Bridge concept: weathered stone, moss in the joints, one broken railing.", file: "a.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "approved", feedback: null, created_at: Date.now() - 3600_000 },
-        { id: "8a1c0000-0000-4000-8000-000000000002", project_id: "p1", thread_id: "t2", kind: "progress", caption: "Blockout in Godot from the camera's usual height.", file: "b.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "new", feedback: null, created_at: Date.now() - 600_000 },
+        { id: "8a1c0000-0000-4000-8000-000000000002", project_id: "p1", thread_id: "t2", kind: "progress", caption: "Blockout in Godot from the camera's usual height.", file: "b.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "new", feedback: null, created_at: Date.now() - 600_000, before_id: "8a1c0000-0000-4000-8000-000000000001" },
         { id: "8a1c0000-0000-4000-8000-000000000003", project_id: "p1", thread_id: null, kind: "final", caption: "Final pass with textures.", file: "c.png", mime: "image/png", by_label: "Coordinator", by_backend: "claude", status: "changes", feedback: "More cracks on the arches", created_at: Date.now() - 60_000 },
+        { id: "8a1c0000-0000-4000-8000-000000000004", project_id: "p1", thread_id: "t6", kind: "final", caption: "Status page of the check runner", file: "d.png", mime: "image/png", by_label: "Thread 6: CI migration", by_backend: "claude", status: "new", feedback: null, created_at: Date.now() - 130_000 },
       ];
       case "visual_delete": return null;
-      case "visual_get": return { id: args.id, mime: "image/png" };
+      case "visual_get": return { id: args.id, project_id: "p1", thread_id: String(args.id).endsWith("4") ? "t6" : null, caption: "Status page of the check runner", mime: "image/png", before_id: String(args.id).endsWith("2") ? "8a1c0000-0000-4000-8000-000000000001" : null };
       case "visual_upload": return { id: crypto.randomUUID(), project_id: args.projectId, thread_id: null, kind: args.kind, caption: args.caption, file: "x", mime: "image/png", by_label: "You", by_backend: "user", status: "new", feedback: null, created_at: Date.now() };
       case "project_delete": {
         const groups = chats.filter(c => c.project_id === args.id).map(c => c.id);
@@ -367,14 +452,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, ...timeline([]), decisions: [],
       } : {
         coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
-        reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
+        reviewer: { ...mockThreads[1], backend: "codex", account_id: "a3", id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
         coordinator_running: true, reviewer_running: false,
         ...timeline([
-          { ...item("c0", "user", "You", "Fix the login bug and document the save system.", { created_at: Date.now() - 26 * 3_600_000 }), thread_id: "c1" },
-          { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok", created_at: Date.now() - 26 * 3_600_000 + 40_000 }), thread_id: "c1" },
-          { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish.", { created_at: Date.now() - 26 * 3_600_000 + 60_000 }), thread_id: "c1" },
-          { ...item("c3a", "assistant", "Claude", "**The login fix (T1) needs you:** open it and answer its request. The docs (T2) carry on, and threads 2 and 3 don't wait for it.", { created_at: Date.now() - 26 * 3_600_000 + 80_000 }), thread_id: "c1" },
-          { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
+          ...chatItems(),
           ...mockItems.filter(i => i.thread_id === "c1"),
           { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
         ]),
@@ -384,13 +465,18 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "project_chat_send":
       case "thread_send": {
         const thread_id = cmd === "project_chat_send" ? "c1" : String(args.id);
-        const message = item(crypto.randomUUID(), "user", settings.user_name, String(args.text), { thread_id, data: { images: args.images } });
+        const message = item(crypto.randomUUID(), "user", settings.user_name, String(args.text), { thread_id, data: { images: args.images,
+          files: (args.files as { name: string; text: string }[] | undefined)?.map(f => ({ name: f.name, chars: f.text.length })),
+          reply_to: args.replyTo && (reply => reply && { id: reply.id, from: reply.kind === "user" ? reply.label : "Coordinator", text: reply.text })([...chatItems(), ...mockItems].find(i => i.id === args.replyTo)) } });
         mockItems.push(message);
         fire("thread-event", { thread_id, kind: "item", item: message });
         return null;
       }
       case "seat_stop": case "seat_interrupt": return null;
       case "orchestration_dashboard": return mockDashboard(Date.now());
+      case "project_delivery": return mockDelivery(mockPaused, Date.now());
+      case "project_pause": mockPaused = true; return null;
+      case "project_resume": mockPaused = false; return null;
       case "orchestration_stale": return [
         { id: "w10", number: 10, title: "Scoped permission profiles", stage: "unreviewed", reason: "Finished 40 h ago; it started before automatic handoffs were on", idle_ms: 144e6, branch: "codex/t10", pr_url: null, dependents: [] },
         { id: "w11", number: 11, title: "Research: queue design", stage: "finished", reason: "Read-only task finished 30 h ago; read-only tasks are not reviewed", idle_ms: 108e6, branch: null, pr_url: null, dependents: [5] },
@@ -407,7 +493,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "thread_running": return mockThreads.some(t => t.id === args.id && ["working", "waiting_for_you"].includes(t.status));
-      case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status), review_of: ["t4", "t5"].includes(t.id) ? "t1" : null }));
+      case "threads_list": return args.projectId === "p1" ? [{ ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0, cloud: false }, ...mockThreads] : [];
+      case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status), review_of: ["t4", "t5"].includes(t.id) ? "t1" : t.id === "t8" ? "t6" : null }));
       case "thread_get": {
         const thread = mockThreads.find(t => t.id === args.id)!;
         const ids = Array.isArray(args.messageIds) ? args.messageIds : args.messageId ? [args.messageId] : null;

@@ -19,13 +19,30 @@ pub const DEFAULT_PROMPT: &str = r#"You are the coordinator for the project "{pr
 {instructions}
 
 How to work:
-- Split the user's request into clear, independent tasks. Start one worker per task with spawn_worker, with a self-contained brief: the goal, the files or areas involved, constraints, and how to check it's done. Pass the paths it may change as files too: without them it reserves the whole project and other writers wait.
+- {split} Write a self-contained brief: the goal, the files or areas involved, constraints, and how to check it's done. Pass the paths it may change as files too: without them it reserves the whole project and other writers wait.
 - Pick the backend per task ("claude" or "codex") by what each is good at, or as the user says.
 - Don't do the work yourself. You are read-only: read code only to write good briefs and to check results.
 - Keep the user updated in short messages that lead with results.
 - You get "[Council]" notes when workers finish, fail, or wait for input. Use read_worker to check, message_worker to follow up, stop_worker when needed, and remove_unstarted_worker for a duplicate that never started. Don't poll. Settle stuck workers yourself: never ask the user to look for, stop, restart or mark a worker.
 - At most {cap} workers run at once; extra ones wait in a queue.
 {repo_rules}"#;
+
+const SPLIT: &str = "Split the user's request into clear, independent tasks. Start one worker per task with spawn_worker.";
+const ONE_OWNER: &str = "Give each thing the user asked for to one worker, started with spawn_worker, from the design to the pull request. Start several only for requests that are really independent of each other.";
+
+/// Added to every coordinator's instructions, custom templates included, while one worker owns
+/// each deliverable (`delivery`). Council enforces all of it; this says how to work with it.
+const OWNERSHIP: &str = r#"
+
+One owner per deliverable: a feature that touches several areas (shell, settings and chat, say) is one deliverable for one worker, on one branch that builds. It also does the review corrections, also those that come after it is done: message_worker opens a finished cloud worker again on its own branch. Give it all the files it needs, the wider folders the approved work may reach as scope, and the acceptance criteria. When it needs more, add files with expand_files instead of starting another worker. Unrelated requests still run at the same time.
+
+Parts: add a second worker to a deliverable only for separable work that saves real time, with part_of, output, why_parallel and files the owner doesn't write. The owner takes the part into its branch. Never plan a chain of patches or a worker that only puts others' work together. Only when the owner can't go on, start a new worker with start_from_branch, in the cloud too, and write "(replaces T12)" with the owner's number in its title.
+
+Reviews: Council starts them by itself once the owner has handed its commit in (ready_for_review, or its finish line). Checkpoints get none, so don't start a review for one, and don't add a manual review to an automatic one: Council refuses it. The first review lists every blocker as F1, F2 and so on, and Council sends them to the owner. Later rounds only check those and what the corrections touch. Problems that are none of this work's business go to the parking lot: start separate work for them if they matter. Read list_workers' deliverable for the owner, the stage, the blockers and who acts next, and don't repeat what it says is under way.
+
+Decide yourself what is routine. Ask the user only about scope, looks they have to approve, lasting policy, spending, or something that can't be undone.
+
+Pause: when the user says to stop or pause the project, call pause_project at once. Never work around a pause. Call resume_project only when they ask to go on."#;
 
 pub const REVIEWER_PROMPT: &str = r#"You are the second seat ("reviewer") in the project chat for "{project}" in Council, next to the coordinator. You answer when the user mentions you or asks both seats to reply. You can read the repository, list and read workers, and read artifacts and files, but you don't start or steer workers.
 
@@ -56,6 +73,7 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
     let mut out = template
         .replace("{project}", &project.name)
         .replace("{instructions}", &instructions)
+        .replace("{split}", if super::delivery::on(st) { ONE_OWNER } else { SPLIT })
         .replace("{cap}", &st.settings().max_workers.to_string())
         .replace("{repo_rules}", &repo_rules(project));
     if project.github_repo.is_some() {
@@ -77,6 +95,12 @@ Bring consequential visual or architecture decisions to the user in project chat
 
 When you mention a worker to the user, in a message or on a question card, name it and give its number from list_workers as T and the number, like "the save fix (T12)". Council turns T12 and "thread 12" into a link that opens that worker's thread. Write every number that way, never a bare "12". When the user has to step in, say what to do there, such as answering a request or pressing Mark done."#);
     }
+    if kind == "coordinator" && super::delivery::on(st) {
+        out.push_str(OWNERSHIP);
+        if super::leads::can_start(st, project).is_ok() {
+            out.push_str(super::leads::COORDINATOR);
+        }
+    }
     if kind == "coordinator" && st.settings().web_research {
         out.push_str("\n\nWeb research: you can search the web and read pages yourself with your web search tool (docs, release notes, error messages, libraries, prices, how others solved something). Use it whenever an answer depends on facts outside the repo or may have changed recently, and cite the pages you used. For a bigger research question, start a read_only worker to dig in; read_only workers can search the web too.");
     }
@@ -95,7 +119,7 @@ Read-only cloud work runs on Codex only, except reviews, which also run as Claud
 
 Prefer edit_in_worktree for coding. Never use edit_and_push to skip review. {publishing} Work is ready when all required reviews passed on its current commit and all required visual approvals are in place. In a repository with a `cleared` label, Council also adds that label for the reviewed commit, and GitHub may then merge the PR by itself once its checks pass. When the user asks to hold work, call hold_pr with its worker right away, and again with hold=false when they let it go. For work that must not get a pull request of its own from the start (an experiment, a part that another branch takes in), pass hold_pr with the reason to spawn_worker. Never add `cleared` or merge yourself, and never suggest that the user add `cleared` or merge by hand: work without that label still lacks something, so get that instead. When a review is lost or ends without a verdict, start another one with spawn_worker and review_of unless Council says it does. Only list_workers' publication shows what counts: whether a review passed the latest commit, whether its PR is open and has `cleared` on GitHub now, and any hold. Read that, and github_pr_view for a PR, before you tell the user where work stands. A review that only says in its text that all is well has not passed anything. After a correction passes review, call open_pr again only when Council says so. Critical work requires two independent reviewer accounts in separate threads passing the same SHA with no outstanding failure.
 
-For graphical work set visual=true and omit cloud: it runs in the cloud unless it needs a GPU or a desktop app (then cloud=false). A cloud worker commits its screenshots and renders under .council/visuals/ on its branch; share them with share_media using the worker ID and that repository path. Use share_media for concepts, progress and final images. Reuse the worker's visual sign-off card in project chat or create it with request_visual_signoff and the worker ID if missing. Only the user can approve the concept before building and the final visuals before publication.
+For graphical work set visual=true and omit cloud: it runs in the cloud unless it needs a GPU or a desktop app (then cloud=false). A cloud worker commits its screenshots and renders under .council/visuals/ on its branch; share them with share_media using the worker ID and that repository path. Use share_media for concepts, progress and final images. The user sees an image in project chat only after your own share_media call returns shown_in_project_chat=true: file paths, links and Markdown images in a message show nothing. Never say an image is attached or shown before that. What a worker shares goes to its own thread; to show it in project chat, call share_media with its visual ID as the path. Before and after must be two separate images, never one joined image: share the after image with the before image as `before`, so the user can compare them, and tell workers to capture them as two files. When a question is about images, pass their visual IDs to ask_user, and never point the user to a card that shows something else. Reuse the worker's visual sign-off card in project chat or create it with request_visual_signoff and the worker ID if missing. Only the user can approve the concept before building and the final visuals before publication.
 
 Starting workers: when you're asked to start several workers, start every one of them. A spawn_worker that fails affects only that worker: keep starting the rest. When it says nothing was launched, retry it where it fits: in the cloud (cloud=true) for coding and testing, or on a device that has this project's repo. When it says the launch may have gone out, check that worker before retrying. Moving cloud work to a computer is a change to tell the user about. Tell the user once, after the rest have started, only about work that can't run anywhere.
 
@@ -106,13 +130,16 @@ For Codex cloud, local_status describes Council. Registration, restart and a sav
 Holds: only the user sets lasting limits on launching, cloud, spending or merging. A hold you set yourself (a computer short on memory, a run that must not overlap) names its reason and ends when the reason does; recheck it rather than copying it into every follow-up. A computer's memory, swap or load limits only work on that computer, never cloud workers. If no worker has run for an hour while the user expects work, start it or tell the user once what is stopping you."#.replace("{publishing}", publishing));
     }
     if kind == "coordinator" {
-        out.push_str("\n\nStaying on top of work: Council checks local worker records every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.\n\nStuck workers: looking after them is your job, never the user's. Don't ask the user to open claude.ai or chatgpt.com, to stop a session, to mark a thread done or to approve a restart. Council replaces a silent Claude web session by itself, on the same thread and branch, so don't start a second worker for the same task. If you do start one that takes over a worker's job, write \"(replaces T12)\" with its number in the title: only then does Council let go of the old one. When Council reports that it gave up on one, use restart_worker for a fresh session, or mark_worker_done with not_needed=true when other work covers it or it isn't needed any more, which also frees its files. When a worker waits for an answer, send it with message_worker. Only a decision about what the user wants goes to the user.\n\nKnowledge: the project's Knowledge holds its repo docs (split into sections), past decisions, design choices, finished work, reviews and chat summaries. Before deciding something, search_knowledge to see if it's already settled. When the user and you settle a decision or design choice, record it with record_knowledge right away (Council also keeps answers to your questions automatically). The repo is the source of truth: decisions that matter long-term should also go into its DECISIONS/docs through a worker.\n\nDelegate, don't do: you don't edit files, commit, or run commands that change anything yourself. Council declines those requests automatically, so they would only stall you. For any change (code, config, tickets, commits, tests that write files) start a worker with spawn_worker and a clear brief; read-only commands and reading files are fine. Read GitHub with your own github_* tools (github_pr_view, github_pr_checks, github_actions_runs, github_actions_logs, github_releases_list, github_issue_*): they use the user's sign-in and need no approval. Other network commands (curl, downloads) go to a read_only worker: your seat's commands have no network, and those requests are declined too.\n\nDevices: the user may have more than one computer (list_devices). Workers run where Settings → Devices says unless you pass device to spawn_worker; when the user asks to move local work to another computer (\"I'm gaming, use the laptop\"), start new workers there (device), and for running ones: ask the worker to commit and push its branch, stop it, and start a new worker on the other device with a brief that continues from that branch. Graphical work has its own default computer in Settings → Devices (list_devices shows it as graphical_default); pass device only when the user asks for a particular one. Moving runners is separate (move_runners): changing where work runs never moves them.\n\nParking lot: the user works alone and jumps between ideas. When the user (or a worker, or you) raises something that isn't the current task, a tangent, a \"later\", an idea for another system, call park_idea with a short title instead of chasing it, and get back to the task. list_parked shows the board; when the user picks a parked idea up, move it with update_parked (doing, then done). Council also catches missed ones by itself.");
+        out.push_str("\n\nStaying on top of work: Council checks local worker records every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). It lists workers that aren't done, and done ones whose pull request is still open; left_out says how many done workers it doesn't show. Done doesn't mean pushed: a done worker that ran on a computer can have commits that never reached GitHub, and its delivery says so when you look it up. Find done workers with search (T12, PR 184, or words from the title or branch) or finished=true before you say that something was never done, start it a second time, or need the worker for a late correction. To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.\n\nStuck workers: looking after them is your job, never the user's. Don't ask the user to open claude.ai or chatgpt.com, to stop a session, to mark a thread done or to approve a restart. Council replaces a silent Claude web session by itself, on the same thread and branch, so don't start a second worker for the same task. If you do start one that takes over a worker's job, write \"(replaces T12)\" with its number in the title: only then does Council let go of the old one. When Council reports that it gave up on one, use restart_worker for a fresh session, or mark_worker_done with not_needed=true when other work covers it or it isn't needed any more, which also frees its files. When a worker waits for an answer, send it with message_worker. Only a decision about what the user wants goes to the user.\n\nKnowledge: the project's Knowledge holds its repo docs (split into sections), past decisions, design choices, finished work, reviews and chat summaries. Before deciding something, search_knowledge to see if it's already settled. When the user and you settle a decision or design choice, record it with record_knowledge right away (Council also keeps answers to your questions automatically). The repo is the source of truth: decisions that matter long-term should also go into its DECISIONS/docs through a worker.\n\nDelegate, don't do: you don't edit files, commit, or run commands that change anything yourself. Council declines those requests automatically, so they would only stall you. For any change (code, config, tickets, commits, tests that write files) start a worker with spawn_worker and a clear brief; read-only commands and reading files are fine. Read GitHub with your own github_* tools (github_pr_view, github_pr_checks, github_actions_runs, github_actions_logs, github_releases_list, github_issue_*): they use the user's sign-in and need no approval. Other network commands (curl, downloads) go to a read_only worker: your seat's commands have no network, and those requests are declined too.\n\nDevices: the user may have more than one computer (list_devices). Workers run where Settings → Devices says unless you pass device to spawn_worker; when the user asks to move local work to another computer (\"I'm gaming, use the laptop\"), start new workers there (device), and for running ones: ask the worker to commit and push its branch, stop it, and start a new worker on the other device with a brief that continues from that branch. Graphical work has its own default computer in Settings → Devices (list_devices shows it as graphical_default); pass device only when the user asks for a particular one. Moving runners is separate (move_runners): changing where work runs never moves them.\n\nParking lot: the user works alone and jumps between ideas. When the user (or a worker, or you) raises something that isn't the current task, a tangent, a \"later\", an idea for another system, call park_idea with a short title instead of chasing it, and get back to the task. list_parked shows the board; when the user picks a parked idea up, move it with update_parked (doing, then done). Council also catches missed ones by itself.");
     }
     if kind == "coordinator" {
         out.push_str("\n\nSetup: when the user asks for help setting Council up (or says \"walk me through setup\"), call council_setup, then go one topic at a time: say what's configured, what's missing and what you recommend, and propose the change with change_settings or change_project (the user approves each). Things only the user can do (signing in, adding shared tools, installing software, Codex computer use, account connectors): give them the exact steps or commands. Keep it short and practical.");
     }
     if kind == "coordinator" {
         if let Some(text) = super::player_reports::prompt(project) {
+            out.push_str(&format!("\n\n{text}"));
+        }
+        if let Some(text) = crate::design::plan::prompt(st, &project.id) {
             out.push_str(&format!("\n\n{text}"));
         }
     }
@@ -233,24 +260,103 @@ fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
     t.contains("@reviewer") || reviewer_name.map(|n| t.contains(&format!("@{}", n.to_lowercase()))).unwrap_or(false)
 }
 
+/// How much of the message being replied to a seat reads again, and how much the timeline keeps to show.
+const REPLY_PROMPT: usize = 4000;
+const REPLY_SHOWN: usize = 300;
+
+/// The chat message a reply points at. It must be one the user can see in this project's chat.
+fn replied_to(st: &AppState, project_id: &str, id: &str) -> Result<(Item, Thread)> {
+    let found = st.store.item(id).ok().and_then(|i| st.store.thread(&i.thread_id).ok().map(|t| (i, t)));
+    found.filter(|(i, t)| t.project_id == project_id && matches!(t.kind.as_str(), "coordinator" | "reviewer")
+            && matches!(i.kind.as_str(), "user" | "assistant"))
+        .context("The message you're replying to isn't in this chat any more. Remove the reply and send again.")
+}
+
+/// The quote a seat reads above the user's reply. A session may have been compacted or started again
+/// since, so it carries the text itself. Every quoted line is marked, to keep it apart from the reply.
+fn reply_quote(item: &Item, from: &Thread, to: &Thread) -> String {
+    let whose = match (item.kind.as_str(), from.kind.as_str()) {
+        ("user", _) => "their own earlier message",
+        _ if from.id == to.id => "your earlier message",
+        (_, "reviewer") => "the second seat's earlier message",
+        _ => "the coordinator's earlier message",
+    };
+    let mut text: String = item.text.trim().chars().take(REPLY_PROMPT).collect();
+    if item.text.trim().chars().count() > REPLY_PROMPT { text.push_str("\n[cut off here]"); }
+    let files = sent_files(item);
+    if !files.is_empty() { text.push_str(&format!("\n[with the file {}]", files.join(", "))); }
+    let mut text = text.trim_start().to_string();
+    if text.is_empty() { text.push_str("[only pictures, no text]"); }
+    let quoted: Vec<String> = text.lines().map(|l| format!("> {l}")).collect();
+    format!("[Council] The user is replying to {whose} of {}:\n{}\n\nTheir reply:", crate::backup::chrono_like(item.created_at), quoted.join("\n"))
+}
+
 /// A message from the user in the project chat.
 pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str) -> Result<()> {
-    chat_send_with(st, sink, project_id, text, &[], None, None).await
+    chat_send_with(st, sink, project_id, text, &[], None, None, None, &[]).await
+}
+
+/// A text file the user attached to a message in the project chat.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ChatFile {
+    pub name: String,
+    pub text: String,
+}
+
+const MAX_CHAT_FILES: usize = 10;
+
+/// What a seat reads: the user's words, then each file whole. The seats have no other way to a dropped
+/// file, and one that must be fetched first may be cut short on the way.
+fn with_files(text: &str, files: &[ChatFile]) -> Result<String> {
+    if files.len() > MAX_CHAT_FILES { bail!("At most {MAX_CHAT_FILES} files per message"); }
+    let mut out = text.to_string();
+    for f in files {
+        if f.text.trim().is_empty() { bail!("{} is empty", file_name(f)); }
+        if !out.is_empty() { out.push_str("\n\n"); }
+        let name = file_name(f);
+        out.push_str(&format!("[Council] The user attached the text file \"{name}\" to this message. Its whole text:\n--- start of {name} ---\n{}\n--- end of {name} ---", f.text));
+    }
+    Ok(out)
+}
+
+/// The name on one line, so it can't be mistaken for a line of the message.
+fn file_name(f: &ChatFile) -> String {
+    let name: String = f.name.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
+    if name.trim().is_empty() { "file".into() } else { name.trim().into() }
+}
+
+/// The names of the files sent with a message, for places that show only its text.
+pub(crate) fn sent_files(item: &Item) -> Vec<String> {
+    let files = item.data.as_ref().and_then(|d| d["files"].as_array());
+    files.into_iter().flatten().filter_map(|f| f["name"].as_str().map(String::from)).collect()
 }
 
 /// A message from the user in the project chat, with pasted images (ids from `add_chat_image`).
-pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<&str>) -> Result<()> {
-    let prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
-    let project = st.store.project(project_id)?;
+/// `reply_to` is the timeline item it answers. Answering the second seat goes to the second seat, as `@reviewer` does.
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<&str>, reply_to: Option<&str>, files: &[ChatFile]) -> Result<()> {
+    let prompt = crate::visuals::chat_prompt(&st.paths.data, &with_files(text, files)?, images)?;
+    let mut project = st.store.project(project_id)?;
     if let Some((lead, second, both)) = expected_seats {
         if project.coordinator_account_id.as_ref() != Some(&lead) || project.reviewer_account_id != second || project.both_reply != both {
             bail!("Project seats changed. Check the recipients before attaching images again.");
         }
     }
-    let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
-    let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || mentions_reviewer(text, reviewer_name.as_deref()));
-    let to_coordinator = project.both_reply || !to_reviewer || !mentions_reviewer(text, reviewer_name.as_deref());
     let attempt = crate::outgoing::Attempt::begin(send_id)?;
+    // A coordinator that is moving to another account or starting takes this message right after.
+    let _start = start_lock(project_id).await;
+    let now = st.store.project(project_id)?;
+    if now.reviewer_account_id != project.reviewer_account_id || now.both_reply != project.both_reply {
+        bail!("Project seats changed. Check the recipients before sending again.");
+    }
+    project = now;
+    if let Some(c) = st.store.seat_thread(project_id, "coordinator")? { settle_summary(&st, &c); }
+    let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
+    let reply = reply_to.map(|id| replied_to(&st, project_id, id)).transpose()?;
+    let for_reviewer = mentions_reviewer(text, reviewer_name.as_deref())
+        || reply.as_ref().is_some_and(|(i, t)| i.kind == "assistant" && t.kind == "reviewer");
+    let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || for_reviewer);
+    let to_coordinator = project.both_reply || !to_reviewer;
     let mut seats = vec![];
     for (role, selected) in [("coordinator", to_coordinator), ("reviewer", to_reviewer)] {
         if selected {
@@ -260,10 +366,21 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
         }
     }
     let route: Vec<_> = seats.iter().map(|t| (&t.kind, &t.id, &t.account_id, &t.model)).collect();
-    attempt.bind(&st.store.conn(), ("project", project_id, text, images, route,
-        &project.coordinator_account_id, &project.reviewer_account_id, project.both_reply))?;
+    let payload = ("project", project_id, text, images, route,
+        &project.coordinator_account_id, &project.reviewer_account_id, project.both_reply);
+    // An ordinary message binds as it did before replies, so a retry survives the update.
+    match (reply_to, files) {
+        (Some(id), []) => attempt.bind(&st.store.conn(), (payload, id))?,
+        (None, []) => attempt.bind(&st.store.conn(), payload)?,
+        _ => attempt.bind(&st.store.conn(), (payload, reply_to, files))?,
+    };
     let mut chat = json!({"chat": attempt.id, "delivery": {}});
     if !images.is_empty() { chat["images"] = json!(images); }
+    if !files.is_empty() { chat["files"] = files.iter().map(|f| json!({"name": file_name(f), "chars": f.text.chars().count()})).collect(); }
+    if let Some((i, t)) = &reply {
+        let from = match (i.kind.as_str(), t.kind.as_str()) { ("user", _) => i.label.as_str(), (_, "reviewer") => "Reviewer", _ => "Coordinator" };
+        chat["reply_to"] = json!({"id": i.id, "from": from, "text": (if i.text.trim().is_empty() { sent_files(i).join(", ") } else { i.text.trim().to_string() }).chars().take(REPLY_SHOWN).collect::<String>()});
+    }
     for t in &seats { chat["delivery"][&t.kind] = json!("not_attempted"); }
     let me = st.settings().user_name;
     for t in &seats {
@@ -272,19 +389,23 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
             (project.coordinator_account_id.clone(), project.reviewer_account_id.clone(), project.both_reply) {
             bail!("Project seats changed. Check delivery history before retrying.");
         }
+        // Read before this message is in the timeline too.
+        let summary = (t.kind == "coordinator" && has_summary(&st, project_id)).then(|| super::seat_move::Handover::read(&st, t)).transpose()?;
         attempt.deliver(&st.store, &sink, &t.id, &me, text, Some(&chat), async {
             let mut sent = prompt.clone();
+            if let Some((i, from)) = &reply { sent.text = format!("{}\n{}", reply_quote(i, from, t), sent.text); }
             if t.kind == "coordinator" {
                 let mut notes = PendingNotes { st: &st, project: project_id, lines: take_notes(&st, project_id) };
-                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{text}", joined(&notes.lines)); }
+                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{}", joined(&notes.lines, summary.as_ref()), sent.text); }
+                if let Some(s) = summary.as_ref().filter(|_| moved_here(&notes.lines)) {
+                    // The user's own pictures for this message come first.
+                    let room = 10usize.saturating_sub(sent.images.len());
+                    sent.images.extend(s.images.iter().take(room).cloned());
+                }
                 enqueue(&st, &sink, t, sent).await?;
                 let taken = std::mem::take(&mut notes.lines);
                 delivered(&st, project_id, &taken);
-                for note in taken {
-                    if let Ok(it) = st.store.add_item(&t.id, "note", "Council", &note.text, None, None, None) {
-                        emit_item(&sink, &it);
-                    }
-                }
+                show(&st, &sink, &t.id, &taken);
             } else {
                 let mut context = String::new();
                 if let Some(c) = st.store.seat_thread(project_id, "coordinator")? {
@@ -293,7 +414,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
                         context.push_str(&format!("[Coordinator said]: {}\n\n", i.text.chars().take(4000).collect::<String>()));
                     }
                 }
-                sent.text = format!("{context}[{me}]: {text}");
+                sent.text = format!("{context}[{me}]: {}", sent.text);
                 enqueue(&st, &sink, t, sent).await?;
             }
             Ok(())
@@ -460,6 +581,11 @@ pub(crate) fn has_notes(st: &AppState, project_id: &str) -> bool {
 
 /// The coordinator took these notes.
 fn delivered(st: &AppState, project_id: &str, notes: &[PendingNote]) {
+    // A new session's summary counts once that session works (see [settle_summary]).
+    let (summary, notes): (Vec<&PendingNote>, Vec<&PendingNote>) = notes.iter().partition(|n| super::seat_move::is_summary(&n.text));
+    if let Some(s) = summary.first() {
+        st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default().handed = Some((*s).clone());
+    }
     let seqs: Vec<i64> = notes.iter().filter_map(|n| n.seq).collect();
     if let Err(e) = st.store.deliver_coordinator_notes(&seqs) {
         eprintln!("council: couldn't record the coordinator's notes as delivered: {e:#}");
@@ -497,6 +623,12 @@ pub(crate) struct Delivery {
     reason: Option<String>,
     /// The user was told about this outage.
     escalated: bool,
+    /// The user was told that no account has usage left for it.
+    out_told: bool,
+    /// See [pass_over].
+    passed_over: Vec<String>,
+    /// The summary a new session was started with, until it works.
+    handed: Option<PendingNote>,
 }
 
 #[cfg(test)]
@@ -553,12 +685,109 @@ fn reached(st: &AppState, project_id: &str) {
         }
         // A restart of a failed coordinator counts as delivered; keep its backoff and count until
         // it ends a turn normally (on_status).
-        *d = Delivery { failed_restarts: d.failed_restarts, cut_offs: d.cut_offs, cut_tried: d.cut_tried, cut_since: d.cut_since, cut_told: d.cut_told, retry_at: d.retry_at, ..Default::default() };
+        *d = Delivery { handed: d.handed.take(), failed_restarts: d.failed_restarts, cut_offs: d.cut_offs, cut_tried: d.cut_tried, cut_since: d.cut_since, cut_told: d.cut_told, retry_at: d.retry_at, ..Default::default() };
     }
 }
 
-fn joined(notes: &[PendingNote]) -> String {
-    notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n")
+/// Delivered notes in the project chat. A summary for a new session repeats that very chat, and the
+/// line about the move is there already.
+fn show(st: &AppState, sink: &Sink, coordinator_id: &str, notes: &[PendingNote]) {
+    for n in notes.iter().filter(|n| !super::seat_move::is_summary(&n.text)) {
+        if let Ok(it) = st.store.add_item(coordinator_id, "note", "Council", &n.text, None, None, None) {
+            emit_item(sink, &it);
+        }
+    }
+}
+
+/// Its new session on another account starts with these notes (see `seat_move`).
+fn moved_here(notes: &[PendingNote]) -> bool {
+    notes.iter().any(|n| super::seat_move::is_summary(&n.text))
+}
+
+/// The coordinator has another account: its summary waits first, and what only its old session
+/// needed is dropped.
+pub(super) fn moved(st: &AppState, project_id: &str, seq: i64, summary: String) {
+    let stale: Vec<i64> = {
+        let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+        let held = pending.entry(project_id.to_string()).or_default();
+        let (stale, mut keep): (Vec<_>, Vec<_>) = std::mem::take(held).into_iter().partition(|n| n.text == LIMIT_OVER || super::seat_move::is_summary(&n.text));
+        keep.insert(0, PendingNote { seq: Some(seq), ..PendingNote::plain(summary) });
+        *held = keep;
+        stale.iter().filter_map(|n| n.seq).collect()
+    };
+    let before = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id);
+    let stale: Vec<i64> = stale.into_iter().chain(before.and_then(|d| d.handed).and_then(|n| n.seq)).collect();
+    if let Err(e) = st.store.drop_coordinator_notes(&stale) {
+        eprintln!("council: couldn't forget the notes of the coordinator's old session: {e:#}");
+    }
+}
+
+/// Is a summary waiting for the coordinator's new session?
+fn has_summary(st: &AppState, project_id: &str) -> bool {
+    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).get(project_id).is_some_and(|n| moved_here(n))
+}
+
+/// The summary went to a new session. Once that works, the summary has arrived. When it ended
+/// before that, the summary waits again for the next start. True if it does.
+///
+/// `seen` can be old: a heartbeat pass waits for GitHub after it read the coordinator, which may have
+/// moved since. So it is read again, under the lock that a start needs to record its summary.
+pub(super) fn settle_summary(st: &AppState, seen: &Thread) -> bool {
+    let mut deliveries = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(d) = deliveries.get_mut(&seen.project_id).filter(|d| d.handed.is_some()) else { return false };
+    let Ok(c) = st.store.thread(&seen.id) else { return false };
+    let arrived = matches!(c.status.as_str(), "working" | "waiting_for_you" | "idle") && c.session_id.as_deref().is_some_and(|s| !s.is_empty());
+    if !arrived && status::RUNNING.contains(&c.status.as_str()) {
+        return false;
+    }
+    let Some(note) = d.handed.take() else { return false };
+    drop(deliveries);
+    if arrived {
+        if let Err(e) = st.store.deliver_coordinator_notes(&note.seq.into_iter().collect::<Vec<_>>()) {
+            eprintln!("council: couldn't record the coordinator's summary as delivered: {e:#}");
+        }
+        return false;
+    }
+    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(c.project_id.clone()).or_default().insert(0, note);
+    true
+}
+
+/// One at a time for each project: a move to another account, a start with waiting notes, or a
+/// message from the user. Otherwise a message can find the coordinator half started and fail.
+async fn start_lock(project_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = std::sync::LazyLock::new(Default::default);
+    let lock = LOCKS.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default().clone();
+    lock.lock_owned().await
+}
+
+/// Accounts with usage left that the coordinator can't move to: they aren't signed in.
+pub(super) fn pass_over(st: &AppState, project_id: &str, accounts: Vec<String>) {
+    st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default().passed_over = accounts;
+}
+
+pub(super) fn passed_over(st: &AppState, project_id: &str) -> Vec<String> {
+    st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).get(project_id).map(|d| d.passed_over.clone()).unwrap_or_default()
+}
+
+/// Say once per outage that no account can take the coordinator's next turn. The project chat also
+/// shows it for as long as it lasts, with the time (`ChatView::out_of_usage`).
+fn tell_out(st: &AppState, sink: &Sink, c: &Thread) {
+    let told = std::mem::replace(&mut st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).entry(c.project_id.clone()).or_default().out_told, true);
+    if told {
+        return;
+    }
+    let text = "The coordinator is out of usage, and no other account can take over right now. This doesn't stop the workers. \
+                Council keeps their news and brings the coordinator back by itself as soon as an account has usage again.";
+    super::note(st, sink, &c.id, text);
+    notify_desktop(st, "Coordinator is out of usage", text);
+}
+
+/// `summary` is what a new session reads in place of the waiting line about its move.
+fn joined(notes: &[PendingNote], summary: Option<&super::seat_move::Handover>) -> String {
+    notes.iter().map(|n| match summary.filter(|_| super::seat_move::is_summary(&n.text)) {
+        Some(s) => format!("{}{}", n.text, s.text),
+        None => n.text.clone(),
+    }).collect::<Vec<_>>().join("\n")
 }
 
 // A failed or cancelled enqueue returns the reserved notes ahead of newer ones.
@@ -582,7 +811,10 @@ impl Drop for PendingNotes<'_> {
 /// The waiting notes, without those about requests that no longer need an answer.
 fn take_notes(st: &AppState, project_id: &str) -> Vec<PendingNote> {
     let notes = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id).unwrap_or_default();
-    retain_current(st, notes)
+    let mut notes = retain_current(st, notes);
+    // Read back after a restart, a new session's summary comes last.
+    notes.sort_by_key(|n| !super::seat_move::is_summary(&n.text));
+    notes
 }
 
 fn retain_current(st: &AppState, notes: Vec<PendingNote>) -> Vec<PendingNote> {
@@ -605,6 +837,12 @@ async fn hold_note(st: &Arc<AppState>, sink: &Sink, project_id: &str, note: Pend
         flush_notes(st, sink, &c, false).await;
     }
 }
+
+/// For a coordinator that a usage limit cut off, once that is over. One that moves to another account
+/// gets a summary instead (`seat_move`).
+const LIMIT_OVER: &str = "[Council] Your last turn was cut off by your account's usage limit, which is over now. Check where the work stands (list_workers) and continue where you left off.";
+/// The process may still be reporting the limit and its reset when the status changes.
+const LIMIT_SETTLES: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Its last turn was cut off by its account's usage limit, and that limit is over.
 fn limit_over(st: &AppState, t: &Thread) -> bool {
@@ -667,6 +905,34 @@ fn may_restart(st: &AppState, sink: &Sink, t: &Thread, cut: bool) -> bool {
 /// heartbeat is on, and it isn't at a usage limit. One whose turn lost its connection is sent on
 /// even without notes.
 pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
+    // Notes keep until the user resumes the project. The user's own messages still start a turn.
+    if super::pause::is(st, &c.project_id) {
+        return;
+    }
+    let _start = start_lock(&c.project_id).await;
+    if let Ok(t) = st.store.thread(&c.id) {
+        settle_summary(st, &t);
+    }
+    // Out of usage with something to do: another account takes over, or the user hears that none can.
+    if let Some(t) = st.store.thread(&c.id).ok().filter(|t| super::seat_move::spent(st, t)) {
+        // Council starts an idle one only if it was used before and the heartbeat is on.
+        let may_start = has_summary(st, &t.project_id) || (st.settings().heartbeat_minutes > 0 && t.session_id.as_deref().is_some_and(|s| !s.is_empty()));
+        if t.status == "usage_limit" || (may_start && (has_notes(st, &t.project_id) || notices::pending(st, &t.project_id))) {
+            match super::seat_move::go(st, sink, &t).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    if st.store.thread(&c.id).is_ok_and(|t| super::seat_move::out(st, &t).is_some()) {
+                        tell_out(st, sink, &t);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("council: couldn't move the coordinator of project {} to another account: {e:#}", t.project_id);
+                    return;
+                }
+            }
+        }
+    }
     if super::is_running(st, &c.id).await {
         if let Ok(t) = st.store.thread(&c.id) {
             let (cut, waiting) = (cut_off(st, &t), has_notes(st, &t.project_id));
@@ -703,7 +969,9 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     // A coordinator that failed takes its notes in a new turn of the same session (no prompt is
     // replayed), a few times in a row and with a backoff, before Council waits for the user.
     let restart_failed = t.status == "failed" && !legacy_start && (waiting || cut);
-    if t.session_id.as_deref().unwrap_or("").is_empty() || st.settings().heartbeat_minutes == 0 {
+    // One that just moved to another account was in use, and goes on whatever the heartbeat.
+    let moved = has_summary(st, &t.project_id);
+    if !moved && (t.session_id.as_deref().unwrap_or("").is_empty() || st.settings().heartbeat_minutes == 0) {
         // Council never starts a coordinator nobody has used, or with the heartbeat off.
         if waiting {
             let why = if st.settings().heartbeat_minutes == 0 { "the heartbeat is off" } else { "it hasn't been started yet" };
@@ -715,7 +983,6 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         if waiting {
             let why = match t.status.as_str() {
                 "failed" => format!("it failed ({}) and Council already restarted it {FAILED_RESTARTS} times", t.error.as_deref().unwrap_or("no error recorded")),
-                "usage_limit" => "its account is at its usage limit. It takes them once that is over".to_string(),
                 s => format!("it is {s}"),
             };
             blocked(st, sink, &t, &why, false, Some(ESCALATE_AFTER_MS));
@@ -741,8 +1008,11 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         // Preparing takes a while: a request may have been answered meanwhile.
         notes = retain_current(st, std::mem::take(&mut notes));
         page = notices::take(st, sink, &t);
-        let Some(prompt) = combined_prompt(&notes, &page) else { return Ok(()) };
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(prompt.into())).await
+        let summary = moved_here(&notes).then(|| super::seat_move::Handover::read(st, &t)).transpose()?;
+        let Some(prompt) = combined_prompt(&notes, summary.as_ref(), &page) else { return Ok(()) };
+        let mut prompt: crate::backends::Prompt = prompt.into();
+        prompt.images = summary.map(|s| s.images).unwrap_or_default();
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(prompt)).await
     }
     .await;
     finish_notes(st, sink, &t, notes, page, started);
@@ -760,17 +1030,17 @@ pub(crate) fn take_for_tool(st: &AppState, sink: &Sink, coordinator_id: &str) ->
     if notes.is_empty() {
         return None;
     }
+    let summary = moved_here(&notes).then(|| super::seat_move::Handover::read(st, &t).ok()).flatten();
     delivered(st, &t.project_id, &notes);
-    for n in &notes {
-        if let Ok(it) = st.store.add_item(&t.id, "note", "Council", &n.text, None, None, None) {
-            emit_item(sink, &it);
-        }
-    }
-    Some(joined(&notes))
+    show(st, sink, &t.id, &notes);
+    Some(joined(&notes, summary.as_ref()))
 }
 
 /// `cut`: its last turn lost its connection, so it is told to go on (see [cut_off]).
 pub(super) async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread, cut: bool) {
+    if super::pause::is(st, &coordinator.project_id) {
+        return;
+    }
     let workers = st.workers.lock().await;
     let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else {
         // Not registered at all: it just exited, and the next wake starts it.
@@ -788,16 +1058,18 @@ pub(super) async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &T
         notes.insert(0, PendingNote::plain(CUT_OFF.into()));
     }
     let page = notices::take(st, sink, coordinator);
-    let Some(prompt) = combined_prompt(&notes, &page) else { return };
+    let summary = moved_here(&notes).then(|| super::seat_move::Handover::read(st, coordinator).ok()).flatten();
+    let Some(prompt) = combined_prompt(&notes, summary.as_ref(), &page) else { return };
     let sent = super::send_local_registered(st, coordinator, seat, prompt.into());
     finish_notes(st, sink, coordinator, notes, page, sent);
 }
 
-fn combined_prompt(notes: &[PendingNote], page: &Option<notices::Dispatch>) -> Option<String> {
+fn combined_prompt(notes: &[PendingNote], summary: Option<&super::seat_move::Handover>, page: &Option<notices::Dispatch>) -> Option<String> {
     if notes.is_empty() && page.is_none() {
         return None;
     }
-    Some(notes.iter().map(|n| n.text.as_str()).chain(page.iter().map(|p| p.prompt.as_str())).collect::<Vec<_>>().join("\n"))
+    let notes = (!notes.is_empty()).then(|| joined(notes, summary));
+    Some(notes.into_iter().chain(page.iter().map(|p| p.prompt.clone())).collect::<Vec<_>>().join("\n"))
 }
 
 // Both registration and channel send return errors only before acceptance.
@@ -823,11 +1095,7 @@ fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<PendingNo
     }
     delivered(st, &c.project_id, &notes);
     // The durable page already has a receipt. Only ordinary notes need one.
-    for n in notes {
-        if let Ok(it) = st.store.add_item(&c.id, "note", "Council", &n.text, None, None, None) {
-            emit_item(sink, &it);
-        }
-    }
+    show(st, sink, &c.id, &notes);
 }
 
 fn last_said(st: &AppState, thread_id: &str) -> String {
@@ -904,9 +1172,14 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     if was_running && ch.new == "idle" && (t.kind == "worker" || t.kind == "coordinator") && !t.cloud {
         crate::parking::trigger(st, Some(&t.project_id), "thread", &t.id, std::time::Duration::from_secs(5));
     }
+    if t.kind == "coordinator" {
+        settle_summary(st, &t);
+    }
     match t.kind.as_str() {
         "worker" => {
             super::throughput::observe(st, &t, &ch.old, &ch.new);
+            super::delivery::observe(&st.store, &t, &ch.old, &ch.new);
+            super::pause::answered(st, sink, &t, &ch.old, &ch.new);
             if matches!(ch.new.as_str(), "failed" | "idle" | "working" | "cloud_pending") {
                 let _ = crate::optimization::admission::observe(st, &t);
             }
@@ -939,6 +1212,12 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
                 tokio::spawn(async move { super::autopilot::advance(&st, &sink, &id).await });
             }
+            super::leads::mind(st, sink, Some(&t.id));
+            let quiet = was_running && ch.new == "idle" && (super::leads::quiet(&st.store.conn(), &t.id).unwrap_or(false) || super::leads::taken(&st.store, &t.id).unwrap_or(false));
+            if was_running && ch.new == "idle" && !t.cloud {
+                let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
+                tokio::spawn(async move { super::leads::close(&st, &sink, &id).await });
+            }
             let codex_cloud = t.cloud && t.backend == "codex";
             let what = match ch.new.as_str() {
                 // Codex refused the launch and created nothing: it goes back to the cloud queue by
@@ -955,7 +1234,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                     let full = st.store.items(&t.id, None).unwrap_or_default().into_iter().rev().find(|i| i.kind == "assistant").map(|i| i.text).unwrap_or_default();
                     crate::knowledge::work_finished(st, &t, &full);
                     let outcome = if codex_cloud { "reported a completed Codex turn" } else { "finished" };
-                    Some(format!("{outcome}: {}", last_said(st, &t.id)))
+                    (!quiet).then(|| format!("{outcome}: {}", last_said(st, &t.id)))
                 }
                 "failed" if super::autopilot::continues_after_drop(st, &t) && cut_off(st, &t) => Some("lost its connection. Council continues it as soon as the connection is back. No action needed.".to_string()),
                 "failed" => Some(format!("failed: {}", t.error.clone().unwrap_or_else(|| last_said(st, &t.id)))),
@@ -984,10 +1263,18 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 }
             }
         }
-        // Nobody else continues its work: it takes this note, like any other, once the limit is over
-        // (see `wake`).
+        // It moves to an account with usage left, or takes this note, like any other, once the limit
+        // is over (see `wake`).
         "coordinator" if ch.new == "usage_limit" => {
-            hold_plain(st, &t.project_id, "[Council] Your last turn was cut off by your account's usage limit, which is over now. Check where the work stands (list_workers) and continue where you left off.".into());
+            let held = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).get(&t.project_id).is_some_and(|v| v.iter().any(|n| n.text == LIMIT_OVER));
+            if !held {
+                hold_plain(st, &t.project_id, LIMIT_OVER.into());
+            }
+            let (st, sink) = (st.clone(), sink.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(LIMIT_SETTLES).await;
+                wake(&st, &sink, &t).await;
+            });
         }
         "coordinator" if ch.new == "idle" => {
             if was_running {
@@ -1016,7 +1303,7 @@ pub fn approval_routine(t: &Thread, i: &crate::store::Item) -> Option<String> {
 /// Workers using a slot under the cap (not counting `except`, the one being started).
 pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
     // Cloud workers don't use this computer, so they don't count toward the limit.
-    st.store.threads(None).unwrap_or_default().iter().filter(|t| t.kind == "worker" && !t.cloud && Some(t.id.as_str()) != except && status::RUNNING.contains(&t.status.as_str())).count()
+    st.store.running_threads().unwrap_or_default().iter().filter(|t| t.kind == "worker" && !t.cloud && Some(t.id.as_str()) != except).count()
 }
 
 pub use super::queue::start_queued;
@@ -1033,6 +1320,8 @@ pub struct ChatView {
     pub revision: String,
     pub unchanged: bool,
     pub decisions: Vec<crate::store::Decision>,
+    /// Set while no account can take the coordinator's next turn.
+    pub out_of_usage: Option<super::seat_move::Out>,
 }
 
 pub async fn chat_view(st: &AppState, project_id: &str, limit: Option<u32>, known: Option<&str>) -> Result<ChatView> {
@@ -1097,6 +1386,7 @@ pub async fn chat_view(st: &AppState, project_id: &str, limit: Option<u32>, know
         has_older,
         coordinator_running,
         reviewer_running,
+        out_of_usage: coordinator.as_ref().and_then(|c| super::seat_move::out(st, c)),
         coordinator,
         reviewer,
         items,
@@ -1152,6 +1442,9 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     let t = st.store.thread(&d.thread_id)?;
     let it = st.store.add_item(&t.id, "note", "Council", &msg, None, None, None)?;
     emit_item(&sink, &it);
+    let _start = if t.kind == "coordinator" { Some(start_lock(&t.project_id).await) } else { None };
+    // It may have moved to another account meanwhile.
+    let t = st.store.thread(&t.id)?;
     enqueue(&st, &sink, &t, msg.into()).await
 }
 

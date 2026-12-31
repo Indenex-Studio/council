@@ -173,6 +173,14 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
     let chat_id = seat.chat_id.clone();
     let result: Result<turn::TurnOutcome> = async {
         let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
+        if st.gate.is_closed(&account.id) {
+            emit(&app, ChatEvent::Activity { chat_id: chat_id.clone(), message_id: message_id.clone(), text: format!("Waiting for the sign-in to {}", account.name) });
+        }
+        // Stopped while it waits: no program is started.
+        let _use = tokio::select! {
+            u = st.gate.enter(&account.id) => u,
+            _ = cancel.cancelled() => return Ok(turn::TurnOutcome::stopped()),
+        };
         let chat = st.store.chat(&chat_id)?;
         let mut spec = scoped_seat_spec(&st, &account, seat_dir(&st, &seat.id)?, chat.project_id.as_deref(), Some(&seat.id)).await?;
         if st.settings().chunked_replies {
@@ -392,6 +400,14 @@ pub(crate) fn exhausted(st: &AppState, account_id: &str) -> bool {
 /// [`exhausted`], or with so little left that new work would likely be cut off.
 pub(crate) fn nearly_out(st: &AppState, account_id: &str) -> bool {
     exhausted(st, account_id) || crate::orchestration::nearly_exhausted(&st.store, account_id)
+}
+
+/// When an account that is out of usage has some again (unix ms), as far as its CLI said. `left` is
+/// the percentage a window needs to count as more than used up. None when no date is known.
+pub(crate) fn usage_back(st: &AppState, account_id: &str, left: f64) -> Option<i64> {
+    let limit = limits(st).into_iter().find(|l| l.account_id == account_id && l.limited).and_then(|l| l.resets_at).map(|r| r.saturating_mul(1000));
+    let window = crate::orchestration::window_back(&st.store, account_id, left);
+    limit.max(window).filter(|at| *at > crate::store::now_ms())
 }
 
 /// What each account's CLI last said about its usage. A limit that is over is dropped here, and the
@@ -706,7 +722,7 @@ pub async fn project_group_start(st: Arc<AppState>, app: Sink, project_id: Strin
         if let Some(t) = st.store.seat_thread(&project_id, kind)? {
             for i in st.store.items(&t.id, None)? {
                 match i.kind.as_str() {
-                    "user" if kind == "coordinator" && i.label != "Council" && !matches!(i.status.as_deref(), Some("failed" | "sending")) => lines.push((i.created_at, "user", i.label.clone(), i.text.clone(), i.data.as_ref().and_then(|d| d.get("images")).map(|ids| serde_json::from_value(ids.clone())).transpose()?.unwrap_or_default())),
+                    "user" if kind == "coordinator" && i.label != "Council" && !matches!(i.status.as_deref(), Some("failed" | "sending")) => lines.push((i.created_at, "user", i.label.clone(), with_names(&i), i.data.as_ref().and_then(|d| d.get("images")).map(|ids| serde_json::from_value(ids.clone())).transpose()?.unwrap_or_default())),
                     "assistant" => lines.push((i.created_at, "seat", who.to_string(), i.text.clone(), vec![])),
                     _ => {}
                 }
@@ -723,6 +739,13 @@ pub async fn project_group_start(st: Arc<AppState>, app: Sink, project_id: Strin
     st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "system", label: "", text: &note, status: "done", exchange: 0 })?;
     emit(&app, ChatEvent::Changed { chat_id: chat.id.clone() });
     Ok(chat.id)
+}
+
+/// A project chat message and the names of the files sent with it. The group chat doesn't get their text.
+fn with_names(i: &crate::store::Item) -> String {
+    let files = crate::projects::coordinator::sent_files(i);
+    if files.is_empty() { return i.text.clone(); }
+    format!("{}\n[Sent the coordinator the file {}]", i.text, files.join(", ")).trim_start().to_string()
 }
 
 /// Send a project group chat's latest summary to the project's coordinator.

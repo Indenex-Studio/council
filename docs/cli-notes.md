@@ -88,7 +88,7 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
 
 12. **MCP servers belong to an account, not to the machine.** `claude mcp list` shows Blender, Gaea,
     Cascadeur, REA and Claude-in-Firefox for the default account but only claude.ai connectors for
-    `~/.claude-new`. So Council keeps its own list (Settings → Shared tools, imported from
+    `~/.claude-new`. So Council keeps its own list (Settings → Rules and tools, imported from
     `codex mcp list --json`) and passes it to every worker: Claude via `--mcp-config` (with
     `--strict-mcp-config` unless the project allows account connectors) plus allow rules `mcp__<name>`;
     Codex via `-c mcp_servers.<name>.…` for servers its own config lacks. Verified: a `~/.claude-new` worker
@@ -416,7 +416,7 @@ unrecognized terminal output, prompts and inconsistent session links. It never g
 trust or automatically retries an uncertain launch.
 
 For MCP, use `spawn_worker` with `backend="claude"`, `cloud=true` and `edit_in_worktree`.
-Omit device and start_from_branch. Choose `cloud=false` for local tools, graphical work or review.
+Omit device. Choose `cloud=false` for local tools, graphical work or review.
 The launcher checks the selected account and CLI help (2.1.353 advertises
 `--cloud [description|session_id|url]`). It never types into the terminal. Handle permissions,
 onboarding and login yourself. On a timeout or missing receipt check claude.ai/code before

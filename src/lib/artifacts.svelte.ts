@@ -9,6 +9,8 @@ class ArtifactStore {
   list = $state<Artifact[]>([]);
   /** The artifact open in the preview pane. */
   openId = $state<string | null>(null);
+  /** Counts requests to show a preview, so asking for the open one again is noticed too. */
+  showRequests = $state(0);
   #err = new Flash();
   /** The last error; clears itself after a few seconds. */
   get error(): string | null {
@@ -30,6 +32,7 @@ class ArtifactStore {
 
   show(id: string) {
     this.openId = id;
+    this.showRequests++;
     app.rightOpen = true;
     app.rightTab = "artifact";
   }

@@ -26,7 +26,7 @@ vi.mock("./api.svelte", () => ({
     threadSend: vi.fn(), threadInstructions: vi.fn(),
     selftestMode: async () => null, backupStatus: async () => null,
     updateStatus: async () => null, artifactsList: async () => [],
-    projectChatSend: vi.fn(), projectGroupChats: vi.fn(async () => []), projectChat: vi.fn(),
+    projectChatSend: vi.fn(), projectDelivery: async () => ({ enabled: true, paused: null, deliverables: [] }), projectGroupChats: vi.fn(async () => []), projectChat: vi.fn(),
   },
 }));
 

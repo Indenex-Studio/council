@@ -6,7 +6,6 @@ import WorkersPane from "./WorkersPane.svelte";
 import { api, type Project, type Thread, type WorkerRow } from "./api.svelte";
 import { workerStatus, projects } from "./projects.svelte";
 import { isSavedHistory } from "./codexHistory";
-import { titleIn } from "./threadGroups";
 import { app } from "./state.svelte";
 
 const row = (number: number, title: string, status: string, over: Partial<Thread> = {}, more: Partial<WorkerRow> = {}): WorkerRow => ({
@@ -52,26 +51,27 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it("puts what needs you first and finished work away, each with its number", () => {
+it("shows only what runs, and folds the rest away, each with its number", async () => {
   shown = mount(WorkersPane, { target });
   flushSync();
-  expect(cards()).toEqual(["T376", "T323", "T450", "T452", "T451"]);
+  expect(cards()).toEqual(["T323"]);
   press("▸ Finished");
-  expect(cards().slice(5)).toEqual(["T400", "T413"]);
-});
-
-it("tags workers and reviewers, and filters by them", async () => {
-  shown = mount(WorkersPane, { target });
-  flushSync();
-  expect(all(".wrow .tag").map(text)).toEqual(["Worker", "Worker", "Reviewer of T376", "Worker", "Reviewer"]);
-  press("Reviewers");
-  expect(cards()).toEqual(["T450", "T451"]);
-  press("Workers");
-  expect(cards()).toEqual(["T376", "T323", "T452"]);
+  expect(cards()).toEqual(["T323", "T400", "T413"]);
+  press("▸ Not running");
+  expect(cards()).toEqual(["T323", "T376", "T450", "T452", "T451", "T400", "T413"]);
   await unmount(shown);
   shown = mount(WorkersPane, { target });
   flushSync();
-  expect(cards(), "the choice is kept").toEqual(["T376", "T323", "T452"]);
+  expect(cards(), "the choice is kept").toEqual(["T323", "T376", "T450", "T452", "T451"]);
+});
+
+it("says what each row is, and which worker a reviewer looks at", () => {
+  localStorage.setItem("council.notRunning", "open");
+  shown = mount(WorkersPane, { target });
+  flushSync();
+  expect(all(".wrow .tag").map(text)).toEqual(["Reviewer of T376", "Reviewer"]);
+  flushSync(() => target.querySelector<HTMLButtonElement>('[aria-label="Worker details"]')!.click());
+  expect(all(".wrow .tag").map(text)).toEqual(["Worker", "Worker", "Reviewer of T376", "Worker", "Reviewer"]);
 });
 
 it("shows the open thread even when it is finished", () => {
@@ -81,14 +81,25 @@ it("shows the open thread even when it is finished", () => {
   expect(text(target.querySelector(".wrow.on .num"))).toBe("T413");
 });
 
-it("numbers the sidebar's threads and keeps lost reviews out of the active ones", () => {
+const names = () => all(".thr").map((b) => [text(b.querySelector(".num")), text(b.querySelector(".t"))].filter(Boolean).join(" "));
+const heads = () => all(".grp").map(text);
+
+it("lists work without a board as one row for a worker and its reviews", () => {
   shown = mount(Sidebar, { target });
   flushSync();
-  const names = () => all(".thr").map((b) => text(b.querySelector(".num")) + " " + text(b.querySelector(".t")));
-  expect(names()).toEqual(["T376 Prepaid land", "T323 CI migration · cloud check runner", "T450 Second look at the land fix"]);
-  expect(text(all(".thr")[2].querySelector(".status"))).toBe("Review · Queued");
-  press("▸Reviews");
-  expect(names()).toContain("T413 Land claims");
+  expect(heads().slice(0, 3)).toEqual(["▾Needs you1", "▾In progress1", "▸Older3"]);
+  expect(names()).toEqual(["T376 Prepaid land", "T323 CI migration · cloud check runner"]);
+  expect(all(".thr")[0].title).toBe("T376 Prepaid land: Waiting for you");
+  press("▸Older");
+  expect(names().slice(2)).toEqual(["T400 Caves", "T452 Research cave lighting", "T451 Caves"]);
+  expect(all(".thr .status").map(text)).toContain("Review · Idle");
+});
+
+it("marks the row of the open worker, also when a reviewer is open", () => {
+  app.view = { kind: "thread", id: "t450", projectId: "p" };
+  shown = mount(Sidebar, { target });
+  flushSync();
+  expect(all('.thr[aria-current="page"]').map(b => text(b.querySelector(".num")))).toEqual(["T376"]);
 });
 
 it("calls a queued review queued, not saved history", () => {
@@ -106,11 +117,4 @@ it("counts a cloud review as over only when nothing can still come from it", () 
   expect(over("working", { state: "stale", passive: true, disconnected: true })).toBe(true);
   for (const status of ["idle", "stopped", "failed"]) expect(over(status, null), status).toBe(true);
   expect(over("failed", null, null), "never launched").toBe(false);
-});
-
-it("drops the group's name from a title without leaving its separator", () => {
-  expect(titleIn("CI migration · cloud check", "CI")).toBe("migration · cloud check");
-  expect(titleIn("Combat · parry", "Combat")).toBe("parry");
-  expect(titleIn("Circuit", "Ci")).toBe("Circuit");
-  expect(titleIn("Combat", "Combat")).toBe("Combat");
 });

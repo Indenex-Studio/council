@@ -191,10 +191,48 @@ pub fn range(header: Option<&str>, len: u64) -> Option<(u64, u64)> {
     (start <= end && end < len).then_some((start, end))
 }
 
+pub(crate) fn urlencoding_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(n) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
+                out.push(n);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A picture of an imported design revision: `council-visual://localhost/design/<project>/<revision>/<path>`, each
+/// part percent-encoded. As a file it loads beside the page; as text it would hold the page up while it is read.
+fn design_picture(st: &AppState, rest: &str) -> Option<tauri::http::Response<Vec<u8>>> {
+    let mut parts = rest.splitn(3, '/').map(urlencoding_decode);
+    let (project, revision, path) = (parts.next()?, parts.next()?, parts.next()?);
+    let (mime, bytes) = crate::design::store::media_bytes(st, &project, &revision, &path).ok()?;
+    if !mime.starts_with("image/") {
+        return None;
+    }
+    tauri::http::Response::builder()
+        .header("Content-Type", mime)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cache-Control", "private, max-age=31536000, immutable")
+        .body(bytes)
+        .ok()
+}
+
 /// A response for one request: the whole file, or the asked range (videos seek with ranges).
 pub fn respond(st: &AppState, url_path: &str, range_header: Option<&str>) -> tauri::http::Response<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let not_found = || tauri::http::Response::builder().status(404).body(Vec::new()).expect("valid");
+    if let Some(rest) = url_path.strip_prefix("/design/") {
+        return design_picture(st, rest).unwrap_or_else(not_found);
+    }
     let Some((path, mime)) = locate(st, url_path) else { return not_found() };
     let Ok(mut f) = std::fs::File::open(&path) else { return not_found() };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);

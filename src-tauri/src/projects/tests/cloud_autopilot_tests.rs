@@ -6,7 +6,7 @@ use super::*;
 use crate::store::{now_ms, CloudMonitor};
 use std::fs;
 
-fn completed_turn(st: &AppState, t: &Thread) {
+pub(super) fn completed_turn(st: &AppState, t: &Thread) {
     let monitor = CloudMonitor { state: "completed".into(), since: now_ms(), last_event: Some(now_ms()), ..Default::default() };
     st.store
         .conn()
@@ -31,8 +31,13 @@ fn push(root: &Path, work: &Path, file: &str) -> String {
 
 /// Handoffs only drive workers started after the setting was turned on; the fixture starts its
 /// worker first, so turn the setting on and count the worker as started afterwards.
+/// With reviews in one step, which most of these tests are about. `review_routing_tests` has the others.
 pub(super) fn enable_handoffs(st: &AppState, t: &Thread) {
-    st.settings.write().unwrap().autonomous_handoffs = true;
+    let on = |s: &mut crate::settings::Settings| {
+        s.autonomous_handoffs = true;
+        s.codex_reviews_here = false;
+    };
+    on(&mut st.settings.write().unwrap());
     autopilot::sync_enabled(st);
     std::thread::sleep(std::time::Duration::from_millis(2));
     st.store.conn().execute("UPDATE threads SET started_at=?2 WHERE id=?1", rusqlite::params![t.id, now_ms()]).unwrap();
@@ -834,7 +839,7 @@ async fn coordinator_cloud_review_counts_only_for_its_start_commit() {
     }
     // A read-only worker is never reviewed (its branch is never published).
     let mut reviewer_as_target = st.store.thread(&r.id).unwrap();
-    assert!(crate::mcp::tools::record_verdict(&st, &t, &mut reviewer_as_target, true, "x", &head, "codex", "x").await.unwrap_err().to_string().contains("never reviewed"));
+    assert!(crate::mcp::tools::record_verdict(&st, &t, &mut reviewer_as_target, true, "x", &head, "codex", "x", &Default::default()).await.unwrap_err().to_string().contains("never reviewed"));
 
     // The reviewer pushes its own commit to the branch and passes it: not recorded.
     let own = push(root, &work, "reviewer-change");
@@ -1103,9 +1108,10 @@ impl LostReview {
     /// One pass, until whatever it sent has been answered, refused or held.
     async fn pass(&self) {
         autopilot::reconcile(&self.st, &self.sink).await;
-        // The worker saves its monitor once more after a refusal or a notice. `quiet` must come later.
+        // The worker saves its monitor once more after a refusal or a notice, and after a lost stream's
+        // message is marked uncertain, when it still says `live`. `quiet` must come later.
         let saved = || self.d.path().join("attached").exists() || self.reviewer().cloud_monitor.is_none_or(|m| {
-            !matches!(m.state.as_str(), "busy" | "connecting") && m.disconnect.as_ref().is_none_or(|x| x.noticed)
+            !matches!(m.state.as_str(), "busy" | "connecting" | "live") && m.disconnect.as_ref().is_none_or(|x| x.noticed)
         });
         eventually("the message to settle", || {
             !matches!(self.waiting().as_deref(), Some("cloud_queued" | "cloud_sending" | "cloud_retry")) && saved()
@@ -1462,6 +1468,44 @@ async fn an_asked_review_of_a_finished_worker_is_replaced_once() {
     }
 }
 
+/// As `an_asked_review_of_a_finished_worker_is_replaced_once`, case "lost", but another cloud
+/// worker is being launched, so the replacement has to wait in the queue. `enrolled`: with a round.
+async fn queued_replacement(enrolled: bool) {
+    let l = lost_review(false).await;
+    let root = l.d.path();
+    fs::create_dir(root.join("branches")).unwrap();
+    fs::create_dir(root.join("messages")).unwrap();
+    fs::write(root.join("branches/codex+work"), &l.head).unwrap();
+    l.st.settings.write().unwrap().claude_path = root.join("fake").display().to_string();
+    let run = |sql: &str, id: &str| { l.st.store.conn().execute(sql, [id]).unwrap(); };
+    run("DELETE FROM autopilot_actions WHERE thread_id=?1", &l.t.id);
+    run("UPDATE threads SET created_by='cloud-review' WHERE id=?1", &l.id);
+    run("UPDATE threads SET status='done' WHERE id=?1", &l.t.id);
+    if enrolled { run("INSERT OR IGNORE INTO deliveries(thread_id,created_at) VALUES(?1,1)", &l.t.id); }
+    crate::orchestration::dispatch::attach(&l.st.store, &l.reviewer(), &json!({"review_of": l.t.id})).ok();
+    autopilot::pin_review_head(&l.st, &l.id, &l.head);
+    l.quiet(50);
+    let other = l.st.cloud_start.clone().try_lock_owned().unwrap();
+    autopilot::reconcile(&l.st, &l.sink).await;
+    let new: Vec<_> = l.st.store.threads(None).unwrap().into_iter().filter(|r| r.created_by == "autopilot").collect();
+    assert_eq!(new.len(), 1);
+    assert_eq!(crate::projects::delivery::round(&l.st.store, &new[0].id).unwrap().is_some(), enrolled);
+    assert_eq!(l.st.store.thread(&new[0].id).unwrap().status, "queued", "it waits, and isn't taken back");
+    drop(other);
+    for _ in 0..3 {
+        l.st.claude_polls.lock().unwrap().clear();
+        autopilot::reconcile(&l.st, &l.sink).await;
+        crate::projects::queue::start_queued(&l.st, &l.sink).await;
+    }
+    assert_eq!(l.st.store.thread(&new[0].id).unwrap().status, "cloud_pending", "the review that was asked for was taken back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_asked_review_survives_the_queue_without_round() { queued_replacement(false).await }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_asked_review_survives_the_queue_with_round() { queued_replacement(true).await }
+
 /// No other review can be started, on a commit where Council had stopped once before: that is said
 /// again, once, and it isn't tried over and over.
 #[tokio::test(flavor = "multi_thread")]
@@ -1487,4 +1531,49 @@ async fn a_replacement_that_cannot_start_is_told_about_once() {
     }
     let items = l.st.store.items(&l.t.id, None).unwrap();
     assert_eq!(items.iter().filter(|i| i.text.contains("Council stopped handing off")).count(), 1, "{items:?}");
+}
+
+/// A message to a web session waits while the user signs in to its account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_waits_for_a_sign_in_but_not_past_done() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let sent = || fs::read_to_string(d.path().join("followups")).unwrap_or_default();
+    let texts = || st.store.items(&t.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();
+    let account = t.account_id.clone().unwrap();
+    let start = |text: &'static str| {
+        let (s, k, id) = (st.clone(), sink.clone(), t.id.clone());
+        tokio::spawn(async move { send(s, k, &id, text, "User").await })
+    };
+    // Two that wait arrive in order.
+    let closed = st.gate.close(&account).unwrap();
+    let first = start("The first");
+    eventually("the note", || texts().iter().any(|t| t.contains("waits for the sign-in"))).await;
+    let second = start("The second");
+    eventually("the second to be recorded", || texts().iter().any(|t| t == "The second")).await;
+    assert!(!sent().contains("The first"));
+    drop(closed);
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert!(sent().find("The first").unwrap() < sent().find("The second").unwrap());
+
+    // It gives up before a tool call would, and says that nothing was sent.
+    let closed = st.gate.close(&account).unwrap();
+    // One that waits behind another gets no longer, and Council's own questions count as still to be asked.
+    let began = std::time::Instant::now();
+    for late in [start("Too late"), start("Too late as well")] {
+        let e = late.await.unwrap().unwrap_err();
+        assert!(format!("{e:#}").contains("wasn't sent"), "{e:#}");
+        assert!(crate::account_gate::caused(&e) && e.is::<crate::orchestration::dispatch::Held>());
+    }
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+
+    let waiting = start("After done");
+    eventually("the message to be recorded", || texts().iter().any(|t| t == "After done")).await;
+    // Nothing holds up marking it done, not even the lock for messages.
+    drop(tokio::time::timeout(std::time::Duration::from_secs(1), claude_cloud::hold_sends(&st, &t.id)).await.expect("free"));
+    crate::projects::mark_done(&st, &sink, &t.id).await.unwrap();
+    drop(closed);
+    let e = waiting.await.unwrap().unwrap_err();
+    assert!(format!("{e:#}").contains("marked done"), "{e:#}");
+    assert!(!sent().contains("Too late") && !sent().contains("After done"));
 }

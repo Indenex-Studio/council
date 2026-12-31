@@ -7,12 +7,14 @@ with your own subscriptions. No API keys, no API credits.
 **Council makes one network call of its own: the update check.** The installed app asks GitHub Releases
 for a newer Council when it opens and every 6 hours, and installs signed updates by itself (a download
 whose signature doesn't match is refused). At launch it restarts into the new version straight away
-unless a worker is running; otherwise the new version starts next time. Turn it off in Settings → Updates.
+unless a worker is running; otherwise the new version starts next time. Turn it off in Settings → General → Updates.
 No telemetry, analytics or crash reports. All other traffic comes from `claude` and `codex`, plus
 `git` and `gh` when you turn on GitHub features.
 
 Status: milestone 7 of 8 (GitHub: claims, PRs, issues and the board). See [docs/PLAN.md](docs/PLAN.md).
 What the work so far taught is in [docs/project-notes.md](docs/project-notes.md), and what is still open in [docs/open-work.md](docs/open-work.md).
+How a request becomes a pull request, and how to pause, recover or go back, is in [docs/one-owner.md](docs/one-owner.md).
+Letting a session on your computer run cloud workers for you is in [docs/local-leads.md](docs/local-leads.md).
 
 ## Installing
 
@@ -58,6 +60,7 @@ npx tauri build --debug --no-bundle     # → src-tauri/target/debug/council
 
 Before a change merges, a cloud worker proves the whole commit with `python3 scripts/proof.py`: every
 test below that needs no real account, plus the real app window. See [docs/proof.md](docs/proof.md).
+A change to the interface is also compared with today's in a browser: [docs/ui-baseline.md](docs/ui-baseline.md).
 
 Run tests one at a time:
 
@@ -80,14 +83,19 @@ Rust side (`src/lib/devmock.ts`, excluded from production builds).
 
 Each account is one CLI config folder:
 
-* Claude: the default (`~/.claude`) or any folder selected with `CLAUDE_CONFIG_DIR`. To add a second
-  Claude account, sign in once in a terminal: `CLAUDE_CONFIG_DIR=~/.claude-new claude`, then add
-  `~/.claude-new` in Settings → Accounts.
-* ChatGPT: the default `~/.codex`, or another `CODEX_HOME` folder (`CODEX_HOME=~/.codex-2 codex login`).
+* Claude: the default (`~/.claude`) or any folder selected with `CLAUDE_CONFIG_DIR`.
+* ChatGPT: the default `~/.codex`, or another `CODEX_HOME` folder.
+
+To add an account, open Settings → Accounts and choose **Continue with Claude** or **Continue with ChatGPT**.
+Council makes a new folder (`~/.claude-council-1`, `~/.codex-council-1` and so on) and starts the provider's own
+`claude auth login` or `codex login`, which opens your browser. **Sign in again** does the same for an account
+you already have; its workers and replies wait until the sign-in ends. If no page opens, Council shows the command to run in a terminal instead. This works only on the computer
+Council runs on, not from a paired device. A folder that you signed in to yourself can still be added by its path.
 
 Leave the folder empty for the default account. (Council then *unsets* the variable: pointing
 `CLAUDE_CONFIG_DIR` at `~/.claude` breaks the default account.) Council never reads the credential files
-in these folders; it only runs `claude auth status` and `codex login status`, and never signs you in.
+in these folders; it only runs their sign-in and
+status commands, and never sees your password or code.
 
 ## Ask and group chat
 
@@ -126,7 +134,7 @@ Anything outside the profile stops the worker with an **Approve / Allow for this
 Codex keeps `.git` read-only in its sandbox, so a Codex worker asks before each commit unless you choose
 "Allow for this thread".
 
-**Worker tools.** Settings → **Shared tools** holds your MCP servers (Blender, Gaea, Cascadeur, REA,
+**Worker tools.** Settings → Rules and tools → **Shared tools** holds your MCP servers (Blender, Gaea, Cascadeur, REA,
 Claude-in-Firefox…); **Import from Codex** fills it from `codex mcp list --json`. Every worker gets them,
 on any account and either CLI, so a Claude worker on an account that never had Blender set up still
 gets it. Claude workers may use these tools without asking. Each project can switch servers off, and has
@@ -140,7 +148,8 @@ Pick the coordinator's account at the top of a project's chat and tell it what y
 work into tasks, starts a worker per task (`spawn_worker`), and keeps you updated; it is read-only and
 doesn't do the work itself. It hears from Council when workers finish, fail or need you, asks you
 decisions as cards with options, and can save artifacts. Add a **second seat** (e.g. Codex next to a
-Claude coordinator) that answers when you write `@reviewer` or turn on "both reply". At most *Workers at
+Claude coordinator) that answers when you write `@reviewer`, reply to one of its messages
+or turn on "both reply". The reply arrow on a message quotes it above your answer, so the coordinator knows which one you mean. At most *Workers at
 once* (Settings) run; the rest queue. The coordinator's prompt is editable per project.
 
 Council's tools reach the CLIs through `council mcp`, a relay started by the CLI that talks to the app
@@ -148,7 +157,7 @@ over a private Unix socket (mode 0600) with a per-session token. No network port
 
 ## GitHub and the board
 
-Turn on Settings → Git and GitHub → GitHub features (it uses your signed-in `gh`; boards need
+Turn on Settings → GitHub and backup → GitHub features (it uses your signed-in `gh`; boards need
 `gh auth refresh -s project` once). Then set the project's GitHub repo and board (Project → Settings →
 Find boards).
 
@@ -227,7 +236,9 @@ curl -fsSL https://raw.githubusercontent.com/Indenex/council/main/scripts/setup-
 
 ## Parking lot
 
-Each project has a **Parking lot**: a small board (Parked → Next → Doing → Done) for side ideas, tangents and "later"s, so they aren't lost when a conversation moves on. Council catches them by itself after each conversation turn in the project chat, workers and group chats (a short model call on the coordinator's account; Settings → Workers turns it off). The coordinator and workers park ideas with `park_idea`, and any message has a **Park** button. Each card links back to where it came from; **Pick up** hands it to the coordinator.
+Each project has a **Parking lot**: a small board (Parked → Next → Doing → Done) for side ideas, tangents and "later"s, so they aren't lost when a conversation moves on. Council catches them by itself after each conversation turn in the project chat, workers and group chats (a short model call on the coordinator's account; Settings → Workers turns it off). It only takes ideas you raised in your own words and then left, at most two at a time, and none that repeat one already on the board, dropped ones included. The coordinator and workers park ideas with `park_idea`, and any message has a **Park** button. Each card links back to where it came from; **Pick up** hands it to the coordinator.
+
+To clean up, search the board or narrow it by who added an idea and how old it is, press **Select**, and move, drop or delete everything that matches at once. Dropping can be undone and restored later; deleting can't.
 
 ## Knowledge
 
@@ -240,11 +251,11 @@ Each project has a **Knowledge** page: one place to look things up quickly.
 
 ## Voice to text
 
-Click the mic next to any message box (or press Ctrl+Shift+Space in any text box), talk, and click again. The text lands in the box for you to edit. Transcribed on this computer by Whisper large-v3 (whisper.cpp, on the GPU through Vulkan when there is one); audio never leaves it. The 3.1 GB model is downloaded once (Settings → Voice to text) and checked against its published checksum. On Council Remote, the phone records and the computer transcribes.
+Click the mic next to any message box (or press Ctrl+Shift+Space in any text box), talk, and click again. The text lands in the box for you to edit. Transcribed on this computer by Whisper large-v3 (whisper.cpp, on the GPU through Vulkan when there is one); audio never leaves it. The 3.1 GB model is downloaded once (Settings → General → Voice to text) and checked against its published checksum. On Council Remote, the phone records and the computer transcribes.
 
 ## Backup to GitHub
 
-Settings → Backup to GitHub copies Council's data (database, settings, project files, visuals, artifacts) to a **private** repository with your `gh` sign-in, daily by default. Council refuses public repos, leaves shared tools' secret environment values out, skips files over 95 MB, and never touches the CLIs' sign-ins. Restore any backup from the same place: Council restarts, and keeps your previous data in a `before-restore-…` folder.
+Settings → GitHub and backup copies Council's data (database, settings, project files, visuals, artifacts) to a **private** repository with your `gh` sign-in, daily by default. Council refuses public repos, leaves shared tools' secret environment values out, skips files over 95 MB, and never touches the CLIs' sign-ins. Restore any backup from the same place: Council restarts, and keeps your previous data in a `before-restore-…` folder.
 
 **Sync between computers** (same section, on each computer with the same repository): Council saves about a minute after anything changes and when it closes, and when it opens it brings in newer data from your other computer. If both computers changed, it asks which to keep; the other version stays in the backup history. Program paths, Council Remote and each computer's name stay per computer.
 
@@ -252,7 +263,7 @@ Settings → Backup to GitHub copies Council's data (database, settings, project
 
 ## Council Remote (phone and laptop)
 
-Use Council from your phone or another computer through your own [Tailscale](https://tailscale.com) network. It's off until you turn it on in Settings → Council Remote.
+Use Council from your phone or another computer through your own [Tailscale](https://tailscale.com) network. It's off until you turn it on in Settings → Devices → Council Remote.
 
 1. On this computer, start Tailscale and sign in (`sudo systemctl enable --now tailscaled`, then `sudo tailscale up`). Install Tailscale on your phone/laptop and sign in with the same account.
 2. Turn Council Remote on. Council listens on `127.0.0.1` only (port 47613 by default).
@@ -261,7 +272,7 @@ Use Council from your phone or another computer through your own [Tailscale](htt
 
 On a phone, add the page to the Home Screen to use it like an app, and turn notifications on in Settings on the device (they arrive while Council is open in the background; true push notifications would need Council to contact Apple's or Google's servers, which it doesn't). Everything else works as on the desktop, except things that belong to this computer: adding or removing accounts, Council Remote itself, updates, and opening files in local apps.
 
-**Without a VPN (e.g. a phone whose management profile blocks Tailscale):** use a Cloudflare tunnel behind Cloudflare Access instead. In your Cloudflare dashboard, first add an Access application (self-hosted) for a hostname such as `council.example.com` that allows only your email, then create a tunnel, install `cloudflared` on this computer with the command the dashboard shows, and point the hostname at `http://localhost:47613`. Enter the hostname in Settings → Council Remote and pair via Cloudflare. Council refuses requests that come through Cloudflare without passing Access, and the device must still be paired.
+**Without a VPN (e.g. a phone whose management profile blocks Tailscale):** use a Cloudflare tunnel behind Cloudflare Access instead. In your Cloudflare dashboard, first add an Access application (self-hosted) for a hostname such as `council.example.com` that allows only your email, then create a tunnel, install `cloudflared` on this computer with the command the dashboard shows, and point the hostname at `http://localhost:47613`. Enter the hostname in Settings → Devices → Council Remote and pair via Cloudflare. Council refuses requests that come through Cloudflare without passing Access, and the device must still be paired.
 
 Council never changes Tailscale's or Cloudflare's settings or signs in for you; it only reads `tailscale status` and whether the `cloudflared` service is active.
 

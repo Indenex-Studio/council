@@ -244,11 +244,18 @@ async fn coordinator_runs_workers_through_mcp() {
     let mut rv = Helper::start(&rl.env);
     rv.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
     let reviewed = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    // Work with one owner needs findings it can act on. A bare failure is refused, and says why.
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": false, "summary": "Missing tests for the login path."}));
+    assert!(err && out.contains("at least one finding"), "{out}");
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": false, "summary": "Missing tests for the login path.",
+        "findings": [{"problem": "The login path has no tests", "steps": "Run the tests", "acceptance": "A test logs in", "evidence": "No test mentions login"}]}));
     assert!(!err, "{out}");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
+    // A pass has to say what became of each open finding.
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass."}));
+    assert!(err && out.contains("F1"), "{out}");
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass.", "resolved": ["F1"]}));
     assert!(!err, "{out}");
     let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();
     assert_eq!((rev.status.as_deref(), rev.label.as_str()), (Some("passed"), "Reviewer"));
@@ -278,6 +285,50 @@ async fn coordinator_runs_workers_through_mcp() {
     assert!(!err, "{out}");
     let vid = serde_json::from_str::<Value>(&out).unwrap()["visual"].as_str().unwrap().to_string();
     assert!(st.store.items(&w1id, None).unwrap().iter().any(|i| i.kind == "image" && i.data.as_ref().unwrap()["visual"] == vid.as_str()));
+    // The user reads the project chat, so the coordinator's share shows there too, naming the worker.
+    let in_chat = |id: &str| st.store.items(&coord.id, None).unwrap().into_iter().filter(|i| i.kind == "image" && i.data.as_ref().unwrap()["visual"] == id).collect::<Vec<_>>();
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["shown_in_project_chat"], true);
+    assert_eq!((in_chat(&vid).len(), in_chat(&vid)[0].data.as_ref().unwrap()["worker"].as_i64()), (1, Some(1)));
+    // Media that is already shared can be shown again by its ID, without another copy.
+    let before = st.store.visuals(&project.id, None).unwrap().len();
+    let (err, out) = h.tool("share_media", json!({"path": vid, "kind": "final", "caption": "The bridge again"}));
+    assert!(!err, "{out}");
+    assert_eq!((in_chat(&vid).len(), in_chat(&vid)[1].text.as_str()), (2, "The bridge again"));
+    assert_eq!(st.store.visuals(&project.id, None).unwrap().len(), before);
+    // A before and after arrive as two paired files, and a bad pair shares neither.
+    std::fs::write(home.join("old.png"), b"\x89PNG\r\n\x1a\nold").unwrap();
+    let (err, out) = h.tool("share_media", json!({"id": "1", "path": home.join("bridge.png"), "before": home.join("old.png"), "kind": "progress", "caption": "Railing"}));
+    assert!(!err, "{out}");
+    let shared: Value = serde_json::from_str(&out).unwrap();
+    let (after, old) = (shared["visual"].as_str().unwrap(), shared["before"].as_str().unwrap());
+    assert_eq!(st.store.visual(after).unwrap().before_id.as_deref(), Some(old));
+    assert_eq!(st.store.visual(old).unwrap().caption, "Before: Railing");
+    assert_eq!((in_chat(after)[0].data.as_ref().unwrap()["before"].as_str(), in_chat(old).len()), (Some(old), 0));
+    std::fs::write(home.join("old.webm"), b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\x82\x84webm").unwrap();
+    let count = st.store.visuals(&project.id, None).unwrap().len();
+    for before in [home.join("missing.png"), home.join("old.webm")] {
+        let (err, _) = h.tool("share_media", json!({"path": home.join("bridge.png"), "before": before, "kind": "progress", "caption": "x"}));
+        assert!(err);
+    }
+    let (err, _) = h.tool("share_media", json!({"path": home.join("missing.png"), "before": home.join("old.png"), "kind": "progress", "caption": "x"}));
+    assert!(err);
+    assert_eq!(st.store.visuals(&project.id, None).unwrap().len(), count);
+    // Media already in Council takes a before as well, and a bad one changes nothing.
+    for before in [home.join("missing.png"), home.join("old.webm")] {
+        let (err, _) = h.tool("share_media", json!({"path": vid, "before": before, "kind": "final", "caption": "x"}));
+        assert!(err);
+    }
+    assert_eq!((st.store.visuals(&project.id, None).unwrap().len(), st.store.visual(&vid).unwrap().before_id, in_chat(&vid).len()), (count, None, 2));
+    let (err, out) = h.tool("share_media", json!({"path": vid, "before": old, "kind": "final", "caption": "Bridge, compared"}));
+    assert!(!err && serde_json::from_str::<Value>(&out).unwrap()["before"] == old, "{out}");
+    assert_eq!(st.store.visual(&vid).unwrap().before_id.as_deref(), Some(old));
+    assert_eq!(in_chat(&vid)[2].data.as_ref().unwrap()["before"], old);
+    council_lib::visuals::remove(&st, old).unwrap();
+    assert_eq!(st.store.visual(&vid).unwrap().before_id, None);
+    assert_eq!(st.store.visual(after).unwrap().before_id, None);
+    // A question only takes media of this project, and asks nothing otherwise.
+    let (err, out) = h.tool("ask_user", json!({"question": "This one?", "images": ["nope"]}));
+    assert!(err && out.contains("Nothing was asked"), "{out}");
     let (err, out) = h.tool("share_media", json!({"path": "/etc/hostname", "kind": "final", "caption": "x"}));
     assert!(err && out.contains("home folder"), "{out}");
     let current = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
@@ -362,10 +413,11 @@ async fn coordinator_runs_workers_through_mcp() {
     // ask_user blocks until the user answers.
     let (tx, rx) = std::sync::mpsc::channel();
     let env = launch.env.clone();
+    let asked = vid.clone();
     std::thread::spawn(move || {
         let mut h2 = Helper::start(&env);
         h2.call("initialize", json!({}));
-        tx.send(h2.tool("ask_user", json!({"question": "Tabs or spaces?", "options": ["Tabs", "Spaces"], "recommended": 1}))).unwrap();
+        tx.send(h2.tool("ask_user", json!({"question": "Tabs or spaces?", "options": ["Tabs", "Spaces"], "recommended": 1, "images": [asked]}))).unwrap();
     });
     let d = loop {
         if let Some(d) = st.store.decisions(&project.id).unwrap().into_iter().find(|d| d.answer.is_none()) {
@@ -374,6 +426,7 @@ async fn coordinator_runs_workers_through_mcp() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(d.options, ["Tabs", "Spaces"]);
+    assert_eq!((d.images.clone(), d.signoff_for.clone()), (vec![vid.clone()], None));
     // The question is saved just before the status changes.
     for _ in 0..200 {
         if st.store.thread(&coord.id).unwrap().status == "waiting_for_you" {

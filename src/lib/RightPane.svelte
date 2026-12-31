@@ -6,13 +6,14 @@
   import FilePreview from "./FilePreview.svelte";
   import { projects } from "./projects.svelte";
 
+  const DEFAULT = 288;
   const MIN = 260, MAX = 900;
   function loadWidth(): number {
     try {
       const w = Number(localStorage.getItem("council.rightWidth"));
-      return w >= MIN && w <= MAX ? w : 360;
+      return w >= MIN && w <= MAX ? w : DEFAULT;
     } catch {
-      return 360;
+      return DEFAULT;
     }
   }
   let width = $state(loadWidth());
@@ -37,14 +38,15 @@
     if (e.key === "ArrowRight") width = Math.max(MIN, width - 20);
   }
 
-  const tabs: { id: RightTab; label: string }[] = [
+  // A preview gets its tab once there is something in it.
+  const tabs = $derived<{ id: RightTab; label: string }[]>([
     { id: "workers", label: "Workers" },
-    { id: "artifact", label: "Artifact" },
-    { id: "file", label: "File" },
-  ];
+    ...(artifacts.openId || app.rightTab === "artifact" ? [{ id: "artifact", label: "Artifact" } as const] : []),
+    ...(projects.openFile || app.rightTab === "file" ? [{ id: "file", label: "File" } as const] : []),
+  ]);
 </script>
 
-<aside class="pane" style="width:{width}px">
+<aside aria-label="Activity" class="pane" style="width:{width}px">
   <!-- A focusable separator is an interactive widget in ARIA; keyboard arrows resize it. -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
   <div
@@ -74,7 +76,7 @@
       {#if artifacts.openId}
         <ArtifactPreview id={artifacts.openId} />
       {:else}
-        <p class="muted small">Open an artifact to preview it here: use “Open as artifact” on a reply, or pick one from Artifacts in the sidebar.</p>
+        <p class="muted small">Open an artifact to preview it here: use “Open as artifact” on a reply, or pick one from Library → Artifacts.</p>
       {/if}
     {:else if projects.openFile}
       <FilePreview projectId={projects.openFile.projectId} name={projects.openFile.name} />
@@ -85,11 +87,11 @@
 </aside>
 
 <style>
-  .pane { position: relative; border-left: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+  .pane { position: relative; max-width: max(288px, calc(100vw - 640px)); border-left: 1px solid var(--border); background: var(--sidebar); display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
   .handle { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 2; }
   .handle:hover, .handle:focus-visible { background: var(--accent); opacity: 0.4; outline: none; }
   .tabs { padding: 8px 8px 0; border-bottom: 1px solid var(--border); gap: 2px; }
-  .tab { border-radius: 6px 6px 0 0; padding: 6px 12px; border-bottom: 2px solid transparent; }
+  .tab { border-radius: 6px 6px 0 0; padding: 6px 8px; border-bottom: 2px solid transparent; }
   .tab.on { border-bottom-color: var(--accent); font-weight: 600; }
   .close { font-size: 18px; padding: 0 8px; }
   .body { padding: 12px 14px; overflow: auto; flex: 1; display: flex; flex-direction: column; min-height: 0; }

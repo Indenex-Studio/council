@@ -1,3 +1,4 @@
+import { workerUpdate } from "./workerUpdates";
 import { ImageDraft } from "./images.svelte";
 import { ReplyRecovery } from "./replyRecovery";
 import { tick } from "svelte";
@@ -416,6 +417,12 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.cached = undefined;
       this.schedule();
     }
+    // Grow an expanded window with new rows. In project chat, also grow a
+    // full first page before a routine push can evict the focused notice or
+    // its preceding reply. The ordinary scheduled read fills the larger page.
+    if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id) &&
+        (this.limit > PAGE || this.worker || (v.items.length >= PAGE && "coordinator" in v &&
+          workerUpdate(e.item, v.coordinator?.id)))) this.limit++;
     if (v && "coordinator" in v && (e.kind === "item" || e.kind === "item_updated")) {
       const snapshot = historyCache.get<T>(this.kind, this.id, this.scope);
       if (snapshot && this.limit === PAGE) this.view = this.verified ? { ...snapshot, decisions: v.decisions } : this.preview(snapshot);
@@ -426,9 +433,6 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         this.view = { ...this.view, revision: "", items: [...this.view.items, e.item] };
       }
     }
-    // Keep the first visible row when new items arrive while reading older history.
-    if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id) &&
-        (this.limit > PAGE || this.worker)) this.limit++;
     if (e.kind === "item" || e.kind === "item_updated") this.cached = undefined;
     if (v && "thread" in v && (e.kind === "item" || e.kind === "item_updated")) {
       const items = v.items.slice();

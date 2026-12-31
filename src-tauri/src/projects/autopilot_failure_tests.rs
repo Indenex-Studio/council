@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
-struct Rig {
-    _root: tempfile::TempDir,
-    h: Host,
-    project: crate::store::Project,
-    author: Account,
-    reviewers: Vec<Account>,
-    token: String,
+pub(super) struct Rig {
+    pub(super) _root: tempfile::TempDir,
+    pub(super) h: Host,
+    pub(super) project: crate::store::Project,
+    pub(super) author: Account,
+    pub(super) reviewers: Vec<Account>,
+    pub(super) token: String,
     /// Prerequisites of each spawned worker.
     deps: HashMap<String, Vec<String>>,
 }
@@ -37,11 +37,11 @@ enum Act {
     Crash,
 }
 
-fn rig(max_workers: u32, reviewer_accounts: usize) -> Rig {
+pub(super) fn rig(max_workers: u32, reviewer_accounts: usize) -> Rig {
     rig_with(max_workers, reviewer_accounts, true)
 }
 
-fn rig_with(max_workers: u32, reviewer_accounts: usize, github: bool) -> Rig {
+pub(super) fn rig_with(max_workers: u32, reviewer_accounts: usize, github: bool) -> Rig {
     let root = tempfile::tempdir().unwrap();
     let control = root.path().join("control");
     std::fs::create_dir_all(&control).unwrap();
@@ -93,11 +93,11 @@ fn rig_with(max_workers: u32, reviewer_accounts: usize, github: bool) -> Rig {
 }
 
 impl Rig {
-    fn st(&self) -> &Arc<AppState> {
+    pub(super) fn st(&self) -> &Arc<AppState> {
         &self.h.st
     }
 
-    fn control(&self) -> PathBuf {
+    pub(super) fn control(&self) -> PathBuf {
         self.h.control.clone()
     }
 
@@ -115,19 +115,19 @@ impl Rig {
         id
     }
 
-    fn status(&self, id: &str) -> String {
+    pub(super) fn status(&self, id: &str) -> String {
         self.st().store.thread(id).unwrap().status
     }
 
-    fn threads(&self) -> Vec<Thread> {
+    pub(super) fn threads(&self) -> Vec<Thread> {
         self.st().store.threads(Some(&self.project.id)).unwrap()
     }
 
-    fn reviewers_of(&self, id: &str) -> Vec<Thread> {
+    pub(super) fn reviewers_of(&self, id: &str) -> Vec<Thread> {
         self.threads().into_iter().filter(|t| autopilot::review_target(self.st(), t).as_deref() == Some(id)).collect()
     }
 
-    fn summary(&self) -> Vec<(String, String, String)> {
+    pub(super) fn summary(&self) -> Vec<(String, String, String)> {
         self.threads()
             .into_iter()
             .map(|t| {
@@ -141,7 +141,7 @@ impl Rig {
     }
 
     /// Launches the fake CLI recorded for a worktree (a relaunch after a crash adds one).
-    fn launches_in(&self, id: &str) -> usize {
+    pub(super) fn launches_in(&self, id: &str) -> usize {
         let wt = self.st().store.thread(id).unwrap().worktree_path.unwrap();
         let log = std::fs::read_to_string(self.control().join("launches.log")).unwrap_or_default();
         log.lines().filter(|l| l.split_once(' ').map(|(_, cwd)| cwd) == Some(wt.as_str())).count()
@@ -219,12 +219,12 @@ impl Rig {
         }
     }
 
-    fn actions(&self, id: &str) -> Vec<String> {
+    pub(super) fn actions(&self, id: &str) -> Vec<String> {
         autopilot::history(self.st(), id).unwrap().into_iter().map(|c| c.action).collect()
     }
 
     /// The owner's Everything setting, unchanged.
-    fn assert_everything_kept(&self) {
+    pub(super) fn assert_everything_kept(&self) {
         assert_eq!(self.st().settings().auto_approve, "all", "Everything stays exactly as configured");
     }
 }
@@ -747,6 +747,45 @@ async fn a_worker_that_is_about_to_go_on_gets_no_second_message() {
     }
 }
 
+/// Another pass saves "go on" while this one looks. The pass sees the drop or the message, never neither:
+/// neither would make the drop a crash. The save sweeps across the look, so that some round hits any gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_saved_while_a_pass_looks_never_turns_a_drop_into_a_crash() {
+    let mut r = rig(6, 1);
+    let sink = r.st().sink();
+    let id = cut_off_worker(&mut r, "Parser").await;
+    // Known to be away: the pass takes the drop on and sends nothing itself.
+    net::seen(r.st(), &sink, true).await;
+    net::seen(r.st(), &sink, false).await;
+    // How long a look takes here, so that the sweep covers it on any computer.
+    let look = Instant::now();
+    autopilot::advance(r.st(), &sink, &id).await;
+    let look = look.elapsed();
+    const ROUNDS: u32 = 400;
+    let mut crashes = 0;
+    for n in 0..ROUNDS {
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let (st, thread, go) = (r.st().clone(), id.clone(), start.clone());
+        let save = std::thread::spawn(move || {
+            go.wait();
+            let from = Instant::now();
+            while from.elapsed() < look * n / ROUNDS {
+                std::hint::spin_loop();
+            }
+            st.store.add_item(&thread, "user", "Council", net::GO_ON, None, Some("sending"), None).unwrap().id
+        });
+        tokio::task::block_in_place(|| start.wait());
+        autopilot::advance(r.st(), &sink, &id).await;
+        let message = tokio::task::block_in_place(|| save.join().unwrap());
+        crashes += r.actions(&id).iter().filter(|x| x.starts_with("crash:")).count();
+        // As it was before the round.
+        let c = r.st().store.conn();
+        c.execute("DELETE FROM thread_items WHERE id=?", [&message]).unwrap();
+        c.execute("DELETE FROM autopilot_actions WHERE thread_id=? AND action LIKE 'crash:%'", [&id]).unwrap();
+    }
+    assert_eq!(crashes, 0, "drops taken for a crash in {ROUNDS} rounds");
+}
+
 /// The planner refuses the ones too many. That is a wait, not a failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn more_workers_than_places_go_on_one_after_another() {
@@ -839,6 +878,22 @@ async fn a_crash_that_waits_long_for_a_slot_is_still_resumed() {
 
 const MINUTE: i64 = 60_000;
 
+/// The supervisor as `start_supervisor` runs it, which also lists each status change (thread, new
+/// status) once it has been handled.
+fn watch_supervisor(st: &Arc<AppState>) -> Arc<Mutex<Vec<(String, String)>>> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StatusChange>();
+    *st.status_tx.lock().unwrap() = Some(tx);
+    let (st, handled) = (st.clone(), Arc::new(Mutex::new(vec![])));
+    let list = handled.clone();
+    tokio::spawn(async move {
+        while let Some(ch) = rx.recv().await {
+            coordinator::on_status(&st, &st.sink(), &ch).await;
+            list.lock().unwrap().push((ch.thread_id, ch.new));
+        }
+    });
+    handled
+}
+
 /// A finished worker whose head waits for a Codex cloud reviewer. The provider is only a stored
 /// monitor record: nothing here launches a cloud task. An earlier review of this head was replaced
 /// already, so this one is only reported (see [`CloudReview::first`]).
@@ -856,8 +911,12 @@ impl CloudReview {
         // A seat nobody has used yet: its notes stay in the store, where the test reads them.
         r.st().store.create_thread_kind(&r.project.id, "Coordinator", "Project chat", "claude", &r.author.id, None, "read_only", "user", "coordinator").unwrap();
         r.st().settings.write().unwrap().autonomous_handoffs = false;
+        let handled = watch_supervisor(r.st());
         let worker = r.spawn("Parser", "Implement the parser.", &[]).await;
-        until("the worker to finish", LIMIT, || (r.status(&worker) == "idle").then_some(())).await;
+        // Not only saved as idle: Council reads the setting when it handles that end. If handoffs were
+        // back on by then, it would start a reviewer of its own for this head.
+        let end = (worker.clone(), "idle".to_string());
+        until("Council to handle the worker's end", LIMIT, || handled.lock().unwrap().contains(&end).then_some(())).await;
         let head = current_head(r.st(), &r.st().store.thread(&worker).unwrap()).await.unwrap();
         let codex = r.st().store.add_account(BackendKind::Codex, "codex", Some(&r._root.path().join("acct-codex"))).unwrap();
         let review = r.st().store.insert_thread(&r.project.id, "Review: Parser", "Review it.", "codex", &codex.id, None, "read_only", autopilot::ORIGIN, "worker", true).unwrap();

@@ -17,7 +17,7 @@
 //!   computer: local is a last resort, for work that has no cloud path at all.
 //!
 //! The state is per app (`AppState::cloud_capacity`), never a process-wide static.
-use super::{status, AppState, Sink, Thread};
+use super::{AppState, Sink, Thread};
 use crate::store::{now_ms, CloudMonitor, Store};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,6 +26,8 @@ use std::sync::Arc;
 pub const DEFAULT_LIMIT: u32 = 12;
 /// Starts every error a refused launch leaves on its worker, so the autopilot can recognize it.
 pub const REFUSED: &str = "Codex did not accept the cloud task";
+/// Follows it when Council itself held the launch back for a pause, which is no refusal by Codex.
+pub const PAUSED: &str = "the project was paused before it was sent";
 /// How long a limit learned from a refusal holds.
 const LEARNED_MS: i64 = 30 * 60_000;
 
@@ -67,9 +69,9 @@ pub fn backoff(strikes: u32) -> i64 {
 /// until it is `lost`: Codex refuses a launch past its own limit, and that is handled.
 pub fn running(st: &AppState, account: &str) -> usize {
     let now = now_ms();
-    st.store.threads(None).unwrap_or_default().iter()
+    st.store.running_threads().unwrap_or_default().iter()
         .filter(|t| t.kind == "worker" && t.cloud && t.backend == "codex" && t.account_id.as_deref() == Some(account)
-            && status::RUNNING.contains(&t.status.as_str()) && !lost(&st.store, t, now).unwrap_or(false))
+            && !lost(&st.store, t, now).unwrap_or(false))
         .count()
 }
 
@@ -146,6 +148,25 @@ pub(super) fn stop_waiting(st: &AppState) -> bool {
 /// A launch failed with `e`. True when the provider was never asked for anything and the cause can
 /// pass: the worker is back in the cloud queue and starts again after a wait.
 pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &anyhow::Error) -> bool {
+    // Paused before anything was sent: it keeps its place, and that is no failed try.
+    let signing_in = crate::account_gate::caused(e);
+    if signing_in || super::pause::caused(e) {
+        let queue = st.queue_lock.lock().await;
+        if !st.store.requeue_unsent_cloud(t).unwrap_or(false) {
+            return false;
+        }
+        if let Err(e) = crate::optimization::admission::never_launched(st, t) {
+            eprintln!("council: could not return cloud launch {} to the queue: {e:#}", t.number);
+        }
+        let _ = super::queue::stage(st, sink, t);
+        drop(queue);
+        super::note(st, sink, &t.id, if signing_in { "This cloud launch waits until the sign-in to its account ends." } else { "The project was paused before this cloud launch was sent. It starts after the resume." });
+        super::worker::emit(sink, &t.id, "status", serde_json::json!({"status":"queued","generation":t.generation,"project_id":t.project_id}));
+        super::status_changed(st, &t.id, "starting", "queued");
+        // The resume may have come and gone already.
+        super::queue::recheck_after(st.clone(), sink.clone(), 50);
+        return true;
+    }
     // A lock file that a killed git left in the launcher checkout goes away too (`prepare_launcher`).
     if !super::autopilot::may_pass(e) && !format!("{e:#}").contains(".lock': File exists") {
         return false;

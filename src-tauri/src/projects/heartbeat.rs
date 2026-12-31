@@ -65,12 +65,13 @@ pub fn start(st: Arc<AppState>) {
 /// coordinators that have notes waiting.
 pub async fn deliver_due(st: &Arc<AppState>, sink: &Sink, now: i64) {
     let Ok(projects) = st.store.projects() else { return };
-    for p in projects {
+    for p in projects.into_iter().filter(|p| !super::pause::is(st, &p.id)) {
         let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { continue };
         for f in st.store.pending_followups(Some(&p.id)).unwrap_or_default().into_iter().filter(|f| f.due_at <= now) {
             coordinator::hold_followup(st, &f);
         }
-        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || super::net::cut_off(st, &coord).is_some() {
+        let unread = coordinator::settle_summary(st, &coord);
+        if unread || notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || super::net::cut_off(st, &coord).is_some() {
             wake(st, sink, coord).await;
         }
     }
@@ -152,6 +153,8 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     steps::run(st, sink, "merging".into(), PART, |st, sink| Box::pin(async move { super::merge_keeper::run(&st, &sink).await })).await;
     // New problems that players reported, and workers for them.
     steps::run(st, sink, "reports".into(), PART, |st, sink| Box::pin(async move { super::player_reports::run(&st, &sink).await })).await;
+    // Cards on the plan boards that Council keeps up to date.
+    steps::run(st, sink, "plan".into(), PART, |st, _| Box::pin(async move { crate::design::plan::run(&st).await })).await;
     // Workers stopped to save memory: prompt their coordinator once it has recovered.
     steps::run(st, sink, "pauses".into(), STEP, |st, sink| Box::pin(async move { super::resource_pause::check(&st, &sink).await })).await;
     let Ok(projects) = st.store.projects() else { return };
@@ -164,6 +167,9 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
 
 /// One project's part of a tick.
 async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i64, full: bool) {
+    if super::pause::is(st, &p.id) {
+        return;
+    }
     let s = st.settings();
     {
         let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { return };
@@ -173,6 +179,7 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
             coordinator::hold_followup(st, &f);
         }
         if full && s.heartbeat_minutes > 0 {
+            super::leads::sweep(st, sink, &p.id).await;
             let workers: Vec<(Thread, i64)> = st
                 .store
                 .threads(Some(&p.id))
@@ -196,7 +203,10 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
                         if first_time(&t.id, &head) {
                             let text = format!("[Council] Claude web thread {} pushed {} at {head}. {}", t.number, t.branch.as_deref().unwrap_or_default(), super::autopilot::claude_push_note(st));
                             super::note(st, sink, &t.id, &text);
-                            notes.push(text);
+                            // Only news. A lead's workers don't wake the coordinator for it.
+                            if super::leads::listening(st, t).is_none() {
+                                notes.push(text);
+                            }
                         }
                     }
                 }
@@ -214,7 +224,8 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
         }
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).
-        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || super::net::cut_off(st, &coord).is_some() {
+        let unread = coordinator::settle_summary(st, &coord);
+        if unread || notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || super::net::cut_off(st, &coord).is_some() {
             wake(st, sink, coord).await;
         }
     }

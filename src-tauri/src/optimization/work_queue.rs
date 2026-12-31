@@ -49,6 +49,7 @@
 //!
 //! Page reads return up to 32 rows. Keyed admission uses [MAX_CONTEXT] rows
 //! including the candidate, direct prerequisites and all live reservations.
+//! Open entries that reserve nothing any more ([Host::reserves]) don't count.
 //! Limits count rows, not bytes or work done by host callbacks. [entries],
 //! [inspect], [claim_next], [claim_next_in] and [begin_launch] still read the
 //! full inventory. [enqueue] validates each changed project's entire graph.
@@ -547,6 +548,14 @@ pub struct Eligibility {
 pub trait Host {
     fn known_owner(&self, project: &str, owner: &str) -> bool;
 
+    /// Whether another worker's open entry still reserves anything. An entry
+    /// stays open when its result was never verified, long after its worker
+    /// ended. Such entries are left out of the bounded context and its limit.
+    /// Must hold for every entry that `eligibility` or `plan` counts.
+    fn reserves(&self, _project: &str, _id: &str) -> bool {
+        true
+    }
+
     /// The bounded path supplies the candidate, its done parents and every
     /// reservation across projects. Count each exactly once. The host still
     /// owns external capacity, worker identity and worker generation checks.
@@ -808,19 +817,19 @@ fn bounded_ready(tx: &Transaction<'_>, work: &Entry, host: &impl Host) -> Result
     }
 
     // Force the partial index so a long history of unrelated completed or
-    // queued tasks cannot turn a keyed claim into a full scan. Read one
-    // extra row to detect overflow, excluding our own reservation at send.
+    // queued tasks cannot turn a keyed claim into a full scan. Our own
+    // reservation is excluded at send. The limit counts what the host says
+    // still reserves something: a row that holds nothing must not fill it.
     let mut stmt = tx.prepare(&format!(
         "{SELECT} INDEXED BY optimization_work_reserved
          WHERE phase NOT IN ('queued','done') AND NOT (project=? AND id=?)
-         ORDER BY seq LIMIT ?"
+         ORDER BY seq"
     ))?;
-    let mut rows = stmt.query(params![
-        work.task.project,
-        work.task.id,
-        MAX_CONTEXT + 1 - context.len()
-    ])?;
+    let mut rows = stmt.query(params![work.task.project, work.task.id])?;
     while let Some(row) = rows.next()? {
+        if !host.reserves(&row.get::<_, String>(1)?, &row.get::<_, String>(2)?) {
+            continue;
+        }
         ensure!(
             context.len() < MAX_CONTEXT,
             "too many outstanding queue reservations"

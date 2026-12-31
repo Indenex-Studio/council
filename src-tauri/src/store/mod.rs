@@ -35,6 +35,8 @@ pub struct Store {
     pub(crate) handoffs: std::sync::atomic::AtomicBool,
     /// The files a locked database was opened with (see `guard`).
     files: Option<guard::Files>,
+    /// What each Codex worker's saved stream said up to where it was last read.
+    streams: Mutex<projects::Streams>,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -89,8 +91,11 @@ impl Store {
             eprintln!("council: could not clear usage recorded by device workers: {e:#}");
         }
         crate::projects::throughput::init(&conn)?;
+        crate::projects::delivery::init(&conn)?;
+        crate::projects::leads::init(&conn)?;
+        crate::projects::pause::init(&conn)?;
         coordinator_notes::init(&conn)?;
-        Ok(Self { conn: Mutex::new(conn), handoffs: Default::default(), files: None })
+        Ok(Self { conn: Mutex::new(conn), handoffs: Default::default(), files: None, streams: Default::default() })
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {

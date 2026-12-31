@@ -11,7 +11,7 @@
   // Projects, threads and artifacts join this list as they arrive (milestones 4 and 5).
   const entries = $derived<Entry[]>([
     { label: "Ask", hint: "New chat", view: { kind: "ask" }, chatId: null },
-    { label: "Check setup", hint: "CLIs and accounts", view: { kind: "setup" } },
+    { label: "Check setup", hint: "CLIs and accounts", view: { kind: "settings", section: "accounts" } },
     { label: "Settings", hint: "Accounts, paths, limits", view: { kind: "settings" } },
     { label: "Artifacts", hint: "All artifacts", view: { kind: "artifacts" } },
     ...chat.recent.map((c) => ({ label: c.title || "Untitled", hint: c.kind === "group" ? "Group chat" : "Chat", view: { kind: "ask" } as View, chatId: c.id })),
@@ -26,8 +26,14 @@
     for (const c of s) if (c === q[i]) i++;
     return i === q.length;
   }
-  function pick(e: Entry | undefined) {
+  async function pick(e: Entry | undefined) {
     if (!e) return;
+    // An artifact opens beside the current view, which stays.
+    const may = e.artifactId !== undefined || !app.mayLeave || app.mayLeave();
+    if (may !== true && !await may) {
+      app.switcherOpen = false;
+      return;
+    }
     app.view = e.view;
     if (e.chatId !== undefined) void chat.open(e.chatId);
     if (e.artifactId) artifacts.show(e.artifactId);
@@ -36,8 +42,10 @@
   function onKey(e: KeyboardEvent) {
     if (e.key === "ArrowDown") { index = Math.min(shown.length - 1, index + 1); e.preventDefault(); }
     else if (e.key === "ArrowUp") { index = Math.max(0, index - 1); e.preventDefault(); }
-    else if (e.key === "Enter") pick(shown[index]);
-    else if (e.key === "Escape") app.switcherOpen = false;
+    else if (e.key === "Enter") {
+      e.preventDefault(); // or the same press would answer a question that opens now
+      void pick(shown[index]);
+    }
   }
   $effect(() => { input?.focus(); });
   $effect(() => { void query; index = 0; });

@@ -90,6 +90,19 @@ pub(super) fn waiting(store: &crate::store::Store, thread_id: &str) -> Result<bo
     )?)
 }
 
+/// Whether a message to a worker on this computer reached it. One that was never kept here
+/// (the user's own) did, as far as anybody knows.
+pub(super) fn arrived(store: &crate::store::Store, thread_id: &str, text: &str) -> Result<bool> {
+    let text = if text.starts_with(REDELIVERED) { text.split_once("\n\n").map_or(text, |(_, own)| own) } else { text };
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row(
+        "SELECT count(*)=0 OR max(phase='consumed') FROM worker_instructions WHERE thread_id=?1 AND text=?2",
+        [thread_id, text],
+        |r| r.get(0),
+    )?)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
     pub id: String,
@@ -195,13 +208,15 @@ pub fn issue_in(c: &mut Connection, thread: &Thread, req: &Request, now: i64) ->
     Ok(Issued { instruction, replay: false, superseded })
 }
 
+const REDELIVERED: &str = "[Council] Redelivered after an interruption";
+
 /// The text shown and sent for one attempt. The worker also receives [marker], which lets Council
 /// recognize the CLI's echo of it; the timeline doesn't show it.
 pub fn delivered_text(i: &Instruction, attempt: i64) -> String {
     if attempt <= 1 {
         i.text.clone()
     } else {
-        format!("[Council] Redelivered after an interruption (attempt {attempt} of {}). If you already acted on this instruction, don't repeat the work.\n\n{}", i.max_attempts, i.text)
+        format!("{REDELIVERED} (attempt {attempt} of {}). If you already acted on this instruction, don't repeat the work.\n\n{}", i.max_attempts, i.text)
     }
 }
 
@@ -292,7 +307,13 @@ async fn deliverable(st: &AppState, t: &Thread, i: &Instruction, start: bool) ->
     }
     // In the background Council never restarts a worker someone stopped. After a crash it does,
     // within the local worker limit.
-    Ok(i.attempts > 0 && t.status == "failed"
+    // A lead ends its turns to wait for these, so an idle one is started again too.
+    let again = match t.status.as_str() {
+        "failed" => i.attempts > 0,
+        "idle" => super::leads::is_lead(&st.store, &t.id).unwrap_or(false),
+        _ => false,
+    };
+    Ok(again
         && super::coordinator::running_workers(st, Some(&t.id)) < st.settings().max_workers as usize)
 }
 
@@ -310,7 +331,8 @@ pub async fn pump(st: &Arc<AppState>, sink: &Sink, thread_id: &str, mut start: b
                 [thread_id], row).optional().ok().flatten()
         };
         let Some(head) = head else { return };
-        if head.next_at > now_ms() { return; }
+        // It keeps its place, and its attempts, until the project is resumed.
+        if head.next_at > now_ms() || super::pause::is(st, &t.project_id) { return; }
         match deliverable(st, &t, &head, start).await {
             Ok(true) => {}
             Ok(false) => return,
@@ -400,6 +422,10 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
         let step = format!("instructions:{thread_id}");
         super::steps::run(st, sink, step, std::time::Duration::from_secs(60), |st, sink| Box::pin(async move { pump(&st, &sink, &thread_id, false).await })).await;
     }
+    super::leads::mind(st, sink, None);
+    if let Err(e) = super::leads::turns(st, sink, None, 2 * 60_000).await {
+        eprintln!("council: couldn't pass on what a lead's workers said: {e:#}");
+    }
 }
 
 fn due_page(st: &AppState, now: i64, after: &str) -> Vec<String> {
@@ -407,6 +433,13 @@ fn due_page(st: &AppState, now: i64, after: &str) -> Vec<String> {
     let Ok(mut q) = c.prepare("SELECT DISTINCT thread_id FROM worker_instructions WHERE phase='pending' AND next_at<=?1
                                AND thread_id>?2 ORDER BY thread_id LIMIT ?3") else { return vec![] };
     q.query_map(params![now, after, PAGE], |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
+}
+
+/// Whether something for this worker still has to be read.
+pub(crate) fn underway(store: &crate::store::Store, thread_id: &str) -> Result<bool> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM worker_instructions WHERE thread_id=?1 AND phase IN ('pending','handed'))", [thread_id], |r| r.get(0))?)
 }
 
 /// Called when a local worker process has ended and been unregistered.
@@ -419,8 +452,17 @@ pub fn after_exit(st: Arc<AppState>) {
 
 /// Record and deliver. Returns once the first handoff was tried; failures are retried later.
 pub async fn issue(st: &Arc<AppState>, sink: &Sink, thread: &Thread, req: &Request<'_>) -> Result<(Issued, Instruction)> {
+    issue_and(st, sink, thread, req, true).await
+}
+
+/// [`issue`] for what Council sends by itself: starting the worker again waits for a free slot.
+pub(super) async fn issue_in_turn(st: &Arc<AppState>, sink: &Sink, thread: &Thread, req: &Request<'_>) -> Result<(Issued, Instruction)> {
+    issue_and(st, sink, thread, req, false).await
+}
+
+async fn issue_and(st: &Arc<AppState>, sink: &Sink, thread: &Thread, req: &Request<'_>, start: bool) -> Result<(Issued, Instruction)> {
     let issued = issue_in(&mut st.store.conn(), thread, req, now_ms())?;
-    pump(st, sink, &thread.id, true).await;
+    pump(st, sink, &thread.id, start).await;
     let now = st.store.conn().query_row("SELECT * FROM worker_instructions WHERE id=?1", [&issued.instruction.id], row)?;
     Ok((issued, now))
 }
@@ -675,6 +717,23 @@ mod tests {
         assert_eq!(phase_of(&st, &late.id), "cancelled");
     }
 
+    /// A message is judged by its own instruction, not by an older one with some of the same words.
+    #[test]
+    fn only_the_same_instruction_shows_that_a_message_arrived() {
+        let (store, t) = setup();
+        let ask = |text: &str, phase: &str| {
+            let i = issue_in(&mut store.conn(), &t, &Request { sender: "Coordinator", text, ..Default::default() }, 1).unwrap().instruction;
+            store.conn().execute("UPDATE worker_instructions SET phase=?2 WHERE id=?1", [i.id.as_str(), phase]).unwrap();
+            i
+        };
+        let short = ask("Make it short.", "consumed");
+        ask("Drop the header.\n\nMake it short.", "handed");
+        let arrived = |text: &str| arrived(&store, &t.id, text).unwrap();
+        assert!(arrived("Make it short.") && arrived(&delivered_text(&short, 2)));
+        assert!(!arrived("Drop the header.\n\nMake it short."));
+        assert!(arrived("The user's own words"));
+    }
+
     /// Codex: only the response to the request that carried the instruction counts. A turn that
     /// was already running when it was sent, and ends without accepting it, does not.
     #[tokio::test]
@@ -696,10 +755,14 @@ mod tests {
         super::super::answer(&st, &t.id, &approval.id, true, false).await.unwrap();
         wait_until("the turn ends", || st.store.thread(&t.id).unwrap().status == "idle").await;
         assert_eq!(phase_of(&st, &steered.id), "handed", "the earlier turn's end is no proof");
+        // Its reviewer isn't told that the worker had it, only that something may be missing.
+        let told = super::super::autopilot::later_instructions(&st.store, &t).unwrap();
+        assert!(!told.contains("ignored steer") && told.contains("may not have reached the worker"), "{told}");
         // Idle: a new turn/start whose response accepts it.
         let (_, started) = issue(&st, &sink, &t, &ask("start a new turn")).await.unwrap();
         wait_until("accepted", || phase_of(&st, &started.id) == "consumed").await;
         assert_eq!(phase_of(&st, &steered.id), "handed");
+        assert!(super::super::autopilot::later_instructions(&st.store, &t).unwrap().contains("start a new turn"));
         // When the process ends the unaccepted one goes back for another attempt.
         super::super::stop_and_wait(&st, &t.id).await;
         wait_until("requeued", || phase_of(&st, &steered.id) == "pending").await;

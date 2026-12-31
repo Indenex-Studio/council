@@ -1,0 +1,41 @@
+<!-- Why the chat is quiet: no account can take the coordinator's next turn. Says when that ends and that work goes on. -->
+<script lang="ts">
+  import { projects } from "../../lib/projects.svelte";
+
+  let { projectId, until, now }: { projectId: string; until: number | null; now: number } = $props();
+
+  const workers = $derived(projects.listed(projectId).filter(t => t.kind === "worker"));
+  const count = (...status: string[]) => workers.filter(t => status.includes(t.status)).length;
+  const counts = $derived([
+    [count("starting", "working", "cloud_pending"), "running"],
+    [count("queued"), "queued"],
+    [count("waiting_for_you"), "waiting for you"],
+  ].filter(([n]) => n).map(([n, what]) => `${n} ${what}`).join(", "));
+  const back = $derived.by(() => {
+    if (!until) return "as soon as an account has usage again";
+    const at = new Date(until);
+    const time = at.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    if (at.toDateString() === new Date(now).toDateString()) return `around ${time}`;
+    return `on ${at.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })} around ${time}`;
+  });
+</script>
+
+<div class="out" role="status">
+  <strong>The coordinator is out of usage</strong>
+  <span>It comes back by itself {back}. No other account can take over right now.</span>
+  <span class="muted">{counts ? `Workers: ${counts}. They go on without it.` : "No worker is running."}</span>
+</div>
+
+<style>
+  .out {
+    flex: none;
+    width: var(--measure);
+    margin-block: 8px;
+    padding: 10px 14px;
+    display: grid;
+    gap: 2px;
+    border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--warn) 9%, var(--bg));
+  }
+</style>

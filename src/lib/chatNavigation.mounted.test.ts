@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import Ask from "../views/Ask.svelte";
 import ProjectGroup from "../views/ProjectGroup.svelte";
@@ -140,6 +140,25 @@ it.each(["idle", "running", "moved"])("settles a pending group send across G-H-G
   expect(field().value).toBe("other draft");
 });
 
+it("doesn't carry a scroll for older messages into the next Ask chat", async () => {
+  const pending = deferred<ChatView>();
+  historyCache.put("next", view("next", null), "");
+  const get = vi.spyOn(api, "chatGet").mockResolvedValueOnce(view("ask", null)).mockReturnValueOnce(pending.promise)
+    .mockImplementation(async (id, limit) => ({ ...view(id, null), has_older: limit === PAGE }));
+  await chat.open("ask");
+  component = mount(Ask, { target });
+  await settle();
+  const scroll = target.querySelector<HTMLElement>(".scroll")!;
+  Object.defineProperty(scroll, "clientHeight", { value: 600 });
+  scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }));
+  expect(get).toHaveBeenLastCalledWith("ask", PAGE * 2);
+  await chat.open("next");
+  await settle();
+  expect(target.textContent).toContain("next tail");
+  expect(get).toHaveBeenCalledTimes(3);
+  expect(get).toHaveBeenLastCalledWith("next", PAGE, "next1");
+});
+
 it.each([false, true])("retries an older reply after offscreen completion and a failed expansion (full=%s)", async full => {
   const tail = view("ask", null);
   const old: Message = { ...tail.messages[0], id: "old", speaker: "seat", text: "", seat_id: "seat",
@@ -194,4 +213,96 @@ it.each([false, true])("retries an older reply after offscreen completion and a 
   expect(target.textContent).not.toContain("old text");
   expect(chat.activity.old).toBe("second tool");
   expect(field().value).toBe("unsent");
+});
+
+// The Rust side saves a reply before it sends "finished". That event drops the live text at once, so what the
+// reader did in the reply only stays if a snapshot with the saved reply was read first.
+describe.each(["ask", "group"] as const)("the end of a reply in %s", kind => {
+  const LIVE = "Keep this selected\n\n```js\nconst wide = 1;\n```\n\nLast wor";
+  const FINAL = LIVE + "ds.";
+  const project = kind === "group" ? "A" : null;
+  const reply = (id: string, done: boolean): Message => ({ ...view("C", project).messages[0], id, speaker: "seat", seat_id: "seat",
+    label: "Claude", exchange: 2, status: done ? "done" : "running", text: done ? FINAL : "" });
+  const snapshot = (done: boolean): ChatView => {
+    const v = view("C", project);
+    return { ...v, revision: "r" + done, has_older: false, messages: [...v.messages, reply("a", done), reply("b", false)] };
+  };
+  const send = (kind: string, message_id: string, text?: string) => events.get("chat-event")!({ kind, chat_id: "C", message_id, text });
+  const md = (id: string) => target.querySelector(`[data-item="${id}"] .md`);
+
+  async function reading() {
+    const get = vi.spyOn(api, "chatGet").mockResolvedValue(snapshot(false));
+    await chat.open("C", project);
+    component = mount(Ask, { target });
+    document.body.append(target);
+    send("delta", "a", LIVE);
+    send("delta", "b", "Other seat\n\nstill wri");
+    await settle();
+    edit("my draft");
+    const pre = md("a")!.querySelector("pre")!, copy = md("a")!.querySelector<HTMLElement>("button.codecopy")!;
+    pre.scrollLeft = 120;
+    copy.focus();
+    document.getSelection()!.selectAllChildren(md("a")!.querySelector("p")!);
+    return { get, pre, copy, other: md("b")!.firstChild };
+  }
+  function finished(other: ChildNode | null) {
+    expect(md("a")!.textContent).toContain("Last words.");
+    expect(target.textContent!.split("Keep this selected")).toHaveLength(2);
+    expect(chat.live.a).toBeUndefined();
+    expect(field().value).toBe("my draft");
+    // The other seat goes on in the same elements.
+    send("delta", "b", "ting");
+    flushSync();
+    expect(md("b")!.textContent).toContain("still writing");
+    expect(md("b")!.firstChild).toBe(other);
+  }
+  afterEach(() => target.remove());
+
+  it("starts new elements when the snapshot comes after the finished event", async () => {
+    const { get, pre, copy, other } = await reading();
+    const saved = deferred<ChatView>();
+    get.mockReturnValue(saved.promise);
+    send("finished", "a");
+    await settle();
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(md("a")).toBeNull();
+    expect(target.querySelector('[data-item="a"]')!.textContent).toContain("Thinking…");
+    expect(pre.isConnected).toBe(false);
+    expect(document.activeElement).not.toBe(copy);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(md("a")).toBeNull();
+    expect(md("b")!.firstChild).toBe(other);
+    saved.resolve(snapshot(true));
+    await settle();
+    finished(other);
+    expect(md("a")!.querySelector("pre")).not.toBe(pre);
+    expect(md("a")!.querySelector("pre")!.scrollLeft).toBe(0);
+    expect(md("a")!.querySelectorAll("button.codecopy")).toHaveLength(1);
+    expect(document.getSelection()!.toString()).not.toContain("Keep this selected");
+  });
+
+  it("keeps the elements when a snapshot brings the saved reply before the finished event", async () => {
+    const { get, pre, copy, other } = await reading();
+    get.mockResolvedValue(snapshot(true));
+    const stays = () => {
+      expect(md("a")!.querySelector("pre")).toBe(pre);
+      expect(pre.scrollLeft).toBe(120);
+      expect(document.activeElement).toBe(copy);
+      expect(document.getSelection()!.toString()).toBe("Keep this selected");
+    };
+    send("changed", "");
+    await settle();
+    stays();
+    // The late event reads once more, slowly, and changes nothing on the page.
+    const again = deferred<ChatView>();
+    get.mockReturnValue(again.promise);
+    send("finished", "a");
+    await settle();
+    stays();
+    again.resolve(snapshot(true));
+    await settle();
+    stays();
+    expect(get).toHaveBeenCalledTimes(3);
+    finished(other);
+  });
 });

@@ -8,6 +8,7 @@
 
 pub mod helper;
 pub mod tools;
+pub(crate) mod worker_list;
 pub mod setup;
 
 use crate::backends::McpLaunch;
@@ -23,6 +24,8 @@ pub enum Owner {
     Coordinator,
     Reviewer,
     Worker,
+    /// A local worker that runs one deliverable through cloud workers (`projects::leads`).
+    Lead,
 }
 
 #[derive(Debug, Clone)]

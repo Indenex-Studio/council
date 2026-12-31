@@ -9,6 +9,8 @@ The proof uses stand-ins for GitHub, Claude and Codex. Check the first real case
 
 - A silent Claude web session being replaced, and its check-ins being read (v0.1.66). Sessions started before that version
   were never told to check in, so one in a very long step can be replaced after about 90 minutes.
+- Turn reports from Claude web sessions. The hook's push was tried in one real session, and its message numbers and
+  failed turns only with the real CLI on a stand-in API.
 - A review by a Claude web session (v0.1.62), and the replacement of a lost Codex review (v0.1.64).
 - `cleared` being added and taken off (v0.1.65), and the merge robot upkeep (v0.1.68).
 - Council opening pull requests by itself, and going on after a real network drop (v0.1.67).
@@ -25,6 +27,8 @@ The proof uses stand-ins for GitHub, Claude and Codex. Check the first real case
   Unknown until then: whether a new task still has the image, and whether the internet setting reaches Docker Hub.
 - **Why Codex launchers exit with code 1.** Streams of cloud reviews drop and the cause is unknown. Council keeps nothing that
   launcher printed, on purpose. It records when and in which of its own fixed categories a stream was lost, and replaces the review.
+  Settings → Optimization shows how often, for whom and in which version
+  ([more](keeping-work-moving.md#watching-codexs-connection)).
 - **A "passed" check on GitHub for cloud proofs.** Not started, and not decided. It needs a GitHub App with write access to
   checks and commit statuses, plus key storage, sign-in, posting and proof intake in Council. Local workers run as the user, so they
   must not reach the key. Each merge makes a commit that needs its own proof.
@@ -88,5 +92,6 @@ again in the code of v0.1.69. The others are as reported.
 ## Possible cleanup
 
 - `optimization/bridge.rs` and its neighbours (snapshot, routing, metrics and scheduling simulation) feed no page since PR 119.
-- Reviewers could be given an explicit "ready for review" signal from local workers, instead of taking any idle, committed turn as
-  finished.
+- Work with one owner says when it is ready for review ([one-owner.md](one-owner.md)). Workers from before that, or with the
+  setting off, still count as finished after any idle, committed turn. That path can go once nobody uses it.
+- Pausing a project from Remote has no button, only the coordinator.

@@ -194,7 +194,7 @@ CLI ──stdio MCP──▶ council mcp ──Unix socket (0600, $XDG_RUNTIME_D
 | Tool | Who | Behaviour |
 |---|---|---|
 | `spawn_worker(title, task, backend, account?, issue?, permission_profile?)` | coordinator | create thread; queue if cap reached; returns `{id, status}` |
-| `list_workers()` | coordinator | id, title, status, last activity, branch, issue |
+| `list_workers(finished?, search?, before?, limit?)` | coordinator | id, title, status, last activity, branch, issue. Finished workers only on request, except those whose pull request is open |
 | `read_worker(id, since?)` | coordinator | recent messages + tool-call summary |
 | `message_worker(id, text)` | coordinator | send labelled "Coordinator:" |
 | `stop_worker(id)` | coordinator | |
@@ -287,7 +287,7 @@ Concurrency cap (default 3): counted over threads in `starting|working|waiting_f
   prompt is the project's editable template (default in `projects/coordinator.rs`; placeholders
   `{project}`, `{instructions}`, `{cap}`, `{repo_rules}` — the repo's COORDINATION/AGENTS/CLAUDE.md).
 * **Second seat**: optional account (usually the other backend). Gets a message when `@reviewer` (or
-  `@<account name>`) is mentioned or "both reply" is on, prefixed with what the coordinator said since the
+  `@<account name>`) is mentioned, one of its messages is replied to or "both reply" is on, prefixed with what the coordinator said since the
   reviewer last spoke. Tools: list/read workers, artifacts, files, ask_user — no spawn/message/stop.
 * **MCP**: `council mcp` (same binary) relays stdio JSON-RPC to the app over
   `$XDG_RUNTIME_DIR/council/mcp.sock` (0600), one connection per request, never a port. Each session gets
@@ -413,7 +413,11 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 - **Visuals:** `share_media` (any session) copies a PNG/JPEG/WebP/GIF from under the home folder into
   `<data>/projects/<id>/visuals/` (checked by its first bytes, max 25 MB); the window loads it from
   `council-visual://localhost/<id>` (CSP `img-src` allows that scheme only for images). Images show in the
-  worker's timeline, the project's Visuals gallery, and a desktop notification.
+  sharer's timeline (the project chat for the coordinator and second seat), the project's Visuals gallery,
+  and a desktop notification. What the coordinator shares for a worker shows in both places, and it can show
+  a worker's earlier media in project chat by its visual ID. `ask_user` takes visual IDs for its card.
+  A before and after are two files in one call (`before`), stored as a pair (`visuals.before_id`) that opens
+  in the comparison view. Workers are told never to join them into one image.
 - **Graphical workers** (`visual`, set at start): brief says concept art first (Tripo when the project uses
   it) → `request_visual_signoff` → build with progress images → final images, review and sign-off.
   A sign-off is a decision card with images (Approve / Request changes + what to change); the answer
@@ -454,7 +458,8 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
     before the project's instructions in local and cloud briefs. "Instructions" on a worker shows
     exactly what it's told (`thread_instructions`).
   - Delivery state from local refs only (`git::delivery`): uncommitted changes, commits not on
-    `origin/<branch>` (or never pushed). Shown on each worker, in `list_workers`.
+    `origin/<branch>` (or never pushed). Shown on each worker, in `list_workers`. The list reads up to six
+    worktrees at a time (three on each other computer) and waits 20 seconds at most; a worker that wasn't read in time says `unknown`.
   - Heartbeat (`projects/heartbeat.rs`, every `heartbeat_minutes`, default 5; 0 = off): Council checks
     without a model and notes the coordinator once per state about stalled workers (no progress for
     `stall_minutes`, cloud workers excluded) and stopped workers with work not on GitHub. Follow-ups

@@ -85,3 +85,16 @@ it("refreshes by itself, keeps the last numbers when that fails, and stops when 
   expect(read).toHaveBeenCalledTimes(3);
   view = mount(SettingsPanel, { target });
 });
+
+it("shows how often Codex is lost, by role and version, and what became of it", async () => {
+  await open();
+  expect(rows("Codex connection")).toEqual([
+    ["Reviewersin the cloud", "0.3.1Codex 0.180.0", "24", "3 (13%)", "2 of 3"],
+    ["Workersin the cloud", "0.3.1Codex 0.180.0", "9", "0", "None lost"],
+    ["Reviewersin the cloud", "Earlier", "422", "111 (26%)", "38 of 111"],
+    ["Workersin the cloud", "Earlier", "108", "3 (3%)", "1 of 3"],
+  ]);
+  expect(text()).toContain("Codex reported that its stream was lost, after 14m, with nothing heard for 11m. No answer yet.");
+  [...target.querySelectorAll("button")].find((b) => b.textContent === "T440")!.click();
+  expect(app.view).toEqual({ kind: "thread", id: "t440", projectId: "p1" });
+});

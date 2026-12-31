@@ -3,7 +3,9 @@
 use crate::backends::{Account, BackendKind};
 use crate::paths;
 use crate::settings::Settings;
+use crate::settings_patch;
 use crate::setup;
+use crate::signin;
 use crate::chats;
 use crate::state::Shared;
 use serde::{Deserialize, Serialize};
@@ -43,35 +45,17 @@ pub async fn optimization_snapshot(window: tauri::WebviewWindow, st: State<'_, S
     tauri::async_runtime::spawn_blocking(move || crate::orchestration::overview::read(&st)).await.map_err(err)?.map_err(err)
 }
 
+/// Save the Settings form. `base` is the copy it was opened with: only what differs from it is changed
+/// (see settings_patch::save_form). Remote, backups, devices and the appearance record have their own commands.
 #[tauri::command]
-pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
-    let mut s = settings;
-    // Council Remote is switched only through remote_set.
-    let cur = st.settings();
-    (s.remote_enabled, s.remote_port, s.remote_public_host) = (cur.remote_enabled, cur.remote_port, cur.remote_public_host);
-    // Backups are set only through backup_configure (desktop only).
-    (s.backup_repo, s.backup_hours, s.backup_media, s.sync, s.device_name) = (cur.backup_repo, cur.backup_hours, cur.backup_media, cur.sync, cur.device_name);
-    // Devices are set only through devices_set (desktop only): they decide where commands run.
-    s.devices = cur.devices;
-    s.validate().map_err(err)?;
-    s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
-    for p in [&s.claude_path, &s.codex_path] {
-        if !p.trim().is_empty() {
-            paths::validate_executable(p, &st.paths.home).map_err(err)?;
-        }
-    }
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    crate::optimization::notices::configure(&st.store, s.heartbeat_minutes > 0).map_err(err)?;
-    let now_all = s.auto_approve == "all" && cur.auto_approve != "all";
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
-    // Handoffs apply only to workers started from now on (or since they were last turned on).
-    projects::autopilot::sync_enabled(&st);
-    // Just switched to "Everything": answer the requests already waiting too.
-    if now_all {
-        let st2 = st.inner().clone();
-        tauri::async_runtime::spawn(async move { projects::approve_waiting(&st2).await });
-    }
-    Ok(s)
+pub fn settings_set(st: State<'_, Shared>, settings: settings_patch::Json, base: Option<settings_patch::Json>) -> R<Settings> {
+    settings_patch::save_form(&st, settings, base.as_ref()).map_err(err)
+}
+
+/// Change only appearance settings, and only if they still are as `expected` (see settings_patch::patch).
+#[tauri::command]
+pub fn preferences_patch(st: State<'_, Shared>, expected: settings_patch::Json, changes: settings_patch::Json) -> R<settings_patch::PatchAnswer> {
+    settings_patch::patch(&st, &expected, &changes).map_err(err)
 }
 
 #[tauri::command]
@@ -112,6 +96,53 @@ pub fn account_remove(st: State<'_, Shared>, id: String) -> R<()> {
     st.store.remove_account(&id).map_err(err)
 }
 
+/// Starts the CLI's own sign-in for a new account, or for `account_id`. This computer only.
+#[tauri::command]
+pub async fn signin_start(st: State<'_, Shared>, attempt: String, kind: String, account_id: Option<String>) -> R<signin::Started> {
+    let kind = BackendKind::parse(&kind).map_err(err)?;
+    let r = signin::start(st.inner(), &attempt, kind, account_id.as_deref()).await.map_err(err);
+    // One that didn't start, or that replaced another, can have held work up for a moment.
+    work_goes_on(st.inner());
+    r
+}
+
+#[tauri::command]
+pub async fn signin_wait(st: State<'_, Shared>, attempt: String) -> R<signin::Ended> {
+    let r = signin::wait(st.inner(), &attempt).await.map_err(err);
+    work_goes_on(st.inner());
+    r
+}
+
+#[tauri::command]
+pub async fn signin_cancel(st: State<'_, Shared>, attempt: String) -> R<signin::Cancelled> {
+    let r = signin::cancel(st.inner(), &attempt).await.map_err(err);
+    work_goes_on(st.inner());
+    r
+}
+
+/// Queued work that waited for the sign-in starts now, not at the next heartbeat.
+fn work_goes_on(st: &Shared) {
+    let st = st.clone();
+    tauri::async_runtime::spawn(async move { projects::coordinator::start_queued(&st, &st.sink()).await });
+}
+
+#[tauri::command]
+pub async fn signin_terminal(st: State<'_, Shared>, attempt: String, unreachable: bool) -> R<Option<String>> {
+    signin::terminal(st.inner(), &attempt, unreachable).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn signin_check(st: State<'_, Shared>, attempt: String) -> R<signin::ProfileCheck> {
+    let r = signin::check(st.inner(), &attempt).await.map_err(err);
+    work_goes_on(st.inner());
+    r
+}
+
+#[tauri::command]
+pub async fn signin_save(st: State<'_, Shared>, attempt: String, name: String) -> R<signin::Saved> {
+    signin::save(st.inner(), &attempt, &name).await.map_err(err)
+}
+
 #[derive(Serialize)]
 pub struct SetupReport {
     clis: Vec<setup::CliStatus>,
@@ -142,6 +173,7 @@ pub async fn setup_status(st: State<'_, Shared>) -> R<SetupReport> {
 pub async fn setup_test_prompt(st: State<'_, Shared>, id: String) -> R<setup::TestResult> {
     let st = st.inner().clone();
     let a = st.store.account(&id).map_err(err)?;
+    let Some(_use) = st.gate.try_enter(&id) else { return Err("This account is being signed in to. Finish that first.".into()) };
     let dir = st.paths.new_scratch("check").map_err(err)?;
     let spec = chats::seat_spec(&st, &a, dir.clone()).await;
     let r = match spec {
@@ -362,7 +394,7 @@ pub fn artifact_export(st: State<'_, Shared>, id: String, n: i64, path: String) 
 /// Write a temporary copy (HTML gets the same no-network policy) and open it with the desktop's
 /// default app.
 #[tauri::command]
-pub fn artifact_open_external(st: State<'_, Shared>, id: String, n: i64) -> R<()> {
+pub async fn artifact_open_external(st: State<'_, Shared>, id: String, n: i64) -> R<()> {
     let arts = st.artifacts();
     let a = arts.get(&id).map_err(err)?;
     let content = arts.read(&id, n).map_err(err)?;
@@ -371,14 +403,7 @@ pub fn artifact_open_external(st: State<'_, Shared>, id: String, n: i64) -> R<()
     paths::private_dir(&dir).map_err(err)?;
     let file = dir.join(format!("{}-v{n}.{}", &a.id[..8], crate::artifacts::extension(&a.kind, a.lang.as_deref())));
     std::fs::write(&file, content).map_err(err)?;
-    std::process::Command::new("xdg-open")
-        .arg(&file)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Couldn't run xdg-open: {e}"))?;
-    Ok(())
+    crate::desktop::open(file).await
 }
 
 /// Open the artifact preview in its own window.
@@ -538,10 +563,9 @@ pub fn file_delete(st: State<'_, Shared>, project_id: String, name: String) -> R
 }
 
 #[tauri::command]
-pub fn file_open_external(st: State<'_, Shared>, project_id: String, name: String) -> R<()> {
+pub async fn file_open_external(st: State<'_, Shared>, project_id: String, name: String) -> R<()> {
     let p = projects::files::path_of(&projects::files::dir(&st.paths.data, &project_id), &name).map_err(err)?;
-    std::process::Command::new("xdg-open").arg(p).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
-    Ok(())
+    crate::desktop::open(p).await
 }
 
 #[derive(Deserialize)]
@@ -914,9 +938,9 @@ pub async fn project_chat(st: State<'_, Shared>, project_id: String, limit: Opti
 }
 
 #[tauri::command]
-pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>) -> R<()> {
+pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>, reply_to: Option<String>, files: Option<Vec<projects::coordinator::ChatFile>>) -> R<()> {
     let sink = st.sink();
-    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref()).await.map_err(err)
+    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref(), reply_to.as_deref(), &files.unwrap_or_default()).await.map_err(err)
 }
 
 /// Desktop only. Requested by a focused composer on explicit paste when WebKit
@@ -933,6 +957,12 @@ pub async fn clipboard_image(st: State<'_, Shared>, app: AppHandle) -> R<Option<
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await
         .map_err(|_| "Clipboard timed out. Paste again or attach a file.".to_string())?.map_err(err)??;
     bytes.map(|bytes| crate::visuals::add_chat_image(&st, &bytes).map(|(id, _)| id).map_err(err)).transpose()
+}
+
+/// Desktop only. One file of the latest drop on the window (see `drops`).
+#[tauri::command]
+pub async fn dropped_file(drops: State<'_, crate::drops::Drops>, drop: u64, index: usize) -> R<tauri::ipc::Response> {
+    drops.read(drop, index).map(tauri::ipc::Response::new).map_err(err)
 }
 
 /// Save an image pasted or dropped into a chat box (base64). Its id goes with the message.
@@ -1091,22 +1121,20 @@ pub async fn from_issue(st: State<'_, Shared>, project_id: String, number: i64, 
 
 /// Open a validated Claude web session in the user's browser.
 #[tauri::command]
-pub fn open_claude_cloud(session: String) -> R<()> {
+pub async fn open_claude_cloud(session: String) -> R<()> {
     if !crate::backends::claude::cloud::valid_id(&session) {
         return Err("Invalid Claude session".into());
     }
-    std::process::Command::new("xdg-open").arg(format!("https://claude.ai/code/{session}")).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
-    Ok(())
+    crate::desktop::open(format!("https://claude.ai/code/{session}")).await
 }
 
 /// Open a GitHub page in the user's browser (only github.com links).
 #[tauri::command]
-pub fn open_github(url: String) -> R<()> {
+pub async fn open_github(url: String) -> R<()> {
     if !url.starts_with("https://github.com/") || url.contains(char::is_whitespace) {
         return Err("Only github.com links".into());
     }
-    std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
-    Ok(())
+    crate::desktop::open(url).await
 }
 
 #[tauri::command]
@@ -1176,23 +1204,7 @@ pub fn visual_upload(st: State<'_, Shared>, app: AppHandle, request: tauri::ipc:
     Ok(v)
 }
 
-pub(crate) fn urlencoding_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(n) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
-                out.push(n);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+pub(crate) use crate::visuals::urlencoding_decode;
 
 #[cfg(test)]
 mod upload_tests {
@@ -1358,12 +1370,12 @@ pub async fn remote_status(st: State<'_, Shared>) -> R<RemoteStatus> {
 
 #[tauri::command]
 pub fn remote_set(st: State<'_, Shared>, app: AppHandle, enabled: bool, port: u16, public_host: String) -> R<()> {
-    let mut s = st.settings();
     let host = public_host.trim().trim_start_matches("https://").trim_end_matches('/').to_ascii_lowercase();
-    (s.remote_enabled, s.remote_port, s.remote_public_host) = (enabled, port, host);
-    s.validate().map_err(err)?;
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    settings_patch::update(&st, |s| {
+        (s.remote_enabled, s.remote_port, s.remote_public_host) = (enabled, port, host);
+        Ok(())
+    })
+    .map_err(err)?;
     crate::remote::apply(&app, st.inner());
     Ok(())
 }
@@ -1447,17 +1459,17 @@ pub fn backup_status(st: State<'_, Shared>) -> R<BackupStatus> {
 
 #[tauri::command]
 pub fn backup_configure(st: State<'_, Shared>, repo: String, hours: u32, media: bool, sync: Option<bool>, device_name: Option<String>) -> R<()> {
-    let mut s = st.settings();
-    (s.backup_repo, s.backup_hours, s.backup_media) = (repo.trim().to_string(), hours, media);
-    if let Some(v) = sync {
-        s.sync = v;
-    }
-    if let Some(n) = device_name {
-        s.device_name = n.trim().chars().take(40).collect();
-    }
-    s.validate().map_err(err)?;
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    settings_patch::update(&st, |s| {
+        (s.backup_repo, s.backup_hours, s.backup_media) = (repo.trim().to_string(), hours, media);
+        if let Some(v) = sync {
+            s.sync = v;
+        }
+        if let Some(n) = device_name {
+            s.device_name = n.trim().chars().take(40).collect();
+        }
+        Ok(())
+    })
+    .map_err(err)?;
     Ok(())
 }
 
@@ -1554,6 +1566,22 @@ pub fn parked_delete(st: State<'_, Shared>, id: String) -> R<()> {
     st.store.delete_parked(&id).map_err(err)?;
     crate::parking::changed(&st, &p.project_id);
     Ok(())
+}
+
+/// Move many cards at once. Returns how many changed.
+#[tauri::command]
+pub fn parked_move_many(st: State<'_, Shared>, project_id: String, ids: Vec<String>, status: String) -> R<usize> {
+    let n = st.store.move_parked(&project_id, &ids, &status).map_err(err)?;
+    crate::parking::changed(&st, &project_id);
+    Ok(n)
+}
+
+/// Delete many cards for good. Returns how many were deleted.
+#[tauri::command]
+pub fn parked_delete_many(st: State<'_, Shared>, project_id: String, ids: Vec<String>) -> R<usize> {
+    let n = st.store.delete_parked_many(&project_id, &ids).map_err(err)?;
+    crate::parking::changed(&st, &project_id);
+    Ok(n)
 }
 
 /// Look through the project's recent conversations for side ideas now. Returns how many were added.
@@ -1657,16 +1685,20 @@ pub async fn sync_resolve(app: AppHandle, st: State<'_, Shared>, keep_mine: bool
 /// Save the device list and where new local workers run. Desktop only.
 #[tauri::command]
 pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceConfig>, default_device: String, visual_device: Option<String>) -> R<()> {
-    let mut s = st.settings();
-    s.devices = devices;
-    s.default_device = default_device;
-    if let Some(v) = visual_device {
-        s.visual_device = v;
+    settings_patch::update(&st, |s| {
+        s.devices = devices;
+        s.default_device = default_device;
+        if let Some(v) = visual_device {
+            s.visual_device = v;
+        }
+        Ok(())
+    })
+    .map_err(err)?;
+    {
+        // Under the lock, so that two saves at once leave the list that was saved last.
+        let now = st.settings.read().unwrap_or_else(|p| p.into_inner());
+        crate::devices::set(&now.devices, &st.paths.runtime);
     }
-    s.validate().map_err(err)?;
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    crate::devices::set(&s.devices, &st.paths.runtime);
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
     crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
     Ok(())
 }
@@ -1674,11 +1706,11 @@ pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceCon
 /// Where new local workers run ("" = this computer): the quick "Move local work to …" switch.
 #[tauri::command]
 pub fn devices_default(st: State<'_, Shared>, device: String) -> R<()> {
-    let mut s = st.settings();
-    s.default_device = device;
-    s.validate().map_err(err)?;
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    settings_patch::update(&st, |s| {
+        s.default_device = device;
+        Ok(())
+    })
+    .map_err(err)?;
     crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
     Ok(())
 }
@@ -1739,11 +1771,11 @@ pub fn runners_rule(st: State<'_, Shared>) -> R<serde_json::Value> {
 /// The runner service patterns (Settings → Devices → Runners).
 #[tauri::command]
 pub fn runners_patterns(st: State<'_, Shared>, patterns: Vec<String>) -> R<()> {
-    let mut s = st.settings();
-    s.runner_units = patterns.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-    s.validate().map_err(err)?;
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    settings_patch::update(&st, |s| {
+        s.runner_units = patterns.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        Ok(())
+    })
+    .map_err(err)?;
     Ok(())
 }
 
@@ -1771,6 +1803,26 @@ pub fn orchestration_set(st: State<'_, Shared>, input: serde_json::Value) -> R<s
 ///
 /// Async and off the main thread: the dashboard polls it every few seconds, and
 /// waiting for the database while workers write would freeze the window.
+/// Who owns what, how far it is and who acts next, and whether the project is paused.
+#[tauri::command]
+pub async fn project_delivery(st: State<'_, Shared>, project_id: String) -> R<serde_json::Value> {
+    let st = st.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || projects::delivery::overview(&st, &project_id)).await.map_err(err)?.map_err(err)
+}
+
+/// The user's own word. The coordinator can only pause; resuming goes through a card.
+#[tauri::command]
+pub async fn project_pause(st: State<'_, Shared>, project_id: String, reason: Option<String>) -> R<serde_json::Value> {
+    let st = st.inner().clone();
+    projects::pause::pause(&st, &st.sink(), &project_id, reason.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn project_resume(st: State<'_, Shared>, project_id: String) -> R<serde_json::Value> {
+    let st = st.inner().clone();
+    projects::pause::resume(&st, &st.sink(), &project_id).await.map_err(err)
+}
+
 #[tauri::command]
 pub async fn orchestration_dashboard(st: State<'_, Shared>, project_id: String) -> R<crate::orchestration::dashboard::Snapshot> {
     let st = st.inner().clone();
@@ -1859,4 +1911,196 @@ pub fn orchestration_preview(st: State<'_, Shared>, input: serde_json::Value) ->
 #[tauri::command]
 pub fn orchestration_migration_preview(window: tauri::WebviewWindow, st: State<'_, Shared>, project_id: String) -> R<serde_json::Value> {
     crate::orchestration::ipc::migration_preview_state(&st, window.label(), &project_id).map_err(err)
+}
+
+// ---- the Design Studio (src/design) ----------------------------------------------------------------
+
+/// Off the main thread: all of these read files or wait for the database.
+async fn design_run<T: Send + 'static>(st: &Shared, f: impl FnOnce(&crate::state::AppState) -> anyhow::Result<T> + Send + 'static) -> R<T> {
+    let st = st.clone();
+    tauri::async_runtime::spawn_blocking(move || f(&st)).await.map_err(err)?.map_err(err)
+}
+
+/// A project's Design Studio: whether it is on, its imported revisions and what people wrote.
+#[tauri::command]
+pub async fn design_get(st: State<'_, Shared>, project_id: String) -> R<crate::design::DesignState> {
+    design_run(&st, move |st| crate::design::store::state(st, &project_id)).await
+}
+
+/// The plan board: the project's GitHub board with what Council knows about each card.
+#[tauri::command]
+pub async fn design_plan(st: State<'_, Shared>, project_id: String, refresh: bool) -> R<crate::design::plan::Plan> {
+    crate::design::plan::get(&st, &project_id, refresh).await.map_err(err)
+}
+
+/// Which cards were worked on, completed and pushed in the last minutes.
+#[tauri::command]
+pub async fn design_plan_recent(st: State<'_, Shared>, project_id: String, minutes: i64) -> R<crate::design::plan::recent::Recent> {
+    crate::design::plan::recent::get(&st, &project_id, minutes).await.map_err(err)
+}
+
+/// Let Council keep the board up to date by itself, or stop it.
+#[tauri::command]
+pub async fn design_plan_set(st: State<'_, Shared>, project_id: String, auto: bool, lanes: crate::design::plan::lanes::Columns) -> R<crate::design::plan::Plan> {
+    crate::design::plan::set(&st, &project_id, auto, lanes).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn design_plan_add(st: State<'_, Shared>, project_id: String, card: crate::design::plan::NewCard) -> R<serde_json::Value> {
+    let number = crate::design::plan::add(&st, &project_id, card, "You", "You asked for it").await.map_err(err)?;
+    let plan = crate::design::plan::get(&st, &project_id, false).await.map_err(err)?;
+    Ok(serde_json::json!({"number": number, "plan": plan}))
+}
+
+/// Ask the coordinator to begin on a card.
+#[tauri::command]
+pub async fn design_plan_start(st: State<'_, Shared>, project_id: String, number: i64) -> R<()> {
+    let text = crate::design::plan::start_message(&st, &project_id, number).map_err(err)?;
+    projects::coordinator::chat_send(st.inner().clone(), st.sink(), &project_id, &text).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn design_plan_move(st: State<'_, Shared>, project_id: String, id: String, lane: String) -> R<crate::design::plan::Plan> {
+    crate::design::plan::move_to(&st, &project_id, &id, &lane, "You").await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn design_plan_tag(st: State<'_, Shared>, project_id: String, id: String, category: Option<String>, tags: Vec<String>) -> R<crate::design::plan::Plan> {
+    crate::design::plan::tag(&st, &project_id, |c| c.id == id, category.as_deref(), &tags, None, "You").await.map_err(err)?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Add or change a part of the design model.
+#[tauri::command]
+pub async fn design_plan_part_save(st: State<'_, Shared>, project_id: String, part: crate::design::plan::parts::Change) -> R<crate::design::plan::Plan> {
+    let project = project_id.clone();
+    design_run(&st, move |st| crate::design::plan::parts::save(st, &project, part, "You")).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Drop a card that never got onto GitHub's board.
+#[tauri::command]
+pub async fn design_plan_drop(st: State<'_, Shared>, project_id: String, id: String) -> R<crate::design::plan::Plan> {
+    crate::design::plan::drop_waiting(&st, &project_id, &id, "You").await.map_err(err)
+}
+
+/// Take a part out of the design tree. What was in it moves up.
+#[tauri::command]
+pub async fn design_plan_part_remove(st: State<'_, Shared>, project_id: String, id: String) -> R<crate::design::plan::Plan> {
+    let project = project_id.clone();
+    design_run(&st, move |st| crate::design::plan::parts::remove(st, &project, &id)).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Say which part a card (by issue number) or a doc (by ID) belongs to. No part: none.
+#[tauri::command]
+pub async fn design_plan_file(st: State<'_, Shared>, project_id: String, number: Option<i64>, doc: Option<String>, part: Option<String>) -> R<crate::design::plan::Plan> {
+    use crate::design::plan::parts;
+    let project = project_id.clone();
+    design_run(&st, move |st| {
+        let part = part.unwrap_or_default();
+        match (number, doc) {
+            (Some(n), None) => parts::file_card(st, &project, n, &part),
+            (None, Some(d)) => parts::file_doc(st, &project, &d, &part),
+            _ => anyhow::bail!("Give a card or a doc"),
+        }
+    }).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Ask the coordinator to make or tidy the design model.
+#[tauri::command]
+pub async fn design_plan_arrange(st: State<'_, Shared>, project_id: String) -> R<()> {
+    projects::coordinator::chat_send(st.inner().clone(), st.sink(), &project_id, crate::design::plan::ARRANGE).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn design_plan_doc(st: State<'_, Shared>, project_id: String, id: String, version: i64) -> R<String> {
+    design_run(&st, move |st| crate::design::plan::docs::read(st, &project_id, &id, version)).await
+}
+
+#[tauri::command]
+pub async fn design_plan_doc_save(st: State<'_, Shared>, project_id: String, id: Option<String>, title: String, text: String, number: Option<i64>) -> R<crate::design::plan::Plan> {
+    use crate::design::plan::docs::{write, Write};
+    let project = project_id.clone();
+    design_run(&st, move |st| write(st, &project, Write { id: id.as_deref(), title: Some(&title), text: Some(&text), note: None, cards: number.into_iter().collect(), part: None, backend: "user", by: "You", thread: None })).await?;
+    crate::design::plan::get(&st, &project_id, false).await.map_err(err)
+}
+
+/// Show or hide the Design tab for one project. Nothing is imported or removed.
+#[tauri::command]
+pub async fn design_enable(st: State<'_, Shared>, project_id: String, enabled: bool) -> R<crate::design::DesignState> {
+    design_run(&st, move |st| crate::design::store::enable(st, &project_id, enabled)).await
+}
+
+/// What importing a folder on this computer would change. Saves nothing.
+#[tauri::command]
+pub async fn design_preview(st: State<'_, Shared>, project_id: String, path: String) -> R<crate::design::ImportPreview> {
+    design_run(&st, move |st| crate::design::import::preview(st, &project_id, &path)).await
+}
+
+/// Import the folder as the revision its preview named, and open it.
+#[tauri::command]
+pub async fn design_import(st: State<'_, Shared>, project_id: String, path: String, revision: String) -> R<crate::design::DesignState> {
+    design_run(&st, move |st| crate::design::import::import(st, &project_id, &path, &revision)).await
+}
+
+/// Stop this project's running preview or import. Nothing of it is kept.
+#[tauri::command]
+pub fn design_cancel(project_id: String) {
+    crate::design::import::cancel(&project_id);
+}
+
+/// Open another stored revision.
+#[tauri::command]
+pub async fn design_switch(st: State<'_, Shared>, project_id: String, revision: String) -> R<crate::design::DesignState> {
+    design_run(&st, move |st| crate::design::store::switch(st, &project_id, &revision)).await
+}
+
+/// Remove Council's copies of the imported files. What people wrote stays, and so do the source files.
+#[tauri::command]
+pub async fn design_clear(st: State<'_, Shared>, project_id: String) -> R<crate::design::DesignState> {
+    design_run(&st, move |st| crate::design::store::clear(st, &project_id)).await
+}
+
+/// The files of one stored revision.
+#[tauri::command]
+pub async fn design_files(st: State<'_, Shared>, project_id: String, revision: String) -> R<Vec<crate::design::StoredFile>> {
+    design_run(&st, move |st| crate::design::store::files(st, &project_id, &revision)).await
+}
+
+/// The texts of stored JSON, CSV and Markdown files, in the order asked for.
+#[tauri::command]
+pub async fn design_texts(st: State<'_, Shared>, project_id: String, revision: String, paths: Vec<String>) -> R<Vec<String>> {
+    design_run(&st, move |st| crate::design::store::texts(st, &project_id, &revision, &paths)).await
+}
+
+/// A stored picture or video as a data URL.
+#[tauri::command]
+pub async fn design_media(st: State<'_, Shared>, project_id: String, revision: String, path: String) -> R<String> {
+    design_run(&st, move |st| crate::design::store::media(st, &project_id, &revision, &path)).await
+}
+
+/// Add a note, decision, preset or stage, or change one that isn't a decision.
+#[tauri::command]
+pub async fn design_entry_save(st: State<'_, Shared>, project_id: String, entry: crate::design::NewEntry) -> R<crate::design::Entry> {
+    design_run(&st, move |st| crate::design::store::save_entry(st, &project_id, entry)).await
+}
+
+/// Remove a note, preset or stage. Decisions stay.
+#[tauri::command]
+pub async fn design_entry_delete(st: State<'_, Shared>, project_id: String, id: String) -> R<()> {
+    design_run(&st, move |st| crate::design::store::delete_entry(st, &project_id, &id)).await
+}
+
+/// What GitHub says about links in the project's own repository. Read-only.
+#[tauri::command]
+pub async fn design_evidence(st: State<'_, Shared>, project_id: String, urls: Vec<String>, refresh: bool) -> R<Vec<crate::design::evidence::Evidence>> {
+    crate::design::evidence::evidence(&st, &project_id, urls, refresh).await.map_err(err)
+}
+
+/// Write notes or an economy scenario to the file picked in the Save dialog.
+#[tauri::command]
+pub fn design_export(st: State<'_, Shared>, path: String, text: String) -> R<()> {
+    crate::design::store::export(&st, std::path::Path::new(&path), &text).map_err(err)
 }

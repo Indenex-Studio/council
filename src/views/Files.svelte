@@ -1,8 +1,11 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
+  import { dropProblem } from "../lib/images.svelte";
   import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
   import { api, isRemote, type Project } from "../lib/api.svelte";
+  import { openFile } from "../lib/openOutside";
 
   let { project }: { project: Project } = $props();
   let over = $state(false);
@@ -41,10 +44,11 @@
     app.rightTab = "file";
   }
   async function remove(name: string) {
-    if (!confirm(`Delete ${name} from this project's files?`)) return;
-    await projects.run(() => api.fileDelete(project.id, name));
-    if (projects.openFile?.name === name) projects.openFile = null;
-    await projects.loadFiles(project.id);
+    const { id } = project;
+    if (!await ask(`Delete ${name} from this project's files?`, { ok: "Delete", danger: true })) return;
+    await projects.run(() => api.fileDelete(id, name));
+    if (projects.openFile?.projectId === id && projects.openFile.name === name) projects.openFile = null;
+    await projects.loadFiles(id);
   }
   const size = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 </script>
@@ -54,7 +58,7 @@
   <p class="muted small">Shared with this project's workers (and its coordinator from milestone 6). Up to 25 MB each.</p>
 
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="drop" class:over ondragover={(e) => { e.preventDefault(); over = true; }} ondragleave={() => (over = false)} ondrop={(e) => { e.preventDefault(); over = false; void upload(e.dataTransfer?.files); }}>
+  <div class="drop" class:over ondragover={(e) => { e.preventDefault(); over = true; }} ondragleave={() => (over = false)} ondrop={(e) => { e.preventDefault(); over = false; void upload(e.dataTransfer?.files); err = dropProblem(e) || err; }}>
     Drop files here, or <label class="pick">choose files<input type="file" multiple onchange={(e) => upload(e.currentTarget.files)} /></label>
     {#if busy}<div class="small muted">{busy}</div>{/if}
   </div>
@@ -67,7 +71,7 @@
           <td><button class="ghost t" onclick={() => show(f.name)}>{f.name}</button></td>
           <td class="muted small">{f.kind}</td>
           <td class="muted small">{size(f.size)}</td>
-          <td class="right">{#if !isRemote}<button class="ghost small" onclick={() => api.fileOpenExternal(project.id, f.name)}>Open</button>{/if}<button class="ghost small danger" onclick={() => remove(f.name)}>Delete</button></td>
+          <td class="right">{#if !isRemote}<button class="ghost small" onclick={() => openFile(project.id, f.name)}>Open</button>{/if}<button class="ghost small danger" onclick={() => remove(f.name)}>Delete</button></td>
         </tr>
       {:else}
         <tr><td class="muted small">No files yet.</td></tr>

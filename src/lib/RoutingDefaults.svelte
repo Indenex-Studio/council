@@ -64,6 +64,15 @@
         <option value="require">Require</option>
       </select>
     </label>
+    <label>Review providers
+      <select disabled={!enabled("review_providers")} value={(policy.review_providers ?? []).join()}
+        onchange={e => update("review_providers", e.currentTarget.value ? e.currentTarget.value.split(",") as Policy["review_providers"] : undefined)}>
+        <option value="">Inherit</option>
+        <option value="claude,codex">Claude and Codex</option>
+        <option value="claude">Claude only</option>
+        <option value="codex">Codex only</option>
+      </select>
+    </label>
   </div>
   <div class="fields">
     {#each Object.keys(limits) as name}

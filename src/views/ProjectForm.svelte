@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
+  import { designEnabled } from "../lib/design/enabled.svelte";
   import { autoClear } from "../lib/flash.svelte";
   // (`edited` is set by the first input event in the form, so a slow load never overwrites typing.)
   import { app } from "../lib/state.svelte";
@@ -105,7 +107,9 @@
     }
   }
   async function remove() {
-    if (!start || !confirm(`Delete the project “${start.name}”? Its files folder and artifacts in Council are deleted. Your repository and branches are not touched.`)) return;
+    if (!start || !await ask(`Delete the project “${start.name}”?`, {
+      ok: "Delete project", danger: true, detail: "Its files folder and artifacts in Council are deleted. Your repository and branches are not touched.",
+    })) return;
     try {
       const warning = await api.projectDelete(start.id);
       if (warning) app.error = warning;
@@ -159,7 +163,7 @@
       {#each app.settings?.mcp_servers.filter((m) => m.enabled) ?? [] as m (m.name)}
         <label class="check"><input type="checkbox" checked={!f.worker_tools.mcp_off.includes(m.name)} onchange={() => toggleTool(m.name)} /> {m.name}</label>
       {:else}
-        <span class="small muted">No shared tools yet. Add your MCP servers (Blender, Gaea…) in Settings → Shared tools.</span>
+        <span class="small muted">No shared tools yet. Add your MCP servers (Blender, Gaea…) in Settings → Rules and tools.</span>
       {/each}
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.claude_cloud_default} /> <span>Claude workers run on Claude Code on the web by default <span class="small muted block">Requires GitHub features, a linked repo and a signed-in Claude account with cloud access. The task, project instructions and house rules go to Claude. Council follows pushes and check-ins, and replaces a session that goes silent. Choose local for reviews or graphical work.</span></span></label>
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.cloud_default} /> <span>Codex workers run in the cloud by default <span class="small muted block">Codex cloud tasks build and test on OpenAI's machines, not this computer, and push their branch; Council reviews it and opens the PR. Needs the project's GitHub repo and a Codex cloud environment for it (chatgpt.com/codex). Graphical work and anything needing your local apps stays on this computer.</span></span></label>
@@ -172,6 +176,12 @@
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.repo_settings} /> <span>Claude uses the repo's CLAUDE.md, skills and .claude settings <span class="small muted block">For the coordinator and Claude workers. Includes the repo's .claude/settings.json (its hooks and permissions), never your personal ~/.claude settings. Codex always reads AGENTS.md.</span></span></label>
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.coordinator_approves} /> <span>Let the coordinator approve workers' routine commands <span class="small muted block">Builds, tests, git commits, your tools. Anything that pushes, deletes, uses the network or needs sudo still asks you, and you can always answer first.</span></span></label>
     </div>
+    {#if start}
+      <span>Design Studio<span class="small muted block">For projects that make a game.</span></span>
+      <div class="accts">
+        <label class="check top"><input type="checkbox" checked={designEnabled.on[start.id] ?? false} onchange={(e) => { const box = e.currentTarget; designEnabled.set(start!.id, box.checked).catch((x) => { box.checked = !box.checked; err = String(x); }); }} /> <span>Show the Design tab <span class="small muted block">Design pages, recipes, art, economy studies and decisions, from a folder you import. Applies at once. Turning it off hides the tab and keeps everything.</span></span></label>
+      </div>
+    {/if}
     <span>Player reports<span class="small muted block">Problems that players or users report as GitHub issues.</span></span>
     <div class="accts">
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.player_reports.enabled} /> <span>Start work on new reports automatically <span class="small muted block">Council checks for new reports every minute, the coordinator sorts them, and each real bug gets one cloud worker, crashes and lost progress first. Reports filed before you turn this on stay as they are. Needs the GitHub repo above, GitHub features and a coordinator.</span></span></label>

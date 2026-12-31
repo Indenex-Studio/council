@@ -6,13 +6,14 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
 /// Commands a paired device may call.
-pub const REMOTE_COMMANDS: &[&str] = &["app_info", "settings_get", "settings_set", "accounts_list", "account_rename", "setup_status", "setup_test_prompt", "chats_recent", "chat_info", "chat_get", "chat_rename", "chat_delete", "ask_send", "reply_stop", "reply_retry", "group_start", "group_post", "group_run", "group_stop", "group_summarize", "account_limits", "artifacts_list", "artifact_get", "artifact_read", "artifact_create", "artifact_save", "artifact_rename", "artifact_diff", "artifact_preview_url", "projects_list", "project_get", "project_create", "project_update", "project_delete", "files_list", "file_upload", "file_read", "file_delete", "thread_create", "threads_list", "thread_get", "thread_send", "thread_cloud_recover", "thread_answer", "thread_allow_site", "thread_interrupt", "thread_stop", "thread_resume", "thread_switch", "thread_mark_done", "thread_rerun_denied", "thread_remove", "thread_changes", "thread_running", "workers_list", "repo_check", "mcp_import_candidates", "project_chat", "project_chat_send", "chat_image_add", "decision_answer", "decisions_open", "seat_stop", "seat_interrupt", "github_issues", "github_issue", "github_issue_update", "github_issue_create", "board_get", "board_set_status", "github_boards", "thread_open_pr", "thread_release", "thread_pr_state", "from_issue", "update_status", "project_group_start", "project_group_chats", "project_group_to_coordinator", "visuals_list", "visual_delete", "visual_get", "thread_instructions", "knowledge_overview", "knowledge_list", "knowledge_search", "knowledge_get", "knowledge_save", "knowledge_update", "knowledge_delete", "knowledge_ask", "chat_set_project", "backup_status", "backup_now", "backup_list", "voice_status", "voice_arm", "parked_list", "parked_add", "parked_update", "parked_delete", "parked_scan", "index_list", "index_update", "index_delete", "index_backfill", "devices_default", "runners_overview", "runners_set", "runners_move"];
+pub const REMOTE_COMMANDS: &[&str] = &["app_info", "settings_get", "settings_set", "preferences_patch", "accounts_list", "account_rename", "setup_status", "setup_test_prompt", "chats_recent", "chat_info", "chat_get", "chat_rename", "chat_delete", "ask_send", "reply_stop", "reply_retry", "group_start", "group_post", "group_run", "group_stop", "group_summarize", "account_limits", "artifacts_list", "artifact_get", "artifact_read", "artifact_create", "artifact_save", "artifact_rename", "artifact_diff", "artifact_preview_url", "projects_list", "project_get", "project_create", "project_update", "project_delete", "files_list", "file_upload", "file_read", "file_delete", "thread_create", "threads_list", "thread_get", "thread_send", "thread_cloud_recover", "thread_answer", "thread_allow_site", "thread_interrupt", "thread_stop", "thread_resume", "thread_switch", "thread_mark_done", "thread_rerun_denied", "thread_remove", "thread_changes", "thread_running", "workers_list", "repo_check", "mcp_import_candidates", "project_chat", "project_chat_send", "chat_image_add", "decision_answer", "decisions_open", "seat_stop", "seat_interrupt", "github_issues", "github_issue", "github_issue_update", "github_issue_create", "board_get", "board_set_status", "github_boards", "thread_open_pr", "thread_release", "thread_pr_state", "from_issue", "update_status", "project_group_start", "project_group_chats", "project_group_to_coordinator", "visuals_list", "visual_delete", "visual_get", "thread_instructions", "knowledge_overview", "knowledge_list", "knowledge_search", "knowledge_get", "knowledge_save", "knowledge_update", "knowledge_delete", "knowledge_ask", "chat_set_project", "backup_status", "backup_now", "backup_list", "voice_status", "voice_arm", "parked_list", "parked_add", "parked_update", "parked_delete", "parked_move_many", "parked_delete_many", "parked_scan", "index_list", "index_update", "index_delete", "index_backfill", "devices_default", "runners_overview", "runners_set", "runners_move", "project_delivery", "design_get", "design_plan", "design_plan_recent", "design_plan_set", "design_plan_add", "design_plan_start", "design_plan_move", "design_plan_tag", "design_plan_part_save", "design_plan_drop", "design_plan_part_remove", "design_plan_file", "design_plan_arrange", "design_plan_doc", "design_plan_doc_save", "design_enable", "design_switch", "design_clear", "design_files", "design_texts", "design_media", "design_entry_save", "design_entry_delete", "design_evidence"];
 
 pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String> {
     match cmd {
         "app_info" => ok(commands::app_info(app.state())),
         "settings_get" => ok(commands::settings_get(app.state())),
-        "settings_set" => res(commands::settings_set(app.state(), arg(&a, "settings")?)),
+        "settings_set" => res(commands::settings_set(app.state(), arg(&a, "settings")?, arg(&a, "base")?)),
+        "preferences_patch" => res(commands::preferences_patch(app.state(), arg(&a, "expected")?, arg(&a, "changes")?)),
         "accounts_list" => res(commands::accounts_list(app.state())),
         "account_rename" => res(commands::account_rename(app.state(), arg(&a, "id")?, arg(&a, "name")?)),
         "setup_status" => res(commands::setup_status(app.state()).await),
@@ -68,7 +69,7 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "repo_check" => res(commands::repo_check(app.state(), arg(&a, "path")?)),
         "mcp_import_candidates" => res(commands::mcp_import_candidates(app.state()).await),
         "project_chat" => res(commands::project_chat(app.state(), arg(&a, "projectId")?, arg(&a, "limit")?, arg(&a, "known")?).await),
-        "project_chat_send" => res(commands::project_chat_send(app.state(), arg(&a, "projectId")?, arg(&a, "text")?, arg(&a, "images")?, arg(&a, "expectedSeats")?, arg(&a, "sendId")?).await),
+        "project_chat_send" => res(commands::project_chat_send(app.state(), arg(&a, "projectId")?, arg(&a, "text")?, arg(&a, "images")?, arg(&a, "expectedSeats")?, arg(&a, "sendId")?, arg(&a, "replyTo")?, arg(&a, "files")?).await),
         "chat_image_add" => res(commands::chat_image_add(app.state(), arg(&a, "data")?)),
         "decision_answer" => res(commands::decision_answer(app.state(), arg(&a, "id")?, arg(&a, "answer")?).await),
         "decisions_open" => res(commands::decisions_open(app.state())),
@@ -111,6 +112,8 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "parked_add" => res(commands::parked_add(app.state(), arg(&a, "projectId")?, arg(&a, "title")?, arg(&a, "detail")?, arg(&a, "sourceKind")?, arg(&a, "sourceId")?, arg(&a, "sourceItem")?, arg(&a, "autoTitle")?, arg(&a, "expectedGeneration")?).await),
         "parked_update" => res(commands::parked_update(app.state(), arg(&a, "id")?, arg(&a, "title")?, arg(&a, "detail")?, arg(&a, "status")?)),
         "parked_delete" => res(commands::parked_delete(app.state(), arg(&a, "id")?)),
+        "parked_move_many" => res(commands::parked_move_many(app.state(), arg(&a, "projectId")?, arg(&a, "ids")?, arg(&a, "status")?)),
+        "parked_delete_many" => res(commands::parked_delete_many(app.state(), arg(&a, "projectId")?, arg(&a, "ids")?)),
         "parked_scan" => res(commands::parked_scan(app.state(), arg(&a, "projectId")?).await),
         "index_list" => res(commands::index_list(app.state(), arg(&a, "filter")?)),
         "index_update" => res(commands::index_update(app.state(), arg(&a, "id")?, arg(&a, "title")?, arg(&a, "category")?, arg(&a, "tags")?)),
@@ -120,6 +123,31 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "runners_overview" => res(commands::runners_overview(app.state()).await),
         "runners_set" => res(commands::runners_set(app.state(), arg(&a, "device")?, arg(&a, "start")?, arg(&a, "units")?).await),
         "runners_move" => res(commands::runners_move(app.state(), arg(&a, "to")?).await),
+        "project_delivery" => res(commands::project_delivery(app.state(), arg(&a, "projectId")?).await),
+        "design_get" => res(commands::design_get(app.state(), arg(&a, "projectId")?).await),
+        "design_plan" => res(commands::design_plan(app.state(), arg(&a, "projectId")?, arg(&a, "refresh")?).await),
+        "design_plan_recent" => res(commands::design_plan_recent(app.state(), arg(&a, "projectId")?, arg(&a, "minutes")?).await),
+        "design_plan_set" => res(commands::design_plan_set(app.state(), arg(&a, "projectId")?, arg(&a, "auto")?, arg(&a, "lanes")?).await),
+        "design_plan_add" => res(commands::design_plan_add(app.state(), arg(&a, "projectId")?, arg(&a, "card")?).await),
+        "design_plan_start" => res(commands::design_plan_start(app.state(), arg(&a, "projectId")?, arg(&a, "number")?).await),
+        "design_plan_move" => res(commands::design_plan_move(app.state(), arg(&a, "projectId")?, arg(&a, "id")?, arg(&a, "lane")?).await),
+        "design_plan_tag" => res(commands::design_plan_tag(app.state(), arg(&a, "projectId")?, arg(&a, "id")?, arg(&a, "category")?, arg(&a, "tags")?).await),
+        "design_plan_part_save" => res(commands::design_plan_part_save(app.state(), arg(&a, "projectId")?, arg(&a, "part")?).await),
+        "design_plan_drop" => res(commands::design_plan_drop(app.state(), arg(&a, "projectId")?, arg(&a, "id")?).await),
+        "design_plan_part_remove" => res(commands::design_plan_part_remove(app.state(), arg(&a, "projectId")?, arg(&a, "id")?).await),
+        "design_plan_file" => res(commands::design_plan_file(app.state(), arg(&a, "projectId")?, arg(&a, "number")?, arg(&a, "doc")?, arg(&a, "part")?).await),
+        "design_plan_arrange" => res(commands::design_plan_arrange(app.state(), arg(&a, "projectId")?).await),
+        "design_plan_doc" => res(commands::design_plan_doc(app.state(), arg(&a, "projectId")?, arg(&a, "id")?, arg(&a, "version")?).await),
+        "design_plan_doc_save" => res(commands::design_plan_doc_save(app.state(), arg(&a, "projectId")?, arg(&a, "id")?, arg(&a, "title")?, arg(&a, "text")?, arg(&a, "number")?).await),
+        "design_enable" => res(commands::design_enable(app.state(), arg(&a, "projectId")?, arg(&a, "enabled")?).await),
+        "design_switch" => res(commands::design_switch(app.state(), arg(&a, "projectId")?, arg(&a, "revision")?).await),
+        "design_clear" => res(commands::design_clear(app.state(), arg(&a, "projectId")?).await),
+        "design_files" => res(commands::design_files(app.state(), arg(&a, "projectId")?, arg(&a, "revision")?).await),
+        "design_texts" => res(commands::design_texts(app.state(), arg(&a, "projectId")?, arg(&a, "revision")?, arg(&a, "paths")?).await),
+        "design_media" => res(commands::design_media(app.state(), arg(&a, "projectId")?, arg(&a, "revision")?, arg(&a, "path")?).await),
+        "design_entry_save" => res(commands::design_entry_save(app.state(), arg(&a, "projectId")?, arg(&a, "entry")?).await),
+        "design_entry_delete" => res(commands::design_entry_delete(app.state(), arg(&a, "projectId")?, arg(&a, "id")?).await),
+        "design_evidence" => res(commands::design_evidence(app.state(), arg(&a, "projectId")?, arg(&a, "urls")?, arg(&a, "refresh")?).await),
         _ => Err(format!("{cmd} isn't available from a paired device")),
     }
 }

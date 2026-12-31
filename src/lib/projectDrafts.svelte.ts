@@ -1,9 +1,11 @@
-import { ImageDraft } from "./images.svelte";
+import type { ReplyTo } from "./api.svelte";
+import { ImageDraft, type TextFile } from "./images.svelte";
 import { onForget } from "./historyCache";
 
 // One composer per project in this window. A keyed remount must see pending
 // sends and uploads, but a later edit (even identical text) is a new draft.
 class ProjectDraft extends ImageDraft {
+  readonly takesText = true;
   constructor(private id: string) { super(); }
 
   capture(join: (before: string, text: string) => string) {
@@ -15,6 +17,8 @@ class ProjectDraft extends ImageDraft {
   private value = $state("");
   private revision = 0;
   sending = $state(false);
+  /** The message the next one answers. */
+  reply = $state.raw<ReplyTo | null>(null);
 
   get text() {
     return this.value;
@@ -24,13 +28,16 @@ class ProjectDraft extends ImageDraft {
     this.revision++;
   }
 
-  async send(submit: (text: string, images: string[], sendId: string) => Promise<void>) {
-    if (this.sending || this.blocked || (!this.text.trim() && !this.pending.length)) return false;
+  async send(submit: (text: string, images: string[], sendId: string, replyTo?: string, files?: TextFile[]) => Promise<void>) {
+    if (this.sending || this.blocked || (!this.text.trim() && !this.attached)) return false;
     const revision = this.revision;
-    const images = this.snapshot(this.text);
+    const reply = this.reply;
+    const images = this.snapshot(this.text, reply?.id);
     this.sending = true;
     try {
-      await submit(this.text, images.ids, images.sendId);
+      const rest: [replyTo?: string, files?: TextFile[]] = images.files.length ? [reply?.id, images.files] : reply ? [reply.id] : [];
+      await submit(this.text, images.ids, images.sendId, ...rest);
+      if (this.reply === reply) this.reply = null;
       if (this.revision === revision) this.text = "";
       images.accept();
       return true;

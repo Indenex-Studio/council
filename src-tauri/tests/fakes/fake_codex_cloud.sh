@@ -100,6 +100,34 @@ case "$msg" in
       '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}' \
       '{"type":"error","message":"stream disconnected"}' '{"type":"turn.completed"}'
     exit 0;;
+  stopped-at-done)
+    # The result is out before the test, which waits for the file, stops the worker.
+    sleep 30 &
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.completed"}'
+    echo $! > descendant
+    exit 0;;
+  stopped-with-result|stopped-with-conflict|stopped-while-writing|stopped-after-result|stopped-as-it-exits)
+    # What follows the start is written only once the test holds Council still.
+    echo '{"type":"thread.started","thread_id":"cloud-thread-1"}'
+    if [ "$msg" = stopped-as-it-exits ]; then
+      # It holds none of the launcher's output open.
+      sleep 30 >/dev/null 2>&1 &
+      echo $! > descendant
+    fi
+    echo $$ > started
+    # After the file, so the test knows the earliest time Council can have read it.
+    [ "$msg" != stopped-after-result ] || echo '{"type":"turn.completed"}'
+    while [ ! -e go ]; do sleep 0.01; done
+    case "$msg" in
+      *-after-result) echo '{"type":"turn.completed","thread_id":"wrong-task"}';;
+      *-with-result) echo '{"type":"turn.completed"}';;
+      *-exits) echo '{"type":"turn.completed"}'; echo > written; exit 0;;
+      *-conflict) printf '%s\n' '{"type":"turn.completed"}' '{"type":"turn.completed","thread_id":"wrong-task"}';;
+      *) while :; do echo '{"type":"turn.started"}'; echo > written; done;;
+    esac
+    echo > written
+    # Alive when it is stopped, as a launcher that is still tidying up.
+    exec sleep 30;;
   t228-unbound)
     printf '%s\n' '{"type":"turn.started"}' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Unbound answer"}}' '{"type":"turn.completed"}'
     echo "Error: remote thread already has an active turn" >&2

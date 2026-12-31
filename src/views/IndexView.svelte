@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
   import { autoClear } from "../lib/flash.svelte";
   // The index: one line per question or topic in every conversation, with a category and tags.
   // Search it, filter by category, tag or project, and click a line to jump to that message.
   import { onMount, untrack } from "svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
+  import { chatPlace, jumpTo, projectPlace, threadPlace, viewOf } from "../lib/ui131/continuity";
   import { projects } from "../lib/projects.svelte";
   import { api, onEvent, type IndexData, type IndexTopic } from "../lib/api.svelte";
 
@@ -72,14 +74,15 @@
   }
 
   function open(t: IndexTopic) {
-    app.focusItem = t.item_id;
-    if (t.open_as === "thread") app.view = { kind: "thread", id: t.source_id, projectId: t.project_id! };
-    else if (t.open_as === "project_chat") app.view = { kind: "project", id: t.project_id!, section: "chat" };
-    else if (t.open_as === "group") app.view = { kind: "project", id: t.project_id!, section: "group", chat: t.source_id };
-    else if (t.open_as === "ask") {
+    const place = t.open_as === "thread" ? threadPlace(t.source_id, t.project_id!)
+      : t.open_as === "project_chat" ? projectPlace(t.project_id!)
+      : t.open_as === "group" || t.open_as === "ask" ? chatPlace(t.source_id, t.project_id) : null;
+    if (!place) return;
+    if (t.item_id) jumpTo(place, t.item_id);
+    if (t.open_as === "ask") {
       app.view = { kind: "ask" };
       void chat.open(t.source_id);
-    }
+    } else app.view = viewOf(place);
   }
 
   function startEdit(t: IndexTopic) {
@@ -96,12 +99,18 @@
     }
   }
   async function remove(t: IndexTopic) {
-    await api.indexDelete(t.id);
-    await load();
+    const { id } = t;
+    if (!await ask(`Remove “${t.title}” from the index?`, { ok: "Remove", detail: "The conversation itself stays.", danger: true })) return;
+    try {
+      await api.indexDelete(id);
+      await load();
+    } catch (e) {
+      err = String(e);
+    }
   }
   async function backfill() {
     const n = Math.min(data?.unindexed ?? 0, 30);
-    if (!confirm(`Index your ${n} most recent conversations that aren't indexed yet? Each is one short model call on its account.`)) return;
+    if (!await ask(`Index your ${n} most recent conversations that aren't indexed yet?`, { ok: "Index", detail: "Each is one short model call on its account." })) return;
     busy = true;
     backfillMsg = null;
     try {

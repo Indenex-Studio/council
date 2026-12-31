@@ -240,7 +240,10 @@ pub async fn quick_any(st: &std::sync::Arc<AppState>, preferred: Option<&str>, p
     let mut order: Vec<_> = accounts.iter().filter(|a| Some(a.id.as_str()) == preferred).collect();
     order.extend(accounts.iter().filter(|a| Some(a.id.as_str()) != preferred));
     let mut last = anyhow::anyhow!("Every account is at its usage limit right now");
+    // One that is being signed in to comes last, and is then waited for.
+    order.sort_by_key(|a| st.gate.is_closed(&a.id));
     for account in order.into_iter().filter(|a| !limited(&a.id)) {
+        let _use = st.gate.enter(&account.id).await;
         let dir = st.paths.new_scratch("quick")?;
         let mut spec = match crate::chats::seat_spec(st, account, dir).await {
             Ok(s) => s,

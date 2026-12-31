@@ -16,8 +16,10 @@ pub mod backends;
 pub mod orchestration;
 pub mod optimization;
 pub mod chats;
+pub mod design;
 mod outgoing;
 mod commands;
+mod desktop;
 pub mod github;
 pub mod groupchat;
 pub mod knowledge;
@@ -26,14 +28,18 @@ pub mod projects;
 pub mod remote;
 pub mod paths;
 pub mod settings;
+pub mod settings_patch;
 mod selftest;
 pub mod setup;
+pub mod signin;
+pub mod account_gate;
 pub mod state;
 pub mod store;
 mod dbguard;
 pub mod backup;
 pub mod runners;
 pub mod devices;
+mod drops;
 pub mod node;
 pub mod parking;
 pub mod voice;
@@ -54,7 +60,10 @@ pub fn run() {
     if let Err(e) = store::guard::wait_until_free(&paths.db(), store::guard::WAIT) {
         return dbguard::cannot_open(&e);
     }
-    let settings = backup::startup_settings(&paths);
+    let mut settings = backup::startup_settings(&paths);
+    if let Err(e) = settings.initialize_appearance(&paths.settings_file(), &paths.db()) {
+        eprintln!("council: could not initialize appearance: {e}");
+    }
     devices::set(&settings.devices, &paths.runtime);
     let store = match store::Store::open_locked(&paths.db(), store::guard::WAIT) {
         Ok(s) => s,
@@ -95,6 +104,8 @@ pub fn run() {
             });
         })
         .manage(state.clone())
+        .manage(drops::Drops::default())
+        .on_window_event(drops::on_window_event)
         .setup(move |app| {
             user_env::warm();
             let _ = state.sink_cell.set(chats::tauri_sink(app.handle().clone()));
@@ -144,10 +155,17 @@ pub fn run() {
             commands::settings_get,
             commands::optimization_snapshot,
             commands::orchestration_subscription, commands::orchestration_get, commands::orchestration_set, commands::orchestration_preview, commands::orchestration_migration_preview,
-            commands::orchestration_holds, commands::orchestration_hold_acknowledge, commands::orchestration_throughput, commands::orchestration_dashboard, commands::orchestration_stale, commands::orchestration_archive, commands::orchestration_restore,
+            commands::orchestration_holds, commands::orchestration_hold_acknowledge, commands::orchestration_throughput, commands::orchestration_dashboard, commands::project_delivery, commands::project_pause, commands::project_resume, commands::orchestration_stale, commands::orchestration_archive, commands::orchestration_restore,
             commands::settings_set,
+            commands::preferences_patch,
             commands::accounts_list,
             commands::account_add,
+            commands::signin_start,
+            commands::signin_wait,
+            commands::signin_cancel,
+            commands::signin_terminal,
+            commands::signin_check,
+            commands::signin_save,
             commands::account_rename,
             commands::account_remove,
             commands::setup_status,
@@ -175,6 +193,7 @@ pub fn run() {
             commands::artifact_diff,
             commands::artifact_preview_url,
             commands::artifact_export,
+            commands::design_export,
             commands::artifact_open_external,
             commands::pane_popout,
             commands::selftest_mode,
@@ -214,6 +233,7 @@ pub fn run() {
             commands::project_chat_send,
             commands::chat_image_add,
             commands::clipboard_image,
+            commands::dropped_file,
             commands::decision_answer,
             commands::seat_stop,
             commands::seat_interrupt,
@@ -260,6 +280,8 @@ pub fn run() {
             commands::parked_add,
             commands::parked_update,
             commands::parked_delete,
+            commands::parked_move_many,
+            commands::parked_delete_many,
             commands::parked_scan,
             commands::voice_status,
             commands::voice_download,
@@ -281,6 +303,33 @@ pub fn run() {
             commands::backup_now,
             commands::backup_list,
             commands::backup_restore,
+            commands::design_get,
+            commands::design_enable,
+            commands::design_plan,
+            commands::design_plan_recent,
+            commands::design_plan_set,
+            commands::design_plan_add,
+            commands::design_plan_start,
+            commands::design_plan_move,
+            commands::design_plan_tag,
+            commands::design_plan_doc,
+            commands::design_plan_doc_save,
+            commands::design_plan_part_save,
+            commands::design_plan_drop,
+            commands::design_plan_part_remove,
+            commands::design_plan_file,
+            commands::design_plan_arrange,
+            commands::design_preview,
+            commands::design_import,
+            commands::design_cancel,
+            commands::design_switch,
+            commands::design_clear,
+            commands::design_files,
+            commands::design_texts,
+            commands::design_media,
+            commands::design_entry_save,
+            commands::design_entry_delete,
+            commands::design_evidence,
             commands::remote_status,
             commands::remote_set,
             commands::remote_pair,
@@ -291,6 +340,7 @@ pub fn run() {
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
                 // Syncing: send what changed since the last sync before quitting.
+                signin::shutdown(&exit_state);
                 projects::lifecycle::shutdown();
                 backup::sync_on_exit(&exit_state);
                 dbguard::on_exit(&exit_state);

@@ -112,6 +112,7 @@ beforeAll(async () => {
   vi.mocked(invoke).mockImplementation(async (cmd, args) => {
     if (cmd === "workers_list") return structuredClone(rows);
     if (cmd === "project_group_chats") return [];
+    if (cmd === "project_delivery") return { enabled: true, paused: null, deliverables: [] };
     if (cmd === "thread_get") {
       const row = rows.find(w => w.thread.id === (args as { id: string }).id)!;
       return {
@@ -129,13 +130,17 @@ beforeAll(async () => {
   await projects.loadWorkers();
   lists.push(mount(Sidebar, { target: root }), mount(WorkersPane, { target: root }));
   flushSync();
+  // How long a cloud task has been silent is part of the details.
+  buttons('[aria-label="Worker details"]')[0].click();
+  flushSync();
+  flushSync();
   // Saved reviews fold away in both lists until they're asked for.
   expect(buttons(".wrow")).toHaveLength(8);
   buttons(".fin")[0].click();
   flushSync();
   expect(buttons(".wrow")).toHaveLength(11);
   expect(buttons(".thr")).toHaveLength(8);
-  buttons(".grp").find(b => text(b).includes("Reviews & research"))!.click();
+  buttons(".grp").find(b => text(b).includes("Recently done"))!.click();
   flushSync();
   expect(buttons(".thr")).toHaveLength(11);
   initial = await visit(1);
@@ -161,7 +166,7 @@ afterAll(async () => {
   if (opened) await unmount(opened);
   for (const component of lists) await unmount(component);
   root.remove();
-  localStorage.removeItem("council.threadGroups");
+  localStorage.removeItem("council.sections");
   forgetHistory(null);
   vi.useRealTimers();
   vi.unstubAllGlobals();

@@ -93,7 +93,7 @@
     {#if m.error && !running}
       <div class="error-box small">
         {#if m.status === "usage_limit"}<strong>{account} has hit its usage limit.</strong> Try another account, or wait for it to reset.<br />{/if}
-        {#if m.status === "not_signed_in"}<strong>{account} is signed out.</strong> Sign in again from a terminal (see Check setup).<br />{/if}
+        {#if m.status === "not_signed_in"}<strong>{account} is signed out.</strong> Sign in again from a terminal (see Settings → Accounts).<br />{/if}
         {m.error}
       </div>
     {/if}

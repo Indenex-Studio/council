@@ -5,6 +5,8 @@ pub mod autopilot;
 mod autopilot_tests;
 #[cfg(test)]
 mod autopilot_failure_tests;
+#[cfg(test)]
+mod delivery_flow_tests;
 pub mod cloud;
 pub(crate) mod cloud_capacity;
 mod cloud_rescue;
@@ -12,8 +14,10 @@ mod cloud_failure;
 pub mod claude_cloud;
 pub(crate) mod auto_publish;
 mod clear_sweep;
+pub(crate) mod codex_health;
 mod codex_progress;
 pub mod coordinator;
+pub(crate) mod delivery;
 pub(crate) mod delivery_notices;
 pub mod files;
 pub mod git;
@@ -22,19 +26,24 @@ mod merge_keeper;
 pub(crate) mod overflow;
 pub mod overtaken;
 pub mod placement;
+pub(crate) mod parts;
+pub(crate) mod pause;
 pub(crate) mod player_reports;
 pub(crate) mod workspace;
 pub mod heartbeat;
 pub mod net;
 pub mod instructions;
+pub(crate) mod leads;
 pub(crate) mod queue;
 pub(crate) mod recovery;
+pub(crate) mod reopen;
 pub mod resource_pause;
 pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};
 pub(crate) use publication::{local_completion_gate, publish_reviewed, withdraw_clearance, Withdrawn};
 pub mod routine;
+pub(crate) mod split_review;
 pub mod status;
 mod steps;
 pub(crate) mod throughput;
@@ -43,6 +52,7 @@ pub(crate) mod web_turns;
 pub(crate) mod web_watch;
 pub(crate) mod lifecycle;
 mod review;
+mod seat_move;
 pub(crate) mod review_gate;
 use review::GITHUB_REVIEW;
 #[cfg(test)]
@@ -96,9 +106,13 @@ pub fn request_opened(st: &AppState, request: coordinator::WaitingRequest) {
     }
 }
 
+/// What a local session is told when it goes on after a restart of Council.
+pub(crate) const RESTARTED: &str = "Council restarted while you were working. Continue where you left off; check `git status` first.";
+
 /// Resume only interrupted workers when enabled (Settings → Workers). Codex gets a local,
 /// deadline-bound observer and a project timeline notice, never a prompt.
 pub async fn resume_interrupted(st: &Arc<AppState>) {
+    pause::finish_resumes(st).await;
     let ids = std::mem::take(&mut *st.interrupted.lock().unwrap_or_else(|p| p.into_inner()));
     if !st.settings().resume_after_restart {
         return;
@@ -114,6 +128,11 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
         // Historical reviews are observed on local reads only. Even a
         // coordinator note can wake a model, so skip the resume loop entirely.
         if t.kind != "worker" || t.codex_history_only() || crate::orchestration::review_host::assigned(&t) {
+            continue;
+        }
+        // Goes on when the user resumes the project. Codex's own recovery only looks on.
+        if pause::is(st, &t.project_id) && !t.cloud {
+            let _ = pause::remember(&st.store, &t.project_id, &t.id);
             continue;
         }
         if t.cloud && t.backend == "codex" {
@@ -135,7 +154,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
             }
             continue;
         }
-        let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
+        let msg = (!t.cloud).then(|| RESTARTED.to_string());
         let what = match resume(st.clone(), sink.clone(), &id, msg).await {
             Ok(()) => "was resumed after Council restarted.".to_string(),
             Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),
@@ -147,6 +166,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
 /// Start the supervisor task. Call once (app start, or in tests).
 pub fn start_supervisor(st: Arc<AppState>) {
     autopilot::sync_enabled(&st);
+    delivery::restarted(&st.store);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StatusChange>();
     *st.status_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     tokio::spawn(async move {
@@ -252,7 +272,7 @@ fn cleanup_project_folder(dir: &Path) -> std::io::Result<()> {
     if root.canonicalize()? != dir {
         return Err(Error::new(ErrorKind::InvalidInput, "project folder resolves to another path"));
     }
-    for name in ["files", "artifacts", "visuals", "scratch", "cloud-launcher", cloud::LAUNCHERS_DIR] {
+    for name in ["files", "artifacts", "visuals", "design", "scratch", "cloud-launcher", cloud::LAUNCHERS_DIR] {
         let child = root.join(name);
         match fs::symlink_metadata(&child) {
             Ok(meta) if !meta.is_dir() => return Err(Error::new(ErrorKind::InvalidInput, "unexpected project content")),
@@ -348,15 +368,22 @@ pub fn house_rules(s: &crate::settings::Settings, thread: &Thread) -> String {
     format!("\nHouse rules (from the user, for every worker; follow them):\n{}\n", parts.join("\n\n"))
 }
 
+/// [`house_rules`], and for the owner of a deliverable what that means and where the work stands.
+pub(crate) fn worker_rules(st: &AppState, thread: &Thread) -> String {
+    house_rules(&st.settings(), thread) + &delivery::brief(st, thread)
+}
+
 /// Everything a worker is told before its task, as Council would send it now.
 pub fn effective_instructions(st: &AppState, thread: &Thread) -> Result<String> {
     let project = st.store.project(&thread.project_id)?;
     Ok(if thread.kind != "worker" {
         coordinator::prompt(st, &project, &thread.kind)
     } else if thread.cloud {
-        cloud::brief(&project, thread, &house_rules(&st.settings(), thread))?
+        cloud::brief(&project, thread, &worker_rules(&st, thread))?
+    } else if leads::is_lead(&st.store, &thread.id)? {
+        leads::brief(st, &project, thread)
     } else {
-        brief(&project, thread, profile_of(&thread.profile), &house_rules(&st.settings(), thread))
+        brief(&project, thread, profile_of(&thread.profile), &worker_rules(st, thread))
     })
 }
 
@@ -412,7 +439,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }
     if thread.visual {
-        s.push_str("- This is graphical work, and the user wants to see it as it goes. Use Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption):\n  1. Concept first: before building anything, make concept art (in Tripo when the project uses it; follow the repository's asset docs), share it as kind \"concept\", then call `request_visual_signoff` and wait. Build only from an approved concept; if the user asks for changes, revise and ask again.\n  2. Progress: at each milestone, share a screenshot, render, short video or the model itself (GLB/FBX, with its animations) as kind \"progress\" with a caption saying what changed.\n");
+        s.push_str("- This is graphical work, and the user wants to see it as it goes. Use Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption):\n  1. Concept first: before building anything, make concept art (in Tripo when the project uses it; follow the repository's asset docs), share it as kind \"concept\", then call `request_visual_signoff` and wait. Build only from an approved concept; if the user asks for changes, revise and ask again.\n  2. Progress: at each milestone, share a screenshot, render, short video or the model itself (GLB/FBX, with its animations) as kind \"progress\" with a caption saying what changed. Before and after: never join them into one image. Capture the same view at the same size twice, as two files, and share them in one `share_media` call with the earlier one as `before`, so the user can compare them.\n");
         if scratch {
             s.push_str("  3. Share the finished look as kind \"final\". In this scratch workspace only concept images can receive sign-off.\n");
         } else {
@@ -480,7 +507,8 @@ async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         e
     })?;
     spec.extra_allow = thread.extra_allow.clone();
-    spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
+    let lead = !seat && leads::is_lead(&st.store, &thread.id)?;
+    spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else if lead { leads::brief(st, &project, thread) } else { brief(&project, thread, profile, &worker_rules(st, thread)) });
     spec.repo_settings = project.worker_tools.repo_settings;
     if let Some(plan) = dispatch::snapshot(st, thread)? {
         if let Some(review) = plan["reviews"].as_array().into_iter().flatten().find(|r| r["id"] == thread.id) {
@@ -503,6 +531,12 @@ async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         spec.account_connectors = project.worker_tools.account_connectors;
         spec.allowed_sites = s.allowed_sites.clone();
     }
+    // A lead works through Council's own tools alone.
+    if lead {
+        spec.extra_allow.clear();
+        spec.mcp_servers.clear();
+        spec.account_connectors = false;
+    }
     match account.kind {
         BackendKind::Claude => {
             spec.extra_dirs = vec![files_dir];
@@ -515,7 +549,7 @@ async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         BackendKind::Codex => {
             #[cfg(test)]
             st.codex_probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let restricted = seat || crate::orchestration::review_host::assigned(thread);
+            let restricted = seat || lead || crate::orchestration::review_host::assigned(thread);
             let features = match &remote {
                 Some((device, _)) => launch::device_codex_features(&spec, device).await?,
                 None => codex_probe(&spec, &["features", "list"]).await?,
@@ -579,6 +613,8 @@ async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         if d != dev { bail!("Device changed during discovery"); }
         // The device must be signed in as this worker's account, or its work and usage would
         // land on another one.
+        // It reads who is signed in here, which a sign-in is changing.
+        let _use = st.gate.enter(&spec.account.id).await;
         let verified = crate::devices::check_account(&d, &spec.account, &st.paths.home).await?;
         launch::check_mapping(st, thread, &d, false)?;
         if crate::devices::repo_on(&d, &project.id)? != dir {
@@ -602,6 +638,8 @@ fn attach_worker_tools(st: &AppState, thread: &Thread, spec: &mut LaunchSpec) {
     let owner = match thread.kind.as_str() {
         "coordinator" => crate::mcp::Owner::Coordinator,
         "reviewer" => crate::mcp::Owner::Reviewer,
+        // Unreadable gives the lesser rights: a lead's tools do nothing for a thread that isn't one.
+        _ if leads::is_lead(&st.store, &thread.id).unwrap_or(true) => crate::mcp::Owner::Lead,
         _ => crate::mcp::Owner::Worker,
     };
     spec.mcp = crate::mcp::launch_for(st, owner, &thread.project_id, &thread.id);
@@ -766,7 +804,14 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     crate::orchestration::review_host::prepare(&st, &mut n, &mut options)?;
     // Recorded before anything can go wrong with the launch, which may leave the thread behind.
     let hold = options.as_object_mut().and_then(|o| o.remove("hold_pr"));
+    let record = options.as_object_mut().and_then(|o| o.remove("delivery"));
     let thread=prepare_thread(&st,&n,options)?;
+    if let Some(record) = &record {
+        if let Err(e) = delivery::enrol(&st.store, &thread, record) {
+            st.store.delete_thread(&thread.id)?;
+            return Err(e);
+        }
+    }
     if let Some(why) = hold.as_ref().and_then(|w| w.as_str()) {
         if let Err(e) = auto_publish::set_aside(&st, &thread.id, why) {
             st.store.delete_thread(&thread.id)?;
@@ -1027,7 +1072,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
     dispatch::require_ready(&st,thread)?;
     let branch = thread.branch.as_deref().context("Missing cloud branch")?;
     let base = thread.base.as_deref().context("Missing cloud base")?;
-    let brief = cloud::brief(&project, thread, &house_rules(&st.settings(), thread))?;
+    let brief = cloud::brief(&project, thread, &worker_rules(&st, thread))?;
     let backend = account.kind.as_str();
     note(&st, &sink, &thread.id, &format!("Requesting a {backend} cloud task on {} (branch `{branch}` from `{base}`).", account.name));
     if claude {
@@ -1036,7 +1081,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
         crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
         let result = claude_cloud::create(&st, &project, thread, &account, &brief).await;
         // Nothing was asked of Claude yet and the cause can pass: `run_cloud_launch` decides.
-        if result.as_ref().is_err_and(autopilot::may_pass) && st.store.cloud_unsent(&thread.id)? {
+        if result.as_ref().is_err_and(|e| autopilot::may_pass(e) || pause::caused(e) || crate::account_gate::caused(e)) && st.store.cloud_unsent(&thread.id)? {
             result?;
             return Ok(());
         }
@@ -1473,7 +1518,14 @@ pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &st
 /// Durable instructions use it to recognize the CLI's echo (see `instructions`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_marked<'a>(st: Arc<AppState>, sink: Sink, thread_id: &'a str, text: &'a str, from: &'a str, images: &'a [String], expected_account: Option<&'a str>, send_id: Option<&'a str>, marker: Option<&'a str>) -> Boxed<'a, Result<()>> {
-    Box::pin(send_now(st, sink, thread_id, text, from, images, expected_account, send_id, marker))
+    Box::pin(async move {
+        let thread = st.store.thread(thread_id)?;
+        let reopened = reopen::wanted(&st, &thread, from, text, images, expected_account, send_id)?;
+        let _opening = if reopened { Some(reopen::open(&st, &sink, &thread).await?) } else { None };
+        let sent = send_now(st.clone(), sink, thread_id, text, from, images, expected_account, send_id, marker).await;
+        if reopened { reopen::settled(&st, &thread.id); }
+        sent
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1521,13 +1573,17 @@ async fn send_now(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
         queue_codex(st.clone(), sink.clone(), thread.clone(), text, from, Some(&attempt.id)).await?;
     } else {
         let data = (!images.is_empty()).then(|| json!({"images": images}));
-        if from == "Coordinator" { prompt.text = format!("[Coordinator]: {text}"); }
+        if matches!(from, "Coordinator" | leads::SENDER) { prompt.text = format!("[{from}]: {text}"); }
         if let Some(m) = marker { prompt.text = format!("{}\n\n{m}", prompt.text); }
         let delivered = attempt.deliver(&st.store, &sink, thread_id, from, text, data.as_ref(),
             coordinator::enqueue(&st, &sink, &thread, prompt)).await?;
         if !delivered { return Ok(()); }
     }
-    if from != "Coordinator" && from != "Council" && thread.kind == "worker" {
+    // The message is out, so a failure here only means that the coordinator hears once more.
+    if from != "Council" {
+        let _ = leads::answered(&st.store, thread_id);
+    }
+    if !matches!(from, "Coordinator" | "Council" | leads::SENDER) && thread.kind == "worker" {
         let short: String = text.chars().take(300).collect();
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
     }
@@ -1564,11 +1620,20 @@ async fn stop_and_wait(st: &AppState, thread_id: &str) {
 /// Approve every request still waiting from a running session, as "Approve by itself: Everything"
 /// would have (a delegating coordinator's own requests and reviews' requests excepted).
 pub async fn approve_waiting(st: &Arc<AppState>) {
-    let delegates = st.settings().coordinator_delegates;
     for (tid, iid) in st.store.open_approvals().unwrap_or_default() {
         let Ok(t) = st.store.thread(&tid) else { continue };
         // A review's open requests are the ones Council left for the user's own answer.
-        if (t.kind == "coordinator" && delegates) || worker::is_review(&t) || !is_running(st, &tid).await {
+        if worker::is_review(&t) || !is_running(st, &tid).await {
+            continue;
+        }
+        // Each answer can take a moment, so go by the settings as they are now. Once Everything is turned off, the
+        // rest wait for the user.
+        let now = st.settings();
+        if now.auto_approve != "all" {
+            return;
+        }
+        // Everything never widens a lead (see `leads`), and if in doubt it is one.
+        if t.kind == "coordinator" && now.coordinator_delegates || leads::is_lead(&st.store, &tid).unwrap_or(true) {
             continue;
         }
         let _ = answer(st, &tid, &iid, true, false).await;
@@ -1701,6 +1766,7 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
     for d in st.store.decisions(&thread.project_id)?.iter().filter(|d| d.thread_id == thread.id && d.answer.is_some()).take(5) {
         s.push_str(&format!("- {:.180} → {:.220}\n", d.question, d.answer.as_deref().unwrap_or_default()));
     }
+    s.push_str(&delivery::standing(st, thread));
     s.push_str("\nTests (observed commands only, verify outcomes):\n");
     for it in items.iter().rev().filter(|i| i.kind == "tool" && ["test", "check", "build"].iter().any(|k| i.text.contains(*k))).take(5) {
         s.push_str(&format!("- {:.200} [{}]\n", it.text, it.status.as_deref().unwrap_or("unknown")));
@@ -1811,6 +1877,9 @@ async fn finish_now(st: &Arc<AppState>, sink: &Sink, workers: Workers<'_>, t: Th
     drop(workers);
     web_watch::clean_up(st, &t);
     emit(sink, thread_id, "status", json!({"status": "done", "generation": t.generation, "project_id": t.project_id}));
+    if applied && t.status != "done" {
+        leads::worker_done(st, sink, &t).await;
+    }
     if applied {
         if t.status == "done" {
             coordinator::start_queued(st, sink).await;
@@ -2094,6 +2163,9 @@ mod tests {
     mod cloud_launch_tests;
     mod dispatch_tests;
     mod overflow_tests;
+    mod leads_tests;
+    mod reopen_tests;
+    mod worker_list_tests;
     #[path = "player_reports_tests.rs"]
     mod player_reports_tests;
     use super::*;
@@ -2547,7 +2619,7 @@ done
         stop_and_wait(&st, &t.id).await;
     }
 
-    async fn wait_status(st: &AppState, id: &str, want: &[&str]) -> String {
+    pub(super) async fn wait_status(st: &AppState, id: &str, want: &[&str]) -> String {
         for _ in 0..200 {
             let s = st.store.thread(id).unwrap().status;
             if want.contains(&s.as_str()) {
@@ -2812,9 +2884,9 @@ done
         let (id, path) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
         let ids = std::slice::from_ref(&id);
         let stale = Some(("previous".to_string(), project.reviewer_account_id.clone(), true));
-        assert!(coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "", ids, stale, None).await.is_err());
+        assert!(coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "", ids, stale, None, None, &[]).await.is_err());
         let expected = Some((accounts[0].id.clone(), project.reviewer_account_id.clone(), true));
-        coordinator::chat_send_with(st.clone(), sink, &project.id, "", ids, expected, None).await.unwrap();
+        coordinator::chat_send_with(st.clone(), sink, &project.id, "", ids, expected, None, None, &[]).await.unwrap();
         for (seat, mut rx) in queues {
             let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("missing message") };
             assert_eq!(prompt.images, std::slice::from_ref(&path));
@@ -2824,6 +2896,118 @@ done
             assert_eq!(items[0].data.as_ref().unwrap()["images"][0], id);
             assert!(items[0].text.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_reply_quotes_its_message_and_goes_to_the_seat_that_wrote_it() {
+        let (_dir, st, sink, _, project) = setup(false);
+        let mut input = project_input(&project);
+        let accounts = st.store.accounts().unwrap();
+        input.coordinator_account_id = Some(accounts[0].id.clone());
+        input.reviewer_account_id = Some(accounts[1].id.clone());
+        let project = update_project(&st, &project.id, input.clone()).unwrap();
+        let mut seats = Vec::new();
+        for kind in ["coordinator", "reviewer"] {
+            let seat = coordinator::seat(&st, &project, kind).unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(seat.id.clone(), worker::Registration::fixture(seat.generation, tx));
+            seats.push((seat, rx));
+        }
+        let (second, mut to_second) = seats.pop().unwrap();
+        let (lead, mut to_lead) = seats.pop().unwrap();
+        let say = |t: &Thread, kind: &str, text: &str| st.store.add_item(&t.id, kind, "Justin", text, None, None, None).unwrap().id;
+        let plan = say(&lead, "assistant", "Plan A\nPlan B");
+        let doubt = say(&second, "assistant", "Plan B is risky");
+        let long = say(&lead, "user", &"é".repeat(5000));
+        let token = uuid::Uuid::new_v4().to_string();
+        let send = |text: &'static str, id: String, token: Option<String>| {
+            let (st, sink, project) = (st.clone(), sink.clone(), project.id.clone());
+            async move { coordinator::chat_send_with(st, sink, &project, text, &[], None, token.as_deref(), Some(&id), &[]).await }
+        };
+        fn text(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>) -> String {
+            let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("missing message") };
+            assert!(rx.try_recv().is_err());
+            prompt.text
+        }
+
+        send("the first one", plan.clone(), Some(token.clone())).await.unwrap();
+        let got = text(&mut to_lead);
+        assert!(got.starts_with("[Council] The user is replying to your earlier message of "), "{got}");
+        assert!(got.ends_with(" UTC:\n> Plan A\n> Plan B\n\nTheir reply:\nthe first one"), "{got}");
+        assert!(to_second.try_recv().is_err());
+        // The timeline keeps the user's own words, and what they answered beside them.
+        let row = st.store.items(&lead.id, None).unwrap().pop().unwrap();
+        assert_eq!(row.text, "the first one");
+        assert_eq!(row.data.unwrap()["reply_to"], json!({"id": plan, "from": "Coordinator", "text": "Plan A\nPlan B"}));
+        // The same send can't be repeated as a reply to something else.
+        assert!(send("the first one", doubt.clone(), Some(token)).await.is_err());
+
+        send("why?", doubt.clone(), None).await.unwrap();
+        let got = text(&mut to_second);
+        assert!(got.contains("replying to your earlier message of ") && got.contains("\n> Plan B is risky\n"), "{got}");
+        assert!(to_lead.try_recv().is_err(), "a reply to the second seat doesn't go to the coordinator");
+
+        send("shorter", long, None).await.unwrap();
+        let got = text(&mut to_lead);
+        assert!(got.contains("replying to their own earlier message of ") && got.contains("\n> [cut off here]\n"));
+        assert_eq!(got.matches('é').count(), 4000);
+
+        // Without a second seat its messages stay in the chat. The coordinator gets the reply.
+        input.reviewer_account_id = None;
+        update_project(&st, &project.id, input).unwrap();
+        send("do that", doubt, None).await.unwrap();
+        assert!(text(&mut to_lead).contains("replying to the second seat's earlier message of "));
+
+        // Only messages of this chat: no worker's, no tool calls, nothing deleted.
+        let t = st.store.create_thread(&project.id, "worker", "task", "claude", &accounts[0].id, None, "read_only", "user").unwrap();
+        for id in [say(&t, "assistant", "done"), say(&lead, "tool", "ls"), "gone".to_string()] {
+            assert!(send("x", id, None).await.unwrap_err().to_string().contains("isn't in this chat"));
+        }
+        assert!(to_lead.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_long_message_and_a_dropped_text_file_reach_the_coordinator_whole() {
+        let (_dir, st, sink, _, project) = setup(false);
+        let mut input = project_input(&project);
+        input.coordinator_account_id = Some(st.store.accounts().unwrap()[0].id.clone());
+        let project = update_project(&st, &project.id, input).unwrap();
+        let lead = coordinator::seat(&st, &project, "coordinator").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(lead.id.clone(), worker::Registration::fixture(lead.generation, tx));
+        let mut got = move || {
+            let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("missing message") };
+            prompt.text
+        };
+        let send = |text: String, files: Vec<coordinator::ChatFile>, reply: Option<String>, token: Option<String>| {
+            let (st, sink, id) = (st.clone(), sink.clone(), project.id.clone());
+            async move { coordinator::chat_send_with(st, sink, &id, &text, &[], None, token.as_deref(), reply.as_deref(), &files).await }
+        };
+        let file = |name: &str, text: &str| coordinator::ChatFile { name: name.into(), text: text.into() };
+        let long: String = (0..61_000).map(|n| if n % 80 == 79 { '\n' } else { 'é' }).collect();
+
+        send(long.clone(), vec![], None, None).await.unwrap();
+        assert_eq!(got(), long);
+
+        // Dropped with nothing typed. The timeline keeps the name and size, not the text.
+        let token = uuid::Uuid::new_v4().to_string();
+        send(String::new(), vec![file("Hearth\nwood.txt", &long)], None, Some(token.clone())).await.unwrap();
+        let text = got();
+        assert!(text.starts_with("[Council] The user attached the text file \"Hearth wood.txt\"") && text.contains(&long), "{}", &text[..200]);
+        let row = st.store.items(&lead.id, None).unwrap().pop().unwrap();
+        assert_eq!((row.text.as_str(), &row.data.as_ref().unwrap()["files"]), ("", &json!([{"name": "Hearth wood.txt", "chars": 61_000}])));
+        assert!(send(String::new(), vec![file("other.txt", "x")], None, Some(token)).await.is_err(), "one send, one set of files");
+
+        // A reply carries its file too, and quoting a message that was only a file names the file.
+        send("use this".into(), vec![file("a.md", "alpha"), file("b.md", "beta")], Some(row.id), None).await.unwrap();
+        let text = got();
+        assert!(text.contains("\n> [with the file Hearth wood.txt]\n\nTheir reply:\nuse this\n\n[Council]"), "{text}");
+        assert!(text.contains("\nalpha\n") && text.contains("\nbeta\n"));
+
+        // The limit counts the files.
+        let over = send("x".into(), vec![file("big.txt", &"x".repeat(crate::chats::MAX_PROMPT_CHARS))], None, None).await;
+        assert!(over.unwrap_err().to_string().contains("too long"));
+        assert!(send("x".into(), vec![file("none.txt", " ")], None, None).await.is_err());
     }
 
     #[tokio::test]
@@ -2846,7 +3030,7 @@ done
         let (one, path) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
         let (two, _) = crate::visuals::add_chat_image(&st, b"GIF89a2").unwrap();
         let ids = [one.clone(), two.clone()];
-        let send = |images| coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "caption", images, None, Some(&token));
+        let send = |images| coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "caption", images, None, Some(&token), None, &[]);
         let reversed = [two, one];
         assert!(send(&ids).await.is_err());
         let view = coordinator::chat_view(&st, &project.id, Some(40), None).await.unwrap();
@@ -2967,11 +3151,20 @@ done
         let c = coordinator::seat(&st, &proj, "coordinator").unwrap();
         st.store.set_thread_session(&c.id, Some("sess-1")).unwrap();
         st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
-        crate::chats::set_limit(&st, &sink, &claude.id, true, Some(crate::store::now_ms() / 1000 + 3600));
+        let reset = crate::store::now_ms() / 1000 + 3600;
+        crate::chats::set_limit(&st, &sink, &claude.id, true, Some(reset));
+        // The only other account is out as well, for longer.
+        let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        crate::chats::set_limit(&st, &sink, &codex.id, true, Some(reset + 3600));
+        let shown = || async { serde_json::to_value(coordinator::chat_view(&st, &proj.id, Some(50), None).await.unwrap().out_of_usage).unwrap() };
+        assert_eq!(shown().await["until"], reset * 1000, "the chat says when it is back");
         coordinator::on_status(&st, &sink, &StatusChange { thread_id: c.id.clone(), old: "working".into(), new: "usage_limit".into(), request: None }).await;
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
         heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
         assert!(!is_running(&st, &c.id).await, "nothing starts on an account at its limit");
         assert_eq!(st.store.coordinator_notes().unwrap().len(), 1, "it still has to be told to go on");
+        let told = st.store.items(&c.id, None).unwrap().iter().filter(|i| i.kind == "system" && i.text.contains("no other account can take over")).count();
+        assert_eq!(told, 1, "said once");
         // The reset passes. No new reading comes, because nothing runs on this account.
         {
             let mut l = st.limits.lock().unwrap();
@@ -2979,12 +3172,254 @@ done
             e.limited_at = Some(crate::store::now_ms() - 7_200_000);
             e.resets_at = Some(crate::store::now_ms() / 1000 - 1);
         }
+        assert!(shown().await.is_null());
         heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
         let items = st.store.items(&c.id, None).unwrap();
         assert!(items.iter().any(|i| i.kind == "note" && i.text.contains("continue where you left off")));
         assert!(st.store.coordinator_notes().unwrap().is_empty());
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
         let _ = stop(&st, &c.id).await;
+    }
+
+    /// A coordinator on Claude that was used before, and the account it can move to.
+    fn coordinator_with_spare() -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project, Thread, Account) {
+        let (t, st, sink, ev, proj) = setup(false);
+        let accounts = st.store.accounts().unwrap();
+        let claude = accounts.iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+        let spare = accounts.iter().find(|a| a.kind == BackendKind::Codex).unwrap().clone();
+        let mut input = project_input(&proj);
+        input.coordinator_account_id = Some(claude.id.clone());
+        let proj = update_project(&st, &proj.id, input).unwrap();
+        let c = coordinator::seat(&st, &proj, "coordinator").unwrap();
+        st.store.set_thread_session(&c.id, Some("sess-1")).unwrap();
+        crate::chats::set_limit(&st, &sink, &claude.id, true, Some(crate::store::now_ms() / 1000 + 3600));
+        (t, st, sink, ev, proj, c, spare)
+    }
+
+    async fn end(st: &AppState, id: &str) {
+        stop_and_wait(st, id).await;
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_out_of_usage_moves_to_an_account_that_has_some() {
+        let (_t, st, sink, ev, proj, c, spare) = coordinator_with_spare();
+        st.store.add_item(&c.id, "user", "Justin", "Build the crafting page", None, None, None).unwrap();
+        st.store.add_item(&c.id, "assistant", "Claude", "I started thread 7 on it.", None, None, None).unwrap();
+        st.store.add_item(&c.id, "user", "Justin", "Also add a search box", None, None, None).unwrap();
+        st.store.add_item(&c.id, "note", "Council", "[Council] Thread 7 finished", None, None, None).unwrap();
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        // With the heartbeat off nothing else would come back to it.
+        st.settings.write().unwrap().heartbeat_minutes = 0;
+        coordinator::note(&st, &sink, &proj.id, "[Council] Thread 8 finished".into()).await;
+        assert!(coordinator::chat_view(&st, &proj.id, None, None).await.unwrap().out_of_usage.is_none(), "another account can take over");
+        coordinator::on_status(&st, &sink, &StatusChange { thread_id: c.id.clone(), old: "working".into(), new: "usage_limit".into(), request: None }).await;
+        for _ in 0..200 {
+            let now = st.store.thread(&c.id).unwrap();
+            if now.account_id.as_ref() == Some(&spare.id) && now.session_id.is_some() && ["working", "waiting_for_you", "idle"].contains(&now.status.as_str()) { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let now = st.store.thread(&c.id).unwrap();
+        coordinator::settle_summary(&st, &now);
+        assert_eq!((now.account_id.as_deref(), now.backend.as_str()), (Some(spare.id.as_str()), "codex"));
+        assert_eq!(st.store.project(&proj.id).unwrap().coordinator_account_id.as_ref(), Some(&spare.id), "Seats shows it, and the user's next message goes there");
+        assert!(ev.lock().unwrap().iter().any(|(n, _)| n == "projects-changed"));
+        assert!(st.store.coordinator_notes().unwrap().is_empty(), "the summary and the waiting news were taken");
+        let items = st.store.items(&c.id, None).unwrap();
+        assert!(items.iter().any(|i| i.kind == "system" && i.text.contains("Claude is out of usage, so Council moved the coordinator to ChatGPT")));
+        assert!(items.iter().any(|i| i.kind == "note" && i.text.contains("Thread 8 finished")));
+        assert!(!items.iter().any(|i| i.kind == "note" && (i.text.contains("taking over") || i.text.contains("which is over now"))), "the chat doesn't repeat itself");
+        end(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn the_new_coordinator_session_starts_with_the_chat() {
+        let (_t, st, sink, _ev, proj, c, _) = coordinator_with_spare();
+        for n in 0..60 {
+            st.store.add_item(&c.id, "user", "Justin", &format!("old {n} {}", "x".repeat(900)), None, None, None).unwrap();
+        }
+        st.store.add_item(&c.id, "assistant", "Claude", "I started thread 7 on it.", None, None, None).unwrap();
+        st.store.add_item(&c.id, "user", "Justin", "Also add a search box", Some(&json!({"files": [{"name": "wishes.md", "chars": 9}]})), None, None).unwrap();
+        st.store.add_item(&c.id, "tool", "mcp", "spawn_worker search", None, Some("ok"), None).unwrap();
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        coordinator::hold_plain(&st, &proj.id, "[Council] Thread 8 finished".into());
+        let c = st.store.thread(&c.id).unwrap();
+        assert!(seat_move::go(&st, &sink, &c).await.unwrap());
+        assert!(!seat_move::go(&st, &sink, &c).await.unwrap(), "a second pass that saw the same coordinator does nothing");
+        // Also after a restart, the summary goes ahead of news that is older.
+        *st.pending_notes.lock().unwrap() = coordinator::restore(&st.store);
+        let waiting = st.store.coordinator_notes().unwrap();
+        assert_eq!(waiting.len(), 2);
+        assert!(seat_move::is_summary(&waiting[1].text));
+        let mut rx = capture(&st, &st.store.thread(&c.id).unwrap()).await;
+        // The user's message takes it along, whoever comes first.
+        coordinator::chat_send(st.clone(), sink.clone(), &proj.id, "Are you there?").await.unwrap();
+        let Cmd::Send(sent) = rx.try_recv().unwrap() else { panic!() };
+        let text = &sent.text;
+        let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part} is missing in {text}"));
+        assert!(at("taking over") < at("Thread 8 finished") && at("Thread 8 finished") < at("Are you there?"));
+        assert_eq!(text.matches("Are you there?").count(), 1);
+        for part in ["Coordinator: I started thread 7", "Justin: Also add a search box [with the text file wishes.md", "tool call: spawn_worker search [ok]", "Earlier messages are left out", "cut off in the middle"] {
+            assert!(text.contains(part), "{part} is missing in {text}");
+        }
+        assert!(!text.contains("old 0 ") && text.chars().count() < 30_000);
+    }
+
+    /// Its workers use the same account, so it can run out while the coordinator does nothing.
+    #[tokio::test]
+    async fn an_idle_coordinator_moves_once_there_is_news() {
+        let (_t, st, sink, _ev, proj, c, spare) = coordinator_with_spare();
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        assert_ne!(st.store.thread(&c.id).unwrap().account_id.as_ref(), Some(&spare.id), "nothing to do yet");
+        let w = st.store.create_thread(&proj.id, "crafting", "task", "codex", &spare.id, None, "read_only", "user").unwrap();
+        assert!(st.store.set_turn_status(&w.id, w.generation, "idle", None, Some("turn-1")).unwrap());
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        assert_eq!(st.store.thread(&c.id).unwrap().account_id.as_ref(), Some(&spare.id));
+        let news = format!("Thread {} finished", w.number);
+        assert!(st.store.items(&c.id, None).unwrap().iter().any(|i| i.kind == "note" && i.text.contains(&news)), "the news that woke it isn't lost on the way");
+        end(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_stays_when_paused_or_changed_by_the_user() {
+        let (_t, st, sink, _ev, proj, c, spare) = coordinator_with_spare();
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        let seen = st.store.thread(&c.id).unwrap();
+        // The user picked another account while Council was at it.
+        let mut input = project_input(&proj);
+        input.coordinator_account_id = Some(spare.id.clone());
+        update_project(&st, &proj.id, input).unwrap();
+        assert!(!seat_move::go(&st, &sink, &seen).await.unwrap());
+        assert!(st.store.coordinator_notes().unwrap().is_empty());
+        assert_eq!(st.store.thread(&c.id).unwrap().generation, seen.generation, "nothing half done");
+        update_project(&st, &proj.id, project_input(&proj)).unwrap();
+        st.store.conn().execute("INSERT INTO project_pauses(project_id,since) VALUES(?1,1)", [&proj.id]).unwrap();
+        coordinator::hold_plain(&st, &proj.id, "[Council] Thread 8 finished".into());
+        coordinator::wake(&st, &sink, &seen).await;
+        assert_eq!(st.store.thread(&c.id).unwrap().account_id, seen.account_id);
+    }
+
+    /// A coordinator process that only collects what it is sent.
+    async fn capture(st: &AppState, c: &Thread) -> tokio::sync::mpsc::UnboundedReceiver<Cmd> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(c.id.clone(), worker::Registration::fixture(c.generation, tx));
+        rx
+    }
+
+    /// Pictures go along once each, and a message that the user was told had failed doesn't.
+    #[tokio::test]
+    async fn the_summary_has_the_right_pictures_and_no_failed_message() {
+        let (_t, st, sink, _ev, proj, c, _) = coordinator_with_spare();
+        let (a, first) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        let (b, second) = crate::visuals::add_chat_image(&st, b"GIF89a2").unwrap();
+        st.store.add_item(&c.id, "user", "Justin", "Make it look like this", Some(&json!({"images": [a]})), None, None).unwrap();
+        st.store.add_item(&c.id, "user", "Justin", "Start a worker for the map", None, Some("failed"), None).unwrap();
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        assert!(seat_move::go(&st, &sink, &st.store.thread(&c.id).unwrap()).await.unwrap());
+        let mut rx = capture(&st, &st.store.thread(&c.id).unwrap()).await;
+        coordinator::chat_send_with(st.clone(), sink.clone(), &proj.id, "and this", &[b], None, None, None, &[]).await.unwrap();
+        let Cmd::Send(p) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(p.images, vec![second, first]);
+        assert!(p.text.contains("Make it look like this") && !p.text.contains("Start a worker for the map"), "{}", p.text);
+    }
+
+    /// The new account's program starts and dies before it has a session.
+    #[tokio::test]
+    async fn the_summary_survives_a_start_that_dies() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, st, sink, _ev, proj, c, _) = coordinator_with_spare();
+        let sh = t.path().join("codex-dies.sh");
+        std::fs::write(&sh, format!("#!/bin/sh\ncase \"$1 $2\" in 'features list'|'mcp list') exec {} \"$@\";; --version*) echo codex-cli 1.0;; esac\necho boom >&2\nexit 1\n", fake("fake_codex_appserver.py"))).unwrap();
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        st.settings.write().unwrap().codex_path = sh.to_string_lossy().into_owned();
+        st.store.add_item(&c.id, "user", "Justin", "Build the crafting page", None, None, None).unwrap();
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        coordinator::wake(&st, &sink, &c).await;
+        for _ in 0..200 {
+            if !is_running(&st, &c.id).await { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let now = st.store.thread(&c.id).unwrap();
+        assert_ne!(now.account_id, c.account_id, "it moved");
+        assert!(now.session_id.is_none());
+        assert_eq!(st.store.coordinator_notes().unwrap().iter().filter(|n| seat_move::is_summary(&n.text)).count(), 1, "kept, also for a restart");
+        // Whichever comes next takes it: another start, or here the user's message.
+        let mut rx = capture(&st, &now).await;
+        coordinator::chat_send(st.clone(), sink.clone(), &proj.id, "Are you there?").await.unwrap();
+        let Cmd::Send(p) = rx.try_recv().unwrap() else { panic!() };
+        assert!(p.text.contains("Build the crafting page"), "{}", p.text);
+        st.workers.lock().await.remove(&c.id);
+        st.settings.write().unwrap().codex_path = fake("fake_codex_appserver.py");
+        st.store.set_thread_status(&c.id, "failed", None).unwrap();
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        assert!(is_running(&st, &c.id).await, "started again by itself");
+        wait_status(&st, &c.id, &["working", "waiting_for_you", "idle"]).await;
+        for _ in 0..200 {
+            coordinator::settle_summary(&st, &st.store.thread(&c.id).unwrap());
+            if st.store.coordinator_notes().unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(st.store.coordinator_notes().unwrap().is_empty(), "arrived");
+        end(&st, &c.id).await;
+    }
+
+    /// A heartbeat pass can hold a reading of the coordinator from before it moved.
+    #[tokio::test]
+    async fn an_old_reading_does_not_settle_the_summary() {
+        for old in ["idle", "usage_limit"] {
+            let (_t, st, sink, _ev, proj, c, _) = coordinator_with_spare();
+            st.store.set_thread_status(&c.id, old, None).unwrap();
+            let seen = st.store.thread(&c.id).unwrap();
+            assert!(seat_move::go(&st, &sink, &seen).await.unwrap());
+            let mut rx = capture(&st, &st.store.thread(&c.id).unwrap()).await;
+            coordinator::chat_send(st.clone(), sink.clone(), &proj.id, "Are you there?").await.unwrap();
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Send(_))));
+            // The new session is still starting.
+            st.store.set_thread_status(&c.id, "starting", None).unwrap();
+            let kept = || st.store.coordinator_notes().unwrap().iter().filter(|n| seat_move::is_summary(&n.text)).count();
+            assert!(!coordinator::settle_summary(&st, &seen), "{old}: not sent again");
+            assert!(!coordinator::has_notes(&st, &proj.id), "{old}: not sent again");
+            assert_eq!(kept(), 1, "{old}: kept until the session works");
+            st.store.set_thread_session(&c.id, Some("new")).unwrap();
+            st.store.set_thread_status(&c.id, "working", None).unwrap();
+            assert!(!coordinator::settle_summary(&st, &seen));
+            assert_eq!(kept(), 0, "{old}: arrived");
+        }
+    }
+
+    /// Council never starts a coordinator that nobody has used, or an idle one with the heartbeat off.
+    #[tokio::test]
+    async fn an_unused_coordinator_or_one_without_heartbeat_stays() {
+        for unused in [true, false] {
+            let (_t, st, sink, _ev, proj, c, _) = coordinator_with_spare();
+            if unused { st.store.set_thread_session(&c.id, None).unwrap(); } else { st.settings.write().unwrap().heartbeat_minutes = 0; }
+            coordinator::hold_plain(&st, &proj.id, "[Council] Thread 8 finished".into());
+            coordinator::wake(&st, &sink, &c).await;
+            assert!(!is_running(&st, &c.id).await);
+            assert_eq!(st.store.thread(&c.id).unwrap().account_id, c.account_id);
+        }
+    }
+
+    /// The user writes at any moment of the move: the message arrives, in a session that has the summary.
+    #[tokio::test]
+    async fn a_message_during_the_move_arrives() {
+        let one = |delay: u64| async move {
+            let (_t, st, sink, _ev, proj, c, spare) = coordinator_with_spare();
+            st.store.add_item(&c.id, "user", "Justin", "Build the crafting page", None, None, None).unwrap();
+            st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+            let seen = st.store.thread(&c.id).unwrap();
+            let seats = Some((seen.account_id.clone().unwrap(), None, false));
+            let sent = async {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                // The page still shows the old account for a moment.
+                let seats = seats.filter(|_| st.store.project(&proj.id).unwrap().coordinator_account_id == seen.account_id);
+                coordinator::chat_send_with(st.clone(), sink.clone(), &proj.id, "Also a search box", &[], seats, None, None, &[]).await
+            };
+            let (_, r) = tokio::join!(coordinator::wake(&st, &sink, &seen), sent);
+            r.unwrap_or_else(|e| panic!("sent after {delay} ms: {e:#}"));
+            assert_eq!(st.store.thread(&c.id).unwrap().account_id.as_ref(), Some(&spare.id));
+            end(&st, &c.id).await;
+        };
+        for delay in [1, 10, 20, 30, 45, 60, 90, 150] { one(delay).await; }
     }
 
     #[test]
@@ -3134,7 +3569,7 @@ done
         for (n, id) in ids.iter().enumerate() {
             let task = format!("cloud-thread-{n}");
             assert_eq!(calls.matches(&format!("{task} always-busy")).count(), 4);
-            let summary = list.as_array().unwrap().iter().find(|r| r["id"] == *id).unwrap();
+            let summary = list["workers"].as_array().unwrap().iter().find(|r| r["id"] == *id).unwrap();
             let detail: Value = serde_json::from_str(&call(&st, &grant, "read_worker", &json!({"id": id})).await.unwrap()).unwrap();
             for row in [summary, &detail] {
                 assert_eq!(row["cloud_task"], task);
@@ -3337,7 +3772,7 @@ done
         assert!(changes(&st, &th.id).unwrap_err().to_string().contains("cloud worker"));
     }
 
-    fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
+    pub(super) fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
         NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
     }
@@ -3984,7 +4419,7 @@ done
                 repos: [("another-project".to_string(), "~/elsewhere".to_string())].into(),
             }];
         }
-        crate::devices::set(&st.settings().devices, &st.paths.runtime);
+        crate::devices::add(st.settings().devices[0].clone());
         let mut n = new(&proj, &st, BackendKind::Claude, "Hero sprite");
         n.visual = true;
         let e = start_thread(st.clone(), sink.clone(), n).await.unwrap_err();

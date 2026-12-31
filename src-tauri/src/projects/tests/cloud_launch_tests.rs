@@ -245,6 +245,29 @@ async fn finished_cloud_work_that_cant_push_reaches_github_from_its_patch() {
     assert_eq!(git::git(&origin, &["rev-parse", "refs/heads/codex/work"]).unwrap().trim(), pushed);
 }
 
+/// A worker that stopped to ask about its design was told to commit and push at once, before anyone
+/// could answer, and then reported as work that never reached GitHub.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_worker_that_asks_first_is_not_told_to_push() {
+    let (_d, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    enable_handoffs(&st, &t.id);
+    delivery::enrol(&st.store, &t, &json!({"enrol": true})).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    st.workers.lock().await.insert(t.id.clone(), worker::Registration::fixture(t.generation, tx));
+    let told = || texts(&st, &t.id).iter().filter(|x| x.contains("isn't on GitHub") || x.contains("never reached GitHub")).count();
+
+    st.store.add_item(&t.id, "assistant", "Codex", "1. A title\n2. Five lines\n\n**Should it be for users or for developers?**", None, None, None).unwrap();
+    completed_turn(&st, &t);
+    for _ in 0..3 { autopilot::advance(&st, &sink, &t.id).await; }
+    assert_eq!(told(), 0, "{:?}", texts(&st, &t.id));
+
+    // Once it says that it is finished, or just stops, its branch is still asked for.
+    st.store.add_item(&t.id, "assistant", "Codex", "Why not push?\nCOUNCIL_READY: 1111111111111111111111111111111111111111", None, None, None).unwrap();
+    completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!(told(), 1, "{:?}", texts(&st, &t.id));
+}
+
 /// Every start used to wait for a cloud launch's download from GitHub, and a second cloud launch
 /// kept its coordinator waiting too.
 #[tokio::test(flavor = "multi_thread")]
@@ -383,4 +406,113 @@ async fn a_launch_goes_back_to_the_queue_in_one_step() {
     assert!(back.await.unwrap());
     drop(one);
     until("the launch", || st.store.thread(&t.id).unwrap().status == "cloud_pending").await;
+}
+
+/// Pausing while a cloud worker's checkout is still being prepared: nothing was asked of Claude yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_during_a_cloud_launch_keeps_the_work_queued() {
+    let (_d, st, sink, proj) = web_fixture();
+    let one = st.cloud_start.clone().try_lock_owned().unwrap();
+    let mut req = new(&proj, &st, BackendKind::Claude, "x");
+    req.cloud = true;
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    let claimed = {
+        let _pass = st.queue_lock.lock().await;
+        assert!(crate::optimization::admission::claim(&st, &t).unwrap());
+        claim_cloud_launch(&st, &t).unwrap().unwrap()
+    };
+    pause::pause(&st, &sink, &proj.id, Some("stop")).await.unwrap();
+    let e = run_cloud_launch(&st, &sink, claimed).await;
+    drop(one);
+    let paused = st.store.thread(&t.id).unwrap();
+    pause::resume(&st, &sink, &proj.id).await.unwrap();
+    for _ in 0..20 {
+        heartbeat::tick(&st, &sink, now_ms(), false).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after = st.store.thread(&t.id).unwrap();
+    let notes = format!("{:?}", st.pending_notes.lock().unwrap());
+    assert!(paused.status == "queued" && after.status == "cloud_pending", "paused: {} ({:?}); after the resume: {} ({:?}); launch said {e:?}; coordinator notes {notes}", paused.status, paused.error, after.status, after.error);
+}
+
+/// The same for Codex: before Council registers the launch, and just before its CLI is started.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_during_a_codex_launch_keeps_the_work_queued() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, sink, proj) = web_fixture();
+    let (early, _) = queued_cloud_worker(&st, &proj, "codex/dm-1-early");
+    st.store.conn().execute("UPDATE threads SET cloud_phase='pending',started_at=NULL WHERE id=?1", [&early.id]).unwrap();
+    let claimed = claim_cloud_launch(&st, &early).unwrap().unwrap();
+    pause::pause(&st, &sink, &proj.id, None).await.unwrap();
+    run_cloud_launch(&st, &sink, claimed).await.unwrap();
+    assert_eq!(st.store.thread(&early.id).unwrap().status, "queued", "{:?}", texts(&st, &early.id));
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&early.id]).unwrap();
+    pause::resume(&st, &sink, &proj.id).await.unwrap();
+
+    let (late, codex) = new_cloud_worker(&st, &proj, "codex/dm-2-late");
+    st.store.conn().execute("UPDATE threads SET status='queued' WHERE id=?1", [&late.id]).unwrap();
+    assert!(queue::stage(&st, &sink, &st.store.thread(&late.id).unwrap()).unwrap());
+    st.store.conn().execute("UPDATE threads SET status='starting' WHERE id=?1", [&late.id]).unwrap();
+    let (launcher, slow, log) = (d.path().join("launcher"), d.path().join("codex-slow"), d.path().join("asked"));
+    fake_launcher(&launcher);
+    std::fs::write(&slow, format!("#!/bin/sh\ncase \"$*\" in *build*) echo task >> {0};; *) touch {0}.probe; sleep 1;; esac\nexec \"{1}\" \"$@\"\n", log.display(), fake("fake_codex_cloud.sh"))).unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = worker::CloudLaunch { program: slow, account: codex, cwd: launcher, env: None, model: None };
+    worker::spawn_cloud(st.clone(), sink.clone(), late.id.clone(), late.generation, launch, Some("build the thing".into()), true).await.unwrap();
+    let probe = d.path().join("asked.probe");
+    until("the probe", || probe.exists()).await;
+    pause::pause(&st, &sink, &proj.id, None).await.unwrap();
+    until("the launch to stop", || st.store.thread(&late.id).unwrap().status == "failed").await;
+    until("it to be cleaned up", || st.workers.try_lock().is_ok_and(|w| !w.contains_key(&late.id))).await;
+    cloud_rescue::requeue_refused(&st, &sink).await;
+    assert_eq!(st.store.thread(&late.id).unwrap().status, "queued", "{:?}", texts(&st, &late.id));
+    assert!(!log.exists(), "Codex was asked for a task in a paused project");
+    assert_eq!(cloud_capacity::account_hold(&st, late.account_id.as_deref().unwrap()), None, "no refusal by Codex");
+}
+
+/// The pause comes while the repository is being downloaded for the launch, the long part of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_while_the_repository_is_downloaded_keeps_the_work_queued() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, sink, proj) = web_fixture();
+    let root = d.path();
+    let real = st.settings().gh_path.clone();
+    let wrap = root.join("gh-slow");
+    std::fs::write(&wrap, format!("#!/bin/sh\ncase \"$1 $2\" in 'repo clone') [ -e {0}/cloning ] || {{ touch {0}/cloning; sleep 1; }};; esac\nexec \"{real}\" \"$@\"\n", root.display())).unwrap();
+    std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+    let mut req = new(&proj, &st, BackendKind::Claude, "x");
+    req.cloud = true;
+    let begin = start_thread(st.clone(), sink.clone(), req);
+    let stop = async {
+        until("the download", || root.join("cloning").exists()).await;
+        pause::pause(&st, &sink, &proj.id, Some("stop")).await.unwrap();
+    };
+    let (said, _) = tokio::join!(begin, stop);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = st.store.threads(Some(&proj.id)).unwrap().into_iter().find(|t| t.cloud).unwrap();
+    assert_eq!(t.status, "queued", "{:?}; {:?}", t.error, said.err());
+    pause::resume(&st, &sink, &proj.id).await.unwrap();
+    until("the launch", || st.store.thread(&t.id).unwrap().status == "cloud_pending").await;
+}
+
+/// The same while Codex's own checkout is prepared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_while_the_codex_checkout_is_prepared_keeps_the_work_queued() {
+    let (_d, mut st, sink, proj) = web_fixture();
+    Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
+    let (t, _) = queued_cloud_worker(&st, &proj, "codex/dm-1-fetch");
+    st.store.conn().execute("UPDATE threads SET cloud_phase='pending',started_at=NULL WHERE id=?1", [&t.id]).unwrap();
+    let claimed = claim_cloud_launch(&st, &t).unwrap().unwrap();
+    let preparing = cloud::PREPARING.lock().await;
+    let stop = async {
+        // It is past its first look at the pause once it has said this, and waits for the checkout.
+        until("the request", || texts(&st, &t.id).iter().any(|t| t.starts_with("Requesting"))).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        pause::pause(&st, &sink, &proj.id, None).await.unwrap();
+        drop(preparing);
+    };
+    let (said, _) = tokio::join!(run_cloud_launch(&st, &sink, claimed), stop);
+    said.unwrap();
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "queued", "{:?}", texts(&st, &t.id));
 }

@@ -1,12 +1,17 @@
 <script lang="ts">
   import { app } from "./state.svelte";
   import { chat } from "./chat.svelte";
-  import { projects, workerStatus, cloudListDetail, elapsed } from "./projects.svelte";
-  import { byNeed, isFinished, isReviewer, reviewTitle } from "./reviewers";
+  import { projects, cloudListDetail, elapsed } from "./projects.svelte";
+  import { isRunning } from "./features";
+  import { byNeed, isFinished } from "./reviewers";
   import BackendMark from "./BackendMark.svelte";
   import PendingApprovals from "./PendingApprovals.svelte";
-  import { api, isRemote } from "./api.svelte";
+  import { api, isRemote, remoteState, type WorkerRow } from "./api.svelte";
   import { isCodexHistory } from "./codexHistory";
+  import { replyTime } from "./replyTime";
+  import { workItems } from "./workers/work";
+  import { activeRows, observationTime } from "./workers/active.svelte";
+  import WorkerIcon from "./workers/WorkerIcon.svelte";
 
   const devices = $derived(app.settings?.devices ?? []);
   const where = $derived(app.settings?.default_device ?? "");
@@ -18,108 +23,186 @@
       app.error = String(e);
     }
   }
-  const deviceOf = (wt: string | null | undefined) => (wt?.startsWith("@") ? wt.slice(1).split(":")[0] : null);
 
-  const KINDS = [["all", "All"], ["workers", "Workers"], ["reviewers", "Reviewers"]] as const;
-  type Kind = (typeof KINDS)[number][0];
-  let kind = $state<Kind>((() => { try { return KINDS.find(([k]) => k === localStorage.getItem("council.workerKind"))?.[0] ?? "all"; } catch { return "all"; } })());
-  function show(k: Kind) {
-    kind = k;
-    try { localStorage.setItem("council.workerKind", k); } catch { /* not kept */ }
-  }
   const openProject = $derived(app.view.kind === "project" ? app.view.id : app.view.kind === "thread" ? app.view.projectId : null);
-  const numbers = $derived(new Map(projects.workers.map((w) => [w.thread.id, w.thread.number])));
-  const sorted = $derived(projects.workers.map((w) => ({ w, review: isReviewer(w.thread), finished: isFinished(w) })).sort((a, b) => byNeed(a.w, b.w)));
-  const shown = $derived(kind === "all" ? sorted : sorted.filter((r) => r.review === (kind === "reviewers")));
-  // The open project's workers first. Selection only partitions the already sorted snapshot.
-  const rows = $derived.by(() => {
-    if (!openProject) return shown;
-    const first: typeof shown = [], rest: typeof shown = [];
-    for (const row of shown) (row.w.thread.project_id === openProject ? first : rest).push(row);
-    return first.concat(rest);
-  });
-  const current = $derived(rows.filter((r) => !r.finished));
-  const finished = $derived(rows.filter((r) => r.finished).sort((a, b) => +(b.w.thread.project_id === openProject) - +(a.w.thread.project_id === openProject) || (b.w.thread.updated_at ?? 0) - (a.w.thread.updated_at ?? 0)));
-  const count = (k: Kind) => sorted.filter((r) => !r.finished && (k === "all" || r.review === (k === "reviewers"))).length;
   const activeThread = $derived(app.view.kind === "thread" ? app.view.id : null);
+  const today = $derived(new Date(chat.now).toDateString());
+  let details = $state(false);
+
+  // Reopening the Remote connection doesn't confirm the state of a worker.
+  // Wait for the project store to replace the snapshot we saw offline with one
+  // it requested after the gap.
+  let offlineRows = $state.raw<WorkerRow[] | null>(null);
+  $effect.pre(() => {
+    if (remoteState.offline) offlineRows = projects.workers;
+    else if (offlineRows !== projects.workers) offlineRows = null;
+  });
+  const connected = $derived(!remoteState.offline && offlineRows !== projects.workers && !projects.workersStale);
+
+  // This pane spans projects. Resolve reviewer numbers only within their own
+  // project. The clock updates ages on the visible page, never the whole list.
+  const rows = $derived.by(() => {
+    const grouped = new Map<string, WorkerRow[]>();
+    for (const row of projects.workers) {
+      const id = row.thread.project_id;
+      if (!grouped.has(id)) grouped.set(id, []);
+      grouped.get(id)!.push(row);
+    }
+    const now = observationTime();
+    return [...grouped].flatMap(([id, workers]) => {
+      const byId = new Map(workers.map(w => [w.thread.id, w]));
+      const shared = activeRows(id);
+      const items = shared ? [...shared.values()].filter(item => byId.has(item.id)) : workItems(id, workers, null, now, connected);
+      return items.map(item => {
+        const w = byId.get(item.id)!;
+        const of = item.reviewOf ? byId.get(item.reviewOf)?.thread.number : undefined;
+        return { w, item, of, finished: item.archived || (isFinished(w) && item.finished) };
+      });
+    });
+  });
+  type Row = (typeof rows)[number];
+  const first = (a: Row, b: Row) => +(b.w.thread.project_id === openProject) - +(a.w.thread.project_id === openProject);
+  const live = $derived(rows.filter(r => !r.finished).sort((a, b) => first(a, b) || byNeed(a.w, b.w)));
+  const running = $derived(live.filter(r => isRunning(r.w.thread)));
+  // What waits, stopped or needs you is in the feature list. Here it is folded away.
+  const resting = $derived(live.filter(r => !isRunning(r.w.thread)));
+  const finished = $derived(rows.filter(r => r.finished).sort((a, b) =>
+    first(a, b) || (b.w.thread.updated_at ?? 0) - (a.w.thread.updated_at ?? 0)));
+  const selected = (r: Row) => r.item.id === activeThread && r.w.thread.project_id === openProject;
+  let openResting = $state((() => { try { return localStorage.getItem("council.notRunning") === "open"; } catch { return false; } })());
+  function toggleResting() {
+    openResting = !openResting;
+    try { localStorage.setItem("council.notRunning", openResting ? "open" : ""); } catch { /* not kept */ }
+  }
   let openFinished = $state<boolean | null>(null);
-  const showFinished = $derived(openFinished ?? finished.some((r) => r.w.thread.id === activeThread));
+  const showFinished = $derived(openFinished ?? finished.some(selected));
+
+  // Follow the selected thread by default. Manual paging survives incoming
+  // worker snapshots but resets on a new selection.
+  const PAGE = 12;
+  const scope = $derived({ openProject, activeThread });
+  type Page = { scope: typeof scope; start: number };
+  let activePage = $state.raw<Page | null>(null);
+  let restingPage = $state.raw<Page | null>(null);
+  let finishedPage = $state.raw<Page | null>(null);
+  function page(list: Row[], request: Page | null) {
+    const start = request?.scope === scope
+      ? Math.min(request.start, Math.max(0, Math.floor((list.length - 1) / PAGE) * PAGE))
+      : Math.max(0, Math.floor(list.findIndex(selected) / PAGE) * PAGE);
+    return { start, total: list.length, items: list.slice(start, start + PAGE) };
+  }
+  const active = $derived(page(running, activePage));
+  const waiting = $derived(page(resting, restingPage));
+  const past = $derived(page(finished, finishedPage));
 </script>
 
+{#if openProject && !isRemote}
+  {#key openProject}<PendingApprovals projectId={openProject} />{/key}
+{/if}
+{#snippet card(r: Row)}
+  {@const { w, item, of } = r}
+  {@const t = w.thread}
+  {@const event = replyTime(item.eventAt, today)}
+  {@const updated = replyTime(item.updated, today)}
+  {@const codexCloud = t.cloud && t.backend === "codex"}
+  <!-- A local CLI message such as a busy response isn't provider activity. -->
+  {@const activity = codexCloud ? event && t.cloud_monitor?.last_activity === item.eventAt && t.cloud_monitor?.activity : item.activity}
+  <button class="ghost wrow" class:on={selected(r)} aria-current={selected(r) ? "true" : undefined}
+    title={event ? `Last confirmed event ${event.full}` : updated ? `Updated ${updated.full}` : undefined}
+    style:--tone={item.tone} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: t.project_id })}>
+    <span class="symbol"><WorkerIcon name={item.icon} size={15} /></span>
+    <span class="row headline">
+      <span class="num">T{item.number}</span>
+      <strong class="name">{item.cloud ? "☁ " : ""}{item.title}</strong>
+    </span>
+    <span class="status">
+      <strong>{item.label}</strong>{#if item.detail && item.detail !== item.label}{` · ${item.detail}`}{/if}
+    </span>
+    {#if details}
+      {#if activity && activity !== item.detail}<span class="muted activity">{activity}</span>{/if}
+      {#if event}
+        <span class="muted small">Last confirmed event <time title={event.full} datetime={event.iso}>{event.short}</time></span>
+      {/if}
+      {#if codexCloud}<span class="muted small">{cloudListDetail(t, chat.now)}</span>{/if}
+    {/if}
+    {#if details || item.role === "Reviewer" || openProject !== t.project_id}
+      <span class="muted small">
+        {#if details || item.role === "Reviewer"}<span class="tag">{item.role}{of != null ? ` of T${of}` : ""}</span>{/if}
+        {#if openProject !== t.project_id}{details || item.role === "Reviewer" ? " · " : ""}{w.project_name}{/if}
+        {#if updated && details} · <time title={updated.full} datetime={updated.iso}>{updated.short}</time>{/if}
+      </span>
+    {/if}
+    {#if details}
+      <span class="row small meta">
+        <BackendMark kind={t.backend} size={14} />{item.account} · {item.device}
+        {#if !isCodexHistory(t) && !t.cloud_monitor?.passive && t.started_at && t.status !== "done"} · {elapsed(t.started_at, chat.now)}{/if}
+      </span>
+      {#if item.branch}<span class="mono muted">{item.branch}</span>{/if}
+    {/if}
+  </button>
+{/snippet}
+{#snippet feed(p: ReturnType<typeof page>, label: string, turn: (next: Page) => void)}
+  {#if p.total > PAGE}
+    <div class="row pager">
+      <span class="small muted grow" aria-live="polite">{p.start + 1}–{p.start + p.items.length} of {p.total}</span>
+      <button class="ghost" aria-label="Previous {label} page" disabled={p.start === 0} onclick={() => turn({ scope, start: p.start - PAGE })}><WorkerIcon name="left" /></button>
+      <button class="ghost" aria-label="Next {label} page" disabled={p.start + PAGE >= p.total} onclick={() => turn({ scope, start: p.start + PAGE })}><WorkerIcon name="right" /></button>
+    </div>
+  {/if}
+  <div class="rows">
+    {#each p.items as r (r.w.thread.project_id + "/" + r.item.id)}{@render card(r)}{:else}<p class="muted small">Nothing is running.</p>{/each}
+  </div>
+{/snippet}
+{#if projects.workers.length === 0}
+  <p class="muted small">No workers yet. Open a project and start a thread.</p>
+{:else}
+  <div class="kinds">
+    <h2>Running now <span class="muted">{running.length}</span></h2>
+    <button class="ghost toggle" title="Show activity, account, device, branch and elapsed time" aria-label="Worker details" aria-pressed={details} onclick={() => (details = !details)}>
+      <WorkerIcon name="monitor" />
+    </button>
+  </div>
+  {@render feed(active, "active", next => activePage = next)}
+  {#if resting.length}
+    <button class="ghost small fin" aria-expanded={openResting} onclick={toggleResting}><span aria-hidden="true">{openResting ? "▾" : "▸"}</span> Not running <span class="muted">{resting.length}</span></button>
+    {#if openResting}{@render feed(waiting, "waiting", next => restingPage = next)}{/if}
+  {/if}
+  {#if finished.length}
+    <button class="ghost small fin" aria-expanded={showFinished} onclick={() => (openFinished = !showFinished)}><span aria-hidden="true">{showFinished ? "▾" : "▸"}</span> Finished <span class="muted">{finished.length}</span></button>
+    {#if showFinished}{@render feed(past, "finished", next => finishedPage = next)}{/if}
+  {/if}
+{/if}
 {#if devices.length}
   <label class="row small whereto" title="Where new local workers run (the coordinator follows this too)">
-    <span class="muted">New work on</span>
+    <span class="muted grow">New work on</span>
+    <WorkerIcon name="desktop" size={16} />
     <select value={where} onchange={(e) => setWhere(e.currentTarget.value)} aria-label="Where new local workers run">
       <option value="">this computer</option>
       {#each devices as d (d.name)}<option value={d.name}>{d.name}</option>{/each}
     </select>
   </label>
 {/if}
-{#if openProject && !isRemote}
-  {#key openProject}<PendingApprovals projectId={openProject} />{/key}
-{/if}
-{#snippet card({ w, review }: (typeof rows)[number])}
-  {@const t = w.thread}
-  {@const of = numbers.get(w.review_of ?? "")}
-  {@const status = workerStatus(t, chat.now)}
-  <button class="ghost wrow" class:on={activeThread === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: t.project_id })}>
-    <div class="row">
-      <BackendMark kind={t.backend} size={14} />
-      <span class="num">T{t.number}</span>
-      <strong class="grow name">{t.cloud ? "☁ " : ""}{review ? reviewTitle(t.title) : t.title}</strong>
-      {#if deviceOf(t.worktree_path)}<span class="devtag small" title="Runs on {deviceOf(t.worktree_path)}">{deviceOf(t.worktree_path)}</span>{/if}
-      <span class="dot {status?.dot}" title={status?.label}></span>
-    </div>
-    <div class="row small muted meta">
-      <span class="tag" class:review>{review ? "Reviewer" : "Worker"}{of ? ` of T${of}` : ""}</span>
-      <span class="grow ell">{w.account_name}{openProject !== t.project_id ? ` · ${w.project_name}` : ""}</span>
-      <span>{status?.label}{#if !isCodexHistory(t) && !t.cloud_monitor?.passive && t.started_at && t.status !== "done"}{" · "}{elapsed(t.started_at, chat.now)}{/if}</span>
-    </div>
-    {#if t.cloud && t.backend === "codex"}
-      <div class="small muted act">{cloudListDetail(t, chat.now)}</div>
-    {:else if t.last_activity}
-      <div class="small muted ell act">{t.last_activity}</div>
-    {/if}
-    {#if t.branch}<div class="small mono ell br">{t.branch}</div>{/if}
-  </button>
-{/snippet}
-{#if projects.workers.length === 0}
-  <p class="muted small">No workers yet. Open a project and start a thread.</p>
-{:else}
-  <div class="row kinds" role="group" aria-label="Show">
-    {#each KINDS as [k, label] (k)}
-      <button class="ghost small kind" class:on={kind === k} aria-pressed={kind === k} onclick={() => show(k)}>{label} <span class="muted">{count(k)}</span></button>
-    {/each}
-  </div>
-  <div class="rows">
-    {#each current as r (r.w.thread.id)}{@render card(r)}{:else}<p class="muted small none">Nothing open here.</p>{/each}
-    {#if finished.length}
-      <button class="ghost small fin" aria-expanded={showFinished} onclick={() => (openFinished = !showFinished)}><span aria-hidden="true">{showFinished ? "▾" : "▸"}</span> Finished <span class="muted">{finished.length}</span></button>
-      {#if showFinished}{#each finished as r (r.w.thread.id)}{@render card(r)}{/each}{/if}
-    {/if}
-  </div>
-{/if}
 
 <style>
-  .rows { display: flex; flex-direction: column; gap: 6px; }
-  .wrow { display: flex; flex-direction: column; gap: 2px; text-align: left; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; width: 100%; }
-  .wrow.on { border-color: var(--accent); background: var(--selected); }
-  .kinds { gap: 4px; margin-bottom: 8px; }
-  .kind { border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; }
-  .kind.on { border-color: var(--accent); background: var(--selected); font-weight: 600; }
-  .fin { text-align: left; padding: 4px 2px; }
-  .none { margin: 4px 2px; }
-  .num { color: var(--muted); font-weight: 600; font-variant-numeric: tabular-nums; }
-  .tag { border: 1px solid var(--border); border-radius: 999px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
-  .tag.review { border-color: var(--accent); color: var(--accent); }
-  .name { overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
-  .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  /* A long state moves to its own line before it squeezes the account's name away. */
-  .meta { flex-wrap: wrap; row-gap: 2px; }
-  .meta .ell { flex: 1 0 auto; max-width: 100%; }
-  .act { font-style: italic; }
-  .br { color: var(--muted); font-size: 11.5px; }
-  .whereto { gap: 6px; margin-bottom: 8px; }
-  .whereto select { width: auto; padding: 2px 6px; }
-  .devtag { border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; color: var(--muted); font-size: 11px; }
+  button:focus-visible, select:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .kinds { display: flex; align-items: center; gap: 2px; margin-bottom: 4px; }
+  .kinds h2 { margin: 0; font-size: 13.5px; }
+  .kinds h2 span { margin-left: 4px; font-weight: 450; }
+  .kinds .toggle { margin-left: auto; }
+  .pager button, .toggle { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; color: var(--accent); }
+  .toggle[aria-pressed="true"] { background: var(--selected); }
+  .wrow { position: relative; width: 100%; display: flex; flex-direction: column; gap: 2px; text-align: left; overflow-wrap: anywhere; line-height: 1.5; padding: 8px 4px 8px 34px; border: 0; }
+  .wrow.on { background: var(--selected); }
+  .symbol { position: absolute; top: 8px; left: 0; width: 24px; height: 24px; display: grid; place-items: center; border-radius: 50%; color: var(--tone); background: color-mix(in srgb, var(--tone) 13%, var(--bg)); }
+  .headline { gap: 6px; min-height: 24px; align-items: baseline; }
+  .num { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .name, .activity, .status { min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+  .name { font-weight: 600; }
+  .status { font-size: 13px; }
+  .status strong { color: var(--tone); font-weight: 600; }
+  .meta { flex-wrap: wrap; gap: 4px; }
+  .fin { text-align: left; padding: 12px 2px; border: none; border-top: 1px solid var(--border); border-radius: 0; font-weight: 600; }
+  .fin .muted { float: right; }
+  .whereto { gap: 6px; margin-top: auto; padding-top: 14px; border-top: 1px solid var(--border); }
+  .whereto select { width: auto; max-width: 55%; padding: 5px 2px; }
 </style>

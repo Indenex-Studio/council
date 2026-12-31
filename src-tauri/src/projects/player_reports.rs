@@ -155,6 +155,9 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
             }
             continue;
         };
+        if super::pause::is(st, &p.id) {
+            continue;
+        }
         if due(st, &p.id) {
             if let Err(e) = import(st, &p, &repo).await {
                 eprintln!("council: couldn't read player reports of {repo}: {e:#}");

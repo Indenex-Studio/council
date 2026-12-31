@@ -37,6 +37,15 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
   files and doesn't touch the work branch. `Council-Report: <thread id> <n> working: ...` proves that
   message `n` was read. `waiting:` carries a question, which goes to the coordinator. Council reads the
   branch with each read of the work branch and deletes it when the worker is done.
+- **Turn reports.** In a repository with Council's hook, Claude Code itself says when a turn ended: an
+  empty commit on `council-status-<hash>-turns`, `Council-Turn: <hash> <n> finished`, `background`
+  (something still runs) or `failed <why>`, for message `n`. The hash is the thread id's SHA-256, never
+  the id: a reviewer signs its verdict with that. Council then asks a session that stopped
+  without a finish line after a minute or two, once for each pushed commit, and a reviewer that stopped
+  without a verdict the same way. After that, silence counts as below. A report never counts as a finish
+  line or a verdict, and one about an older message or an older session says nothing. A usage limit isn't
+  asked about. An account, billing or model problem goes to the coordinator at once. See
+  [Adding the hook](#adding-the-hook).
 - **Silence.** A session owes an answer when it never pushed, or when its push failed review and it
   was sent something since. After 45 minutes without a push or check-in Council asks once. After 45
   more it starts a fresh session on the same thread and branch, from the last pushed commit and with
@@ -55,6 +64,19 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
   another session there was replaced in the last six hours. Critical work stays.
 
 The user is never sent to claude.ai to look for a session.
+
+### Adding the hook
+
+This repository has it. For another one, commit `.claude/hooks/turn_report.py` there and add the three
+entries of `.claude/settings.json` to its own. Council never does that by itself. Without it, or when a
+report can't be pushed, everything works by check-ins and silence alone.
+
+- It needs `python3` and does nothing on the user's computers or in sessions that Council didn't start.
+- Claude Code runs a repository's hooks only in cloud sessions that have exactly that one repository.
+  Council's sessions do.
+- A turn that the user interrupts reports nothing. Neither does one that ends with uncommitted or
+  unpushed work the first time, because Claude's cloud then sends the session back to it once.
+- The commit holds no files and nothing of the reply, because everyone who can see the repository can read it.
 
 ## Files of silent work
 
@@ -88,8 +110,18 @@ new session, which starts with a summary of the work so far.
 The account a request named for its worker says where the worker starts. It keeps the worker there
 only with `pinned`. Account rules set globally or for the project always hold.
 
-A coordinator at its limit keeps its account, because its session can't move. It gets its waiting
-notes and continues when the limit is over.
+A coordinator whose account is out of usage moves to one with more than 5% left
+(`projects/seat_move.rs`), also when it was idle as its account ran out: it moves as soon as there is news for it.
+
+- **Which account.** One of the same provider first, then the other provider, and the second seat's account
+  last. Account rules hold. An account that is signed out, or signed in with an API key, is passed over.
+- **What it knows.** Its session can't move. The new one starts with a summary of the project chat, the
+  recent notes and tool calls and the open questions. It counts as delivered only once that session works, so a
+  restart or a failed start doesn't lose it. Text files from the chat aren't in it, nor messages that failed to send.
+- **Afterwards** it stays on the new account until that one runs out. The chat says that it moved, and Seats shows where.
+- **No account left.** It keeps its session and continues once its limit is over, or moves as soon as another
+  account has usage again. Meanwhile the project chat shows that, the time if known, and what the workers are doing.
+- An idle coordinator that was never used stays where it is, as does any idle one with the heartbeat off, or in a paused project. The second seat never moves.
 
 ## Crashes
 
@@ -121,6 +153,33 @@ left alone for five minutes, so no other step sends it a second one.
   within two hours the coordinator is told once.
 - **Cloud launches** that wait for GitHub start again at once, and aren't given up during a drop. A try that
   a returning connection starts is extra, so a flapping one doesn't use up the launch's own.
+
+## Watching Codex's connection
+
+Settings → Optimization → **Codex connection** counts the Codex sessions that lost their connection, by
+role (coordinator, lead, worker, reviewer) and by the versions of Council and Codex, so a change in either shows
+whether it helped. "Answered later" counts the lost ones whose answer reached Council after all. The list
+below the table has the latest losses, with their cause, how long the turn had run and how long nothing
+had come. It is on this computer only, not on Council Remote.
+
+`projects/codex_health.rs` keeps one row per Codex turn (`codex_turns`), with IDs, times and Council's own
+labels, and nothing a CLI printed. Cloud sessions from before that are counted from the loss notices in
+their timelines and shown as "Earlier". Losses from before Council wrote such notices aren't known.
+"Lost" says nothing about the task, which may have finished at Codex. Sessions on this computer count as
+lost when their turn failed on a lost connection.
+
+In trials with codex-cli 0.178.0, 7 of 8 long Codex cloud turns lost their connection 4 to 5 minutes in,
+while the task went on. Writing messages meanwhile didn't prevent it, nor did splitting a long command into
+short ones. The cause is unknown.
+
+A review in two steps (tests by Claude in the cloud, then Codex on this computer) never waits for
+Codex for good: see [cloud-first.md](cloud-first.md#codex-reviews-on-this-computer).
+
+A reviewer is given what the worker was told after its task (`later_instructions` in
+`projects/autopilot.rs`), so that it doesn't fail work that a later message asked for.
+
+A Codex cloud worker that ends its turn with a question, without `COUNCIL_READY:`, isn't told to push.
+Its lead hears the question, or the coordinator hears of the turn's end.
 
 ## Merging
 

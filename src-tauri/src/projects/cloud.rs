@@ -91,8 +91,12 @@ pub(super) fn gh_helper(st: &AppState) -> Result<String> {
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
 }
 
+pub(super) static PREPARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A shallow clone of the project's GitHub repo on its base branch, up to date with GitHub.
 pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBuf> {
+    // One launch at a time prepares a checkout: two would refuse each other over its lock files.
+    let _one = PREPARING.lock().await;
     #[cfg(test)]
     if st.selftest.as_deref() == Some("offline-cloud-queue") {
         // Use the disposable fixture repository without cloning or fetching.
@@ -101,9 +105,6 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
     let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let dir = launcher_dir(st, &project.id, &repo, &base);
-    // One launch at a time prepares a checkout: two would refuse each other over its lock files.
-    static PREPARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = PREPARING.lock().await;
     if dir.join(".git").exists() {
         check_launcher(&dir, &repo)?;
         clear_stale_locks(&dir.join(".git"), super::git::NETWORK_LIMIT * 2);
@@ -227,13 +228,13 @@ pub(super) fn brief_from(project: &Project, thread: &Thread, rules: &str, takeov
         "\nHow to work:\n- {start}\n- Commit as you finish each step, run the project's builds and tests in your environment, and push the branch to GitHub (`git push origin {branch}`) when you're done (and whenever you have a useful checkpoint).\n- Don't open a pull request: Council opens it after a review. Never merge, never force-push, never push to other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
     ));
     if thread.backend == "codex" {
-        s.push_str(&format!("- {}\n", super::cloud_rescue::patch_help(&format!("<the {base} commit you started from>..HEAD"))));
+        s.push_str(&format!("- {}\n", super::cloud_rescue::patch_help(&format!("<the {base} commit you started from, or when a later message asked for more, your last commit before that message>..HEAD"))));
     }
     if let Some(n) = thread.issue {
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }
     if thread.visual {
-        s.push_str("- This is graphical work that the user signs off. Capture what it looks like headlessly in your environment (for example Playwright screenshots, or CPU rendering), and commit the images (PNG or JPEG, under 20 MB each) under `.council/visuals/` on your branch, then push. Start with concept images only, push them, and stop so the user can approve the concept before you build. List each image's path in your summary.\n");
+        s.push_str("- This is graphical work that the user signs off. Capture what it looks like headlessly in your environment (for example Playwright screenshots, or CPU rendering), and commit the images (PNG or JPEG, under 20 MB each) under `.council/visuals/` on your branch, then push. Start with concept images only, push them, and stop so the user can approve the concept before you build. List each image's path in your summary. Before and after: never join them into one image. Capture the same view at the same size twice, as two files named like `menu-before.png` and `menu-after.png`, so the user can compare them in Council.\n");
     }
     s.push_str(if thread.backend == "claude" {
         "- If you need a decision from the user, check in as `waiting:` with one short question and end your turn. A question asked only in this session reaches nobody.\n"
@@ -243,6 +244,26 @@ pub(super) fn brief_from(project: &Project, thread: &Thread, rules: &str, takeov
     s.push_str("- Finish with a short summary: what changed, how you checked it, the branch you pushed and its last commit.\n\nTask:\n");
     s.push_str(&thread.task);
     Ok(s)
+}
+
+/// What a new cloud worker is told to do first when its work goes on from another branch, which is
+/// read on GitHub now. Every cloud task starts from the base there, so the worker takes the branch
+/// into its own: that keeps it ahead of the base it was launched from, which Council checks.
+pub(crate) async fn earlier_work(st: &AppState, project: &Project, source: &str, codex: bool) -> Result<String> {
+    super::workspace::check_branch(source)?;
+    let repo = project.github_repo.as_deref().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
+    let base = project.base_branch.as_deref().unwrap_or("main");
+    anyhow::ensure!(source != base, "Every cloud worker starts from {base}. Leave out start_from_branch");
+    let head = crate::github::branch_head(st, repo, source).await?
+        .with_context(|| format!("The branch {source} isn't on GitHub, so a cloud worker can't start from it. If it was merged, leave out start_from_branch"))?;
+    anyhow::ensure!(super::delivery::full_sha(&head), "Invalid head of the branch {source}");
+    // One plain commit for Codex: the patch it falls back to when it can't push has no merges.
+    let take = if codex {
+        format!("git merge --squash {head}` and commit the result")
+    } else {
+        format!("git merge --no-edit {head}`")
+    };
+    Ok(format!("First take in the earlier work this builds on. It is on the branch `{source}`, at commit {head}. On your own new branch, before anything else, run `FROM=$(git remote get-url origin 2>/dev/null || echo https://github.com/{repo}.git); git fetch --unshallow $FROM 2>/dev/null; git fetch $FROM {source}`, then `{take}. Resolve conflicts so that both the earlier work and `{base}` keep working, and push that as your first checkpoint. Read what it changed before you go on. Never push to `{source}`. If that commit can't be fetched, stop and say so instead of doing the work again.\n\n"))
 }
 
 pub(super) fn check_branch(st: &AppState, project: &Project, thread: &Thread) -> Result<()> {

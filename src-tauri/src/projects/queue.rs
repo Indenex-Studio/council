@@ -66,6 +66,15 @@ pub(crate) fn eligible(st: &AppState, t: &Thread) -> bool {
     waiting_for(st, t).is_none()
 }
 
+/// Nothing starts on this account now: it is at a usage limit, or its usage can't be read.
+pub(super) fn spent(st: &AppState, account: &str) -> bool {
+    crate::chats::limits(st).iter().any(|l| l.account_id == account && l.limited)
+        || !matches!(crate::orchestration::has_exhausted_window(&st.store, account), Ok(false))
+}
+
+/// Why every new local worker waits while others run.
+pub(super) const NO_SLOT: &str = "Every local worker slot on this computer is in use";
+
 /// What holds this queued worker back right now, or None when it may start. The note on its
 /// timeline only says what held it when it was queued.
 pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value> {
@@ -73,16 +82,28 @@ pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value
     if t.codex_history_only() {
         return because("history only");
     }
+    if super::pause::is(st, &t.project_id) {
+        return super::pause::plan(t)["blocked"].as_array().and_then(|b| b.first().cloned());
+    }
+    // A review that waited here while its commit got its verdict has nothing left to do.
+    match super::autopilot::stale_review(st, t) {
+        Ok(None) => {}
+        Ok(Some(why)) => return because(why),
+        Err(_) => return because("Council couldn't check whether its review is still needed"),
+    }
     // Unreadable: don't start what may be a duplicate.
     if super::overtaken::held(st, &t.id).unwrap_or(true) {
         return Some(json!({"reason": "overtaken", "action": "Newer workers were started while this one was stuck. Remove it with remove_unstarted_worker, or start it with keep_queued_worker."}));
     }
     if !t.cloud && coordinator::running_workers(st, None) + super::autopilot::reserved_slots(st) >= st.settings().max_workers as usize {
-        return because("Every local worker slot on this computer is in use");
+        return because(NO_SLOT);
     }
     let Some(account) = t.account_id.as_deref() else {
         return because("It has no account");
     };
+    if st.gate.is_closed(account) {
+        return crate::account_gate::plan(t)["blocked"].as_array().and_then(|b| b.first().cloned());
+    }
     if let Some(until) = super::cloud_capacity::waits_until(st, t) {
         return because(&format!("Its last launch failed before anything was sent; it tries again in {} min", (until - crate::store::now_ms() + 59_999) / 60_000));
     }
@@ -90,14 +111,7 @@ pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value
     if let Some(reason) = super::cloud_capacity::hold(st, t) {
         return because(&reason);
     }
-    if crate::chats::limits(st)
-        .iter()
-        .any(|l| l.account_id == account && l.limited)
-        || !matches!(
-            crate::orchestration::has_exhausted_window(&st.store, account),
-            Ok(false)
-        )
-    {
+    if spent(st, account) {
         return because("Its account is at a usage limit, or its usage can't be read");
     }
     match dispatch::snapshot(st, t) {

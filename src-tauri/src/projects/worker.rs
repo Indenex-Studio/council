@@ -17,6 +17,8 @@ use crate::chats::Sink;
 use crate::state::AppState;
 use crate::store::{now_ms, CloudDisconnectCause as Cause, CloudMonitor, Item, ReceiptBinding, Thread};
 use disconnect::Lost;
+pub(super) use disconnect::phrase as loss_phrase;
+use super::codex_health;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -325,11 +327,48 @@ async fn spawn_local(st: Arc<AppState>, sink: Sink, thread_id: String, expected_
     }
     super::status_changed(&st, &thread_id, &thread.status, "starting");
     tokio::spawn(async move {
-        let r = run(st.clone(), sink.clone(), thread, spec, rx, has_first).await;
+        let r = if wait_for_sign_in(&st, &sink, &thread, &spec.account).await {
+            run(st.clone(), sink.clone(), thread, spec, rx, has_first).await
+        } else {
+            stopped_early(&st, &sink, &thread)
+        };
         finish(&st, &sink, &thread_id, generation, r, true).await;
         // An instruction this process never read goes back for another attempt.
         super::instructions::after_exit(st.clone());
     });
+    Ok(())
+}
+
+/// Waits while the user signs in to this worker's account. It is registered already, so a sign-in that
+/// starts after this returns is refused. False when the worker was stopped, or Council closes, first.
+async fn wait_for_sign_in(st: &AppState, sink: &Sink, t: &Thread, account: &crate::backends::Account) -> bool {
+    if !st.gate.is_closed(&account.id) {
+        return true;
+    }
+    super::note(st, sink, &t.id, &format!("Waiting for the sign-in to {} to end.", account.name));
+    while st.gate.is_closed(&account.id) {
+        let stopped = match st.workers.lock().await.get(&t.id) {
+            Some(entry) => entry.generation != t.generation || *entry.stopped.lock().unwrap_or_else(|e| e.into_inner()),
+            None => true,
+        };
+        if stopped || super::lifecycle::exiting() {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    true
+}
+
+/// A worker that was stopped before its program started.
+fn stopped_early(st: &AppState, sink: &Sink, t: &Thread) -> Result<()> {
+    if super::lifecycle::exiting() {
+        return Ok(());
+    }
+    let old = st.store.thread(&t.id)?.status;
+    if st.store.set_run_status(&t.id, t.generation, "stopped", None)? {
+        emit(sink, &t.id, "status", json!({"status": "stopped"}));
+        super::status_changed(st, &t.id, &old, "stopped");
+    }
     Ok(())
 }
 
@@ -401,6 +440,10 @@ struct Ctx {
     resuming: bool,
     codex_thread: Option<String>,
     codex_turn: Option<String>,
+    /// Turns Codex has ended. A tool call can outlive its turn and still report its result.
+    codex_ended: std::collections::HashSet<String>,
+    /// The open approval came from an ended turn: once answered, the chat goes back to this status.
+    after_answer: Option<String>,
     queued: Vec<Prompt>,
     /// Codex turn/start and turn/steer request ids → the text they carried. Only an accepted
     /// response proves a durable instruction arrived (see `instructions`).
@@ -411,6 +454,10 @@ struct Ctx {
     retired: bool,
     /// This process ended a turn normally.
     finished_turn: bool,
+    /// The installed Codex, for the count of lost connections.
+    codex_version: Option<String>,
+    /// This cloud turn's launcher was started, so Codex may have got it.
+    dispatched: bool,
     starts_pending: std::collections::HashSet<u64>,
     profile: SavedProfile,
     spec: LaunchSpec,
@@ -496,6 +543,8 @@ impl Ctx {
             resuming: false,
             codex_thread: None,
             codex_turn: None,
+            codex_ended: Default::default(),
+            after_answer: None,
             queued: vec![],
             codex_inputs: HashMap::new(),
             starts_pending: Default::default(),
@@ -503,6 +552,8 @@ impl Ctx {
             retired: false,
             finished_turn: false,
             turns_due: 0,
+            codex_version: None,
+            dispatched: false,
             spec: spec.clone(),
         }
     }
@@ -519,17 +570,34 @@ impl Ctx {
         if !self.st.store.set_turn_status(&self.thread_id, self.generation, s, error, turn).unwrap_or(false) {
             return;
         }
-        self.status_committed(s, error);
+        self.status_committed(s, error, completed);
     }
 
     // A cloud terminal has already committed its exact turn, FIFO row and
     // journal outcome. Publish the normal supervisor signal once, without
     // another status write.
-    fn status_committed(&mut self, s: &str, error: Option<&str>) {
+    fn status_committed(&mut self, s: &str, error: Option<&str>, completed: bool) {
         let old = std::mem::replace(&mut self.status, s.to_string());
+        // Cloud turns are counted where their stream is read.
+        let counted = self.kind == BackendKind::Codex && !self.cloud;
+        if counted && status::RUNNING.contains(&old.as_str()) && !status::RUNNING.contains(&s) {
+            let (store, turn) = (&self.st.store, &self.stream_turn);
+            match s {
+                "failed" if error.is_some_and(crate::backends::connection_lost) => codex_health::lost_here(store, turn),
+                "idle" if completed => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Completed),
+                // A session that only opened, without a turn.
+                "idle" if !self.interrupting => codex_health::never_began(store, turn),
+                "idle" | "stopped" => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Stopped),
+                _ => codex_health::ended(store, &self.thread_id, turn, codex_health::End::Failed),
+            }
+        }
         if starts_stream_turn(&old, s) {
             self.stream_turn = uuid::Uuid::new_v4().to_string();
             self.stream_message = None;
+        }
+        // Not at "starting": a process can start without a turn.
+        if counted && s == "working" && matches!(old.as_str(), "starting" | "idle" | "failed" | "stopped" | "usage_limit" | "queued") {
+            codex_health::began(&self.st.store, &self.thread_id, &self.stream_turn, false, self.codex_version.as_deref());
         }
         if s == "idle" && self.turns_due > 0 {
             // The temp folder may already hold the next turn's files. A later idle or the exit cleans it.
@@ -572,6 +640,12 @@ impl Ctx {
     }
 
     fn apply(&mut self, e: BackendEvent) {
+        self.apply_from(e, false);
+    }
+
+    /// `late`: it belongs to a turn that has ended. It is shown as usual but starts no work: no second
+    /// end would follow, and the chat would stay "working".
+    fn apply_from(&mut self, e: BackendEvent, late: bool) {
         if matches!(e, BackendEvent::TurnDone { .. }) {
             self.turns_due = self.turns_due.saturating_sub(1);
             // Before the status changes, so an idle worker has no card of the ended turn still open.
@@ -586,10 +660,19 @@ impl Ctx {
                 self.add("error", &self.label, message.as_deref().unwrap_or("The turn failed"), Some(json!({"error": error})), None, None);
             }
         }
+        if matches!(e, BackendEvent::ApprovalNeeded { .. }) && self.status != "waiting_for_you" {
+            self.after_answer = (late && !status::RUNNING.contains(&self.status.as_str())).then(|| self.status.clone());
+        }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
-            if !(self.status == "waiting_for_you" && s == "working") {
+            if !(s == "working" && (late || self.status == "waiting_for_you")) {
                 let completed = matches!(e, BackendEvent::TurnDone { ok: true, .. }) && !self.interrupting && !self.stopping;
+                // The failure's own words go to the timeline and not with the status, so the loss is kept here.
+                if let BackendEvent::TurnDone { ok: false, message: Some(m), .. } = &e {
+                    if s == "failed" && self.kind == BackendKind::Codex && !self.cloud && crate::backends::connection_lost(m) {
+                        codex_health::lost_here(&self.st.store, &self.stream_turn);
+                    }
+                }
                 self.transition(s, None, completed);
             }
         }
@@ -697,10 +780,13 @@ impl Ctx {
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
                     let thread = self.st.store.thread(&self.thread_id).ok();
-                    let coordinator = thread.as_ref().is_some_and(|t| t.kind == "coordinator");
+                    // A lead only delegates, whatever the settings say.
+                    let lead = super::leads::is_lead(&self.st.store, &self.thread_id).unwrap_or(true);
+                    let coordinator = lead || thread.as_ref().is_some_and(|t| t.kind == "coordinator");
                     let folder = thread.as_ref().and_then(super::folder_of);
                     let s = self.st.settings();
-                    let auto = super::routine::auto_decision(&s.auto_approve, coordinator, s.coordinator_delegates, &tool, &summary, &input, folder.as_deref());
+                    let delegates = lead || s.coordinator_delegates;
+                    let auto = super::routine::auto_decision(&s.auto_approve, coordinator, delegates, &tool, &summary, &input, folder.as_deref());
                     if let Some((what, cmd)) = auto {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
@@ -708,12 +794,12 @@ impl Ctx {
                         });
                         let short: String = cmd.chars().take(120).collect();
                         self.activity(&format!("Council allowed {what}: {short}"));
-                    } else if coordinator && self.st.settings().coordinator_delegates && tool != "mcpToolCall" {
+                    } else if coordinator && delegates && tool != "mcpToolCall" {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
                             let _ = super::answer(&st, &tid, &iid, false, false).await;
                         });
-                        self.activity("Asked to change something itself; Council declined it (the coordinator delegates to workers)");
+                        self.activity(&format!("Asked to change something itself; Council declined it ({} delegates to workers)", if lead { "a lead" } else { "the coordinator" }));
                     } else {
                         self.activity(&format!("Waiting for you: {summary}"));
                         super::request_opened(&self.st, super::coordinator::WaitingRequest {
@@ -800,6 +886,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, spec: LaunchSpec, mu
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     {
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
+        if ctx.kind == BackendKind::Codex && spec.remote.is_none() {
+            ctx.codex_version = codex_health::codex_version(&spec.program).await;
+        }
         // Reservation and process creation run in different tasks. Recheck
         // policy and time-limited evidence before creating the process.
         let mut current = st.store.thread(&thread_id)?;
@@ -1122,7 +1211,9 @@ async fn answer(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), item_id: &
         emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
     }
     if ctx.approvals.is_empty() {
-        ctx.set_status("working", None);
+        // Unless a turn was started meanwhile.
+        let back = ctx.after_answer.take().filter(|_| ctx.codex_turn.is_none() && ctx.turns_due == 0);
+        ctx.set_status(back.as_deref().unwrap_or("working"), None);
     }
     Ok(())
 }
@@ -1247,6 +1338,10 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
             if m == "turn/started" {
                 ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
             }
+            let late = v["params"]["turnId"].as_str().is_some_and(|t| ctx.codex_ended.contains(t));
+            if m == "turn/completed" {
+                ctx.codex_ended.extend(v["params"]["turn"]["id"].as_str().map(String::from));
+            }
             let events = codex::parse_appserver(&v);
             let handled_request = events.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { .. }));
             if has_id && !handled_request {
@@ -1256,7 +1351,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
             for e in events {
                 // Codex's own thread/started duplicates what we learned from the response.
                 if !matches!(e, BackendEvent::Started { .. }) {
-                    ctx.apply(e);
+                    ctx.apply_from(e, late);
                 }
             }
             // Helpers that Codex starts have chats of their own.
@@ -1375,6 +1470,8 @@ pub(super) async fn spawn_bound_cloud(st: Arc<AppState>, sink: Sink, thread: &Th
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     tokio::spawn(async move {
+        // When it was stopped meanwhile, run_cloud sees that before it asks Codex for anything.
+        wait_for_sign_in(&st, &sink, &thread, &launch.account).await;
         let r = if let CloudStart::Recovery(report) = start {
             let running = run_cloud(st.clone(), sink.clone(), thread.clone(), launch, rx, first);
             tokio::pin!(running);
@@ -1445,6 +1542,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         resuming: false,
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
+        codex_ended: Default::default(),
+        after_answer: None,
         queued: vec![],
         codex_inputs: HashMap::new(),
         starts_pending: Default::default(),
@@ -1452,6 +1551,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         retired: false,
             finished_turn: false,
         turns_due: 0,
+        codex_version: None,
+        dispatched: false,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     let mut initial = first;
@@ -1510,7 +1611,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             continue;
         }
         let msg = match &item {
-            Some(it) if it.label == "Coordinator" => format!("[Coordinator]: {}", it.text),
+            Some(it) if it.label == "Coordinator" || it.label == super::leads::SENDER => format!("[{}]: {}", it.label, it.text),
             Some(it) => it.text.clone(),
             None => initial.take().expect("initial cloud prompt"),
         };
@@ -1566,9 +1667,32 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         monitor.state = "connecting".into();
         publish(&ctx, &monitor)?;
         let creating = ctx.codex_thread.is_none();
-        let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await? else {
-            break;
+        let version = codex_health::codex_version(&launch.program).await;
+        let turn = ctx.stream_turn.clone();
+        codex_health::began(&st.store, &thread_id, &turn, true, version.as_deref());
+        ctx.dispatched = false;
+        let result = match cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await {
+            Ok(Some(result)) => result,
+            // Stopped before anything was sent, or after its result was in, which `publish_terminal` kept.
+            Ok(None) => {
+                codex_health::never_began(&st.store, &turn);
+                break;
+            }
+            Err(e) if !ctx.dispatched => {
+                codex_health::never_began(&st.store, &turn);
+                return Err(e);
+            }
+            Err(e) => {
+                codex_health::ended(&st.store, &thread_id, &turn, codex_health::End::Failed);
+                return Err(e);
+            }
         };
+        match &result {
+            CloudTurn::Busy | CloudTurn::Expired | CloudTurn::Refused(_) => codex_health::never_began(&st.store, &turn),
+            CloudTurn::Stopped => codex_health::ended(&st.store, &thread_id, &turn, codex_health::End::Stopped),
+            // `publish_terminal` keeps an outcome, and `detached` a loss with its cause.
+            CloudTurn::Done | CloudTurn::Failed(_) | CloudTurn::Dropped(_) => {}
+        }
         if let CloudTurn::Refused(refusal) = result {
             // Nothing was created in Codex. The account cools down, and the queue's next pass puts
             // this worker back in the cloud queue (cloud_rescue) to launch again after it.
@@ -1694,7 +1818,12 @@ fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Ite
         &ctx.thread_id, ctx.generation, &ctx.account_id, session, ctx.cloud_env.as_deref(),
         &ctx.stream_turn, monitor, item, error, |tx, worker, turn| {
             // The store lock is held. Use this transaction only.
-            if handoffs { crate::optimization::notices::capture(tx, worker, turn)?; }
+            if handoffs {
+                crate::optimization::notices::capture(tx, worker, turn)?;
+            } else if worker.status == "idle" {
+                // The heartbeat is off, but a lead's workers are still looked after.
+                super::leads::turn_ended(tx, worker)?;
+            }
             Ok(())
         },
     );
@@ -1705,7 +1834,9 @@ fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Ite
             if let Some(row) = updated {
                 emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item":row}));
             }
-            ctx.status_committed(if error.is_some() { "failed" } else { "idle" }, error);
+            let end = if error.is_some() { codex_health::End::Failed } else { codex_health::End::Completed };
+            codex_health::ended(&ctx.st.store, &ctx.thread_id, &ctx.stream_turn, end);
+            ctx.status_committed(if error.is_some() { "failed" } else { "idle" }, error, error.is_none());
             Ok(true)
         }
         Err(e) => {
@@ -1738,6 +1869,9 @@ fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, lost: Option<Lost>, item: Opt
             ctx.codex_thread.as_deref());
     }
     monitor.detach(now);
+    if let Some(d) = monitor.disconnect.as_ref().filter(|d| d.turn.as_deref() == Some(ctx.stream_turn.as_str())) {
+        codex_health::lost(&ctx.st.store, &ctx.stream_turn, d);
+    }
     publish(ctx, monitor)?;
     if let Some(lost) = lost {
         announce(ctx, monitor)?;
@@ -1939,8 +2073,15 @@ impl CloudStream {
 /// How long to keep checking a finished turn's output before recording it.
 const COMPLETION_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// None means Stop won before spawn, or arrived after a completion that is
-/// now recorded. Any other stop after spawn leaves delivery uncertain. The
+/// After Stop, output is read until none has come for this long. What the launcher had already
+/// written arrives well within it, also when Council was too busy to have read it yet.
+const STOP_QUIET: std::time::Duration = std::time::Duration::from_millis(50);
+/// A launcher that keeps writing can't hold off Stop for longer than this. With the two waits of
+/// 2 seconds that can follow, a stop stays within the 5 seconds its callers give it.
+const STOP_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// None means Stop won before spawn, or found a completion that is now
+/// recorded, read or still waiting to be. Any other stop after spawn leaves delivery uncertain. The
 /// caller pauses any remaining unsent FIFO rows.
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor, item: Option<&Item>) -> Result<Option<CloudTurn>> {
     let stopped = {
@@ -1991,6 +2132,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         }
         if resume {
             crate::orchestration::dispatch::require_ready(&ctx.st, &t)?;
+        } else if super::pause::is(&ctx.st, &t.project_id) {
+            // Like a refusal: nothing was created, so the same worker goes back in the queue.
+            bail!("{}: {}", super::cloud_capacity::REFUSED, super::cloud_capacity::PAUSED);
         }
         verify_route(&ctx.st, &t, &spec, false)?;
         ctx.st.store.check_cloud_turn(&current, ctx.codex_thread.is_none())
@@ -2051,6 +2195,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             return Err(error);
         }
     };
+    ctx.dispatched = true;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
     let mut group = CloudGroup(pid);
@@ -2084,6 +2229,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let mut completion = None;
     let mut commit_at = tokio::time::Instant::now();
     let mut stopping = false;
+    let mut stop_by = commit_at;
     let mut eof = false;
     let mut failure = None;
     let mut busy = false;
@@ -2105,8 +2251,13 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 exit = Some((status.ok(), disconnect::When { at: now_ms(), last_progress: monitor.last_activity }));
             }
             _ = quiet_timer(monitor), if !monitor.warned && !done && failure.is_none() => warn_quiet(ctx, monitor).await?,
-            line = lines.next_line() => match line {
-                Ok(Some(l)) => {
+            line = async {
+                if !stopping { return Some(lines.next_line().await); }
+                // Looks for output before it looks at the time.
+                tokio::time::timeout(STOP_QUIET, lines.next_line()).await.ok()
+            } => match line {
+                None => break,
+                Some(Ok(Some(l))) => {
                     any_output = true;
                     let Ok(v) = serde_json::from_str::<Value>(&l) else {
                         seen.note(Cause::MalformedStream, now_ms(), monitor.last_activity);
@@ -2220,9 +2371,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         ctx.apply(e);
                     }
                 }
-                Ok(None) => { eof = true; break; }
+                Some(Ok(None)) => { eof = true; break; }
                 // This cannot undo a completion that was already verified.
-                Err(_) => {
+                Some(Err(_)) => {
                     seen.note(Cause::ReadFailure, now_ms(), monitor.last_activity);
                     any_output = true;
                     outcome_unknown = true;
@@ -2230,25 +2381,31 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 }
             },
             _ = tokio::time::sleep_until(commit_at), if completion.is_some() => break,
-            c = rx.recv() => match c {
+            _ = tokio::time::sleep_until(stop_by), if stopping => break,
+            c = rx.recv(), if !stopping => match c {
                 Some(Cmd::Send(_) | Cmd::CloudWake | Cmd::CloudRelease) => {},
                 Some(Cmd::Stop) | None => {
-                    // A launcher that ignores SIGTERM must not hold the seat.
-                    // Dropping the group then kills whatever is left.
-                    terminate(pid);
-                    if completion.is_some() {
-                        stopping = true;
-                        break;
-                    }
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
-                    ctx.flush_raw();
-                    return Ok(Some(CloudTurn::Stopped));
+                    stopping = true;
+                    // The result, or a task ID that contradicts it, may be written but not read yet.
+                    // Read what is waiting before ending the launcher, whose output then says nothing more.
+                    stop_by = tokio::time::Instant::now() + STOP_LIMIT;
                 }
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
                 }
                 Some(Cmd::Answer { .. } | Cmd::AllowSite { .. }) => {}
             }
+        }
+    }
+    if stopping {
+        // Also when the launcher has just exited: it can leave processes behind.
+        // One that ignores SIGTERM must not hold the seat. Dropping the group
+        // then kills whatever is left.
+        terminate(pid);
+        if completion.is_none() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+            ctx.flush_raw();
+            return Ok(Some(CloudTurn::Stopped));
         }
     }
     // When reading stopped, before any wait on the local process.
@@ -2302,6 +2459,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     if done {
         return Ok((!stopping).then_some(CloudTurn::Done));
     }
+    // Its completion could not be recorded.
     if stopping {
         return Ok(Some(CloudTurn::Stopped));
     }
@@ -2631,6 +2789,116 @@ mod worker_tests {
         assert!(turn["params"].get("permissions").is_none());
         assert!(line(&mut ctx, started(&turn["id"])).await.is_empty());
         assert!(line(&mut ctx, note("turn/started")).await.is_empty());
+    }
+
+    /// A tool call can outlive its turn: Codex ends the turn and reports the call's result later.
+    /// No other end follows, so a chat set back to "working" by it would stay there.
+    #[tokio::test]
+    async fn late_codex_events_do_not_restart_a_finished_turn() {
+        let note = |method: &str, turn: &str, mut params: Value| {
+            params["threadId"] = json!("s");
+            params["turnId"] = json!(turn);
+            json!({"method": method, "params": params})
+        };
+        let started = |turn: &str| json!({"method": "turn/started", "params": {"threadId": "s", "turn": {"id": turn}}});
+        let ended = |turn: &str| json!({"method": "turn/completed", "params": {"threadId": "s", "turn": {"id": turn, "status": "completed", "items": []}}});
+        let call = |id: &str| json!({"item": {"type": "mcpToolCall", "id": id, "server": "council", "tool": "wait", "status": "inProgress"}});
+        let result = |id: &str| json!({"item": {"type": "mcpToolCall", "id": id, "server": "council", "tool": "wait", "status": "completed"}});
+        let (state, thread, spec) = fixture();
+        let st = Arc::new(state);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *st.status_tx.lock().unwrap() = Some(tx);
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+        ctx.kind = BackendKind::Codex;
+        ctx.codex_thread = Some("s".into());
+        async fn line(ctx: &mut Ctx, v: Value) {
+            codex_line(ctx, &mut tokio::io::sink(), v).await.unwrap();
+        }
+        let status = || st.store.thread(&thread.id).unwrap().status;
+        let tool = |id: &str| st.store.item_by_ref(&thread.id, "tool", id).unwrap().unwrap().status;
+        let turns = || st.store.conn().query_row("SELECT count(*), count(end) FROM codex_turns", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+
+        line(&mut ctx, started("one")).await;
+        line(&mut ctx, note("item/started", "one", call("slow"))).await;
+        line(&mut ctx, note("item/started", "one", call("slower"))).await;
+        assert_eq!(status(), "working");
+        line(&mut ctx, ended("one")).await;
+        assert_eq!((status().as_str(), tool("slow").as_deref()), ("idle", Some("running")));
+        let stream = ctx.stream_turn.clone();
+        while rx.try_recv().is_ok() {}
+
+        line(&mut ctx, note("item/completed", "one", result("slow"))).await;
+        assert_eq!(tool("slow").as_deref(), Some("ok"), "its row still shows the result");
+        for late in [
+            note("item/started", "one", call("new")),
+            note("item/agentMessage/delta", "one", json!({"delta": "Late"})),
+            note("item/completed", "one", json!({"item": {"type": "agentMessage", "id": "m", "text": "Late"}})),
+            note("turn/plan/updated", "one", json!({"plan": [{"step": "Late", "status": "completed"}]})),
+        ] {
+            line(&mut ctx, late).await;
+        }
+        assert_eq!((ctx.status.as_str(), status().as_str()), ("idle", "idle"));
+        assert_eq!(ctx.stream_turn, stream);
+        assert_eq!(turns(), (1, 1), "no turn was counted that never ends");
+        assert!(rx.try_recv().is_err(), "nobody is told of a change");
+        assert!(ctx.may_retire());
+
+        // Codex starts the next turn itself (a goal). Its own events count, the first turn's still don't.
+        line(&mut ctx, started("two")).await;
+        line(&mut ctx, note("item/completed", "one", result("slower"))).await;
+        assert_eq!(status(), "idle");
+        line(&mut ctx, note("item/started", "two", call("next"))).await;
+        assert_eq!(status(), "working");
+        line(&mut ctx, ended("two")).await;
+        line(&mut ctx, note("item/completed", "one", result("new"))).await;
+        line(&mut ctx, note("item/completed", "two", result("next"))).await;
+        assert_eq!(status(), "idle");
+        assert_eq!(turns(), (2, 2));
+    }
+
+    /// Nor does answering a request that such a call makes after its turn ended.
+    #[tokio::test]
+    async fn answering_a_late_codex_request_leads_back_to_the_ended_turn() {
+        let turn = |method: &str, id: &str, status: &str| json!({"method": method, "params": {"threadId": "s", "turn": {"id": id, "status": status, "items": []}}});
+        let ask = |id: u64, turn: &str| json!({"id": id, "method": "item/commandExecution/requestApproval", "params": {"threadId": "s", "turnId": turn, "command": "touch x"}});
+        async fn line(ctx: &mut Ctx, v: Value) {
+            codex_line(ctx, &mut tokio::io::sink(), v).await.unwrap();
+        }
+        async fn reply(ctx: &mut Ctx, allow: bool) {
+            assert_eq!(ctx.status, "waiting_for_you");
+            let id = ctx.approvals.keys().next().unwrap().clone();
+            answer(ctx, &mut tokio::io::sink(), &id, allow, false).await.unwrap();
+        }
+        for (end, rest) in [("completed", "idle"), ("failed", "failed")] {
+            let (state, thread, spec) = fixture();
+            let st = Arc::new(state);
+            let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+            ctx.kind = BackendKind::Codex;
+            ctx.codex_thread = Some("s".into());
+            line(&mut ctx, turn("turn/started", "one", "inProgress")).await;
+            line(&mut ctx, ask(1, "one")).await;
+            reply(&mut ctx, true).await;
+            assert_eq!(ctx.status, "working", "the turn still runs");
+            line(&mut ctx, turn("turn/completed", "one", end)).await;
+            assert_eq!(ctx.status, rest);
+            for (id, allow) in [(2, true), (3, false)] {
+                line(&mut ctx, ask(id, "one")).await;
+                reply(&mut ctx, allow).await;
+                assert_eq!((ctx.status.as_str(), st.store.thread(&thread.id).unwrap().status.as_str()), (rest, rest));
+            }
+
+            // A message sent while the request is open starts a turn, which the answer doesn't end.
+            line(&mut ctx, ask(4, "one")).await;
+            send(&mut ctx, &mut tokio::io::sink(), "go".into()).await.unwrap();
+            reply(&mut ctx, true).await;
+            assert_eq!(ctx.status, "working");
+            line(&mut ctx, turn("turn/started", "two", "inProgress")).await;
+            line(&mut ctx, ask(5, "two")).await;
+            reply(&mut ctx, true).await;
+            assert_eq!(ctx.status, "working");
+            line(&mut ctx, turn("turn/completed", "two", "completed")).await;
+            assert_eq!(ctx.status, "idle");
+        }
     }
 
     fn fixture() -> (AppState, Thread, LaunchSpec) {

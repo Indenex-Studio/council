@@ -35,7 +35,9 @@ and local hardware.
        Unreal/Unity/Godot editor, texture painting*;
      - local software or hardware: *Xcode, iOS simulator, Android emulator, adb, USB, Bluetooth,
        serial port, webcam, microphone, gamepad, game controller, Ollama, LM Studio*.
-   - **An explicit `start_from_branch`.** (A `device` alone isn't a reason; see rule 1.)
+   - **Read-only work with an explicit `start_from_branch`.** An edit worker with one goes to the cloud:
+     it gets a branch of its own and is told to take in the earlier branch, at its commit, first. (A
+     `device` alone isn't a reason; see rule 1.)
    - **A review of work on another computer**, which Council can't push to GitHub from here.
    - **The project isn't on GitHub** (no GitHub repo or no local repository).
    - **No Codex account is set up**, or routing policy doesn't allow a cloud launch for the work.
@@ -97,6 +99,35 @@ Neither cloud CLI can enforce a read-only sandbox remotely, so a cloud reviewer 
 what Council does with it: Council never reviews, publishes or merges anything from a read-only
 worker's branch, and a push to the reviewed branch makes the verdict stale. Claude Code on the web
 has no reliable end of turn, so read-only Claude cloud work stays unsupported, except reviews.
+
+### Codex reviews on this computer
+
+Long Codex cloud reviews often lose their connection, and their verdict with it. So with Settings →
+Workers → "Codex reviews on this computer" (`codex_reviews_here`, on by default), Council's own reviews
+have two steps ([projects/split_review.rs](../src-tauri/src/projects/split_review.rs)):
+
+1. A **Claude web session** reviews the commit. It runs every required check in the cloud, writes and
+   runs extra tests for what the change could break, and puts commands, tests and output in its report.
+   A failure goes back to the author at once, and Codex isn't started.
+2. Only after a pass, **Codex starts on this computer**, read-only, with that report in its task. It
+   builds and tests nothing here (`verify` refuses it).
+
+The commit needs both passes, that tester's own and one from a Codex reviewer: until then it isn't
+finished or published. Another review of the same commit, such as one the coordinator started, can fail
+it but never stands in for the tests. Each correction goes through
+both steps again, as a recheck. The decision is recorded once per commit (`codex-after-tests`).
+
+Codex never holds the work for good. When no permitted Codex account has enough usage, or Codex ends
+twice without a verdict, the first review counts alone and the worker's thread says why. When the
+tester ends without a verdict or can't run the checks, or a reviewer can't start for half an hour for
+lack of a connection, the commit is reviewed the ordinary way. A reviewer still waiting in the queue is taken back when its account
+runs out of usage or may no longer review the project, or when anything but a busy slot, a sign-in or a
+paused project holds it for half an hour.
+
+Reviews run in one step, as described above, when the setting, cloud first or handoffs are off, for critical
+work (two reviews of its own), when the policy requires another provider or keeps one of the two off
+reviews, when no Claude account can review on the web, for work on another computer, and for reviews
+that the coordinator starts.
 
 ### Reviews on Claude's web
 

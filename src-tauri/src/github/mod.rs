@@ -31,7 +31,7 @@ pub fn gh_program(st: &AppState) -> Result<PathBuf> {
 
 pub fn enabled(st: &AppState) -> Result<()> {
     if !st.settings().github_enabled {
-        bail!("GitHub features are off. Turn them on in Settings → Git and GitHub.");
+        bail!("GitHub features are off. Turn them on in Settings → GitHub and backup.");
     }
     Ok(())
 }
@@ -345,6 +345,14 @@ pub async fn create_issue(st: &AppState, repo: &str, title: &str, body: &str) ->
         bail!("An issue needs a title");
     }
     Ok(gh(st, &a(&["issue", "create", "--repo", repo, "--title", title, "--body", body])).await?.trim().to_string())
+}
+
+/// The issue whose text holds a mark that Council put there, among the newest ones. For a creation whose answer got lost.
+pub(crate) async fn find_marked(st: &AppState, repo: &str, mark: &str) -> Result<Option<i64>> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let v: Value = serde_json::from_str(&gh(st, &a(&["issue", "list", "--repo", repo, "--state", "all", "--limit", "100", "--json", "number,body"])).await?)?;
+    Ok(v.as_array().context("Unexpected list of issues")?.iter().find(|i| i["body"].as_str().is_some_and(|b| b.contains(mark))).and_then(|i| i["number"].as_i64()))
 }
 
 /// The claim protocol: labels `claimed` + `lane: <backend>`, assignee @me, and a CLAIM comment.

@@ -85,6 +85,17 @@ pub(crate) fn reservable(mut path: &str) -> Option<String> {
     }
 }
 
+/// Whether `path` is `scope` or lies in it. A path that can't be read lies in nothing.
+pub(crate) fn within(path: &str, scope: &str) -> bool {
+    let (Ok(path), Ok(scope)) = (canonical(path), canonical(scope)) else { return false };
+    scope == "." || path.strip_prefix(&scope).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether two reservations touch the same files.
+pub(crate) fn shares(a: &str, b: &str) -> bool {
+    within(a, b) || within(b, a)
+}
+
 fn overlaps(a: &str, b: &str) -> bool {
     fn under(a: &str, b: &str) -> bool {
         b == "."
@@ -260,7 +271,7 @@ fn visual_recipe(references: Vec<&str>) -> Value {
         "references":references,
         "concept":"Share concept art with share_media and wait for user approval via request_visual_signoff before building.",
         "baseline":"Record references, scene, fixed cameras, lighting, resolution, seed, frame and engine version. Capture real before renders.",
-        "progress":"Share milestone images. Compare actual Blender or Godot after renders to the matched before views and approved references.",
+        "progress":"Share milestone images. Compare actual Blender or Godot after renders to the matched before views and approved references. Keep before and after as two separate files, never one joined image.",
         "interaction":"When supported, run the scene, replay real inputs and capture motion, transitions and collisions. Inspect clipping and intersections throughout movement.",
         "performance":"Compare measured frame times or render times under the same workload and hardware. Supply captures and measurements.",
         "finish":"Share final visuals, obtain current-commit review, then request user visual sign-off for the same branch and commit."

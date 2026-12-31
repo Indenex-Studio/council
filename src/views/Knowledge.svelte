@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ask } from "../lib/ask";
   import { autoClear } from "../lib/flash.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
@@ -10,6 +11,7 @@
   import { projects } from "../lib/projects.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import { api, onEvent, type KnowledgeAnswer, type KnowledgeEntry, type KnowledgeHit, type KnowledgeOverview, type Project } from "../lib/api.svelte";
+  import { openGithub } from "../lib/openOutside";
   import { KINDS, kindInfo, preview, ago } from "../lib/knowledge";
 
   let { project }: { project: Project } = $props();
@@ -162,9 +164,10 @@
     sel = await api.knowledgeUpdate(sel.id, sel.title, sel.body, sel.tags, !sel.pinned);
   }
   async function remove() {
-    if (!sel || !confirm(`Delete “${sel.title}” from Knowledge?`)) return;
-    await api.knowledgeDelete(sel.id);
-    sel = null;
+    const entry = sel;
+    if (!entry || !await ask(`Delete “${entry.title}” from Knowledge?`, { ok: "Delete", danger: true })) return;
+    await api.knowledgeDelete(entry.id);
+    if (sel?.id === entry.id) sel = null;
   }
 
   async function addEntry() {
@@ -179,7 +182,7 @@
     }
   }
 
-  async function ask() {
+  async function askKnowledge() {
     const s = question.trim();
     if (!s || asking) return;
     asking = true;
@@ -260,7 +263,7 @@
       <button onclick={() => (adding = !adding)}>{adding ? "Cancel" : "+ Add"}</button>
     </div>
 
-    <form class="ask row" onsubmit={(e) => { e.preventDefault(); void ask(); }}>
+    <form class="ask row" onsubmit={(e) => { e.preventDefault(); void askKnowledge(); }}>
       <span class="spark" aria-hidden="true">✦</span>
       <input class="grow" type="text" placeholder="Ask a quick question, e.g. “how does loot rarity work?”" bind:value={question} aria-label="Ask Knowledge" />
       <MicButton onText={(t) => (question = joinText(question, t))} />
@@ -392,7 +395,7 @@
           {:else}
             {sel.by_label ? `By ${sel.by_label} · ` : ""}{new Date(sel.created_at).toLocaleString()}{sel.updated_at !== sel.created_at ? ` · edited ${ago(sel.updated_at)}` : ""}
             {#if sel.source_kind === "thread" || sel.source_kind === "chat"} · <button class="ghost link small" onclick={() => goSource(sel!.source_kind, sel!.source_id)}>Open where it came from</button>{/if}
-            {#if sel.source_url} · <button class="ghost link small" onclick={() => api.openGithub(sel!.source_url!)}>Open on GitHub</button>{/if}
+            {#if sel.source_url} · <button class="ghost link small" onclick={() => openGithub(sel!.source_url!)}>Open on GitHub</button>{/if}
           {/if}
         </div>
       {/if}

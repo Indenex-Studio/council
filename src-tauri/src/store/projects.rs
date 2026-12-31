@@ -709,7 +709,8 @@ const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account
 
 // Project cloud evidence even when auto-resume is off or the CLI is
 // unavailable. Reading a thread must never change its snapshot or history.
-fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Thread> {
+// `streams` is only for reads outside a transaction: one that rolls back must leave nothing there.
+fn thread_with_history(c: &rusqlite::Connection, r: &Row, streams: Option<&mut Streams>) -> rusqlite::Result<Thread> {
     let mut t = thread_row(r)?;
     if !t.cloud || t.backend != "codex" || t.kind != "worker" { return Ok(t); }
     let now = now_ms();
@@ -722,7 +723,7 @@ fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Th
     let pinned = sent && t.session_id.as_deref().is_some_and(valid_codex_id) && t.generation >= 0;
     let saved = t.cloud_monitor.take();
     t.cloud_monitor = if pinned {
-        retained_monitor(c, &t, saved, now)?
+        retained_monitor(c, &t, saved, now, streams)?
     } else if sent && !history && t.session_id.is_none() {
         // A creation attempt may have local diagnostics before its receipt.
         saved.filter(|m| m.last_event.is_none() && m.last_activity.is_none() && m.last_busy.is_none())
@@ -752,19 +753,46 @@ fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Th
     Ok(t)
 }
 
+/// By thread ID.
+pub(super) type Streams = std::collections::HashMap<String, Stream>;
+
+/// How often a worker's saved stream names its session (`receipts`) or another one (`conflicts`).
+#[derive(Clone, Default)]
+pub(super) struct Stream {
+    session: Option<String>,
+    /// The last event that was counted.
+    seq: i64,
+    receipts: i64,
+    conflicts: i64,
+}
+
+/// Every read of a thread asks for this, and a stream can have thousands of long events. They are
+/// only ever added, with a rising `seq`, so count just the ones that came since the last read.
+fn stream(c: &rusqlite::Connection, t: &Thread, streams: Option<&mut Streams>) -> rusqlite::Result<Stream> {
+    let last: i64 = c.query_row("SELECT coalesce(max(seq),0) FROM events WHERE owner_kind='thread' AND owner_id=?1", [&t.id], |r| r.get(0))?;
+    let mut seen = streams.as_ref().and_then(|s| s.get(&t.id)).filter(|s| s.session == t.session_id && s.seq <= last).cloned()
+        .unwrap_or_else(|| Stream { session: t.session_id.clone(), seq: i64::MIN, ..Default::default() });
+    if seen.seq < last {
+        let (receipts, conflicts): (i64, i64) = c.query_row(
+            "SELECT count(*) FILTER (WHERE json_extract(raw,'$.type')='thread.started'),
+                 count(*) FILTER (WHERE json_type(raw,'$.thread_id') IS NOT 'text'
+                 OR json_extract(raw,'$.thread_id') IS NOT ?2)
+             FROM events WHERE owner_kind='thread' AND owner_id=?1 AND seq>?3 AND seq<=?4
+               AND CASE WHEN json_valid(raw) THEN json_extract(raw,'$.type')='thread.started'
+                        OR json_type(raw,'$.thread_id') IS NOT NULL END",
+            params![t.id, t.session_id, seen.seq, last], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        seen = Stream { seq: last, receipts: seen.receipts + receipts, conflicts: seen.conflicts + conflicts, ..seen };
+        if let Some(streams) = streams { streams.insert(t.id.clone(), seen.clone()); }
+    }
+    Ok(seen)
+}
+
 // T208 read-only history stays inert. Writable pre-monitor workers may
 // recover historical items only with a matching provider receipt.
-fn retained_monitor(c: &rusqlite::Connection, t: &Thread, saved: Option<CloudMonitor>, now: i64) -> rusqlite::Result<Option<CloudMonitor>> {
+fn retained_monitor(c: &rusqlite::Connection, t: &Thread, saved: Option<CloudMonitor>, now: i64, streams: Option<&mut Streams>) -> rusqlite::Result<Option<CloudMonitor>> {
     use crate::backends::codex::{rejected_busy, stream_error};
-    let (receipts, conflicts): (i64, i64) = c.query_row(
-        "SELECT count(*) FILTER (WHERE json_extract(raw,'$.type')='thread.started'),
-             count(*) FILTER (WHERE json_type(raw,'$.thread_id') IS NOT 'text'
-             OR json_extract(raw,'$.thread_id') IS NOT ?2)
-         FROM events WHERE owner_kind='thread' AND owner_id=?1
-           AND CASE WHEN json_valid(raw) THEN json_extract(raw,'$.type')='thread.started'
-                    OR json_type(raw,'$.thread_id') IS NOT NULL END",
-        params![t.id, t.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let Stream { receipts, conflicts, .. } = stream(c, t, streams)?;
     if conflicts > 0 {
         // Preserve the timeline, but do not attribute it to a conflicting
         // session or enable acknowledgement for that session.
@@ -1043,9 +1071,13 @@ impl Store {
     pub fn thread(&self, id: &str) -> Result<Thread> {
         let c = self.conn();
         c.query_row(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE id = ?1"),
-            params![id], |r| thread_with_history(&c, r))
+            params![id], |r| thread_with_history(&c, r, Some(&mut self.streams())))
             .optional()?
             .with_context(|| format!("no thread with id {id}"))
+    }
+
+    pub(crate) fn thread_exists(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)", [id], |r| r.get(0))?)
     }
 
     // Caller holds the runner registry lock through dispatch.
@@ -1076,8 +1108,23 @@ impl Store {
     pub fn threads(&self, project_id: Option<&str>) -> Result<Vec<Thread>> {
         let c = self.conn();
         let mut st = c.prepare(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE (?1 IS NULL OR project_id = ?1) ORDER BY number"))?;
-        let rows = st.query_map(params![project_id], |r| thread_with_history(&c, r))?;
+        let mut streams = self.streams();
+        let rows = st.query_map(params![project_id], |r| thread_with_history(&c, r, Some(&mut streams)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The threads of all projects with a turn under way (`status::RUNNING`).
+    pub fn running_threads(&self) -> Result<Vec<Thread>> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE status IN (SELECT value FROM json_each(?1)) ORDER BY number"))?;
+        let mut streams = self.streams();
+        let rows = st.query_map([serde_json::json!(crate::projects::status::RUNNING).to_string()], |r| thread_with_history(&c, r, Some(&mut streams)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Only lock this while holding `conn`, so that the two can't wait for each other.
+    fn streams(&self) -> std::sync::MutexGuard<'_, Streams> {
+        self.streams.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Every reviewer's thread, with the worker it was started to review.
@@ -1279,6 +1326,23 @@ impl Store {
         Ok(applied)
     }
 
+    /// Undo [`Self::finish_worker`] for a cloud worker that gets more work. False when it changed since.
+    pub(crate) fn reopen_worker(&self, t: &Thread, status: &str) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE threads SET status=?2,error=NULL,last_activity=NULL,updated_at=?3
+             WHERE id=?1 AND generation=?4 AND session_id IS ?5 AND status='done' AND cloud=1 AND kind='worker' AND cloud_phase='sent'",
+            params![t.id, status, now_ms(), t.generation, t.session_id],
+        )?;
+        if n == 1 {
+            crate::optimization::completion::reopen(&tx, t)?;
+            crate::projects::reopen::begin(&tx, &t.id)?;
+        }
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
     pub(crate) fn result_state(c: &rusqlite::Connection, t: &Thread)
         -> Result<(Project, Option<Item>, Option<Item>, Option<String>)> {
         let p = c.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id=?"),
@@ -1400,7 +1464,7 @@ impl Store {
             // Invalidate the old stream and save the baseline in the same
             // transaction as the generation change, before publishing a sender.
             let saved = t.cloud_monitor.take();
-            let mut monitor = retained_monitor(&tx, &t, saved, now)?.context("Conflicting Codex history")?;
+            let mut monitor = retained_monitor(&tx, &t, saved, now, None)?.context("Conflicting Codex history")?;
             monitor.restore_clock(t.started_at, now);
             monitor.clear_receipt();
             monitor.passive = true;
@@ -1483,7 +1547,7 @@ impl Store {
         if changed == 0 { return Ok(None); }
         let paused = Self::pause_cloud_rows(&tx, Some((&t.id, t.generation)))?;
         let stopped = tx.query_row(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE id=?1"),
-            [&t.id], |row| thread_with_history(&tx, row))?;
+            [&t.id], |row| thread_with_history(&tx, row, None))?;
         tx.commit()?;
         Ok(Some((stopped, paused)))
     }
@@ -1754,7 +1818,7 @@ impl Store {
 
     /// The same worker as `thread` returns: its monitor is checked against its saved stream.
     pub(crate) fn thread_with_history_in(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Thread> {
-        c.query_row(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE id=?"), [id], |r| thread_with_history(c, r))
+        c.query_row(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE id=?"), [id], |r| thread_with_history(c, r, None))
     }
 
     fn status_write(&self, id: &str, turn: Option<&str>,
@@ -2080,6 +2144,36 @@ impl Store {
             params![id, backend, account_id, model, now_ms()],
         )?;
         Ok(())
+    }
+    /// Give the project's coordinator another account and leave `summary` for its new session, all or
+    /// nothing. None when the coordinator, or the account the user picked for it, isn't as in `seen`.
+    pub(crate) fn move_coordinator(&self, seen: &Thread, to: &crate::backends::Account, model: Option<&str>, summary: &str) -> Result<Option<i64>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let now = now_ms();
+        let project = tx.execute(
+            "UPDATE projects SET coordinator_account_id=?1, updated_at=?2 WHERE id=?3 AND coordinator_account_id=?4",
+            params![to.id, now, seen.project_id, seen.account_id],
+        )?;
+        let thread = tx.execute(
+            "UPDATE threads SET backend=?1, account_id=?2, model=?3, session_id=NULL, last_activity=NULL, plan=NULL, error=NULL,
+             status='idle', generation=generation+1, updated_at=?4 WHERE id=?5 AND kind='coordinator' AND generation=?6",
+            params![to.kind.as_str(), to.id, model, now, seen.id, seen.generation],
+        )?;
+        if (project, thread) != (1, 1) {
+            return Ok(None);
+        }
+        // Worker news still waiting was addressed to the old account. A store that never had
+        // automatic handoffs on has no such tables.
+        for table in ["optimization_notice", "optimization_delivery"] {
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get::<_, bool>(0))? {
+                tx.execute(&format!("UPDATE {table} SET recipient=?1 WHERE project=?2 AND seat=?3 AND recipient=?4"),
+                    params![to.id, seen.project_id, seen.id, seen.account_id])?;
+            }
+        }
+        let seq = super::coordinator_notes::insert_coordinator_note(&tx, &seen.project_id, summary)?;
+        tx.commit()?;
+        Ok(Some(seq))
     }
     pub fn set_thread_issue(&self, id: &str, issue: i64) -> Result<()> {
         self.set_thread(id, "issue", &issue)
@@ -2449,10 +2543,16 @@ impl Store {
     }
 
     pub fn add_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>) -> Result<Decision> {
+        self.add_decision_with_images(project_id, thread_id, asked_by, question, options, recommended, &[])
+    }
+
+    /// A question about media already shared in this project. Showing it approves nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_decision_with_images(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>, images: &[String]) -> Result<Decision> {
         let id = uuid::Uuid::new_v4().to_string();
         self.conn().execute(
-            "INSERT INTO decisions(id, chat_id, project_id, thread_id, asked_by, question, options, recommended, ts) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, project_id, thread_id, asked_by, question, serde_json::to_string(options)?, recommended, now_ms()],
+            "INSERT INTO decisions(id, chat_id, project_id, thread_id, asked_by, question, options, recommended, ts, images) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, project_id, thread_id, asked_by, question, serde_json::to_string(options)?, recommended, now_ms(), serde_json::to_string(images)?],
         )?;
         self.decision(&id)
     }

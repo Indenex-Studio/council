@@ -145,7 +145,7 @@ fn source_for(st: &AppState, g: &Grant, args: &Value) -> Result<Source> {
 /// here (GPU or desktop work) and reviewers that had to run here still use verify.
 fn cloud_first_check(st: &AppState, g: &Grant) -> Result<()> {
     if g.owner == Owner::Worker && crate::projects::autopilot::builds_held(&st.store.thread(&g.thread_id)?) {
-        bail!("This runs on the user's computer only because Codex is out of usage, so Council doesn't build or test here. Judge what you can read, and name the checks nobody has run");
+        bail!("Council doesn't build or test here for this review: either Codex is out of usage and no cloud reviewer could take it, or the tests already ran in the cloud and their results are in your task. Judge what you can read, and name the checks nobody has run");
     }
     if g.owner != Owner::Coordinator || !st.settings().cloud_first {
         return Ok(());

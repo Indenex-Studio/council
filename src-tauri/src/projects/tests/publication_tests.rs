@@ -2147,8 +2147,8 @@ fn the_coordinator_is_told_never_to_ask_about_pull_requests() {
 }
 
 async fn publication_facts(st: &Arc<AppState>, t: &Thread) -> serde_json::Value {
-    let rows: serde_json::Value = serde_json::from_str(&as_coordinator(st, t, "list_workers", json!({})).await.unwrap()).unwrap();
-    rows.as_array().unwrap().iter().find(|r| r["id"] == t.id.as_str()).unwrap()["publication"].clone()
+    let rows: serde_json::Value = serde_json::from_str(&as_coordinator(st, t, "list_workers", json!({"search": format!("T{}", t.number)})).await.unwrap()).unwrap();
+    rows["workers"].as_array().unwrap().iter().find(|r| r["id"] == t.id.as_str()).unwrap()["publication"].clone()
 }
 
 /// Somebody takes the label off to hold the pull request: nothing puts it back until it is let go,
@@ -2171,8 +2171,15 @@ async fn a_label_taken_off_by_somebody_stays_off_until_it_is_let_go() {
     as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":false})).await.unwrap();
     clear_sweep::run(&st, &sink).await;
     assert!(cleared(root));
+    // Finished work stays in the plain list for as long as its pull request is open.
+    st.store.set_thread_status(&t.id, "done", None).unwrap();
+    let plain = || async { serde_json::from_str::<serde_json::Value>(&as_coordinator(&st, &t, "list_workers", json!({})).await.unwrap()).unwrap() };
+    let list = plain().await;
+    assert_eq!((&list["workers"][0]["id"], &list["left_out"]), (&json!(t.id), &json!(null)), "{list}");
     fs::write(root.join("merged"), "").unwrap();
     assert!(publication_facts(&st, &t).await["github_now"].as_str().unwrap().contains("not open"));
+    let list = plain().await;
+    assert_eq!((&list["workers"], &list["left_out"]["finished"], &list["left_out"]["pull_requests"]), (&json!([]), &json!(1), &json!(null)), "{list}");
 }
 
 /// Called not needed once it could already merge: GitHub must not merge it any more.
@@ -2300,4 +2307,29 @@ async fn a_failed_recheck_is_nobodys_hold() {
         assert!(cleared(root), "{n}: {again:?}");
     }
     assert!(taken_off > 0, "no case took the label off");
+}
+
+/// The pause returns while Council is still looking at GitHub before it opens a pull request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_during_publishing_opens_and_clears_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, sink, t, _) = unpublished(false).await;
+    let root = d.path();
+    let real = st.settings().gh_path.clone();
+    let wrap = root.join("gh-slow");
+    fs::write(&wrap, format!("#!/bin/sh\n[ -e {0}/began ] || {{ touch {0}/began; sleep 1; }}\nexec \"{real}\" \"$@\"\n", root.display())).unwrap();
+    fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+    let stop = async {
+        while !root.join("began").exists() { tokio::time::sleep(Duration::from_millis(10)).await }
+        pause::pause(&st, &sink, &t.project_id, Some("stop")).await.unwrap();
+        creates(root)
+    };
+    let (_, before) = tokio::join!(sweep(&st, &sink), stop);
+    assert!(pause::is(&st, &t.project_id));
+    assert_eq!((before, creates(root), cleared(root)), (0, 0, false), "pull requests when the pause returned, pull requests after it, cleared to merge");
+    // The review still counts, and nothing has to be asked again.
+    pause::resume(&st, &sink, &t.project_id).await.unwrap();
+    sweep(&st, &sink).await;
+    assert_eq!((creates(root), cleared(root)), (1, true), "after the resume");
 }

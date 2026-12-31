@@ -22,6 +22,8 @@ const PER_PASS: usize = 3;
 /// Older unpublished work is most likely settled in some other way.
 const RECENT_MS: i64 = 14 * 24 * 60 * 60_000;
 const HOLD: &str = "pr-hold";
+/// The coordinator closed it because the work isn't needed. Its hold alone doesn't say that.
+const NOT_NEEDED: &str = "not-needed";
 /// Council found no pull request for the branch and went on to open one for this commit.
 const TRIED: &str = "publish-tried";
 const SINCE: &str = "publishes_since";
@@ -52,7 +54,7 @@ pub(crate) fn release(st: &AppState, thread: &str) -> Result<bool> {
     let ended = {
         let c = st.store.conn();
         autopilot::init(&c)?;
-        c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND (action='clear' OR (sha='' AND action=?2))", params![thread, HOLD])? > 0
+        c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND (action='clear' OR (sha='' AND action IN (?2,?3)))", params![thread, HOLD, NOT_NEEDED])? > 0
     };
     if ended {
         // Looked at in the next pass rather than half an hour later.
@@ -71,6 +73,28 @@ pub(crate) fn set_aside(st: &AppState, thread: &str, why: &str) -> Result<()> {
         params![thread, HOLD, why, now_ms()],
     )?;
     Ok(())
+}
+
+/// Remember that the work of this thread isn't needed any more.
+pub(crate) fn set_not_needed(store: &crate::store::Store, thread: &str) -> Result<()> {
+    let c = store.conn();
+    autopilot::init(&c)?;
+    c.execute("INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,'',?2,?3,1)", params![thread, NOT_NEEDED, now_ms()])?;
+    Ok(())
+}
+
+/// It got more work. A hold on its pull request stays until somebody lets it go.
+pub(super) fn needed_again(store: &crate::store::Store, thread: &str) -> Result<()> {
+    let c = store.conn();
+    autopilot::init(&c)?;
+    c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha='' AND action=?2", params![thread, NOT_NEEDED])?;
+    Ok(())
+}
+
+pub(crate) fn not_needed(store: &crate::store::Store, thread: &str) -> Result<bool> {
+    let c = store.conn();
+    autopilot::init(&c)?;
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id=?1 AND sha='' AND action=?2)", params![thread, NOT_NEEDED], |r| r.get(0))?)
 }
 
 /// Keep this worker's pull request from being opened, updated or cleared. One that GitHub might
@@ -215,7 +239,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
             // A cloud worker's own push already updated its pull request.
             || (t.cloud && t.pr_url.is_some())
             || !st.store.project(&t.project_id).is_ok_and(|p| p.github_repo.is_some())
-            || clear_sweep::at_work(st, &t) || held(st, &t.id).is_some()
+            || clear_sweep::at_work(st, &t) || held(st, &t.id).is_some() || super::pause::is(st, &t.project_id)
             || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
         {
             continue;
@@ -240,7 +264,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
         if let Err(e) = publish(st, sink, &t, &sha).await {
             eprintln!("council: couldn't publish thread {}: {e:#}", t.number);
             // A failure that may pass is tried again. Any other one is told about, once.
-            if !autopilot::may_pass(&e) && !e.is::<publication::Underway>() && held(st, &t.id).is_none() {
+            if !autopilot::may_pass(&e) && !e.is::<publication::Underway>() && !super::pause::caused(&e) && held(st, &t.id).is_none() {
                 let text = format!(
                     "Council couldn't open or update the pull request of thread {} \"{}\" by itself, though {} passed review: {e:#}. Settle that yourself, with a new review if this one no longer counts, then call open_pr. Don't ask the user to approve that.",
                     t.number, t.title, &sha[..8.min(sha.len())],

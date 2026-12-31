@@ -1,4 +1,8 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
+import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
+import type { Category, Lane, NewCard, PartChange, Plan, Recent } from "./design/plan";
+import type { DesignState, Entry as DesignEntry, EntryDataOf, EntryKind, Evidence, ImportPreview, StoredFile } from "./design/types";
+import type { Left, ProfileCheck, SaveFailure, StartFailure } from "./accountSignin/model";
 import { forgetHistory } from "./historyCache";
 import { readGroupList } from "./groupLists";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
@@ -14,15 +18,30 @@ export const remoteState = $state({ unpaired: false, offline: false });
 
 const DESKTOP_ONLY = "That only works in Council on your computer.";
 
-async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+// Requests can fail long after a later one got through. Only news from the
+// latest one may say that Council is out of reach.
+let sent = 0;
+let reached = 0;
+
+async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  const request = ++sent;
   let r: Response;
   try {
-    r = await fetch(`/api/invoke/${cmd}`, { method: "POST", headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify(args ?? {}) });
+    r = await fetch(`/api/invoke/${cmd}`, { method: "POST", headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify(args ?? {}), signal });
   } catch {
-    remoteState.offline = true;
+    // Given up here, which says nothing about the connection.
+    if (signal?.aborted) throw "Cancelled";
+    if (request > reached && !remoteState.offline) {
+      remoteState.offline = true;
+      if (!lostAt) emit("remote-lost", { stream: false });
+    }
     throw "Can't reach Council. Is your computer on, and is Tailscale connected?";
   }
+  reached = Math.max(reached, request);
+  const back = remoteState.offline;
   remoteState.offline = false;
+  // The stream never closed, so no reconnect follows. A lost one reports its own.
+  if (back && !lostAt) emit("remote-reachable", null);
   if (r.status === 401) {
     remoteState.unpaired = true;
     forgetHistory(null);
@@ -33,20 +52,24 @@ async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Pro
   return j.ok as T;
 }
 
-async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+/** `signal` ends a Remote request. The desktop app can't take back a call to Rust. */
+async function invoke<T>(cmd: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   if (import.meta.env.DEV && !inTauri) {
     const { mockInvoke } = await import("./devmock");
     return mockInvoke<T>(cmd, args);
   }
-  if (isRemote) return remoteInvoke<T>(cmd, args);
+  if (isRemote) return remoteInvoke<T>(cmd, args, signal);
   return tauriInvoke<T>(cmd, args);
 }
 
 // One event stream for the whole page, shared by every listener.
 type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Set<Listener>>();
+const emit = (name: string, payload: unknown) => listeners.get(name)?.forEach(cb => cb(payload));
 let source: EventSource | null = null;
-let lostAt = 0;
+let lostAt = $state(0);
+/** The event stream dropped and hasn't reopened. A request may still get through meanwhile. */
+export const streamLost = () => lostAt > 0;
 function ensureSource() {
   if (source) return;
   source = new EventSource("/api/events");
@@ -59,6 +82,7 @@ function ensureSource() {
     }
   };
   source.onopen = () => {
+    reached = sent;
     remoteState.offline = false;
     // Back after a while away (phone asleep): reload rather than show stale state.
     if (lostAt && Date.now() - lostAt > 20_000) location.reload();
@@ -67,7 +91,10 @@ function ensureSource() {
   };
   source.addEventListener("resync", () => location.reload());
   source.onerror = () => {
-    if (!lostAt) lostAt = Date.now();
+    if (!lostAt) {
+      lostAt = Date.now();
+      emit("remote-lost", { stream: true });
+    }
     remoteState.offline = true;
     // A 401 closes the stream for good: check whether we're still paired, then retry.
     if (source?.readyState === EventSource.CLOSED) {
@@ -170,7 +197,10 @@ export interface Settings {
   stall_minutes: number;
   resume_after_restart: boolean;
   autonomous_handoffs: boolean;
+  single_owner: boolean;
+  local_leads: boolean;
   cloud_first: boolean;
+  codex_reviews_here: boolean;
   cloud_overflow: boolean;
   cloud_overflow_limit: number;
   cloud_task_limit: number;
@@ -181,6 +211,8 @@ export interface Settings {
   font: string;
   text_size: number;
   ui_zoom: number;
+  /** Text spacing and each project's appearance, in a versioned format; {} = nothing recorded yet. Missing = this backend would drop it. Keep what you don't know. */
+  ui_preferences?: Record<string, unknown>;
   chunked_replies: boolean;
   coordinator_delegates: boolean;
   web_research: boolean;
@@ -240,6 +272,13 @@ export interface TestResult {
   message: string | null;
   fix: string | null;
 }
+
+/** What the sign-in commands answer (src-tauri/src/signin.rs). */
+export type SignInStarted = { state: "waiting" } | { state: "terminal"; command: string } | { state: "failed"; reason: StartFailure };
+export type SignInEnded = { state: "checked"; check: ProfileCheck } | { state: "timed_out" | "stopped" | "stop_unconfirmed" };
+/** `gone`: the program is confirmed stopped. `left`: what the profile holds now, when known. */
+export type SignInCancelled = { gone: boolean; left: Left | null };
+export type SignInSaved = { state: "saved"; account_id: string } | { state: "failed"; reason: SaveFailure };
 
 export interface SetupReport {
   clis: CliStatus[];
@@ -458,6 +497,16 @@ export interface Thread {
   cloud_env: string | null;
 }
 
+/** The message a project chat message answers, as the timeline keeps it. */
+export interface ReplyTo {
+  id: string;
+  from: string;
+  text: string;
+}
+
+/** A text file sent with a chat message, as the timeline keeps it. */
+export type SentFile = { name: string; chars: number };
+
 export interface Item {
   id: string;
   thread_id: string;
@@ -499,6 +548,8 @@ export interface Visual {
   status: "new" | "approved" | "changes";
   feedback: string | null;
   created_at: number;
+  /** The media this one is the "after" of. */
+  before_id?: string | null;
 }
 
 /** Where the window loads a shared image from (a placeholder drawing in the browser dev mock). */
@@ -518,6 +569,8 @@ export interface ProjectChat {
   reviewer: Thread | null;
   coordinator_running: boolean;
   reviewer_running: boolean;
+  /** While no account can take the coordinator's next turn: when one can again (unix ms), if known. */
+  out_of_usage?: { until: number | null } | null;
   items: Item[];
   decisions: Decision[];
 }
@@ -743,8 +796,49 @@ export interface OrchestrationPolicy {
   provider_caps?: Partial<Record<Provider, number>>;
   role_defaults?: Partial<Record<"coordinator" | "reviewer" | "worker", { model?: string; effort?: string }>>;
   cross_provider_review?: "off" | "prefer" | "require";
+  review_providers?: Provider[];
   max_parallel?: number;
   max_retries?: number;
+}
+/** One deliverable (`project_delivery`). Its five states are separate on purpose. */
+export interface Deliverable {
+  id: string;
+  number: number;
+  title: string;
+  backend: Provider;
+  account: string | null;
+  cloud: boolean;
+  branch: string | null;
+  head: string | null;
+  pr_url: string | null;
+  acceptance: string | null;
+  assignment: "open" | "accepted" | "closed";
+  execution: "queued" | "sent" | "acknowledged" | "running" | "disconnected" | "uncertain" | "stopped" | "failed" | "completed";
+  files: { paths: string[]; held: boolean };
+  review: "not handed in" | "waiting for a reviewer" | "under review" | "partly reviewed" | "changes requested" | "failed" | "passed";
+  publication: string;
+  ready_sha: string | null;
+  milestone: { text: string; sha: string | null; at: number } | null;
+  blockers: string[];
+  next: { who: "you" | "owner" | "coordinator" | "council" | "reviewer" | "nobody"; action: string };
+  decisions: { id: string; question: string }[];
+  findings: { id: string; problem: string; origin: string }[];
+  parts: { id: string; number: number; output: string; state: "working" | "handed" | "integrated" | "dropped"; why: string }[];
+  part_of: number | null;
+  led_by: number | null;
+  evidence: { kind: string; command: string; outcome: string; commit: string; tree: string | null; environment: string | null; skipped: string[]; failures: string[]; current: boolean; at: number }[];
+  metrics: Record<string, number | null>;
+}
+export interface ProjectDelivery {
+  enabled: boolean;
+  paused: {
+    since: number;
+    reason: string | null;
+    stopped: { id: string; number: number; title: string; confirmed: boolean }[];
+    remote: { id: string; number: number; title: string; execution: string }[];
+    reminders_cancelled: number;
+  } | null;
+  deliverables: Deliverable[];
 }
 export interface OrchestrationTask {
   task_kind?: string;
@@ -889,6 +983,13 @@ export interface Overview {
   };
   devices: { name: string; running: number }[];
   accounts: OverviewAccount[];
+  codex: CodexHealth;
+}
+/** How often the connection to Codex is lost. Counted in sessions. */
+export interface CodexHealth {
+  /** Newest version first. `version` is null for work from before Council kept this. */
+  groups: { version: string | null; codex: string | null; role: "coordinator" | "lead" | "worker" | "reviewer"; cloud: boolean; sessions: number; lost: number; answered: number }[];
+  recent: { project_id: string; thread_id: string; number: number; role: "coordinator" | "lead" | "worker" | "reviewer"; at: number; why: string; ran_ms: number | null; silent_ms: number | null; answered: boolean }[];
 }
 export interface OverviewProject {
   id: string; name: string; local: number; cloud: number; needs_you: number; quiet: number; queued: number;
@@ -914,6 +1015,9 @@ export const api = {
   orchestrationSubscription: (input: { account_id: string; provider: Provider; model: string; transport: "local" | "cloud" } &
     ({ action: "confirm"; subscription_only: true; expires_at_ms: number; current_generation?: boolean; capabilities?: string[]; efforts?: string[]; context_window?: number; evidence_ref?: string } | { action: "revoke" })) =>
     inTauri ? tauriInvoke<{ action: "confirm" | "revoke" }>("orchestration_subscription", { input }) : Promise.reject(DESKTOP_ONLY),
+  projectDelivery: (projectId: string) => invoke<ProjectDelivery>("project_delivery", { projectId }),
+  projectPause: (projectId: string, reason: string | null) => invoke<unknown>("project_pause", { projectId, reason }),
+  projectResume: (projectId: string) => invoke<unknown>("project_resume", { projectId }),
   orchestrationDashboard: (projectId: string) =>
     isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<OrchestrationDashboard>("orchestration_dashboard", { projectId }),
   orchestrationStale: (projectId: string) =>
@@ -927,12 +1031,23 @@ export const api = {
   orchestrationPreview: (input: OrchestrationInput) => invoke<OrchestrationPreview>("orchestration_preview", { input }),
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
-  settingsSet: (settings: Settings) => invoke<Settings>("settings_set", { settings }),
+  /** Changes only what differs from `base`, the copy the form was opened with. Fails, and saves nothing, when one of those was changed elsewhere meanwhile. */
+  settingsSet: (settings: Settings, base: Settings) => invoke<Settings>("settings_set", { settings, base }),
+  /** Changes only appearance settings, and only while they still are as `expected`. */
+  preferencesPatch: ({ expected, changes }: PreferencePatch) => invoke<PatchAnswer>("preferences_patch", { expected, changes }),
   accountsList: () => invoke<Account[]>("accounts_list"),
   accountAdd: (kind: BackendKind, name: string, folder: string) =>
     invoke<Account>("account_add", { account: { kind, name, folder } }),
   accountRename: (id: string, name: string) => invoke<Account>("account_rename", { id, name }),
   accountRemove: (id: string) => invoke<void>("account_remove", { id }),
+  signinStart: (attempt: string, kind: BackendKind, accountId: string | null) => invoke<SignInStarted>("signin_start", { attempt, kind, accountId }),
+  signinWait: (attempt: string) => invoke<SignInEnded>("signin_wait", { attempt }),
+  /** True once the CLI is confirmed gone. */
+  signinCancel: (attempt: string) => invoke<SignInCancelled>("signin_cancel", { attempt }),
+  /** Null: the CLI may still be running. */
+  signinTerminal: (attempt: string, unreachable: boolean) => invoke<string | null>("signin_terminal", { attempt, unreachable }),
+  signinCheck: (attempt: string) => invoke<ProfileCheck>("signin_check", { attempt }),
+  signinSave: (attempt: string, name: string) => invoke<SignInSaved>("signin_save", { attempt, name }),
   setupStatus: () => invoke<SetupReport>("setup_status"),
   setupTestPrompt: (id: string) => invoke<TestResult>("setup_test_prompt", { id }),
   chatsRecent: () => invoke<Chat[]>("chats_recent"),
@@ -998,8 +1113,10 @@ export const api = {
   },
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
-  projectChatSend: (projectId: string, text: string, images: string[] = [], expectedSeats?: [string, string | null, boolean], sendId?: string) => invoke<void>("project_chat_send", { projectId, text, images, expectedSeats, sendId }),
+  projectChatSend: (projectId: string, text: string, images: string[] = [], expectedSeats?: [string, string | null, boolean], sendId?: string, replyTo?: string, files?: { name: string; text: string }[]) => invoke<void>("project_chat_send", { projectId, text, images, expectedSeats, sendId, replyTo, files }),
   clipboardImage: inTauri ? () => invoke<string | null>("clipboard_image") : undefined,
+  /** Desktop only: the bytes of a file from the latest drop on the window. */
+  droppedFile: (drop: number, index: number) => invoke<ArrayBuffer>("dropped_file", { drop, index }),
   /** Save a pasted image (a data URL) and return its ID. */
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
   decisionAnswer: (id: string, answer: string) => invoke<void>("decision_answer", { id, answer }),
@@ -1071,7 +1188,7 @@ export const api = {
   threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }).then(result => { forgetHistory({ kind: "thread", id }); return result; }),
   threadChanges: (id: string) => invoke<FileChange[]>("thread_changes", { id }),
   threadRunning: (id: string) => invoke<boolean>("thread_running", { id }),
-  workersList: () => invoke<WorkerRow[]>("workers_list"),
+  workersList: (signal?: AbortSignal) => invoke<WorkerRow[]>("workers_list", undefined, signal),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<UpdateStatus>("update_check"),
   updateInstall: () => invoke<void>("update_install"),
@@ -1112,6 +1229,8 @@ export const api = {
     invoke<Parked | null>("parked_add", { projectId, title, detail, sourceKind: source?.kind ?? null, sourceId: source?.id ?? null, sourceItem: source?.item ?? null, autoTitle, expectedGeneration }),
   parkedUpdate: (id: string, title: string, detail: string, status: ParkStatus) => invoke<Parked>("parked_update", { id, title, detail, status }),
   parkedDelete: (id: string) => invoke<void>("parked_delete", { id }),
+  parkedMoveMany: (projectId: string, ids: string[], status: ParkStatus) => invoke<number>("parked_move_many", { projectId, ids, status }),
+  parkedDeleteMany: (projectId: string, ids: string[]) => invoke<number>("parked_delete_many", { projectId, ids }),
   parkedScan: (projectId: string) => invoke<number>("parked_scan", { projectId }),
   indexList: (filter: { q?: string; category?: string | null; tag?: string | null; project_id?: string | null; limit?: number }) => invoke<IndexData>("index_list", { filter: { q: "", ...filter } }),
   indexUpdate: (id: string, title: string, category: string, tags: string[]) => invoke<unknown>("index_update", { id, title, category, tags }),
@@ -1126,6 +1245,57 @@ export const api = {
   runnersMove: (to: string) => invoke<string>("runners_move", { to }),
   runnersRule: () => invoke<{ rule: string; path: string }>("runners_rule"),
   runnersPatterns: (patterns: string[]) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("runners_patterns", { patterns }),
+  // The Design Studio (src/lib/design, src-tauri/src/design). Everything it reads was imported before; nothing is written back.
+  designGet: (projectId: string) => invoke<DesignState>("design_get", { projectId }),
+  designEnable: (projectId: string, enabled: boolean) => invoke<DesignState>("design_enable", { projectId, enabled }),
+  /** Reads and checks a folder on this computer, and saves nothing. */
+  designPreview: (projectId: string, path: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<ImportPreview>("design_preview", { projectId, path }),
+  /** Imports the folder as a new revision and opens it. Fails when it no longer is what the preview showed. */
+  designImport: (projectId: string, path: string, revision: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<DesignState>("design_import", { projectId, path, revision }),
+  /** Stops a running preview or import. Nothing of it is kept. */
+  designCancel: (projectId: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("design_cancel", { projectId }),
+  /** Opens another stored revision, for example to go back. */
+  designSwitch: (projectId: string, revision: string) => invoke<DesignState>("design_switch", { projectId, revision }),
+  /** Removes Council's copies of the imported files. Notes and decisions stay, and so do the source files. */
+  designClear: (projectId: string) => invoke<DesignState>("design_clear", { projectId }),
+  designFiles: (projectId: string, revision: string) => invoke<StoredFile[]>("design_files", { projectId, revision }),
+  /** The texts of stored JSON, CSV and Markdown files, in the order asked for. */
+  designTexts: (projectId: string, revision: string, paths: string[]) => invoke<string[]>("design_texts", { projectId, revision, paths }),
+  /** A stored picture or video as a data URL. */
+  designMedia: (projectId: string, revision: string, path: string) => invoke<string>("design_media", { projectId, revision, path }),
+  designEntrySave: <K extends EntryKind>(projectId: string, entry: { id: string | null; kind: K; subject: string | null; revision: string; data: EntryDataOf[K] }) =>
+    invoke<DesignEntry<K>>("design_entry_save", { projectId, entry }),
+  designEntryDelete: (projectId: string, id: string) => invoke<void>("design_entry_delete", { projectId, id }),
+  /** Writes an export (.md, .json or .csv) to a path the person chose in the Save dialog. */
+  designExport: (path: string, text: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("design_export", { path, text }),
+  /** The Plan board: the project's GitHub board, with what Council knows about each card. `refresh` asks GitHub again. */
+  designPlan: (projectId: string, refresh = false) => invoke<Plan>("design_plan", { projectId, refresh }),
+  /** The cards that were worked on, completed and pushed in the last minutes, at most a day. Asks GitHub each time. */
+  designPlanRecent: (projectId: string, minutes: number) => invoke<Recent>("design_plan_recent", { projectId, minutes }),
+  /** Turns Council's own upkeep of the board on or off, and says which column each lane uses. */
+  designPlanSet: (projectId: string, auto: boolean, lanes: Record<Lane, string | null>) => invoke<Plan>("design_plan_set", { projectId, auto, lanes }),
+  /** Makes a GitHub issue with its labels, in Planned. Without a number GitHub couldn't be reached, and Council tries again. */
+  designPlanAdd: (projectId: string, card: NewCard) => invoke<{ number: number | null; plan: Plan }>("design_plan_add", { projectId, card }),
+  /** Asks the coordinator to start on a card, in the project chat. */
+  designPlanStart: (projectId: string, number: number) => invoke<void>("design_plan_start", { projectId, number }),
+  designPlanMove: (projectId: string, id: string, lane: Lane) => invoke<Plan>("design_plan_move", { projectId, id, lane }),
+  /** Drops a card that never got onto GitHub's board. */
+  designPlanDrop: (projectId: string, id: string) => invoke<Plan>("design_plan_drop", { projectId, id }),
+  designPlanTag: (projectId: string, id: string, category: Category | null, tags: string[]) => invoke<Plan>("design_plan_tag", { projectId, id, category, tags }),
+  /** One version of a design doc, as Markdown. */
+  designPlanDoc: (projectId: string, id: string, version: number) => invoke<string>("design_plan_doc", { projectId, id, version }),
+  /** A new version, or a new doc without `id`. `number` links it to a card. */
+  designPlanDocSave: (projectId: string, doc: { id: string | null; title: string; text: string; number: number | null }) => invoke<Plan>("design_plan_doc_save", { projectId, ...doc }),
+  /** Adds a part to the design model, or changes one. */
+  designPlanPartSave: (projectId: string, part: PartChange) => invoke<Plan>("design_plan_part_save", { projectId, part }),
+  /** Takes a part out. What is in it moves up. */
+  designPlanPartRemove: (projectId: string, id: string) => invoke<Plan>("design_plan_part_remove", { projectId, id }),
+  /** Says which part a card (by issue number) or a doc (by ID) belongs to. */
+  designPlanFile: (projectId: string, what: { number: number } | { doc: string }, part: string | null) => invoke<Plan>("design_plan_file", { projectId, number: null, doc: null, ...what, part }),
+  /** Asks the coordinator to build or tidy the design model. */
+  designPlanArrange: (projectId: string) => invoke<void>("design_plan_arrange", { projectId }),
+  /** What GitHub says about links in the project's own repository. Read-only. */
+  designEvidence: (projectId: string, urls: string[], refresh = false) => invoke<Evidence[]>("design_evidence", { projectId, urls, refresh }),
   selftestMode: () => invoke<string | null>("selftest_mode"),
   selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
   selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),

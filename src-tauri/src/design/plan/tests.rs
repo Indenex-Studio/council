@@ -1,0 +1,735 @@
+//! The board against a `gh` that remembers: cards, moves, retries and docs.
+use super::*;
+use crate::{paths::Paths, settings::Settings, store::{ProjectInput, Store}};
+use serde_json::{json, Value};
+use std::path::Path;
+
+/// A small GitHub: issues, their labels, one board. Files named `fail-<words>` make that call fail.
+const GH: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+d = os.path.dirname(os.path.abspath(__file__)); a = sys.argv[1:]
+open(d + '/log', 'a').write(json.dumps(a) + '\n')
+def flag(n): return a[a.index(n) + 1] if n in a else None
+def flags(n): return [a[i + 1] for i, x in enumerate(a) if x == n]
+s = json.load(open(d + '/state.json'))
+def save(): json.dump(s, open(d + '/state.json', 'w'))
+what = '-'.join(a[:2])
+if os.path.exists(d + '/fail-api') and what.startswith('api-repos'): sys.exit('error connecting to api.github.com')
+lost = os.path.exists(d + '/lose-' + what)
+if '/' not in what and os.path.exists(d + '/fail-' + what): sys.exit(open(d + '/fail-' + what).read() or 'gh: no')
+R = 'https://github.com/X/H/'
+if what == 'issue-create':
+    n = s['next']; s['next'] += 1
+    s['issues'][str(n)] = {'title': flag('--title'), 'body': flag('--body'), 'labels': []}; save()
+    if lost: sys.exit('connection lost')
+    print(R + 'issues/%d' % n)
+elif what == 'issue-list': print(json.dumps([{'number': int(n), 'body': i['body']} for n, i in s['issues'].items()]))
+elif what == 'issue-edit':
+    i = s['issues'][a[2]]; i['labels'] = [l for l in i['labels'] + flags('--add-label') if l not in flags('--remove-label')]; save()
+elif what == 'label-list': print('[]')
+elif what == 'project-item-add':
+    n = flag('--url').split('/')[-1]; s['board'][n] = None; save(); print(json.dumps({'id': 'PVTI_' + n}))
+elif what == 'project-item-edit': s['board'][flag('--id')[5:]] = flag('--single-select-option-id'); save()
+elif what == 'pr-view': print(json.dumps({'state': s['pulls'][a[2].split('/')[-1]], 'url': a[2]}))
+elif what == 'api-graphql':
+    nodes = [{'id': 'PVTI_' + n, 'type': 'ISSUE', 'updatedAt': '2026-12-17T00:00:00Z', 'status': {'name': c, 'optionId': c} if c else None,
+        'content': {'__typename': 'Issue', 'number': int(n), 'title': s['issues'][n]['title'], 'state': 'OPEN', 'url': R + 'issues/' + n, 'repository': {'nameWithOwner': 'x/h'},
+        'assignees': {'nodes': []}, 'labels': {'nodes': [{'name': l} for l in s['issues'][n]['labels']]}}} for n, c in s['board'].items()]
+    print(json.dumps({'data': {'repositoryOwner': {'projectV2': {'id': 'PVT_1', 'title': 'Game', 'url': 'https://github.com/orgs/X/projects/1',
+        'field': {'id': 'F1', 'options': [{'id': c, 'name': c} for c in s['columns']]}, 'items': {'pageInfo': {'hasNextPage': False}, 'nodes': nodes}}}}}))
+elif what.startswith('api-repos/X/H/activity'): print(json.dumps(s.get('activity', [])[:100]))
+elif what == 'api---paginate' and '/activity?' in a[2]:
+    for i in range(0, len(s['activity']), 100): print(json.dumps(s['activity'][i:i+100]))
+elif what.startswith('api-repos/X/H/issues?state=closed&since='): print(json.dumps(s.get('closed', [])))
+elif what != 'label-create': sys.exit('gh: not in the test')
+"#;
+
+struct Fix {
+    dir: tempfile::TempDir,
+    st: AppState,
+    p: String,
+}
+
+fn fix(columns: &[&str]) -> Fix {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::under(&dir.path().join("home"));
+    paths.ensure().unwrap();
+    std::fs::write(dir.path().join("gh.new"), GH).unwrap();
+    std::fs::set_permissions(dir.path().join("gh.new"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(dir.path().join("gh.new"), dir.path().join("gh")).unwrap();
+    std::fs::write(dir.path().join("state.json"), json!({"next": 41, "issues": {"7": {"title": "Old idea", "body": "", "labels": ["bug", "claimed", "Keep Me"]}}, "board": {"7": columns[0]}, "pulls": {}, "columns": columns}).to_string()).unwrap();
+    let mut s = Settings::default();
+    s.github_enabled = true;
+    s.gh_path = dir.path().join("gh").to_string_lossy().into();
+    let st = AppState::new(paths, Store::in_memory().unwrap(), s);
+    let _ = st.sink_cell.set(Arc::new(|_, _| {}));
+    let p = st.store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), github_repo: Some("X/H".into()), board: Some("X/1".into()), ..Default::default() }).unwrap().id;
+    Fix { dir, st, p }
+}
+
+const FOUR: [&str; 4] = ["Todo", "In Progress", "Testing", "Done"];
+
+impl Fix {
+    fn path(&self) -> &Path { self.dir.path() }
+    fn gh(&self) -> Value { serde_json::from_slice(&std::fs::read(self.path().join("state.json")).unwrap()).unwrap() }
+    fn change(&self, f: impl FnOnce(&mut Value)) { let mut v = self.gh(); f(&mut v); std::fs::write(self.path().join("state.json"), v.to_string()).unwrap(); }
+    fn calls(&self, what: &str) -> usize {
+        std::fs::read_to_string(self.path().join("log")).unwrap_or_default().lines().filter(|l| { let a: Vec<String> = serde_json::from_str(l).unwrap(); a[..2].join("-") == what }).count()
+    }
+    async fn on(&self) { set(&self.st, &self.p, true, Columns::new()).await.unwrap(); }
+    async fn pass(&self) {
+        let c = self.st.store.conn();
+        c.execute_batch("UPDATE plan_pulls SET checked_at=0; UPDATE plan_cards SET retry_at=0; UPDATE plan_projects SET retry_at=0; UPDATE board_cache SET fetched_at=0").unwrap();
+        drop(c);
+        let _ = sync::keep(&self.st, &self.p).await;
+    }
+    async fn plan(&self) -> Plan { get(&self.st, &self.p, false).await.unwrap() }
+    async fn card(&self, n: i64) -> PlanCard { self.plan().await.cards.into_iter().find(|c| c.number == Some(n)).unwrap() }
+    async fn feature(&self) -> i64 {
+        add(&self.st, &self.p, NewCard { title: " Fishing  line ".into(), body: "Catch fish.".into(), category: Some("Programming".into()), tags: vec!["fishing".into(), "Fishing".into()], part: None }, "Coordinator", "Planned by the coordinator").await.unwrap().unwrap()
+    }
+    fn worker(&self, title: &str, issue: Option<i64>, profile: &str) -> String {
+        let a = self.st.store.accounts().unwrap().first().map(|a| a.id.clone()).unwrap_or_else(|| self.st.store.add_account(crate::backends::BackendKind::Claude, "A", None).unwrap().id);
+        let id = self.st.store.create_thread(&self.p, title, "do it", "claude", &a, None, profile, "user").unwrap().id;
+        self.st.store.conn().execute("UPDATE threads SET issue=?2, updated_at=?3 WHERE id=?1", params![id, issue, now_ms() + 5]).unwrap();
+        id
+    }
+    fn is(&self, id: &str, status: &str) { self.st.store.conn().execute("UPDATE threads SET status=?2, updated_at=?3 WHERE id=?1", params![id, status, now_ms() + 5]).unwrap(); }
+}
+
+#[test]
+fn times() {
+    assert_eq!(millis("1970-01-01T00:00:00Z"), 0);
+    assert_eq!(millis("2024-02-29T12:30:05Z"), 1_709_209_805_000);
+    assert_eq!(millis("2026-12-17T08:05:00Z"), 1_797_494_700_000);
+    assert_eq!(millis(""), 0);
+}
+
+#[test]
+fn kinds_and_tags_are_labels() {
+    assert_eq!(labels(Some("Art"), &["birds".into(), " two  words ".into(), "art".into(), "Birds".into()]).unwrap(), ["art", "birds", "two words"]);
+    for bad in ["cleared", "Hold", "lane: codex", "a,b", "-x"] {
+        assert!(labels(None, &[bad.into()]).is_err(), "{bad}");
+    }
+    assert!(labels(Some("Quest"), &[]).is_err());
+    assert_eq!(sorted_labels(&["claimed".into(), "bug".into(), "lane: claude".into(), "rain".into()]), (Some("Bug"), vec!["rain".into()]));
+}
+
+#[tokio::test]
+async fn a_feature_goes_from_planned_to_completed() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    assert_eq!(n, 41);
+    let gh = f.gh();
+    assert_eq!((gh["board"]["41"].as_str(), &gh["issues"]["41"]["labels"], gh["issues"]["41"]["title"].as_str()), (Some("Todo"), &json!(["programming", "fishing"]), Some("Fishing line")));
+    let c = f.card(n).await;
+    assert_eq!((c.lane, c.category, c.tags.clone(), c.reason.as_str()), (Some("planned"), Some("Programming"), vec!["fishing".to_string()], "Planned by the coordinator"));
+
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.is(&w, "queued");
+    f.pass().await;
+    assert_eq!(f.calls("project-item-edit"), 1, "queued work is still planned");
+    f.is(&w, "working");
+    f.pass().await;
+    let c = f.card(n).await;
+    assert_eq!((c.lane, c.reason.as_str(), c.workers.len()), (Some("progress"), "T1 is working on it", 1));
+    assert_eq!(f.gh()["board"]["41"], "In Progress");
+
+    // A person's move stands while nothing new happens.
+    let card = c.id.clone();
+    move_to(&f.st, &f.p, &card, "planned", "You").await.unwrap();
+    f.pass().await;
+    assert_eq!((f.card(n).await.lane, f.gh()["board"]["41"].as_str()), (Some("planned"), Some("Todo")));
+
+    f.is(&w, "idle");
+    f.pass().await;
+    assert_eq!((f.card(n).await.lane, f.gh()["board"]["41"].as_str()), (Some("testing"), Some("Testing")));
+    // Its pull request is open, then merged. Closing the worker alone completes nothing.
+    f.st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/X/H/pull/52' WHERE id=?1", [&w]).unwrap();
+    f.change(|v| v["pulls"]["52"] = json!("OPEN"));
+    f.is(&w, "done");
+    f.pass().await;
+    assert_eq!(f.card(n).await.lane, Some("testing"));
+    f.change(|v| v["pulls"]["52"] = json!("MERGED"));
+    f.pass().await;
+    let c = f.card(n).await;
+    assert_eq!((c.lane, c.reason.as_str(), f.gh()["board"]["41"].as_str()), (Some("done"), "Pull request 52 was merged", Some("Done")));
+    let (edits, asked) = (f.calls("project-item-edit"), f.calls("pr-view"));
+    f.pass().await;
+    assert_eq!((f.calls("project-item-edit"), f.calls("pr-view")), (edits, asked), "a merge is final");
+    let log: Vec<String> = f.plan().await.log.into_iter().rev().map(|m| format!("{}: {}", m.by, m.text)).collect();
+    assert_eq!(log, ["Coordinator: Added to Planned, tagged programming, fishing", "Council: Planned → In progress", "You: In progress → Planned", "Council: Planned → Testing", "Council: Testing → Completed"]);
+    assert_eq!(f.gh()["board"]["7"], "Todo", "other cards stay");
+}
+
+#[tokio::test]
+async fn off_moves_nothing_and_old_work_stays() {
+    let f = fix(&FOUR);
+    let w = f.worker("Old", Some(7), "edit_in_worktree");
+    f.is(&w, "working");
+    f.pass().await;
+    assert_eq!(f.calls("project-item-edit"), 0);
+    assert!(!f.plan().await.auto && prompt(&f.st, &f.p).is_none());
+    f.st.store.conn().execute("UPDATE threads SET updated_at=5, started_at=5", []).unwrap();
+    f.on().await;
+    f.pass().await;
+    assert_eq!((f.calls("project-item-edit"), f.calls("issue-create")), (0, 0));
+    f.is(&w, "working");
+    f.pass().await;
+    assert_eq!(f.card(7).await.lane, Some("progress"), "until something happens to it");
+    assert!(prompt(&f.st, &f.p).unwrap().contains("plan_feature"));
+}
+
+#[tokio::test]
+async fn an_unanswered_creation_makes_one_issue() {
+    let f = fix(&FOUR);
+    f.on().await;
+    std::fs::write(f.path().join("lose-issue-create"), "").unwrap();
+    let card = NewCard { title: "Bees".into(), body: String::new(), category: None, tags: vec![], part: None };
+    assert_eq!(add(&f.st, &f.p, card, "You", "You asked for it").await.unwrap(), None);
+    let waiting = f.plan().await.cards.into_iter().find(|c| c.kind == "waiting").unwrap();
+    assert!(waiting.waiting.unwrap().contains("connection lost") && waiting.lane == Some("planned"));
+    std::fs::remove_file(f.path().join("lose-issue-create")).unwrap();
+    f.pass().await;
+    assert_eq!((f.calls("issue-create"), f.gh()["board"]["41"].as_str()), (1, Some("Todo")));
+    let plan = f.plan().await;
+    assert_eq!((plan.cards.len(), plan.cards.iter().filter(|c| c.waiting.is_some()).count()), (2, 0));
+}
+
+#[tokio::test]
+async fn what_was_asked_for_is_finished_while_upkeep_is_off() {
+    let f = fix(&FOUR);
+    f.on().await;
+    std::fs::write(f.path().join("fail-issue-create"), "no network").unwrap();
+    let w = f.worker("Mend nets", None, "edit_in_worktree");
+    f.is(&w, "working");
+    f.pass().await;
+    set(&f.st, &f.p, false, Columns::new()).await.unwrap();
+    let card = NewCard { title: "Bees".into(), body: String::new(), category: None, tags: vec![], part: None };
+    assert_eq!(add(&f.st, &f.p, card, "You", "You asked for it").await.unwrap(), None);
+    std::fs::remove_file(f.path().join("fail-issue-create")).unwrap();
+    // The heartbeat itself finds the project, though it is off.
+    f.st.store.conn().execute("UPDATE plan_cards SET retry_at=0", []).unwrap();
+    let Fix { dir, st, p } = f;
+    let st = Arc::new(st);
+    run(&st).await;
+    let gh: Value = serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!((gh["issues"]["41"]["title"].as_str(), gh["board"]["41"].as_str()), (Some("Bees"), Some("Todo")));
+    assert_eq!(gh["issues"].as_object().unwrap().len(), 2, "the worker's own card waits for the switch");
+    assert_eq!(get(&st, &p, false).await.unwrap().cards.iter().filter(|c| c.waiting.is_some()).count(), 1);
+}
+
+#[tokio::test]
+async fn labels_that_fail_come_later() {
+    let f = fix(&FOUR);
+    f.on().await;
+    std::fs::write(f.path().join("fail-issue-edit"), "no labels today").unwrap();
+    let n = f.feature().await;
+    assert!(f.card(n).await.waiting.unwrap().contains("no labels today"));
+    std::fs::remove_file(f.path().join("fail-issue-edit")).unwrap();
+    f.pass().await;
+    let c = f.card(n).await;
+    assert_eq!((c.waiting, c.tags, f.calls("issue-create")), (None, vec!["fishing".to_string()], 1));
+}
+
+#[tokio::test]
+async fn work_without_a_card_gets_one() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let w = f.worker("Mend  nets", None, "edit_in_worktree");
+    let r = f.worker("Look around", None, "read_only");
+    f.is(&w, "working");
+    f.is(&r, "working");
+    assert_eq!(card_of(&f.st, &f.p, &w).unwrap(), None);
+    // Written before its card has a number.
+    docs::write(&f.st, &f.p, docs::Write { id: None, title: Some("Nets"), text: Some("x"), note: None, cards: vec![], part: None, backend: "claude", by: "T1", thread: Some(&w) }).unwrap();
+    f.pass().await;
+    f.pass().await;
+    assert_eq!((card_of(&f.st, &f.p, &w).unwrap(), card_of(&f.st, &f.p, &r).unwrap(), f.plan().await.docs[0].cards.clone()), (Some(41), None, vec![41]));
+    let gh = f.gh();
+    assert_eq!((gh["issues"].as_object().unwrap().len(), gh["issues"]["41"]["title"].as_str(), gh["board"]["41"].as_str()), (2, Some("Mend nets"), Some("In Progress")));
+    assert!(!gh["issues"]["41"]["body"].as_str().unwrap().contains("do it"), "the task's text stays here");
+    assert_eq!(f.card(41).await.workers.len(), 1);
+}
+
+#[tokio::test]
+async fn a_board_without_testing_shows_it_here() {
+    let f = fix(&["Backlog", "Doing", "Done"]);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.is(&w, "idle");
+    f.pass().await;
+    let c = f.card(n).await;
+    assert_eq!((c.lane, c.column.as_deref()), (Some("testing"), Some("Doing")));
+    move_to(&f.st, &f.p, &c.id, "progress", "You").await.unwrap();
+    assert_eq!(f.card(n).await.lane, Some("progress"));
+    // Moved on GitHub: its column decides.
+    f.change(|v| v["board"]["41"] = json!("Done"));
+    get(&f.st, &f.p, true).await.unwrap();
+    assert_eq!(f.card(n).await.lane, Some("done"));
+}
+
+#[tokio::test]
+async fn what_is_missing_is_said() {
+    let f = fix(&FOUR);
+    std::fs::write(f.path().join("fail-api-graphql"), "your token has not been granted the required scopes").unwrap();
+    assert!(f.plan().await.problem.unwrap().contains("gh auth refresh -s project"));
+    assert!(set(&f.st, &f.p, true, Columns::new()).await.is_err());
+    assert!(!auto(&f.st, &f.p));
+    std::fs::remove_file(f.path().join("fail-api-graphql")).unwrap();
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.is(&w, "working");
+    std::fs::write(f.path().join("fail-project-item-edit"), "Resource not accessible").unwrap();
+    f.pass().await;
+    let p = f.plan().await;
+    assert!(p.problem.unwrap().contains("gh auth refresh") && p.board.is_some());
+    assert_eq!(f.card(n).await.lane, Some("planned"), "not shown where GitHub doesn't have it");
+    std::fs::remove_file(f.path().join("fail-project-item-edit")).unwrap();
+    f.pass().await;
+    assert_eq!((f.plan().await.problem, f.card(n).await.lane), (None, Some("progress")));
+}
+
+#[tokio::test]
+async fn tags_leave_the_other_labels_alone() {
+    let f = fix(&FOUR);
+    f.plan().await;
+    tag(&f.st, &f.p, |c| c.number == Some(7), Some("Art"), &["birds".into()], Some(&[]), "T1").await.unwrap();
+    assert_eq!(f.gh()["issues"]["7"]["labels"], json!(["claimed", "Keep Me", "art", "birds"]));
+    tag(&f.st, &f.p, |c| c.id == "PVTI_7", None, &["birds".into()], None, "You").await.unwrap();
+    assert_eq!(f.gh()["issues"]["7"]["labels"], json!(["claimed", "birds"]));
+    assert_eq!(f.card(7).await.tags, ["birds"]);
+    tag(&f.st, &f.p, |c| c.number == Some(7), Some("Bug"), &[], Some(&[]), "T1").await.unwrap();
+    tag(&f.st, &f.p, |c| c.number == Some(7), None, &["rain".into()], Some(&["birds".into()]), "T1").await.unwrap();
+    assert_eq!(f.gh()["issues"]["7"]["labels"], json!(["claimed", "bug", "rain"]), "a kind that isn't given stays");
+}
+
+#[tokio::test]
+async fn docs_are_checked_when_their_card_is_completed() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = |id: Option<&str>, text: Option<&str>| docs::write(&f.st, &f.p, docs::Write { id, title: Some("Fishing"), text, note: None, cards: vec![n], part: None, backend: "claude", by: "Coordinator", thread: None });
+    let (id, v) = w(None, Some("# Fishing")).unwrap();
+    assert_eq!(v, 1);
+    // Looking into it builds nothing. A pull request, or a design's own text, completes a card.
+    let t = f.worker("Fishing", Some(n), "read_only");
+    f.is(&t, "idle");
+    f.pass().await;
+    let c = f.card(n).await;
+    assert_eq!((c.lane, c.reason.as_str(), f.plan().await.docs[0].behind), (Some("planned"), "T1 looked into it. Nothing has been built yet", None));
+    tag(&f.st, &f.p, |c| c.number == Some(n), Some("Design"), &[], Some(&[]), "You").await.unwrap();
+    f.pass().await;
+    let d = f.plan().await.docs.remove(0);
+    assert_eq!((f.card(n).await.lane, d.behind, d.cards.clone(), d.version), (Some("done"), Some(n), vec![n], 1));
+    assert_eq!(w(Some(&id), None).unwrap().1, 1, "checked, and still right");
+    assert_eq!(f.plan().await.docs[0].behind, None);
+    assert_eq!(w(Some(&id), Some("# Fishing, again")).unwrap().1, 2);
+    assert_eq!((docs::read(&f.st, &f.p, &id, 1).unwrap(), docs::read(&f.st, &f.p, &id, 2).unwrap()), ("# Fishing".into(), "# Fishing, again".into()));
+    // Another project's doc can't be read or changed.
+    let other = f.st.store.create_project(&ProjectInput { name: "O".into(), short: "o".into(), ..Default::default() }).unwrap().id;
+    assert!(docs::read(&f.st, &other, &id, 1).is_err());
+    assert!(get(&f.st, &other, false).await.unwrap().problem.unwrap().contains("no GitHub repository"));
+}
+
+#[tokio::test]
+async fn the_design_model_is_a_tree() {
+    use parts::{all, file_card, file_doc, remove, save, Change};
+    let f = fix(&FOUR);
+    f.plan().await;
+    let part = |title: &str, parent: &str| save(&f.st, &f.p, Change { title: Some(title.into()), kind: Some("world".into()), parent: Some(parent.into()), ..Default::default() }, "Coordinator");
+    let marsh = part("The marsh", "").unwrap();
+    let ferry = part("The ferry", "the marsh").unwrap();
+    let rope = part("The rope", &ferry).unwrap();
+    assert!(part("the Ferry", &marsh).is_err(), "twice in one place");
+    assert!(part("Bridge", "Nowhere").unwrap_err().to_string().contains("The marsh, The ferry"));
+    let into = |id: &str, parent: &str| save(&f.st, &f.p, Change { id: Some(id.into()), parent: Some(parent.into()), ..Default::default() }, "You");
+    assert!(into(&marsh, &rope).is_err() && into(&marsh, &marsh).is_err(), "not inside itself");
+    save(&f.st, &f.p, Change { id: Some(ferry.clone()), summary: Some("Crosses at dusk.".into()), ..Default::default() }, "You").unwrap();
+    let p = all(&f.st, &f.p).unwrap().into_iter().find(|p| p.id == ferry).unwrap();
+    assert_eq!((p.title.as_str(), p.kind.as_str(), p.parent.as_deref(), p.summary.as_str()), ("The ferry", "World", Some(marsh.as_str()), "Crosses at dusk."));
+
+    file_card(&f.st, &f.p, 7, "The ferry").unwrap();
+    assert!(file_card(&f.st, &f.p, 99, "The ferry").is_err());
+    let (doc, _) = docs::write(&f.st, &f.p, docs::Write { id: None, title: Some("Ferry"), text: Some("x"), note: None, cards: vec![], part: Some("The rope"), backend: "claude", by: "C", thread: None }).unwrap();
+    assert_eq!(f.card(7).await.part.as_deref(), Some(ferry.as_str()));
+    assert!(view(&f.st, &f.p).await.unwrap().contains("Crosses at dusk."));
+    // What is in a part moves up when it goes.
+    remove(&f.st, &f.p, &ferry).unwrap();
+    assert_eq!(f.card(7).await.part.as_deref(), Some(marsh.as_str()));
+    assert_eq!(all(&f.st, &f.p).unwrap().iter().find(|p| p.id == rope).unwrap().parent.as_deref(), Some(marsh.as_str()));
+    remove(&f.st, &f.p, &rope).unwrap();
+    assert_eq!(f.plan().await.docs[0].part.as_deref(), Some(marsh.as_str()));
+    file_doc(&f.st, &f.p, &doc, "").unwrap();
+    assert_eq!(f.plan().await.docs[0].part, None);
+    // A card can be planned straight into a part, even before GitHub has it.
+    let n = add(&f.st, &f.p, NewCard { title: "Lanterns".into(), body: String::new(), category: None, tags: vec![], part: Some("The marsh".into()) }, "Coordinator", "Planned").await.unwrap().unwrap();
+    assert_eq!(f.card(n).await.part.as_deref(), Some(marsh.as_str()));
+    let other = f.st.store.create_project(&ProjectInput { name: "O".into(), short: "o".into(), ..Default::default() }).unwrap().id;
+    assert!(remove(&f.st, &other, &marsh).is_err() && file_doc(&f.st, &other, &doc, "").is_err());
+}
+
+#[tokio::test]
+async fn one_card_that_fails_holds_up_no_other() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let gh = std::fs::read_to_string(f.path().join("gh")).unwrap().replace("n = flag('--url').split('/')[-1]; s['board']", "n = flag('--url').split('/')[-1]\n    if n == '99': sys.exit('not found')\n    s['board']");
+    std::fs::write(f.path().join("gh.new"), gh).unwrap();
+    std::fs::set_permissions(f.path().join("gh.new"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::rename(f.path().join("gh.new"), f.path().join("gh")).unwrap();
+    let bad = f.worker("Gone", Some(99), "edit_in_worktree");
+    f.is(&bad, "working");
+    let mut cards = vec![];
+    for _ in 0..4 {
+        let n = f.feature().await;
+        let w = f.worker("W", Some(n), "edit_in_worktree");
+        f.is(&w, "working");
+        cards.push(n);
+    }
+    f.pass().await;
+    f.pass().await;
+    let gh = f.gh();
+    assert!(cards.iter().all(|n| gh["board"][n.to_string()] == "In Progress"));
+    let p = f.plan().await;
+    assert_eq!(p.problem, None);
+    let said: Vec<&Move> = p.log.iter().filter(|m| m.number == Some(99)).collect();
+    assert!(said.len() == 1 && said[0].why.contains("not found"), "said once");
+}
+
+#[tokio::test]
+async fn cards_follow_the_project_to_another_board() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let (n, by_hand) = (f.feature().await, f.feature().await);
+    for n in [n, by_hand] {
+        let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+        f.is(&w, "working");
+    }
+    f.pass().await;
+    let id = f.card(by_hand).await.id;
+    move_to(&f.st, &f.p, &id, "planned", "You").await.unwrap();
+    f.st.store.conn().execute("UPDATE projects SET board='X/2'", []).unwrap();
+    f.change(|v| v["board"] = json!({}));
+    f.pass().await;
+    f.pass().await;
+    get(&f.st, &f.p, true).await.unwrap();
+    assert_eq!(f.gh()["board"], json!({"41": "In Progress", "42": "Todo"}), "a person's move goes with it");
+    assert_eq!(f.plan().await.cards.len(), 2);
+}
+
+#[tokio::test]
+async fn an_issue_that_was_moved_before_its_number_was_known() {
+    let f = fix(&FOUR);
+    f.on().await;
+    std::fs::write(f.path().join("lose-issue-create"), "").unwrap();
+    add(&f.st, &f.p, NewCard { title: "Bees".into(), body: String::new(), category: Some("Art".into()), tags: vec![], part: None }, "You", "").await.unwrap();
+    std::fs::remove_file(f.path().join("lose-issue-create")).unwrap();
+    f.change(|v| v["board"]["41"] = json!("Todo"));
+    get(&f.st, &f.p, true).await.unwrap();
+    move_to(&f.st, &f.p, "PVTI_41", "progress", "You").await.unwrap();
+    f.pass().await;
+    let p = f.plan().await;
+    assert_eq!((p.cards.iter().filter(|c| c.waiting.is_some()).count(), p.cards.iter().filter(|c| c.title == "Bees").count()), (0, 1));
+    assert_eq!((f.card(41).await.lane, f.gh()["issues"]["41"]["labels"].clone()), (Some("progress"), json!(["art"])));
+}
+
+#[tokio::test]
+async fn a_worker_given_more_after_the_merge_is_at_work_again() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/X/H/pull/52' WHERE id=?1", [&w]).unwrap();
+    f.change(|v| v["pulls"]["52"] = json!("MERGED"));
+    for (status, lane) in [("done", "done"), ("working", "progress"), ("done", "done")] {
+        f.is(&w, status);
+        f.pass().await;
+        assert_eq!(f.card(n).await.lane, Some(lane));
+    }
+}
+
+#[tokio::test]
+async fn unread_pull_requests_leave_room_for_others() {
+    let f = fix(&FOUR);
+    f.on().await;
+    for i in 0..13 {
+        let n = f.feature().await;
+        let w = f.worker("W", Some(n), "edit_in_worktree");
+        f.st.store.conn().execute("UPDATE threads SET pr_url=?2 WHERE id=?1", params![w, format!("https://github.com/X/H/pull/{}", 100 + i)]).unwrap();
+        f.is(&w, "done");
+    }
+    // Only the last one can be read.
+    f.change(|v| v["pulls"]["112"] = json!("MERGED"));
+    sync::keep(&f.st, &f.p).await.unwrap();
+    sync::keep(&f.st, &f.p).await.unwrap();
+    assert_eq!(f.card(53).await.lane, Some("done"));
+}
+
+#[tokio::test]
+async fn a_change_doesnt_undo_what_was_read_meanwhile() {
+    let f = fix(&FOUR);
+    f.plan().await;
+    let p = place(&f.st, &f.p).unwrap();
+    let mut old = known(&f.st, &p).unwrap().unwrap();
+    f.change(|v| { v["board"]["7"] = json!("Done"); v["issues"]["8"] = json!({"title": "New", "body": "", "labels": []}); v["board"]["8"] = json!("Todo"); });
+    get(&f.st, &f.p, true).await.unwrap();
+    let mut mine = old.cards.remove(0);
+    (mine.id, mine.number) = ("PVTI_9".into(), Some(9));
+    remember(&f.st, &f.p, &old, &mine).unwrap();
+    assert_eq!((f.card(7).await.lane, f.card(8).await.lane, f.plan().await.cards.len()), (Some("done"), Some("planned"), 3));
+}
+
+#[tokio::test]
+async fn a_card_that_github_refuses_can_be_dropped() {
+    let f = fix(&FOUR);
+    f.on().await;
+    std::fs::write(f.path().join("fail-issue-create"), "issues are disabled").unwrap();
+    let w = f.worker("Mend nets", None, "edit_in_worktree");
+    f.is(&w, "working");
+    add(&f.st, &f.p, NewCard { title: "Bees".into(), body: String::new(), category: None, tags: vec![], part: None }, "You", "").await.unwrap();
+    f.pass().await;
+    let waiting: Vec<String> = f.plan().await.cards.into_iter().filter(|c| c.kind == "waiting").map(|c| c.id).collect();
+    assert_eq!(waiting.len(), 2);
+    for id in &waiting {
+        drop_waiting(&f.st, &f.p, id, "You").await.unwrap();
+    }
+    std::fs::remove_file(f.path().join("fail-issue-create")).unwrap();
+    f.pass().await;
+    assert_eq!((f.gh()["issues"].as_object().unwrap().len(), f.plan().await.cards.len()), (1, 1));
+    let n = f.feature().await;
+    let id: String = f.st.store.conn().query_row("SELECT id FROM plan_cards WHERE number=?1", [n], |r| r.get(0)).unwrap();
+    assert!(drop_waiting(&f.st, &f.p, &id, "You").await.is_err(), "on the board");
+}
+
+#[tokio::test]
+async fn a_worker_writes_only_design_docs_and_its_own() {
+    let f = fix(&FOUR);
+    let make = |source_kind, source_id| f.st.artifacts().create(crate::artifacts::NewArtifact { project_id: Some(&f.p), title: "Notes", kind: "md", lang: None, source_kind, source_id, chat_id: None, author_backend: Some("user"), author_label: "You" }, "mine").unwrap().id;
+    let (theirs, own) = (make("user", None), make("thread", Some("t")));
+    assert!(!docs::open_to(&f.st, &f.p, &theirs, "t").unwrap() && docs::open_to(&f.st, &f.p, &own, "t").unwrap());
+    docs::write(&f.st, &f.p, docs::Write { id: Some(&theirs), title: None, text: None, note: None, cards: vec![], part: None, backend: "claude", by: "C", thread: None }).unwrap();
+    assert!(docs::open_to(&f.st, &f.p, &theirs, "t").unwrap(), "a design doc now");
+}
+
+/// Council's own upkeep stops with the project. What a person does on the board still works.
+#[tokio::test]
+async fn a_paused_project_keeps_its_board_as_it_is() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    let other = f.worker("Mend nets", None, "edit_in_worktree");
+    let part = f.worker("Hooks", None, "edit_in_worktree");
+    f.st.store.conn().execute("INSERT INTO delivery_parts(thread_id,owner_id,output,reason,updated_at) VALUES(?1,?2,'Hooks','x',1)", [&part, &w]).unwrap();
+    for id in [&w, &other, &part] { f.is(id, "working"); }
+    let Fix { dir, st, p } = f;
+    let f = Fix { dir, st: AppState::new(Paths::under(&std::env::temp_dir().join("unused")), Store::in_memory().unwrap(), Settings::default()), p };
+    let st = Arc::new(st);
+    let state = || f.gh();
+    let before = state();
+    let sink = st.sink();
+    crate::projects::pause::pause(&st, &sink, &f.p, None).await.unwrap();
+    // Also a pass that had begun when the pause came.
+    sync::keep(&st, &f.p).await.unwrap();
+    run(&st).await;
+    assert_eq!(state(), before);
+    let shown = get(&st, &f.p, false).await.unwrap();
+    assert!(shown.problem.is_none(), "{:?}", shown.problem);
+    let card = shown.cards.into_iter().find(|c| c.number == Some(n)).unwrap();
+    move_to(&st, &f.p, &card.id, "testing", "You").await.unwrap();
+    assert_eq!(state()["board"][n.to_string()], "Testing");
+
+    // The coordinator's tools change nothing either, whichever way it tries. A person's own tag does.
+    let before = state();
+    let c = st.store.create_thread_kind(&f.p, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+    let g = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: f.p.clone(), thread_id: c.id };
+    let tag_args = json!({"number": n, "tags": ["rain"]});
+    let tries = [
+        ("plan_feature", json!({"title": "Bees", "description": "Bees fly", "kind": "Art"})),
+        ("tag_card", tag_args.clone()),
+        ("board_set_status", json!({"number": n, "status": "Done"})),
+        ("github_issue_create", json!({"title": "Bees"})),
+        ("github_issue_update", json!({"number": n, "add_labels": ["rain"]})),
+    ];
+    for (tool, args) in &tries {
+        let e = crate::mcp::tools::call(&st, &g, tool, args).await.unwrap_err().to_string();
+        assert!(e.starts_with("This project is paused"), "{tool}: {e}");
+    }
+    // Also when the pause comes after the tool was let through.
+    let bees = || NewCard { title: "Bees".into(), body: String::new(), category: None, tags: vec![], part: None };
+    assert!(add(&st, &f.p, bees(), "Coordinator", "Planned by the coordinator").await.is_err());
+    assert!(tag(&st, &f.p, |c| c.number == Some(n), None, &["rain".into()], Some(&[]), "Coordinator").await.is_err());
+    assert_eq!(state(), before);
+    assert!(!get(&st, &f.p, false).await.unwrap().cards.iter().any(|c| c.title == "Bees"), "nothing waits for the resume");
+    tag(&st, &f.p, |c| c.number == Some(n), None, &["snow".into()], Some(&[]), "You").await.unwrap();
+    assert!(state()["issues"][n.to_string()].to_string().contains("snow"));
+
+    crate::projects::pause::resume(&st, &sink, &f.p).await.unwrap();
+    sync::keep(&st, &f.p).await.unwrap();
+    let after = state();
+    let titles: Vec<_> = after["issues"].as_object().unwrap().values().map(|i| i["title"].as_str().unwrap().to_string()).collect();
+    assert!(titles.contains(&"Mend nets".to_string()) && !titles.contains(&"Hooks".to_string()), "{titles:?}");
+    crate::mcp::tools::call(&st, &g, "tag_card", &tag_args).await.unwrap();
+    assert!(state()["issues"][n.to_string()].to_string().contains("rain"));
+}
+
+#[test]
+fn times_go_back_to_what_github_writes() {
+    for t in ["1970-01-01T00:00:00Z", "2024-02-29T12:30:05Z", "2026-12-31T23:59:59Z", "2027-01-01T00:00:00Z", "2027-03-01T08:05:00Z"] {
+        assert_eq!(recent::iso(millis(t)), t);
+    }
+}
+
+impl Fix {
+    fn said(&self, thread: &str, kind: &str, text: &str, minutes_ago: i64) {
+        self.st.store.conn().execute("INSERT INTO thread_items(id,thread_id,kind,text,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![uuid::Uuid::new_v4().to_string(), thread, kind, text, now_ms() - minutes_ago * 60_000]).unwrap();
+    }
+    fn set(&self, thread: &str, column: &str, value: &str) {
+        self.st.store.conn().execute(&format!("UPDATE threads SET {column}=?2 WHERE id=?1"), params![thread, value]).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn recent_work_is_worked_on_completed_and_pushed() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let ago = |m: i64| recent::iso(now_ms() - m * 60_000);
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.set(&w, "branch", "claude/p-t1-fishing");
+    f.set(&w, "pr_url", "https://github.com/X/H/pull/52");
+    f.said(&w, "assistant", "An old word", 90);
+    f.said(&w, "assistant", "\n## **The line** is in `Rod.cs`\nmore", 20);
+    f.said(&w, "tool", "", 10);
+    // Council's own notes and what the user wrote are no work.
+    let quiet = f.worker("Quiet", Some(7), "edit_in_worktree");
+    f.said(&quiet, "note", "Council noticed something", 5);
+    f.said(&quiet, "user", "Hello?", 5);
+    let alone = f.worker("Look around", None, "read_only");
+    f.said(&alone, "assistant", "Nothing here", 3);
+    f.change(|v| v["activity"] = json!([
+        {"activity_type": "push", "ref": "refs/heads/claude/p-t1-fishing", "timestamp": ago(8)},
+        {"activity_type": "branch_creation", "ref": "refs/heads/claude/p-t1-fishing", "timestamp": ago(30)},
+        {"activity_type": "push", "ref": "refs/heads/claude/p-t1-fishing", "timestamp": ago(70)},
+        {"activity_type": "push", "ref": "refs/heads/somebody-else", "timestamp": ago(2)},
+        {"activity_type": "branch_deletion", "ref": "refs/heads/claude/p-t1-fishing", "timestamp": ago(1)},
+    ]));
+    let r = recent::get(&f.st, &f.p, 60).await.unwrap();
+    assert_eq!((r.problem, r.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>()), (None, vec!["Look around", "Fishing line"]));
+    assert!(r.items[0].card.is_none() && r.items[0].pushed.is_none());
+    let i = &r.items[1];
+    let (worked, pushed) = (i.worked.as_ref().unwrap(), i.pushed.as_ref().unwrap());
+    assert_eq!((i.number, worked.workers.as_slice(), worked.said.as_str()), (Some(n), &[1][..], "The line is in Rod.cs"));
+    assert_eq!((pushed.times, pushed.merged, i.completed.is_none()), (2, None, true));
+    assert_eq!(i.at, pushed.at);
+    // A shorter time leaves out what is older.
+    let r = recent::get(&f.st, &f.p, 9).await.unwrap();
+    assert_eq!((r.items[1].worked.is_none(), r.items[1].pushed.as_ref().unwrap().times), (true, 1));
+
+    // Merged: Council completes the card, and says why.
+    f.change(|v| { v["pulls"]["52"] = json!("MERGED"); v["closed"] = json!([
+        {"number": 52, "closed_at": ago(1), "pull_request": {"html_url": "https://github.com/x/h/pull/52", "merged_at": ago(1)}},
+        {"number": n, "closed_at": ago(1), "state_reason": "completed"},
+        {"number": 7, "closed_at": ago(1), "state_reason": "not_planned"},
+    ]); });
+    f.is(&w, "done");
+    f.pass().await;
+    let r = recent::get(&f.st, &f.p, 60).await.unwrap();
+    let i = r.items.iter().find(|i| i.number == Some(n)).unwrap();
+    assert_eq!((i.completed.as_ref().unwrap().why.as_str(), i.pushed.as_ref().unwrap().merged), ("Pull request 52 was merged", Some(52)));
+    assert!(!r.items.iter().any(|i| i.number == Some(7)), "given up isn't completed");
+    // Put back by a person: not completed any more.
+    let card = f.card(n).await.id;
+    move_to(&f.st, &f.p, &card, "progress", "You").await.unwrap();
+    let r = recent::get(&f.st, &f.p, 60).await.unwrap();
+    assert!(r.items.iter().find(|i| i.number == Some(n)).unwrap().completed.is_none());
+}
+
+#[tokio::test]
+async fn recent_work_counts_a_review_for_what_it_reviews_and_does_without_github() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    let review = f.worker("Review Fishing", None, "read_only");
+    f.st.store.conn().execute("INSERT INTO orchestration_tasks(id,body) VALUES(?1,?2)", params![review, json!({"review_of": w}).to_string()]).unwrap();
+    f.said(&review, "assistant", "I found two things", 2);
+    std::fs::write(f.path().join("fail-api"), "").unwrap();
+    let r = recent::get(&f.st, &f.p, 60).await.unwrap();
+    assert!(r.problem.unwrap().contains("pushes, merges and closed issues may be missing"));
+    assert_eq!((r.items.len(), r.items[0].number, r.items[0].worked.as_ref().unwrap().said.as_str()), (1, Some(n), "I found two things"));
+    f.said(&w, "assistant", "Fixed both", 4);
+    let r = recent::get(&f.st, &f.p, 60).await.unwrap();
+    let worked = r.items[0].worked.as_ref().unwrap();
+    assert_eq!((worked.said.as_str(), worked.workers.as_slice()), ("Fixed both", &[1, 2][..]));
+}
+
+#[tokio::test]
+async fn recent_work_hears_a_web_worker_by_its_check_ins() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.st.store.conn().execute("UPDATE threads SET cloud=1 WHERE id=?1", [&w]).unwrap();
+    crate::projects::autopilot::init(&f.st.store.conn()).unwrap();
+    let report = |sha: &str, text: &str, ago: i64| {
+        f.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'report',?3,?4,1)",
+            params![w, sha, json!({"turn": 1, "waiting": false, "text": text}).to_string(), now_ms() - ago * 60_000]).unwrap();
+    };
+    report("a", "Started", 90);
+    assert!(recent::get(&f.st, &f.p, 60).await.unwrap().items.is_empty());
+    report("b", "Tuning the float", 5);
+    let r = recent::get(&f.st, &f.p, 60).await.unwrap();
+    let worked = r.items[0].worked.as_ref().unwrap();
+    assert_eq!((r.items[0].number, worked.said.as_str(), worked.workers.len()), (Some(n), "Tuning the float", 1));
+}
+
+#[tokio::test]
+async fn recent_work_keeps_completions_through_a_busy_day_and_leaves_old_ones_out() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.set(&w, "pr_url", "https://github.com/X/H/pull/52");
+    f.change(|v| v["pulls"]["52"] = json!("MERGED"));
+    f.is(&w, "done");
+    f.pass().await;
+    let completed = |r: recent::Recent| r.items.into_iter().find(|i| i.number == Some(n)).and_then(|i| i.completed);
+    // More moves than the list shows, and more than are kept from before the last day.
+    for _ in 0..LOG_KEPT + 20 { log(&f.st, &f.p, Some(7), "Other", "Planned → In progress", "", "Council").unwrap(); }
+    let logged = completed(recent::get(&f.st, &f.p, 1440).await.unwrap()).expect("still there").at;
+    // Merged half an hour before Council noticed.
+    let merged = millis(&recent::iso(now_ms() - 30 * 60_000));
+    f.change(|v| v["closed"] = json!([{"number": 52, "closed_at": recent::iso(merged), "pull_request": {"html_url": "https://github.com/X/H/pull/52", "merged_at": recent::iso(merged)}}]));
+    let at = completed(recent::get(&f.st, &f.p, 60).await.unwrap()).unwrap().at;
+    assert!(at == merged && at < logged);
+    // Completed three days ago, and its issue closed only now.
+    f.st.store.conn().execute("UPDATE plan_log SET at=at-3*86400000", []).unwrap();
+    for _ in 0..3 { log(&f.st, &f.p, Some(7), "Other", "Planned → In progress", "", "Council").unwrap(); }
+    f.change(|v| v["closed"] = json!([{"number": n, "closed_at": recent::iso(now_ms() - 60_000), "state_reason": "completed"}]));
+    assert!(completed(recent::get(&f.st, &f.p, 60).await.unwrap()).is_none());
+    let left: i64 = f.st.store.conn().query_row("SELECT count(*) FROM plan_log", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, LOG_KEPT + 1, "the old ones go, except the card's last move");
+}
+
+#[tokio::test]
+async fn recent_work_reads_every_page_of_a_busy_repository() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.set(&w, "branch", "claude/p-t1-fishing");
+    let push = |branch: &str, ago: i64| json!({"activity_type": "push", "ref": format!("refs/heads/{branch}"), "timestamp": recent::iso(now_ms() - ago * 60_000)});
+    f.change(|v| v["activity"] = (0..250).map(|i| push(if i == 249 { "claude/p-t1-fishing" } else { "other" }, i)).collect());
+    let r = recent::get(&f.st, &f.p, 1440).await.unwrap();
+    assert_eq!((r.problem, r.items[0].pushed.as_ref().unwrap().times), (None, 1));
+    let asked = f.calls("api---paginate");
+    assert_eq!(asked, 1);
+    assert!(recent::get(&f.st, &f.p, 60).await.unwrap().items.is_empty());
+    assert_eq!(f.calls("api---paginate"), asked, "the first page reaches back far enough");
+}

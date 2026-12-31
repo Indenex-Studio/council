@@ -1,0 +1,87 @@
+# Plan board
+
+The **Plan** tab of the [Design Studio](design-studio.md) shows a project's GitHub board as four lanes, together with the
+design of the game: a tree of its parts and the design docs. You ask for something, and Council fills in the rest. It needs
+a GitHub repository and a GitHub project board (Projects v2) in the project's settings. It works without an import.
+
+## What is kept where
+
+| What | Where |
+|---|---|
+| Cards, their text, kind, tags and column | GitHub: issues, labels and the board's Status column |
+| Why a card is where it is, cards that GitHub hasn't got yet, the activity list | Council |
+| The design tree (the tree of parts) and which part a card or doc belongs to | Council |
+| Design docs and their versions | Council, as the project's artifacts |
+
+A lane is only a view of what happened. It is never a second state of a task, and it never starts, stops, reviews,
+merges or releases anything.
+
+## What Council does by itself
+
+Until you turn it on for the project (**Council keeps this board up to date**), only this: a card that you or the
+coordinator asked for is tried again when GitHub couldn't be reached. Once it is on, about once a minute:
+
+- Work that starts without a card gets one. Only the title of the work goes to GitHub.
+- A card moves when what is known about its workers changes: **In progress** when one starts, **Testing** when it waits
+  for review or is in it, **Completed** when its pull request is merged, or when a Design or Writing card's
+  worker is finished. A worker that only looked into something else leaves its card in Planned.
+  A pull request that was closed without a merge completes nothing. A merge isn't a release.
+- A move by a person stands until something new happens to the work.
+- Work that ended before it was turned on stays as it is.
+- When GitHub can't be reached, the card waits in Council and is tried again. A hidden mark in the issue's text prevents
+  a second issue when only the answer got lost. **Don't add it** on the card gives it up.
+- When GitHub refuses one card, the others go on. Activity says which one and why.
+- When the project gets another GitHub board, the cards that aren't completed go there as they stand.
+
+A board without a column for Testing keeps those cards in its column for work in progress. Council then shows them in Testing.
+
+The coordinator is told to plan each request as cards with a kind and tags, to pass the card's number to its workers, to
+keep the tree in order and to write the design docs. Its tools are `plan_board`, `plan_feature`, `tag_card`, `design_part`
+and `write_design_doc`. A worker has only `tag_card`, for its own card, and `write_design_doc`.
+Labels that steer Council or the repository's merging (`claimed`, `cleared`, `hold`, `lane:…`) can't be set as tags.
+
+## Links from the rest of Council
+
+The rail beside every conversation lists the cards that are worked on under their part of the design tree. A part opens
+here on the design tree, "#n on the board" above a conversation opens its card, and a card's **Open its chat** goes back.
+Code links in with `openPlan` in `src/lib/design/openPlan.svelte.ts`. With the Design tab off, a card opens on GitHub.
+
+Text that isn't saved stays when a link, another view or another page takes the place of its form
+(`src/lib/design/drafts.svelte.ts`). An unsaved design doc is listed first under Design docs, and an unsaved part opens
+again with its form. Saving and Cancel end it, and so does closing or reloading Council.
+
+## Design tree and docs
+
+- Each part has a kind, a sentence on what it is for, and a place in the tree. Its bar counts the completed cards in it and
+  in everything inside it. Removing a part moves what is in it up. It removes no card and no doc.
+- Drag parts, cards and docs on the map or in the list, or use **Change**. The board can show a row for each part.
+- Click a card to open its details beside the tree, the phases, the recent work or the activity list. **Part of** files it there. **Show on the board** goes to its lane.
+- When a card is completed, its design docs are marked as to be checked, until someone saves them or says they are still right.
+  While Council keeps the board up to date, the coordinator is asked to check them.
+- A worker can change only design docs and what it wrote itself, not other artifacts.
+
+## Phases
+
+**Phases** shows the design tree as a roadmap: each phase side by side, its goals below it, and how many of its cards are completed.
+
+- A phase is a part whose title starts with "Phase", "Milestone" or "Stage" and a number, such as "Phase 1: First playable".
+  It can be anywhere in the tree. The parts inside it are its goals, and count everything inside them.
+- Without such parts, the parts at the top of the tree take their place. The coordinator names them as phases when you ask for a roadmap.
+- Cards outside every phase are listed below. Completed is the board's lane. The plan doesn't know which release a card is in.
+
+## Recent work
+
+**Recent work** lists the cards that were worked on, completed or pushed in the last minutes, from one minute to a day
+(`src-tauri/src/design/plan/recent.rs`). It reads again every minute while it is open.
+
+| Word | What it means |
+| --- | --- |
+| Worked on | A worker on the card wrote or used a tool in that time. A Claude web worker counts when it checks in, because Council can't read its session. Its reviewer and the workers on its parts count too |
+| Completed | The card moved to Completed in that time, or its issue was closed on GitHub as completed, and it is still in Completed |
+| Pushed | A push to the branch of one of its workers, or the merge of its pull request, as GitHub lists them |
+
+- The line below a title is the first line of the last thing its worker said.
+- Work without a card is listed as **Not on the board**, and opens its worker.
+- When GitHub can't be asked, the rest is still shown, with a line that says what may be missing.
+- A card that someone drags to Done on GitHub itself, without closing its issue, isn't listed as completed: GitHub doesn't say when that happened.
+- When Council was closed for a while, a card counts as completed when Council noticed, unless its merge is in the chosen time too.

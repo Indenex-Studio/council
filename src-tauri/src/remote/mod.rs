@@ -292,7 +292,7 @@ struct PairReq {
 
 async fn pair(State(ctx): State<Ctx>, headers: HeaderMap, Json(req): Json<PairReq>) -> Response {
     if !take_pairing_code(req.code.trim()) {
-        return (StatusCode::FORBIDDEN, Json(json!({"error": "That pairing link has expired or was already used. Make a new one in Council on your computer: Settings → Council Remote."}))).into_response();
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "That pairing link has expired or was already used. Make a new one in Council on your computer: Settings → Devices → Council Remote."}))).into_response();
     }
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let name = req.name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| device_name(ua));
@@ -421,7 +421,7 @@ async fn asset(State(ctx): State<Ctx>, req: Request<Body>) -> Response {
 
 const PAIR_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pair with Council</title>
 <style>body{font:16px system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem;background:#16161a;color:#e8e8ea}input,button{font:inherit;padding:.6rem .8rem;border-radius:8px;border:1px solid #444;width:100%;box-sizing:border-box;margin-top:.5rem}button{background:#5b6cff;color:#fff;border:0;margin-top:1rem}p.e{color:#ff8a8a}</style></head>
-<body><h1>Pair with Council</h1><p>This device will be able to use Council on your computer. You can remove it any time in Council: Settings → Council Remote.</p>
+<body><h1>Pair with Council</h1><p>This device will be able to use Council on your computer. You can remove it any time in Council: Settings → Devices → Council Remote.</p>
 <label>Name this device<input id="name" maxlength="60"></label><button id="go">Pair this device</button><p id="msg"></p><script src="/pair.js"></script></body></html>"#;
 
 const PAIR_JS: &str = r#"const code = location.hash.slice(1);
@@ -503,6 +503,9 @@ mod tests {
     #[test]
     fn generated_dispatch_is_current() {
         assert!(!REMOTE_COMMANDS.iter().any(|name| name.starts_with("orchestration_")));
+        // The feature list shows review results on a paired device. Pausing stays on the desktop.
+        assert!(REMOTE_COMMANDS.contains(&"project_delivery"));
+        assert!(!REMOTE_COMMANDS.contains(&"project_pause") && !REMOTE_COMMANDS.contains(&"project_resume"));
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/gen-remote-dispatch.py");
         let ok = std::process::Command::new("python3").arg(script).arg("--check").status().map(|s| s.success()).unwrap_or(true);
         assert!(ok, "remote/dispatch.rs is out of date: run python3 scripts/gen-remote-dispatch.py");
