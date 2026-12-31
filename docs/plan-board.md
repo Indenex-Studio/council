@@ -58,6 +58,8 @@ worker opens one, it hangs on that card.
   when every card in it is completed. Its own pull request, if it has one, has to be merged too. One merged piece never completes it.
 - A card added later takes the whole back to In progress. A card whose issue was closed on GitHub without being completed no longer counts.
   It still counts while a worker or an open pull request is at it, unless you complete it in Council.
+- Archiving a worker doesn't take its pull request off the card: the card waits until that is merged or closed.
+  One that failed or was stopped, and that a later worker replaced, holds nothing up, archived or not.
 - A merge that says "Closes #n" closes that issue on GitHub, also when others are still at the card or at cards in it. Council
   opens the issue again and puts the card back. An issue that a person closed stays closed.
 - Council reads the board again just before it completes a card, so a sub-issue made a moment ago counts.
