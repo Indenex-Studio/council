@@ -1398,7 +1398,12 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
             enqueue_registered(st, &st.sink(), &target, entry, &prompt.text, "Council", None)
         }
         Cmd::Send(prompt) => send_local_registered(st, &target, entry, prompt),
-        other => entry.send_for_generation(target.generation, other),
+        other => {
+            if target.kind == "coordinator" && matches!(&other, Cmd::Stop) {
+                coordinator::drop_limit_over(st, &target.project_id);
+            }
+            entry.send_for_generation(target.generation, other)
+        }
     }
 }
 
@@ -3157,7 +3162,10 @@ done
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
         crate::chats::set_limit(&st, &sink, &codex.id, true, Some(reset + 3600));
         let shown = || async { serde_json::to_value(coordinator::chat_view(&st, &proj.id, Some(50), None).await.unwrap().out_of_usage).unwrap() };
-        assert_eq!(shown().await["until"], reset * 1000, "the chat says when it is back");
+        assert_eq!(shown().await, json!({"until": reset * 1000, "paused": false}), "the chat says when it is back");
+        st.store.conn().execute("INSERT INTO project_pauses(project_id,since) VALUES(?1,1)", [&proj.id]).unwrap();
+        assert_eq!(shown().await["paused"], true, "and that it also waits for the resume");
+        st.store.conn().execute("DELETE FROM project_pauses", []).unwrap();
         coordinator::on_status(&st, &sink, &StatusChange { thread_id: c.id.clone(), old: "working".into(), new: "usage_limit".into(), request: None }).await;
         heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
         heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
@@ -3289,7 +3297,7 @@ done
         input.coordinator_account_id = Some(spare.id.clone());
         update_project(&st, &proj.id, input).unwrap();
         assert!(!seat_move::go(&st, &sink, &seen).await.unwrap());
-        assert!(st.store.coordinator_notes().unwrap().is_empty());
+        assert!(!st.store.coordinator_notes().unwrap().iter().any(|n| seat_move::is_summary(&n.text)));
         assert_eq!(st.store.thread(&c.id).unwrap().generation, seen.generation, "nothing half done");
         update_project(&st, &proj.id, project_input(&proj)).unwrap();
         st.store.conn().execute("INSERT INTO project_pauses(project_id,since) VALUES(?1,1)", [&proj.id]).unwrap();
@@ -3384,6 +3392,68 @@ done
             assert!(!coordinator::settle_summary(&st, &seen));
             assert_eq!(kept(), 0, "{old}: arrived");
         }
+    }
+
+    /// Council can hear of the limit only after the coordinator moved. The new session wasn't cut off.
+    #[tokio::test]
+    async fn a_limit_heard_of_after_the_move_is_not_told_to_the_new_session() {
+        let (_t, st, sink, _ev, _proj, c, _) = coordinator_with_spare();
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        assert!(seat_move::go(&st, &sink, &st.store.thread(&c.id).unwrap()).await.unwrap());
+        let waiting = || st.store.coordinator_notes().unwrap().into_iter().map(|n| n.text).collect::<Vec<_>>();
+        assert!(waiting().len() == 1 && seat_move::is_summary(&waiting()[0]), "{:?}", waiting());
+        coordinator::on_status(&st, &sink, &StatusChange { thread_id: c.id.clone(), old: "working".into(), new: "usage_limit".into(), request: None }).await;
+        assert!(waiting().len() == 1 && seat_move::is_summary(&waiting()[0]), "{:?}", waiting());
+        assert_eq!(st.pending_notes.lock().unwrap().values().flatten().count(), 1);
+    }
+
+    /// Council closed after the old process stopped and before the account changed. With the heartbeat
+    /// off nothing brought the coordinator back.
+    #[tokio::test]
+    async fn a_move_that_closing_cut_off_goes_on_after_the_restart() {
+        // The limit itself can be forgotten by then: it goes on where it was.
+        for known in [true, false] {
+            let (_t, st, sink, _ev, _proj, c, spare) = coordinator_with_spare();
+            st.settings.write().unwrap().heartbeat_minutes = 0;
+            st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+            // The move saves that it has to go on before it stops the old process, here for as long as that takes.
+            let mut old = capture(&st, &st.store.thread(&c.id).unwrap()).await;
+            let going = tokio::spawn({
+                let (st, sink, seen) = (st.clone(), sink.clone(), st.store.thread(&c.id).unwrap());
+                async move { seat_move::go(&st, &sink, &seen).await }
+            });
+            assert!(matches!(old.recv().await, Some(Cmd::Stop)));
+            going.abort();
+            let _ = going.await;
+            st.workers.lock().await.clear();
+            st.store.set_thread_status(&c.id, "stopped", None).unwrap();
+            if !known { st.limits.lock().unwrap().clear(); }
+            *st.pending_notes.lock().unwrap() = coordinator::restore(&st.store);
+            heartbeat::deliver_due(&st, &sink, crate::store::now_ms()).await;
+            assert!(is_running(&st, &c.id).await, "known={known}");
+            assert_eq!(st.store.thread(&c.id).unwrap().account_id.as_ref() == Some(&spare.id), known);
+            end(&st, &c.id).await;
+        }
+    }
+
+    /// Stop means stop, also for one that a limit cut off.
+    #[tokio::test]
+    async fn a_coordinator_the_user_stopped_at_its_limit_stays_stopped() {
+        let (_t, st, sink, _ev, proj, c, spare) = coordinator_with_spare();
+        st.settings.write().unwrap().heartbeat_minutes = 0;
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        coordinator::hold_limit_over(&st, &c);
+        coordinator::hold_plain(&st, &proj.id, "[Council] Thread 8 finished".into());
+        assert_eq!(st.store.coordinator_notes().unwrap().len(), 2);
+        let mut rx = capture(&st, &st.store.thread(&c.id).unwrap()).await;
+        stop(&st, &c.id).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Stop)));
+        st.workers.lock().await.clear();
+        st.store.set_thread_status(&c.id, "stopped", None).unwrap();
+        heartbeat::deliver_due(&st, &sink, crate::store::now_ms()).await;
+        assert!(!is_running(&st, &c.id).await);
+        assert_ne!(st.store.thread(&c.id).unwrap().account_id.as_ref(), Some(&spare.id));
+        assert_eq!(st.store.coordinator_notes().unwrap().len(), 1, "the worker's news still waits");
     }
 
     /// Council never starts a coordinator that nobody has used, or an idle one with the heartbeat off.
