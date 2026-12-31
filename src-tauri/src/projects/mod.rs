@@ -45,6 +45,7 @@ pub(crate) use publication::{local_completion_gate, publish_reviewed, withdraw_c
 pub mod routine;
 pub(crate) mod split_review;
 pub mod status;
+pub(crate) mod stall;
 mod steps;
 pub(crate) mod throughput;
 pub mod worker;
@@ -2160,6 +2161,7 @@ mod tests {
     mod review_routing_tests;
     mod cloud_autopilot_tests;
     mod web_watch_tests;
+    mod stall_tests;
     mod cloud_launch_tests;
     mod dispatch_tests;
     mod overflow_tests;

@@ -299,15 +299,20 @@ fn confirmed_models(st: &AppState) -> Result<HashMap<(String, i64), String>> {
 
 /// One plain sentence on what holds a queued worker now.
 fn why_queued(st: &AppState, t: &Thread, numbers: &HashMap<&str, i64>) -> String {
+    held_by(st, t, numbers).unwrap_or_else(|| "These checks found nothing that holds it, so it should start soon".into())
+}
+
+/// The same, or None when these checks find nothing that holds it.
+pub(crate) fn held_by(st: &AppState, t: &Thread, numbers: &HashMap<&str, i64>) -> Option<String> {
     match projects::queue::waiting_for(st, t) {
-        Some(block) => explain(&block, numbers),
+        Some(block) => Some(explain(&block, numbers)),
         // The queue has checks of its own on prerequisites, which the planner doesn't see.
         None => match crate::optimization::prerequisites::report(&st.store, t) {
             Some(r) if r["blockers"].as_array().is_some_and(|b| !b.is_empty()) => {
                 let ids: Vec<_> = r["blockers"].as_array().into_iter().flatten().map(|b| b["id"].clone()).collect();
-                format!("Waiting for the accepted result of {}", named(&ids, numbers))
+                Some(format!("Waiting for the accepted result of {}", named(&ids, numbers)))
             }
-            _ => "These checks found nothing that holds it, so it should start soon".into(),
+            _ => None,
         },
     }
 }

@@ -444,6 +444,9 @@ struct Ctx {
     codex_ended: std::collections::HashSet<String>,
     /// The open approval came from an ended turn: once answered, the chat goes back to this status.
     after_answer: Option<String>,
+    /// Tool calls of the running turn without a result yet.
+    open_tools: std::collections::HashSet<String>,
+    coordinator: bool,
     queued: Vec<Prompt>,
     /// Codex turn/start and turn/steer request ids → the text they carried. Only an accepted
     /// response proves a durable instruction arrived (see `instructions`).
@@ -490,6 +493,15 @@ impl Ctx {
             && self.starts_pending.is_empty() && self.codex_inputs.is_empty()
             && self.turns_due == 0 && !self.interrupting && !self.stopping
             && self.approvals.is_empty() && self.queued.is_empty() && self.codex_turn.is_none()
+    }
+
+    /// The coordinator counts as "working", but nothing is under way: no turn, no message on its way, no
+    /// open tool call or request. Something that arrived after its turn's end can leave it like that, and
+    /// then no news reaches it. A turn the CLI may still owe rules this out, however long it is silent.
+    fn left_working(&self) -> bool {
+        self.coordinator && self.status == "working" && self.codex_turn.is_none() && self.turns_due == 0
+            && self.starts_pending.is_empty() && self.codex_inputs.is_empty() && self.queued.is_empty()
+            && self.approvals.is_empty() && self.open_tools.is_empty() && !self.interrupting && !self.stopping
     }
 
     // Serialize with enqueue. A racing follow-up either already owns a
@@ -545,6 +557,8 @@ impl Ctx {
             codex_turn: None,
             codex_ended: Default::default(),
             after_answer: None,
+            open_tools: Default::default(),
+            coordinator: thread.kind == "coordinator",
             queued: vec![],
             codex_inputs: HashMap::new(),
             starts_pending: Default::default(),
@@ -652,6 +666,7 @@ impl Ctx {
             // Always, so "open" means this turn even if an earlier update of a card failed.
             self.approvals.clear();
             self.deny_notes.clear();
+            self.open_tools.clear();
             let _ = self.st.store.close_open_approvals(&self.thread_id);
         }
         // Before the status: whoever hears "failed" looks here for the reason (see `net::cut_off`).
@@ -702,10 +717,14 @@ impl Ctx {
                     return; // shown as the progress checklist instead
                 }
                 self.activity(&title);
+                if !late {
+                    self.open_tools.insert(id.clone());
+                }
                 let k = serde_json::to_value(&kind).unwrap_or(Value::Null);
                 self.add("tool", k.as_str().unwrap_or("other"), &title, Some(json!({"input": input})), Some("running"), Some(&id));
             }
             BackendEvent::ToolResult { id, output, is_error } => {
+                self.open_tools.remove(&id);
                 if let Ok(Some(it)) = self.st.store.item_by_ref(&self.thread_id, "tool", &id) {
                     let mut data = it.data.clone().unwrap_or(json!({}));
                     let out: String = output.chars().take(20_000).collect();
@@ -1000,6 +1019,10 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, spec: LaunchSpec, mu
     }
 }
 
+/// A coordinator that is [`Ctx::left_working`] and whose CLI says nothing for this long is idle again.
+/// That stops nothing: should the CLI go on after all, its next event makes the chat "working" again.
+const LEFT_WORKING: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(300) } else { std::time::Duration::from_secs(5 * 60) };
+
 // Keep every fallible write and event handler inside the same cleanup boundary.
 async fn local_events(
     ctx: &mut Ctx, mut stdin: impl AsyncWrite + Unpin, stdout: impl AsyncRead + Unpin,
@@ -1019,6 +1042,7 @@ async fn local_events(
             ctx.set_status("idle", None);
         }
         let mut idle = super::lifecycle::IdleClock::default();
+        let mut heard = tokio::time::Instant::now();
         loop {
             let busy = !ctx.may_retire();
             let delay = idle.delay(std::time::Instant::now(), !busy);
@@ -1028,6 +1052,7 @@ async fn local_events(
                 line = lines.next_line() => match line {
                     Ok(Some(_)) if super::lifecycle::exiting() => break,
                     Ok(Some(l)) => {
+                        heard = tokio::time::Instant::now();
                         ctx.raw.push(l.clone());
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
                         match ctx.kind {
@@ -1068,6 +1093,10 @@ async fn local_events(
                 _ = tokio::time::sleep(delay), if !busy => {
                     if ctx.retire_local(rx).await { break; }
                     idle.reset();
+                },
+                _ = tokio::time::sleep_until(heard + LEFT_WORKING), if ctx.left_working() => {
+                    ctx.add("system", "Council", "The coordinator's turn was over, but it still counted as working, so no news reached it. Council put that right.", None, None, None);
+                    ctx.set_status("idle", None);
                 },
             }
         }
@@ -1544,6 +1573,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_turn: None,
         codex_ended: Default::default(),
         after_answer: None,
+        open_tools: Default::default(),
+        coordinator: false,
         queued: vec![],
         codex_inputs: HashMap::new(),
         starts_pending: Default::default(),
@@ -2970,6 +3001,53 @@ mod worker_tests {
         let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
         let (_tx, mut rx) = mpsc::unbounded_channel();
         local_events(&mut ctx, tokio::io::sink(), tokio::io::empty(), &mut rx, true, || panic!("signaled on EOF")).await.unwrap();
+    }
+
+    /// A result that comes after the turn's end sets the chat back to "working", and no second end
+    /// follows. The coordinator is idle again after a while, but never while something is under way.
+    #[tokio::test]
+    async fn a_coordinator_left_working_is_freed_unless_something_is_under_way() {
+        let text = |t: &str| json!({"type":"assistant","message":{"content":[{"type":"text","text":t}]}}).to_string();
+        let tool = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 900"}}]}}).to_string();
+        let result = json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}).to_string();
+        let end = json!({"type":"result","subtype":"success","is_error":false,"result":"ok"}).to_string();
+        for (case, kind, owed, frames, freed) in [
+            ("late text", "coordinator", 1, vec![text("a"), end.clone(), text("late")], true),
+            ("late result", "coordinator", 1, vec![tool.clone(), end.clone(), text("late"), result.clone()], true),
+            ("a turn is owed", "coordinator", 1, vec![text("a")], false),
+            ("a second turn is owed", "coordinator", 2, vec![text("a"), end.clone(), text("b")], false),
+            ("a tool runs in a turn nobody asked for", "coordinator", 1, vec![text("a"), end.clone(), tool.clone()], false),
+            ("a worker", "worker", 1, vec![text("a"), end.clone(), text("late")], false),
+        ] {
+            let (state, thread, spec) = fixture();
+            let st = Arc::new(state);
+            st.store.conn().execute("UPDATE threads SET kind=?2, status='working' WHERE id=?1", [&thread.id, kind]).unwrap();
+            let thread = st.store.thread(&thread.id).unwrap();
+            let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+            ctx.status = "working".into();
+            ctx.turns_due = owed;
+            let (mut cli, stdout) = tokio::io::duplex(1 << 16);
+            for f in &frames { cli.write_all(format!("{f}\n").as_bytes()).await.unwrap(); }
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (seen, id) = (st.clone(), thread.id.clone());
+            let watch = tokio::spawn(async move {
+                tokio::time::sleep(LEFT_WORKING / 2).await;
+                let before = seen.store.thread(&id).unwrap().status;
+                tokio::time::sleep(LEFT_WORKING * 2).await;
+                let after = seen.store.thread(&id).unwrap().status;
+                // It was only marked. Whatever the CLI still says is taken as usual.
+                cli.write_all(format!("{}\n", json!({"type":"assistant","message":{"content":[{"type":"text","text":"more"}]}})).as_bytes()).await.unwrap();
+                tokio::time::sleep(LEFT_WORKING / 3).await;
+                let again = seen.store.thread(&id).unwrap().status;
+                tx.send(Cmd::Stop).unwrap();
+                (before, after, again)
+            });
+            local_events(&mut ctx, tokio::io::sink(), stdout, &mut rx, true, || {}).await.unwrap();
+            let (before, after, again) = watch.await.unwrap();
+            assert_eq!((before.as_str(), after.as_str(), again.as_str()), ("working", if freed { "idle" } else { "working" }, "working"), "{case}");
+            let told = st.store.items(&thread.id, None).unwrap().iter().filter(|i| i.text.contains("Council put that right")).count();
+            assert_eq!(told, freed as usize, "{case}");
+        }
     }
 
     /// A worker on another device runs that device's own sign-in: its limit (here another
