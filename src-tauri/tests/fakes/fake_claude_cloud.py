@@ -99,7 +99,7 @@ elif a[:2]==['pr','create']:
     print(url)
 elif a[:2]==['pr','list']:
     assert a[2:6]==['--repo',canonical,'--state','open']
-    print(json.dumps([dict(url=url,labels=labels())] if (root/'created').exists() and not (root/'merged').exists() else []))
+    print(json.dumps([dict(url=url,labels=labels(),headRefOid=(root/'head').read_text())] if (root/'created').exists() and not (root/'merged').exists() else []))
 elif a[:2]==['pr','ready']:
     assert a[2:]==[url]
     (root/'readied').touch()

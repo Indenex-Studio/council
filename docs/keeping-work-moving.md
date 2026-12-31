@@ -208,8 +208,9 @@ reads that time from `CLEAR_WINDOW` in the robot's workflow (`auto-merge.yml` or
 runs, on the default branch, each time it clears. A repository without it has no wait. The age of a commit comes from GitHub's log
 of pushes (`repos/…/activity`), as commits carry no push time. A commit that is too new is kept in
 `autopilot_actions` as `clear-wait`, also across a restart, and `projects/clear_sweep.rs` clears it one minute after the
-robot would accept it, for a clock that differs a little. Everything is checked again then: a failed review, a hold, a new commit or a
-message to the worker in between keeps the label off.
+robot would accept it, for a clock that differs a little. Everything is checked again then: a failed review, a hold, a new commit, a
+message to the worker or a newer thread that replaces the work keeps the label off, from the moment the decision was made.
+Archiving the finished worker doesn't, nor does a pause when the user published it with their own click. `list_workers` gives the reason when a wait can't end by itself.
 
 `update-branch` makes a new commit, and `cleared` stays on. When the commit that Council cleared is turned
 down afterwards, the label comes off the later one too, unless Council cleared that itself. Where a check or proof belongs to one exact commit, it has to run again there.

@@ -176,36 +176,38 @@ pub(super) fn unsettle(st: &AppState, thread: &str, sha: &str) {
 const CLEAR_WAIT: &str = "clear-wait";
 
 /// A commit that has passed everything and gets `cleared` once the repository's robot accepts it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct ClearWait {
-    /// When that was decided. What the worker is asked after this may change it.
+    /// When its evidence was about to be checked. What the worker is asked from then on may change it.
     pub at: i64,
     pub until: i64,
     /// Decided while Council could write to GitHub by itself, so it needs that still. Otherwise the
     /// user or the coordinator published exactly this commit.
     pub unattended: bool,
+    /// The user's own click, which also counts in a paused project.
+    pub by_user: bool,
+    /// The newer thread that already replaced or continued this work when that was decided.
+    pub successor: Option<String>,
 }
 
 /// Remember it, also across a restart: `clear_sweep` puts the label on.
-pub(super) fn wait_to_clear(st: &AppState, thread: &str, sha: &str, until: i64, unattended: bool) -> Result<()> {
-    let until = clear_wait(st, thread, sha).map_or(until, |w| w.until.min(until));
+pub(super) fn wait_to_clear(st: &AppState, thread: &str, sha: &str, wait: &ClearWait) -> Result<()> {
     let c = st.store.conn();
     init(&c)?;
     c.execute(
         "INSERT OR REPLACE INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,?3,?4,?5,1)",
-        params![thread, sha, CLEAR_WAIT, json!({"until": until, "unattended": unattended}).to_string(), now_ms()],
+        params![thread, sha, CLEAR_WAIT, serde_json::to_string(wait)?, wait.at],
     )?;
     Ok(())
 }
 
 pub(super) fn clear_wait(st: &AppState, thread: &str, sha: &str) -> Option<ClearWait> {
-    let (detail, at): (String, i64) = st.store.conn().query_row(
-        "SELECT detail,created_at FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action=?3",
+    let detail: String = st.store.conn().query_row(
+        "SELECT detail FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action=?3",
         params![thread, sha, CLEAR_WAIT],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
     ).ok()?;
-    let d: Value = serde_json::from_str(&detail).ok()?;
-    Some(ClearWait { at, until: d["until"].as_i64()?, unattended: d["unattended"] == true })
+    serde_json::from_str(&detail).ok()
 }
 
 /// This commit was cleared.

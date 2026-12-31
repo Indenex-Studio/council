@@ -169,12 +169,13 @@ async fn workflow(st: &AppState, repo: &str) -> Result<Option<(i64, String)>> {
 pub(crate) async fn clear_window(st: &AppState, repo: &str) -> Result<Option<i64>> {
     let Some((_, path)) = workflow(st, repo).await? else { return Ok(None) };
     let Some(text) = file(st, repo, &path).await? else { return Ok(None) };
+    // The workflow's own number overrides the script's, also a 0 that turns the rule off.
     if let Some(minutes) = window(&text) {
-        return Ok(Some(minutes));
+        return Ok((minutes > 0).then_some(minutes));
     }
     for script in scripts(&text) {
         if let Some(minutes) = file(st, repo, &script).await?.as_deref().and_then(window) {
-            return Ok(Some(minutes));
+            return Ok((minutes > 0).then_some(minutes));
         }
     }
     Ok(None)
@@ -217,7 +218,7 @@ fn window(text: &str) -> Option<i64> {
             return None;
         }
         let digits: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
-        digits.parse().ok().filter(|m| (1..=24 * 60).contains(m))
+        digits.parse().ok().filter(|m| (0..=24 * 60).contains(m))
     })
 }
 
@@ -322,7 +323,7 @@ mod tests {
             ("# CLEAR_WINDOW=99\n  env:\n    CLEAR_WINDOW: \"15\"", Some(15)),
             ("CLEAR_WINDOW: ${{ vars.CLEAR_WINDOW || 20 }}", Some(20)),
             ("from=$(date -u -d \"$at -$CLEAR_WINDOW minutes 30\")", None),
-            ("OLD_CLEAR_WINDOW=5\nCLEAR_WINDOW=0", None),
+            ("OLD_CLEAR_WINDOW=5\nCLEAR_WINDOW=0", Some(0)),
             ("CLEAR_WINDOW=$(minutes)", None),
             ("timeout-minutes: 20", None),
         ] {

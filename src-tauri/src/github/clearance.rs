@@ -83,18 +83,29 @@ pub(crate) async fn look(st: &AppState, repo: &str, url: &str) -> Result<Seen> {
     })
 }
 
-/// The repository's open pull requests by URL, and whether each is labelled and held now. None when
+/// An open pull request, as [`open_now`] reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenPr {
+    pub head: String,
+    pub labelled: bool,
+    pub held: bool,
+}
+
+/// The repository's open pull requests by URL. None when
 /// there are more than one read returns, so that a missing one isn't taken for closed.
-pub(crate) async fn open_now(st: &AppState, repo: &str) -> Result<Option<std::collections::HashMap<String, (bool, bool)>>> {
+pub(crate) async fn open_now(st: &AppState, repo: &str) -> Result<Option<std::collections::HashMap<String, OpenPr>>> {
     const MOST: usize = 300;
     enabled(st)?;
     super::check_repo(repo)?;
-    let args = a(&["pr", "list", "--repo", repo, "--state", "open", "--limit", &MOST.to_string(), "--json", "url,labels"]);
+    let args = a(&["pr", "list", "--repo", repo, "--state", "open", "--limit", &MOST.to_string(), "--json", "url,labels,headRefOid"]);
     let found: Vec<Value> = serde_json::from_str(&super::gh_within(st, &args, std::time::Duration::from_secs(15)).await?)?;
     if found.len() >= MOST {
         return Ok(None);
     }
-    Ok(Some(found.iter().filter_map(|v| Some((v["url"].as_str()?.to_owned(), (labelled(v), on_hold(v))))).collect()))
+    Ok(Some(found.iter().filter_map(|v| {
+        let head = v["headRefOid"].as_str().unwrap_or_default().to_owned();
+        Some((v["url"].as_str()?.to_owned(), OpenPr { head, labelled: labelled(v), held: on_hold(v) }))
+    }).collect()))
 }
 
 fn on_hold(pr: &Value) -> bool {
@@ -141,6 +152,7 @@ pub(crate) async fn add(st: &AppState, repo: &str, url: &str, branch: &str, base
         let had = look(st, repo, url).await?.labelled;
         if !had {
             if let Some(waits) = wait(st, repo, branch, sha, waited).await? {
+                check()?;
                 return Ok(waits);
             }
         }

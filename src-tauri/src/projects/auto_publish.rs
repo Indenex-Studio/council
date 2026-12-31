@@ -180,7 +180,7 @@ fn latest_review(st: &AppState, thread: &str) -> Result<Option<(String, bool, i6
 }
 
 /// The open pull requests on GitHub right now, for [`state`]. None when they can't be read.
-pub(crate) type Open = Option<std::collections::HashMap<String, (bool, bool)>>;
+pub(crate) type Open = Option<std::collections::HashMap<String, clearance::OpenPr>>;
 
 pub(crate) async fn open_now(st: &AppState, project: &str, threads: &[Thread]) -> Open {
     if !st.settings().github_enabled || threads.iter().all(|t| t.pr_url.is_none()) {
@@ -194,20 +194,25 @@ pub(crate) async fn open_now(st: &AppState, project: &str, threads: &[Thread]) -
 pub(crate) fn state(st: &AppState, t: &Thread, open: &Open) -> Value {
     let review = latest_review(st, &t.id).ok().flatten();
     let cleared = review.as_ref().is_some_and(|(sha, ..)| autopilot::completed_at(st, &t.id, sha, "clear").is_some());
-    let waits = review.as_ref().is_some_and(|(sha, passed, _)| *passed && autopilot::clear_wait(st, &t.id, sha).is_some());
     let on_github = match (t.pr_url.as_deref(), open) {
         (None, _) => "no pull request".to_string(),
         (Some(_), None) => "unknown: Council couldn't read it just now, use github_pr_view".to_string(),
         (Some(url), Some(open)) => match open.get(url) {
             None => "not open: merged or closed".to_string(),
-            Some((labelled, held)) => {
-                let label = match (labelled, cleared) {
-                    (true, _) => "open, labelled `cleared`",
-                    (false, true) => "open, without `cleared`: somebody took it off after Council had added it, which is a hold. The pull request may say why",
-                    (false, false) if waits => "open, without `cleared` for a few more minutes: it passed, and Council adds the label by itself once the repository's merge robot accepts a commit this new. It needs no new review",
-                    (false, false) => "open, without `cleared`",
+            Some(pr) => {
+                let label = match (pr.labelled, cleared) {
+                    (true, _) => "open, labelled `cleared`".into(),
+                    (false, true) => "open, without `cleared`: somebody took it off after Council had added it, which is a hold. The pull request may say why".into(),
+                    (false, false) => match review.as_ref().filter(|(_, passed, _)| *passed).and_then(|(sha, ..)| Some((sha, autopilot::clear_wait(st, &t.id, sha)?))) {
+                        // GitHub's own hold is said below.
+                        Some((sha, wait)) if !pr.held => match clear_sweep::wait_blocked(st, t, sha, &pr.head, &wait) {
+                            None => "open, without `cleared` for a few more minutes: it passed, and Council adds the label by itself once the repository's merge robot accepts a commit this new. It needs no new review".into(),
+                            Some(why) => format!("open, without `cleared`: it passed and had to wait for the repository's merge robot, but {why}"),
+                        },
+                        _ => "open, without `cleared`".to_string(),
+                    },
                 };
-                format!("{label}{}", if *held { ", labelled as on hold" } else { "" })
+                format!("{label}{}", if pr.held { ", labelled as on hold" } else { "" })
             }
         },
     };
