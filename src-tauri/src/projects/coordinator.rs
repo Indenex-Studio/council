@@ -840,7 +840,7 @@ async fn hold_note(st: &Arc<AppState>, sink: &Sink, project_id: &str, note: Pend
 
 /// For a coordinator that a usage limit cut off, once that is over. One that moves to another account
 /// gets a summary instead (`seat_move`).
-const LIMIT_OVER: &str = "[Council] Your last turn was cut off by your account's usage limit, which is over now. Check where the work stands (list_workers) and continue where you left off.";
+pub(super) const LIMIT_OVER: &str = "[Council] Your last turn was cut off by your account's usage limit, which is over now. Check where the work stands (list_workers) and continue where you left off.";
 
 /// Hold [LIMIT_OVER] for a coordinator that its account's limit cut off, once. Council can hear of the
 /// limit late, when the coordinator is on another account already and nothing cut that session off. The
@@ -863,7 +863,7 @@ pub(super) fn hold_limit_over(st: &AppState, c: &Thread) {
 }
 
 /// The user stopped the coordinator, so its limit is no longer what keeps it from going on.
-pub(super) fn drop_limit_over(st: &AppState, project_id: &str) {
+pub(crate) fn drop_limit_over(st: &AppState, project_id: &str) {
     let dropped: Vec<i64> = {
         let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
         let Some(held) = pending.get_mut(project_id) else { return };

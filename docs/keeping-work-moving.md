@@ -123,7 +123,7 @@ A coordinator whose account is out of usage moves to one with more than 5% left
   account has usage again. Meanwhile the project chat shows that, the time if known, and what the workers are doing.
   In a paused project it says that the coordinator also waits for the resume.
 - **Council closes meanwhile.** One that a limit cut off in a turn goes on after the restart, also with the heartbeat off,
-  unless the user stopped it.
+  unless the user stopped it. Stopped by hand, only other news brings it back, and only with the heartbeat on.
 - An idle coordinator that was never used stays where it is, as does any idle one with the heartbeat off, or in a paused project. The second seat never moves.
 
 ## Crashes

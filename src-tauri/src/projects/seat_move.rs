@@ -114,7 +114,7 @@ pub(super) async fn go(st: &Arc<AppState>, sink: &Sink, c: &Thread) -> Result<bo
         if workers.contains_key(&c.id) {
             return Ok(false);
         }
-        let Some(seq) = st.store.move_coordinator(c, &to, model_on(c, &to), &text)? else { return Ok(false) };
+        let Some(seq) = st.store.move_coordinator(c, &to, model_on(c, &to), &text, coordinator::LIMIT_OVER)? else { return Ok(false) };
         coordinator::moved(st, &c.project_id, seq, text);
     }
     let said = format!("{old} is out of usage, so Council moved the coordinator to {}. It goes on there with a summary of this chat. Workers aren't stopped by this.", to.name);
