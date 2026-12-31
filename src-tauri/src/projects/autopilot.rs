@@ -1622,7 +1622,7 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
 
 /// Start `count` reviewers of this head, while `live` review slots are taken there. `asked`: the
 /// coordinator already sent this commit for review, so the worker's own finish isn't waited for.
-async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, count: usize, live: usize, asked: bool) -> Result<()> {
+pub(super) async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, count: usize, live: usize, asked: bool) -> Result<()> {
     let project = st.store.project(&t.project_id)?;
     let used: Vec<String> = history(st, &t.id)?
         .into_iter()
@@ -1737,6 +1737,12 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
             release(st, &t.id, head, &action);
             return Ok(());
         }
+        // What this pass decided on may be old by now: another pass can have ended the two steps, a
+        // verdict can have arrived, or the coordinator can have started its own review meanwhile.
+        if !still_owed(st, t, head, owned && !asked)? {
+            release(st, &t.id, head, &action);
+            return Ok(());
+        }
         // A launch that got as far as creating its reviewer before an exit is adopted,
         // never started twice.
         if let Some(orphan) = orphan_reviewer(st, t, head)? {
@@ -1772,6 +1778,19 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
         }
     }
     Ok(())
+}
+
+/// Whether this commit still needs another review, by what is recorded now. The caller holds a review
+/// slot, so no other pass starts one meanwhile. `beside`: a review the coordinator started also counts.
+fn still_owed(st: &AppState, t: &Thread, head: &str, beside: bool) -> Result<bool> {
+    let given = verdicts(&st.store.items(&t.id, None)?);
+    let mut latest = std::collections::HashMap::new();
+    for v in given.iter().filter(|v| v.sha == head) {
+        latest.insert(v.by_thread.as_str(), v.passed);
+    }
+    Ok(!latest.values().any(|passed| !passed)
+        && counted(st, t, head, &given) < required(st, t, head)
+        && !(beside && asked_live(st, &t.id, head, &given, &[])? > 0))
 }
 
 /// The slot's reviewer, and that it is the one who tests, in one write: an exit can't leave the first
