@@ -1539,4 +1539,357 @@ mod tests {
         let c = load_state(&p).conflict.unwrap();
         assert_eq!((c.commit.as_str(), c.message.as_str(), c.first), (third.as_str(), "Backup from laptop, 3", false));
     }
+
+    mod probes {
+        use super::*;
+
+        fn put(p: &Path, s: impl AsRef<[u8]>) { fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(p, s).unwrap(); }
+        fn tree(bare: &Path) -> String { sh(bare, &["ls-tree", "-r", "main"]) }
+
+        /// Council was closed (or the machine lost power) while git was adding files.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn p01_cut_off_during_git_add() {
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let desk = computer(t.path(), "desktop", &bare, false, 3);
+            let d = repo_dir(&desk.paths);
+            // A real git add, killed as kill_on_drop does.
+            fs::create_dir_all(d.join("x")).unwrap();
+            for i in 0..4 { put(&d.join(format!("x/{i}")), (0..30_000_000u32).map(|n| (n.wrapping_mul(2654435761) >> 13) as u8).collect::<Vec<_>>()); }
+            let mut ch = std::process::Command::new("git").arg("-C").arg(&d).args(["add", "-A", "-f"]).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(700));
+            println!("still running when killed: {}", ch.try_wait().unwrap().is_none());
+            ch.kill().unwrap(); ch.wait().unwrap();
+            println!("index.lock left: {}", d.join(".git/index.lock").exists());
+            for i in 0..3 { let s = backup_now(&desk).await; println!("try {i}: last_at={:?} err={:?}", s.last_at, s.last_error); }
+        }
+
+        /// First upload to an empty repository fails, then nothing changes.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn p02_failed_first_push_then_success_without_push() {
+            use std::os::unix::fs::PermissionsExt;
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let desk = computer(t.path(), "desktop", &bare, false, 3);
+            let hook = bare.join("hooks/pre-receive");
+            put(&hook, "#!/bin/sh\nexit 1\n"); fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+            let s = backup_now(&desk).await;
+            println!("1: last_at={:?} err={:?}", s.last_at, s.last_error);
+            fs::remove_file(&hook).unwrap();
+            let s = backup_now(&desk).await;
+            println!("2: last_at={:?} err={:?} commit={:?}", s.last_at, s.last_error, s.last_commit);
+            println!("problem: {:?}", problem(&s, &Settings { backup_hours: 24, ..desk.settings() }, false, crate::store::now_ms()));
+            println!("refs on GitHub: {:?}", sh(&bare, &["for-each-ref"]));
+            println!("list: {}", list(&desk).await.unwrap().len());
+        }
+
+        /// The old Council committed a council.db GitHub refuses; the repository is still empty.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn p03_old_oversize_commit_empty_repo() {
+            use std::os::unix::fs::PermissionsExt;
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let desk = computer(t.path(), "desktop", &bare, false, 3);
+            let d = repo_dir(&desk.paths);
+            fs::File::create(d.join("council.db")).unwrap().set_len(101 * 1024 * 1024).unwrap();
+            sh(&d, &["add", "-A"]); sh(&d, &["-c", "user.name=t", "-c", "user.email=t@l", "commit", "-q", "-m", "Backup from desktop, old"]);
+            let hook = bare.join("hooks/pre-receive");
+            put(&hook, "#!/bin/sh\nwhile read o n r; do git rev-list --objects $n --not --all | cut -d' ' -f1 | git cat-file --batch-check='%(objectsize)' | awk '$1>104857600{b=1} END{exit b}' || { echo 'GH001: Large files detected' >&2; exit 1; }; done\n");
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+            for i in 0..2 { let s = backup_now(&desk).await; println!("try {i}: last_at={:?} err={:?}", s.last_at, s.last_error); }
+            // And with another computer's small backup there (Justin's case).
+            let small = computer(t.path(), "laptop", &bare, false, 0);
+            println!("laptop: {:?}", backup_now(&small).await.last_error);
+            let s = backup_now(&desk).await; println!("with a backup on GitHub: last_at={:?} err={:?}", s.last_at, s.last_error);
+        }
+
+        /// The user picks a new, empty repository.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn p04_new_empty_repo() {
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let desk = computer(t.path(), "desktop", &bare, false, 3);
+            assert_eq!(backup_now(&desk).await.last_error, None);
+            let second = t.path().join("second.git"); fs::create_dir_all(&second).unwrap();
+            sh(&second, &["init", "-q", "--bare", "-b", "main"]); sh(&second, &["config", "uploadpack.allowFilter", "true"]);
+            let d = repo_dir(&desk.paths);
+            sh(&d, &["config", &format!("url.file://{}.insteadOf", second.display()), "https://github.com/me/second.git"]);
+            desk.settings.write().unwrap().backup_repo = "me/second".into();
+            println!("repo now: {}", desk.settings().backup_repo);
+            let s = backup_now(&desk).await;
+            println!("last_at={:?} err={:?}", s.last_at.is_some(), s.last_error);
+            println!("refs in the new repository: {:?}", sh(&second, &["for-each-ref"]));
+            println!("list for the new repository: {:?}", list(&desk).await.map(|l| l.len()));
+        }
+
+        /// A git worktree or submodule in a project's files: `.git` is a file there.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn p05_worktree_in_files() {
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let desk = computer(t.path(), "desktop", &bare, false, 3);
+            let files = desk.paths.projects().join("p/files");
+            let main = t.path().join("elsewhere"); fs::create_dir_all(&main).unwrap();
+            sh(&main, &["init", "-q", "-b", "main"]); put(&main.join("a.txt"), "a"); sh(&main, &["add", "-A"]);
+            sh(&main, &["-c", "user.name=t", "-c", "user.email=t@l", "commit", "-q", "-m", "a"]);
+            fs::create_dir_all(&files).unwrap();
+            sh(&main, &["worktree", "add", "-q", files.join("site").to_str().unwrap()]);
+            put(&files.join("site/my-notes.md"), "the only copy"); put(&files.join("plain/b"), "b");
+            let s = backup_now(&desk).await;
+            println!("err={:?} files={} skipped={:?} left_out={:?}", s.last_error, s.files, s.skipped, s.left_out);
+            for l in tree(&bare).lines().filter(|l| l.contains("data/")) { println!("  {l}"); }
+            // restore
+            prepare_restore(&desk, s.last_commit.as_deref().unwrap_or("0000000")).await.unwrap();
+            apply_pending(&desk.paths).unwrap();
+            println!("after restore my-notes.md: {}", files.join("site/my-notes.md").exists());
+        }
+
+        fn pend(p: &Paths, text: &str) {
+            let pend = pending_dir(p);
+            put(&pend.join("council.db"), text); put(&pend.join("settings.toml"), ""); put(&pend.join(".sync"), "");
+        }
+
+        /// Power is lost halfway through a start-up sync pull.
+        #[test]
+        fn p06_pull_cut_off_then_again() {
+            for stop in ["after moving aside", "after the database came in"] {
+                let t = tempfile::tempdir().unwrap();
+                let p = Paths::under(t.path()); p.ensure().unwrap();
+                Settings::default().save(&p.settings_file()).unwrap();
+                put(&p.db(), "old db");
+                let video = p.projects().join("p/files/video.mp4"); put(&video, "never backed up");
+                save_state(&p, &BackupState { left_out: vec!["data/projects/p/files/video.mp4".into()], base: Some("aaaaaaaa".into()), ..Default::default() });
+                pend(&p, "new db");
+                // What apply_pending has done at that point:
+                let keep = p.data.join("before-sync");
+                fs::create_dir_all(keep.join("projects/p")).unwrap();
+                fs::rename(p.db(), keep.join("council.db")).unwrap();
+                fs::rename(p.projects().join("p/files"), keep.join("projects/p/files")).unwrap();
+                if stop.starts_with("after the") { fs::rename(pending_dir(&p).join("council.db"), p.db()).unwrap(); }
+                println!("{stop}: next start -> {:?}", apply_pending(&p).map(|o| o.is_some()));
+                if stop.starts_with("after the") { pend(&p, "new db"); println!("  and the pull it then makes again -> {:?}", apply_pending(&p).map(|o| o.is_some())); }
+                let found = std::process::Command::new("grep").args(["-rl", "never backed up"]).arg(t.path()).output().unwrap();
+                println!("  the video is now in: {:?}", String::from_utf8_lossy(&found.stdout));
+            }
+        }
+
+        /// Files the backup never had, over two start-up pulls.
+        #[test]
+        fn p07_two_pulls() {
+            let t = tempfile::tempdir().unwrap();
+            let p = Paths::under(t.path()); p.ensure().unwrap();
+            Settings { backup_media: false, ..Settings::default() }.save(&p.settings_file()).unwrap();
+            put(&p.db(), "old db");
+            put(&p.projects().join("p/visuals/v.png"), "KEEPME visual, media backup off");
+            put(&p.projects().join("p/files/added-by-hand.txt"), "KEEPME added since the last backup");
+            for i in 1..=2 {
+                pend(&p, "new db"); apply_pending(&p).unwrap();
+                let found = std::process::Command::new("grep").args(["-rlE", "KEEPME"]).arg(t.path()).output().unwrap();
+                println!("after pull {i}: {:?}", String::from_utf8_lossy(&found.stdout));
+            }
+        }
+
+        /// A file became a folder, and the other way round.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn p08_file_becomes_folder() {
+            let _turn = TURN.lock().await;
+            for back in [false, true] {
+                let t = tempfile::tempdir().unwrap();
+                let bare = github(t.path());
+                let desk = computer(t.path(), "desktop", &bare, false, 3);
+                let f = desk.paths.projects().join("p/files/notes");
+                if back { put(&f.join("a"), "a") } else { put(&f, "a") }
+                assert_eq!(backup_now(&desk).await.last_error, None);
+                if back { fs::remove_dir_all(&f).unwrap(); put(&f, "b") } else { fs::remove_file(&f).unwrap(); put(&f.join("a"), "b") }
+                for i in 0..2 { println!("folder->file {back}, try {i}: {:?}", backup_now(&desk).await.last_error); }
+            }
+        }
+
+        /// Start-up on a large computer that never synced, with a tiny backup on GitHub.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn p09_start_up_question() {
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let small = computer(t.path(), "laptop", &bare, false, 1);
+            assert_eq!(backup_now(&small).await.last_error, None);
+            let big = computer(t.path(), "desktop", &bare, true, 20);
+            let s = backup_now(&big).await;
+            println!("asked while running: {:?}", s.conflict);
+            sync_on_start(&big.paths, &big.settings()).unwrap();
+            println!("after a restart:     {:?}", load_state(&big.paths).conflict);
+        }
+
+        /// An empty Council on another computer is the newest; this one is unchanged and small, but not empty.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn p10_empty_replaces_small() {
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let desk = computer(t.path(), "desktop", &bare, true, 1);
+            desk.store.conn().execute("DELETE FROM thread_items WHERE rowid>5", []).unwrap();
+            assert_eq!(backup_now(&desk).await.last_error, None);
+            let new = computer(t.path(), "laptop", &bare, false, 0);
+            let s = backup_now(&new).await; println!("empty laptop, not syncing, backs up: err={:?} conflict={:?}", s.last_error, s.conflict);
+            let (p, set) = (desk.paths.clone(), desk.settings()); drop(desk);
+            println!("before: {}", Contents::of_file(&p.db()).unwrap());
+            println!("{:?}", sync_on_start(&p, &set));
+            println!("after:  {} knowledge={} conflict={:?}", Contents::of_file(&p.db()).unwrap(), rusqlite::Connection::open(p.db()).unwrap().query_row("SELECT count(*) FROM knowledge", [], |r| r.get::<_, i64>(0)).unwrap(), load_state(&p).conflict.is_some());
+        }
+
+        /// A backup by an older Council, on top of a new one: is it marked, and what does a new computer get?
+        #[tokio::test(flavor = "multi_thread")]
+        async fn p11_older_laptop_on_top() {
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let desk = computer(t.path(), "desktop", &bare, false, 20);
+            assert_eq!(backup_now(&desk).await.last_error, None);
+            let other = t.path().join("older");
+            sh(t.path(), &["clone", "-q", bare.to_str().unwrap(), other.to_str().unwrap()]);
+            fs::remove_dir_all(other.join("db")).unwrap();
+            crate::store::Store::open(&t.path().join("s.db")).unwrap().snapshot_to(&other.join("council.db")).unwrap();
+            sh(&other, &["add", "-A"]); sh(&other, &["-c", "user.name=t", "-c", "user.email=t@l", "commit", "-q", "-m", "Backup from laptop, 1"]);
+            sh(&other, &["push", "-q", "origin", "HEAD:main"]);
+            for b in list(&desk).await.unwrap() { println!("{} much_less={}", b.message, b.much_less); }
+            desk.store.conn().execute("UPDATE projects SET name='Changed'", []).unwrap();
+            println!("desktop next: {:?}", backup_now(&desk).await.last_error);
+            println!("{}", list(&desk).await.unwrap()[0].message);
+        }
+
+        /// An unreadable file in a project, as another user left it. (Skips itself for root.)
+        #[tokio::test(flavor = "multi_thread")]
+        async fn p12_odd_names() {
+            use std::os::unix::ffi::OsStrExt;
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let desk = computer(t.path(), "desktop", &bare, false, 3);
+            let files = desk.paths.projects().join("p/files");
+            put(&files.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")), "latin-1 name");
+            put(&files.join("ok.txt"), "ok");
+            std::os::unix::fs::symlink("ok.txt", files.join("link")).unwrap();
+            let s = backup_now(&desk).await;
+            println!("err={:?} files={} skipped={:?}", s.last_error, s.files, s.skipped);
+            for l in tree(&bare).lines().filter(|l| l.contains("data/")) { println!("  {l}"); }
+        }
+
+        /// A restore the user chose fails after the database was moved aside; Council starts anyway; restarted in the same minute.
+        #[test]
+        fn p13_failed_restore_then_restart() {
+            let t = tempfile::tempdir().unwrap();
+            let p = Paths::under(t.path()); p.ensure().unwrap();
+            Settings::default().save(&p.settings_file()).unwrap();
+            put(&p.db(), "THE OLD DATABASE");
+            put(&pending_dir(&p).join("council.db"), "backup"); put(&pending_dir(&p).join("settings.toml"), "");
+            // Something in the way of moving the files aside: a folder that already has that name.
+            let stamp = crate::store::now_ms() / 1000;
+            let keep = p.data.join(format!("before-restore-{}", chrono_like(stamp * 1000).replace([' ', ':'], "-")));
+            put(&p.data.join("artifacts/a"), "x"); put(&keep.join("artifacts"), "in the way");
+            println!("1: {:?}", apply_pending(&p));
+            println!("database there when Council opens: {}", p.db().exists());
+            put(&p.db(), "a new empty database"); // Store::open
+            fs::remove_file(keep.join("artifacts")).unwrap();
+            println!("2: {:?}", apply_pending(&p));
+            let found = std::process::Command::new("grep").args(["-rl", "THE OLD DATABASE"]).arg(t.path()).output().unwrap();
+            println!("old database now in: {:?}", String::from_utf8_lossy(&found.stdout));
+        }
+
+        /// As p01, with files that take git a while, killed at several moments.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn q01_cut_off_during_git_add() {
+            use std::io::Read;
+            let _turn = TURN.lock().await;
+            for ms in [150u64, 600] {
+                let t = tempfile::tempdir().unwrap();
+                let bare = github(t.path());
+                let desk = computer(t.path(), "desktop", &bare, false, 3);
+                let f = desk.paths.projects().join("p/files"); fs::create_dir_all(&f).unwrap();
+                for i in 0..5 { let mut b = vec![]; fs::File::open("/dev/urandom").unwrap().take(80_000_000).read_to_end(&mut b).unwrap(); fs::write(f.join(format!("{i}")), b).unwrap(); }
+                let d = repo_dir(&desk.paths);
+                tokio::task::block_in_place(|| export(&desk, &d)).unwrap();
+                let mut ch = std::process::Command::new("git").arg("-C").arg(&d).args(["add", "-A", "-f"]).spawn().unwrap();
+                std::thread::sleep(Duration::from_millis(ms));
+                println!("still running when killed: {}", ch.try_wait().unwrap().is_none());
+                ch.kill().unwrap(); ch.wait().unwrap();
+                println!("index.lock left: {}", d.join(".git/index.lock").exists());
+                for i in 0..2 { let s = backup_now(&desk).await; println!("{ms} ms, try {i}: last_at={:?} err={:?}", s.last_at, s.last_error.map(|e| e.lines().next().unwrap_or("").to_string())); }
+            }
+        }
+
+        /// A new empty repository, when the old one also held another computer's backups.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn q02_new_repo_after_two_computers() {
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let small = computer(t.path(), "laptop", &bare, false, 1);
+            put(&small.paths.projects().join("p/files/laptop.txt"), "laptop only");
+            assert_eq!(backup_now(&small).await.last_error, None);
+            let desk = computer(t.path(), "desktop", &bare, false, 5);
+            assert_eq!(backup_now(&desk).await.last_error, None);
+            let second = t.path().join("second.git"); fs::create_dir_all(&second).unwrap();
+            sh(&second, &["init", "-q", "--bare", "-b", "main"]); sh(&second, &["config", "uploadpack.allowFilter", "true"]);
+            sh(&repo_dir(&desk.paths), &["config", &format!("url.file://{}.insteadOf", second.display()), "https://github.com/me/second.git"]);
+            desk.settings.write().unwrap().backup_repo = "me/second".into();
+            for i in 0..2 { let s = backup_now(&desk).await; println!("try {i}: err={:?}", s.last_error); }
+            println!("refs in the new repository: {:?}", sh(&second, &["for-each-ref"]));
+            println!("fsck: {:?}", std::process::Command::new("git").arg("-C").arg(&second).args(["fsck", "--connectivity-only"]).output().map(|o| (o.status.success(), String::from_utf8_lossy(&o.stderr).lines().take(3).collect::<Vec<_>>().join(";"))));
+        }
+
+        /// A start-up pull into a clone an older Council made: no .git/info/attributes yet.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn q03_start_up_pull_changes_bytes() {
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let desk = computer(t.path(), "desktop", &bare, false, 5);
+            let f = desk.paths.projects().join("p/files/k");
+            put(&f.join(".gitattributes"), "*.txt text eol=crlf\n"); put(&f.join("a.txt"), "a\nb\n");
+            assert_eq!(backup_now(&desk).await.last_error, None);
+            let lap = computer(t.path(), "laptop", &bare, true, 0);
+            let (p, set) = (lap.paths.clone(), lap.settings()); drop(lap);
+            save_state(&p, &BackupState { base: Some("aaaaaaaa".into()), ..Default::default() });
+            println!("{:?}", sync_on_start(&p, &set));
+            println!("a.txt on the laptop: {:?}", fs::read_to_string(p.projects().join("p/files/k/a.txt")));
+        }
+
+        /// The real sizes: about 8 GB of raw output here, a tiny backup from a laptop on GitHub.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore]
+        async fn q04_eight_gigabytes() {
+            let _turn = TURN.lock().await;
+            let t = tempfile::tempdir_in("/home/user/probe").unwrap();
+            let bare = github(t.path());
+            let small = computer(t.path(), "laptop", &bare, false, 1);
+            assert_eq!(backup_now(&small).await.last_error, None);
+            let desk = computer(t.path(), "desktop", &bare, false, 3335);
+            let at = std::time::Instant::now();
+            desk.store.conn().execute_batch("PRAGMA synchronous=OFF; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3900000)
+                INSERT INTO events(owner_kind,owner_id,seq,ts,raw) SELECT 'thread','t'||(1+i%3335),100+i,i,'{\"type\":\"item.completed\",\"text\":\"'||hex(randomblob(950))||'\"}' FROM n;
+                PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            println!("made {} MB in {:?}", fs::metadata(desk.paths.db()).unwrap().len() / 1_000_000, at.elapsed());
+            let at = std::time::Instant::now();
+            let s = backup_now(&desk).await;
+            println!("first backup {:?}: err={:?} conflict={} bytes={}", at.elapsed(), s.last_error, s.conflict.is_some(), s.bytes);
+            println!("remote: {}", sh(&bare, &["count-objects", "-vH"]).replace('\n', " "));
+            println!("largest file: {:?}", sh(&bare, &["ls-tree", "-r", "-l", "main"]).lines().filter_map(|l| l.split_whitespace().nth(3)?.parse::<u64>().ok()).max());
+            desk.store.conn().execute("INSERT INTO thread_items(id,thread_id,kind,text,created_at) VALUES('new','t1','user','one more',5)", []).unwrap();
+            let at = std::time::Instant::now();
+            println!("second {:?}: {:?}", at.elapsed(), backup_now(&desk).await.last_error);
+            println!("  took {:?}", at.elapsed());
+            let lap = computer(t.path(), "new-laptop", &bare, false, 0);
+            let l = list(&lap).await.unwrap();
+            for b in &l { println!("{} much_less={}", b.message, b.much_less); }
+            let at = std::time::Instant::now();
+            prepare_restore(&lap, &l[0].commit).await.unwrap();
+            let p = lap.paths.clone(); drop(lap); apply_pending(&p).unwrap().unwrap();
+            println!("restored in {:?}, same: {}", at.elapsed(), Contents::of_file(&p.db()).unwrap() == Contents::of(&desk.store.conn()).unwrap());
+        }
+    }
 }
