@@ -733,3 +733,43 @@ async fn recent_work_reads_every_page_of_a_busy_repository() {
     assert!(recent::get(&f.st, &f.p, 60).await.unwrap().items.is_empty());
     assert_eq!(f.calls("api---paginate"), asked, "the first page reaches back far enough");
 }
+
+#[tokio::test]
+async fn a_summary_reads_what_happened_and_runs_a_small_model() {
+    use crate::backends::turn::tests::fake_cli;
+    let f = fix(&FOUR);
+    f.on().await;
+    let n = f.feature().await;
+    let w = f.worker("Fishing", Some(n), "edit_in_worktree");
+    f.is(&w, "working");
+    f.pass().await;
+    f.said(&w, "assistant", "An old word", 90);
+    f.said(&w, "assistant", "The first try didn't work", 30);
+    f.said(&w, "assistant", &format!("The line breaks now. {}", "z".repeat(9_000)), 20);
+    f.said(&w, "tool", "secret tool output", 10);
+    // Merged, while the card stays where it is: the board may be moved by hand only.
+    f.set(&w, "pr_url", "https://github.com/X/H/pull/52");
+    f.change(|v| v["closed"] = json!([{"number": 52, "closed_at": recent::iso(now_ms()), "pull_request": {"html_url": "https://github.com/X/H/pull/52", "merged_at": recent::iso(now_ms() - 60_000)}}]));
+    let Fix { dir, st, p } = f;
+    let sample = format!("{}/../docs/samples/claude-chat.jsonl", env!("CARGO_MANIFEST_DIR"));
+    let seen = dir.path().join("seen");
+    let claude = fake_cli(dir.path(), "claude", &format!("printf '%s\\n' \"$@\" > '{0}.args'; cat > '{0}'; cat '{sample}'", seen.display()));
+    st.settings.write().unwrap().claude_path = claude.display().to_string();
+    let name = st.store.accounts().unwrap()[0].name.clone();
+    let st = Arc::new(st);
+    let s = summary::get(&st, &p, 60).await.unwrap();
+    assert_eq!((s.account.as_str(), s.cards, s.left_out, s.problem), (name.as_str(), 1, 0, None));
+    assert!(!s.text.is_empty());
+    let (args, read) = (std::fs::read_to_string(dir.path().join("seen.args")).unwrap(), std::fs::read_to_string(&seen).unwrap());
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[args.iter().position(|a| *a == "--model").unwrap() + 1], "haiku");
+    assert!(!args.contains(&"--effort"));
+    let at = |t: &str| read.find(t).unwrap_or_else(|| panic!("{t:?} isn't in: {read}"));
+    assert!(at("State now: In progress") < at("Its changes were merged in this time\n") && at("Its changes were merged in this time\n") < at("The line breaks now.") && at("The line breaks now.") < at("The first try didn't work"));
+    assert!(read.contains(&format!("#{n} Fishing line")) && !read.contains("An old word") && !read.contains("secret tool output"));
+    assert!(read.matches('z').count() < 2_000, "long messages are cut");
+    // Nothing happened, so no model is started.
+    std::fs::remove_file(&seen).unwrap();
+    assert!({ st.store.conn().execute("DELETE FROM thread_items", []).unwrap(); std::fs::write(dir.path().join("fail-api"), "").unwrap(); summary::get(&st, &p, 5).await }.unwrap_err().to_string().contains("Nothing happened"));
+    assert!(!seen.exists());
+}

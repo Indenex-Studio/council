@@ -6,7 +6,7 @@ use super::*;
 use serde_json::Value;
 
 /// GitHub's list of pushes is asked for one day.
-const MOST_MINUTES: i64 = 1440;
+pub(super) const MOST_MINUTES: i64 = 1440;
 const PAGE: usize = 100;
 
 #[derive(Debug, Clone, Serialize)]

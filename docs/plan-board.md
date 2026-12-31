@@ -81,6 +81,11 @@ again with its form. Saving and Cancel end it, and so does closing or reloading 
 | Pushed | A push to the branch of one of its workers, or the merge of its pull request, as GitHub lists them |
 
 - The line below a title is the first line of the last thing its worker said.
+- **Summarize** has a model write a few plain sentences about the chosen time: what needs you, what is finished and what is still
+  being worked on (`src-tauri/src/design/plan/summary.rs`). It runs only when you press it, because it uses your account. It uses
+  the coordinator's account first, with Claude's small model or ChatGPT's low effort, and another account when that one is at its
+  limit. It reads up to four of the last messages of each worker on a card, 60,000 characters in all, and runs without tools.
+  The text stays until you write a new one or close Council. A model can get things wrong, so the cards stay below it.
 - Work without a card is listed as **Not on the board**, and opens its worker.
 - When GitHub can't be asked, the rest is still shown, with a line that says what may be missing.
 - A card that someone drags to Done on GitHub itself, without closing its issue, isn't listed as completed: GitHub doesn't say when that happened.
