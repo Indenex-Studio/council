@@ -56,7 +56,7 @@
   async function restore(b: BackupEntry) {
     if (!await ask(`Restore the backup from ${new Date(b.at).toLocaleString()}?`, {
       ok: "Restore", danger: true,
-      detail: (b.much_less ? "This backup holds much less than an earlier one. " : "") + "Council restarts and replaces its chats, projects, Knowledge, settings and project files with that backup. Running workers stop. Your current data is kept in a before-restore folder next to Council's data, so nothing is lost.",
+      detail: (b.much_less ? "This backup holds much less than an earlier one. " : b.unknown ? "An older Council made this backup, so it may hold less than an earlier one. " : "") + "Council restarts and replaces its chats, projects, Knowledge, settings and project files with that backup. Running workers stop. Your current data is kept in a before-restore folder next to Council's data, so nothing is lost.",
     })) return;
     await act(() => api.backupRestore(b.commit));
   }
@@ -106,7 +106,7 @@
       <div class="card backups">
         <div class="row small"><strong class="grow">Backups on GitHub</strong><button class="ghost" onclick={() => (list = null)} aria-label="Close">×</button></div>
         {#each list as b, i (b.commit)}
-          <div class="row small brow"><span class="grow">{new Date(b.at).toLocaleString()}{i === 0 ? " (latest)" : ""}<br /><span class="muted">{b.message}</span>{#if b.much_less}<br /><span class="bad-text">Holds much less than an earlier backup</span>{/if}</span><code class="muted">{b.commit.slice(0, 7)}</code><button onclick={() => restore(b)} disabled={busy}>Restore this</button></div>
+          <div class="row small brow"><span class="grow">{new Date(b.at).toLocaleString()}{i === 0 ? " (latest)" : ""}<br /><span class="muted">{b.message}</span>{#if b.much_less}<br /><span class="bad-text">Holds much less than an earlier backup</span>{:else if b.unknown}<br /><span class="bad-text">Made by an older Council, so it may hold less than an earlier backup</span>{/if}</span><code class="muted">{b.commit.slice(0, 7)}</code><button onclick={() => restore(b)} disabled={busy}>Restore this</button></div>
         {:else}<p class="small muted">No backups yet.</p>{/each}
       </div>
     {/if}

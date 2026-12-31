@@ -75,7 +75,7 @@ fn a_restored_database_is_the_same() {
     let (kept, contents) = export(&s, &d);
     assert!(!d.join("core.tmp").exists() && !d.join("council.db").exists());
     assert!(kept.contains(Path::new("db/core/000")) && kept.contains(Path::new("db/items/0000003.000")), "{kept:?}");
-    assert_eq!(contents, Contents { projects: 1, chats: 1, threads: 12, entries: 8401 });
+    assert_eq!(contents, Contents { projects: 1, chats: 1, threads: 12, entries: 8401, knowledge: 48 });
     assert_eq!(Contents::of_backup(&d).unwrap(), contents);
 
     assemble(&d).unwrap();

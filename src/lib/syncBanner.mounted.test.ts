@@ -74,3 +74,13 @@ it("takes an ordinary newer backup without another question", async () => {
   await vi.waitFor(() => expect(resolved).toEqual([false]));
   expect(ask).not.toHaveBeenCalled();
 });
+
+it("doesn't recommend a backup it knows nothing about", async () => {
+  status.state.conflict = { commit: "abc", message: "Backup from laptop", first: true, there: null, here: holds(20, 1000), much_less: false };
+  await show();
+  expect(button("Use the backup").classList).not.toContain("primary");
+  ask.mockResolvedValue(true);
+  button("Use the backup").click();
+  await vi.waitFor(() => expect(resolved).toEqual([false]));
+  expect(ask.mock.calls[0][1].detail).toContain("an unknown amount");
+});

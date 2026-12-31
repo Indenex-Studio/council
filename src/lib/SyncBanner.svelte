@@ -25,7 +25,8 @@
   });
   async function choose(mine: boolean) {
     const now = c;
-    if (!mine && now?.much_less && !await ask("Replace this computer's data with much less?", {
+    // How much is there isn't always known: then it isn't recommended either.
+    if (!mine && now && !fine(now) && !await ask(now.much_less ? "Replace this computer's data with much less?" : "Replace this computer's data?", {
       ok: "Replace it", danger: true,
       detail: `The backup holds ${amount(now.there)}. This computer holds ${amount(now.here)}. Council restarts, and this computer's data is kept in a folder next to Council's data.`,
     })) return;
@@ -41,6 +42,7 @@
     }
   }
   const c = $derived(st?.state.conflict ?? null);
+  const fine = (c: NonNullable<BackupStatus["state"]["conflict"]>) => !!c.there && !!c.here && !c.much_less;
   const some = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
   const amount = (h?: BackupContents | null) => (h ? `${some(h.projects, "project")}, ${some(h.threads, "worker")} and ${some(h.entries, "message")}` : "an unknown amount");
 </script>
@@ -57,7 +59,7 @@
       <div class="small muted">Nothing is lost either way: the other version stays in the backup history{c.first ? "" : " and this computer's data is kept in a folder next to Council's data"}.</div>
       {#if err}<div class="small bad">{err}</div>{/if}
     </div>
-    <button class:primary={!c.much_less} onclick={() => choose(false)} disabled={busy}>{c.first ? "Use the backup" : "Use the other computer's"}</button>
+    <button class:primary={fine(c)} onclick={() => choose(false)} disabled={busy}>{c.first ? "Use the backup" : "Use the other computer's"}</button>
     <button class:primary={c.much_less} onclick={() => choose(true)} disabled={busy}>{c.first ? "Replace it with this computer's" : "Keep this computer's"}</button>
   </div>
 {:else if st?.problem && !hideProblem}

@@ -41,6 +41,8 @@ pub struct Contents {
     pub threads: i64,
     /// Chat messages and everything in the workers' conversations.
     pub entries: i64,
+    #[serde(default)]
+    pub knowledge: i64,
 }
 
 impl Contents {
@@ -51,6 +53,8 @@ impl Contents {
             chats: n("SELECT count(*) FROM chats")?,
             threads: n("SELECT count(*) FROM threads")?,
             entries: n("SELECT (SELECT count(*) FROM messages) + (SELECT count(*) FROM thread_items)")?,
+            // Not in the oldest backups.
+            knowledge: n("SELECT count(*) FROM knowledge").unwrap_or(0),
         })
     }
 
@@ -71,9 +75,10 @@ impl Contents {
         *self == Self::default()
     }
 
-    /// Would putting this in place of `other` lose most of it? A handful of entries is no measure.
+    /// Would putting this in place of `other` lose most of it? Between two that both hold something, a
+    /// handful of entries is no measure.
     pub fn much_less_than(&self, other: &Self) -> bool {
-        other.entries >= 100 && self.entries < other.entries / 2
+        (self.is_empty() && !other.is_empty()) || other.entries >= 100 && self.entries < other.entries / 2
     }
 }
 

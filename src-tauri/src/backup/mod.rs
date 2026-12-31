@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 const MAX_FILE: u64 = 95 * 1024 * 1024;
 /// A folder in a project's files larger than this is left out: in practice the output of a test run.
@@ -110,6 +110,8 @@ pub struct BackupEntry {
     pub message: String,
     /// Holds much less than an earlier backup in the list.
     pub much_less: bool,
+    /// Made by an older Council after one that says how much it holds, which this one doesn't.
+    pub unknown: bool,
 }
 
 fn dir(p: &Paths) -> PathBuf {
@@ -176,6 +178,9 @@ fn helper(st: &AppState) -> Result<String> {
 
 /// Run git in `cwd`. `auth` adds the gh credential helper (for fetch, push and lazy blob fetches).
 async fn git(st: &AppState, cwd: &Path, args: &[&str], auth: bool) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(st, cwd, args, auth).await?).into_owned())
+}
+async fn git_bytes(st: &AppState, cwd: &Path, args: &[&str], auth: bool) -> Result<Vec<u8>> {
     let mut c = tokio::process::Command::new("git");
     c.arg("-C").arg(cwd);
     if auth {
@@ -190,7 +195,7 @@ async fn git(st: &AppState, cwd: &Path, args: &[&str], auth: bool) -> Result<Str
     if !out.status.success() {
         bail!("git {}: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 fn url(repo: &str) -> String {
@@ -221,31 +226,99 @@ pub async fn create_repo(st: &AppState, name: &str) -> Result<String> {
     Ok(full.trim().to_string())
 }
 
-/// A local clone of the backup repo, pointed at `repo`, with origin/main fetched when it exists.
-async fn ensure_clone(st: &AppState, repo: &str) -> Result<PathBuf> {
+/// A git that was killed leaves its locks, and with one in place every later one fails. Only for whoever
+/// holds `running`, or before Council has started: then no git is at work here.
+fn clear_locks(git: &Path) {
+    for e in fs::read_dir(git).into_iter().flatten().flatten() {
+        let p = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            // The many files of the others are never locks.
+            if p.components().any(|c| c.as_os_str() == "refs") {
+                clear_locks(&p);
+            }
+        } else if p.extension().is_some_and(|x| x == "lock") || e.file_name() == "gc.pid" {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+/// Forget everything the clone knows, for a repository that doesn't have it. Its settings stay.
+fn forget_history(git: &Path) -> Result<()> {
+    for e in fs::read_dir(git)?.flatten() {
+        if e.file_type()?.is_dir() {
+            fs::remove_dir_all(e.path())?;
+        } else if e.file_name() != "config" {
+            fs::remove_file(e.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Files go in and come out byte for byte, whatever .gitattributes a project's files hold.
+fn byte_for_byte(d: &Path) -> Result<()> {
+    fs::create_dir_all(d.join(".git/info"))?;
+    Ok(fs::write(d.join(".git/info/attributes"), "* -text -filter -ident -working-tree-encoding\n")?)
+}
+
+/// A local clone of the backup repo, pointed at `repo`, with origin/main as it is on GitHub (missing when
+/// the repository is empty). `ours`: the caller holds `running`, so the clone may be put right.
+async fn ensure_clone(st: &AppState, repo: &str, ours: bool) -> Result<PathBuf> {
     let d = repo_dir(&st.paths);
-    if !d.join(".git").exists() {
-        let _ = fs::remove_dir_all(&d);
+    let known = if d.join(".git/HEAD").exists() { git(st, &d, &["config", "remote.origin.url"], false).await.unwrap_or_default().trim().to_string() } else { String::new() };
+    let forget = || -> Result<()> {
+        if d.join(".git").exists() {
+            forget_history(&d.join(".git"))?;
+        }
+        // Nothing of this computer's is in that repository yet.
+        let mut s = load_state(&st.paths);
+        (s.base, s.last_commit, s.last_at, s.conflict) = (None, None, None, None);
+        save_state(&st.paths, &s);
+        Ok(())
+    };
+    if ours {
+        clear_locks(&d.join(".git"));
+    }
+    if known != url(repo) {
+        if !ours {
+            bail!("A backup is running. Try again when it is done.");
+        }
+        if !known.is_empty() {
+            forget()?;
+        }
         crate::paths::private_dir(&d)?;
         git(st, &d, &["init", "-q", "-b", "main"], false).await?;
-        git(st, &d, &["remote", "add", "origin", &url(repo)], false).await?;
+        git(st, &d, &["config", "remote.origin.url", &url(repo)], false).await?;
+        git(st, &d, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], false).await?;
         // Fetch history but not every file's contents; those come when a restore needs them.
         git(st, &d, &["config", "remote.origin.promisor", "true"], false).await?;
         git(st, &d, &["config", "remote.origin.partialclonefilter", "blob:none"], false).await?;
-    } else {
-        git(st, &d, &["remote", "set-url", "origin", &url(repo)], false).await?;
     }
-    // Pack what earlier backups left behind now and then, or each one's copies would pile up.
-    git(st, &d, &["config", "gc.auto", "400"], false).await?;
-    git(st, &d, &["config", "gc.autoDetach", "false"], false).await?;
-    // Files go in and come out byte for byte, whatever .gitattributes a project's files hold.
-    fs::create_dir_all(d.join(".git/info"))?;
-    fs::write(d.join(".git/info/attributes"), "* -text -filter -ident -working-tree-encoding\n")?;
+    if ours {
+        // Pack what earlier backups left behind now and then, or each one's copies would pile up.
+        git(st, &d, &["config", "gc.auto", "400"], false).await?;
+        git(st, &d, &["config", "gc.autoDetach", "false"], false).await?;
+    }
+    byte_for_byte(&d)?;
     // Look first: an empty repo has no main yet, which is fine; not reaching GitHub isn't.
     if !git(st, &d, &["ls-remote", "origin", "refs/heads/main"], true).await?.trim().is_empty() {
         git(st, &d, &["fetch", "-q", "--filter=blob:none", "origin", "main"], true).await?;
+    } else if ours {
+        // A commit that never arrived is no backup, and may be why nothing arrives.
+        if has_ref(st, &d, "refs/remotes/origin/main").await {
+            forget()?;
+            git(st, &d, &["init", "-q", "-b", "main"], false).await?;
+            byte_for_byte(&d)?;
+        } else if has_ref(st, &d, "HEAD").await {
+            git(st, &d, &["update-ref", "-d", "HEAD"], false).await?;
+        }
     }
     Ok(d)
+}
+
+/// The clone, for reading backups.
+async fn clone_to_read(st: &AppState, repo: &str) -> Result<PathBuf> {
+    let ours = running().try_lock();
+    ensure_clone(st, repo, ours.is_ok()).await
 }
 
 async fn has_ref(st: &AppState, d: &Path, r: &str) -> bool {
@@ -267,15 +340,15 @@ fn redacted_settings(s: &Settings) -> Settings {
     s
 }
 
-/// Folders that hold only what a build or a tool made, and can make again. (`.git`: git won't store
-/// another repository's own files.)
+/// Folders that hold only what a build or a tool made, and can make again.
 fn made_by_a_tool(d: &Path) -> bool {
-    matches!(d.file_name().and_then(|n| n.to_str()), Some(".git" | "node_modules" | "__pycache__" | ".godot" | ".nuget" | ".venv")) || d.join("CACHEDIR.TAG").is_file()
+    matches!(d.file_name().and_then(|n| n.to_str()), Some("node_modules" | "__pycache__" | ".godot" | ".nuget" | ".venv")) || d.join("CACHEDIR.TAG").is_file()
 }
 
 /// Copies files into the clone.
 #[derive(Default)]
 struct Mirror {
+    root: PathBuf,
     kept: HashSet<PathBuf>,
     skipped: Vec<String>,
     left_out: Vec<String>,
@@ -301,7 +374,11 @@ impl Mirror {
     /// Why `e` isn't backed up, if it isn't. Links are left out without a word.
     fn refused(e: &fs::DirEntry) -> Result<Option<String>> {
         let ft = e.file_type()?;
-        Ok(if ft.is_dir() {
+        Ok(if e.file_name() == ".git" {
+            // git won't store a repository's own files, and with this one here it would store nothing
+            // but a number for the whole folder. (In a worktree or submodule it is a file.)
+            Some("a git repository's own files".into())
+        } else if ft.is_dir() {
             made_by_a_tool(&e.path()).then(|| "made by a tool".into())
         } else if !ft.is_file() {
             // Opening a pipe would wait for a writer that never comes.
@@ -358,6 +435,12 @@ impl Mirror {
 
     /// Copy new or changed files.
     fn copy(&mut self, from: &Path, to: &Path, rel: &str, folder: bool) -> Result<()> {
+        // What was a file is a folder now, or the other way round.
+        match fs::symlink_metadata(to) {
+            Ok(m) if folder && !m.is_dir() => fs::remove_file(to)?,
+            Ok(m) if !folder && m.is_dir() => fs::remove_dir_all(to)?,
+            _ => {}
+        }
         if folder {
             for e in fs::read_dir(from)?.flatten() {
                 let ft = e.file_type()?;
@@ -376,7 +459,8 @@ impl Mirror {
             fs::create_dir_all(to.parent().context("no folder")?)?;
             fs::copy(from, to)?;
         }
-        self.kept.insert(rel.into());
+        // As it is on disk: `rel` can't hold every name.
+        self.kept.insert(to.strip_prefix(&self.root)?.into());
         self.files += 1;
         self.bytes += meta.len();
         Ok(())
@@ -407,7 +491,7 @@ const README: &str = "# Council backup\n\nMade by Council (Settings → GitHub a
 
 /// Write the data into the clone. Returns (files, bytes, skipped).
 fn export(st: &AppState, d: &Path) -> Result<Exported> {
-    let mut m = Mirror::default();
+    let mut m = Mirror { root: d.into(), ..Default::default() };
     let include_media = st.settings().backup_media;
 
     // Go through the workers' raw output a little at a time, so that Council can go on meanwhile.
@@ -437,7 +521,7 @@ fn export(st: &AppState, d: &Path) -> Result<Exported> {
     }
     m.copy_all(entries, MAX_FOLDER, MAX_FILES)?;
     prune(d, d, &m.kept)?;
-    Ok(Exported { files: m.files + 2, bytes: m.bytes + db_bytes, skipped: m.skipped, left_out: m.left_out, contents, changes })
+    Ok(Exported { files: m.files + 2, bytes: m.bytes + db_bytes, skipped: m.skipped, left_out: m.left_out, contents, changes, kept: m.kept })
 }
 
 struct Exported {
@@ -448,6 +532,8 @@ struct Exported {
     contents: Contents,
     /// `Store::change_count` when the database was read.
     changes: u64,
+    /// Every file that should be in the commit.
+    kept: HashSet<PathBuf>,
 }
 
 /// Back up now. Returns the new state (with an error message rather than Err for backup failures).
@@ -489,16 +575,28 @@ pub async fn backup_now(st: &AppState) -> BackupState {
     s
 }
 
-/// What backup `commit` holds; None when that can't be told.
-async fn contents_of(st: &AppState, d: &Path, commit: &str) -> Option<Contents> {
-    let tmp = tempfile::tempdir_in(dir(&st.paths)).ok()?;
+/// The file that tells what a backup holds, from its list of names. None: that commit isn't a backup.
+fn telling_file(names: &str) -> Option<&'static str> {
+    ["db/manifest.json", "council.db"].into_iter().find(|f| names.lines().any(|l| l == *f))
+}
+const NAMES: [&str; 4] = ["ls-tree", "--name-only", "--full-tree", "-r"];
+
+/// What backup `commit` holds; None when it isn't a backup.
+async fn contents_of(st: &AppState, d: &Path, commit: &str) -> Result<Option<Contents>> {
+    let Some(f) = telling_file(&git(st, d, &[&NAMES[..], &[commit, "--", "db/manifest.json", "council.db"]].concat(), true).await?) else { return Ok(None) };
+    let tmp = tempfile::tempdir_in(dir(&st.paths))?;
     let wt = format!("--work-tree={}", tmp.path().display());
-    for f in ["db/manifest.json", "council.db"] {
-        if git(st, d, &[&wt, "restore", "--source", commit, "--worktree", "--", &format!(":/{f}")], true).await.is_ok() {
-            return Contents::of_backup(tmp.path()).ok();
-        }
-    }
-    None
+    git(st, d, &[&wt, "restore", "--source", commit, "--worktree", "--", &format!(":/{f}")], true).await?;
+    Contents::of_backup(tmp.path()).map(Some)
+}
+
+/// The same, before Council has started.
+fn contents_of_blocking(paths: &Paths, d: &Path, helper: Option<&str>, commit: &str) -> Result<Option<Contents>> {
+    let Some(f) = telling_file(&git_blocking(d, helper, &[&NAMES[..], &[commit, "--", "db/manifest.json", "council.db"]].concat(), 5)?) else { return Ok(None) };
+    let tmp = tempfile::tempdir_in(dir(paths))?;
+    let wt = format!("--work-tree={}", tmp.path().display());
+    git_blocking(d, helper, &[&wt, "restore", "--source", commit, "--worktree", "--", &format!(":/{f}")], 15)?;
+    Contents::of_backup(tmp.path()).map(Some)
 }
 
 async fn run_backup(st: &AppState) -> Result<(Option<String>, Exported)> {
@@ -507,7 +605,7 @@ async fn run_backup(st: &AppState) -> Result<(Option<String>, Exported)> {
         bail!("Pick a private GitHub repository first");
     }
     check_private(st, &repo).await?;
-    let d = ensure_clone(st, &repo).await?;
+    let d = ensure_clone(st, &repo, true).await?;
     let remote = if has_ref(st, &d, "refs/remotes/origin/main").await { Some(git(st, &d, &["rev-parse", "origin/main"], false).await?.trim().to_string()) } else { None };
     // Never bury another computer's newer data under this one's while syncing, or a fuller backup under
     // a much smaller one at any time.
@@ -515,9 +613,14 @@ async fn run_backup(st: &AppState) -> Result<(Option<String>, Exported)> {
     if let Some(r) = remote.as_ref().filter(|r| state.base.as_ref() != Some(*r)) {
         let there = contents_of(st, &d, r).await;
         let here = Contents::of(&st.store.conn())?;
-        let nothing_there = there.as_ref().is_some_and(|t| t.is_empty());
-        let less_here = there.as_ref().is_some_and(|t| here.much_less_than(t));
-        if !nothing_there && (st.settings().sync || less_here) {
+        let ask = match &there {
+            Ok(None) => false,
+            Ok(Some(t)) => !t.is_empty() && (st.settings().sync || here.much_less_than(t)),
+            // Something is there, and it can't be told how much.
+            Err(_) => true,
+        };
+        if ask {
+            let there = there.ok().flatten();
             let message = git(st, &d, &["log", "-1", "--format=%s", r], false).await.unwrap_or_default().trim().to_string();
             let mut s = load_state(&st.paths);
             s.conflict = Some(SyncConflict::new(r.clone(), message, s.base.is_none(), there, Some(here)));
@@ -537,9 +640,21 @@ async fn run_backup(st: &AppState) -> Result<(Option<String>, Exported)> {
     };
     // Everything, also what a project's own .gitignore would leave out.
     git(st, &d, &["add", "-A", "-f"], false).await?;
+    let mut out = out;
+    let listed = git_bytes(st, &d, &["ls-files", "-s", "-z"], false).await?;
+    let missing = not_stored(&listed, &out.kept);
+    if let Some(p) = missing.iter().find(|p| !p.starts_with("data")) {
+        bail!("git didn't take {}", p.display());
+    }
+    for p in missing {
+        let p = p.to_string_lossy().into_owned();
+        out.skipped.push(format!("{p} (git didn't take it)"));
+        out.left_out.push(p);
+    }
     let changed = git(st, &d, &["diff", "--cached", "--quiet"], false).await.is_err() || !has_ref(st, &d, "HEAD").await;
     if !changed {
-        return Ok((None, out));
+        // HEAD is what is on GitHub (see above), or there would be a change.
+        return Ok((remote, out));
     }
     let when = chrono_like(crate::store::now_ms());
     let device = device_name(&st.settings());
@@ -548,6 +663,19 @@ async fn run_backup(st: &AppState) -> Result<(Option<String>, Exported)> {
     let sha = git(st, &d, &["rev-parse", "HEAD"], false).await?.trim().to_string();
     let _ = git(st, &d, &["gc", "-q", "--auto", "--prune=now"], false).await;
     Ok((Some(sha), out))
+}
+
+/// Files of `kept` that aren't among the ordinary files `git ls-files -s -z` names.
+fn not_stored(listed: &[u8], kept: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let has: HashSet<&Path> = listed
+        .split(|b| *b == 0)
+        .filter(|l| l.starts_with(b"100"))
+        .filter_map(|l| Some(Path::new(std::ffi::OsStr::from_bytes(&l[l.iter().position(|b| *b == b'\t')? + 1..]))))
+        .collect();
+    let mut out: Vec<PathBuf> = kept.iter().filter(|p| !has.contains(p.as_path())).cloned().collect();
+    out.sort();
+    out
 }
 
 /// "2026-12-18 14:05 UTC" without pulling in a date crate.
@@ -579,7 +707,7 @@ pub async fn list(st: &AppState) -> Result<Vec<BackupEntry>> {
         bail!("Pick the backup repository first");
     }
     check_private(st, &repo).await?;
-    let d = ensure_clone(st, &repo).await?;
+    let d = clone_to_read(st, &repo).await?;
     if !has_ref(st, &d, "refs/remotes/origin/main").await {
         return Ok(vec![]);
     }
@@ -602,7 +730,8 @@ fn entries(log: &str) -> Vec<BackupEntry> {
             let fuller = rows[i + 1..].iter().filter_map(|r| r.2).max();
             // Backups made before the count was kept say nothing about it.
             let much_less = fuller.is_some_and(|m| with(n.unwrap_or(m)).much_less_than(&with(m)));
-            BackupEntry { commit: commit.to_string(), at: at * 1000, message: message.to_string(), much_less }
+            let unknown = n.is_none() && fuller.is_some();
+            BackupEntry { unknown, commit: commit.to_string(), at: at * 1000, message: message.to_string(), much_less }
         })
         .collect()
 }
@@ -614,7 +743,7 @@ pub async fn prepare_restore(st: &AppState, commit: &str) -> Result<()> {
     }
     let repo = st.settings().backup_repo.trim().to_string();
     check_private(st, &repo).await?;
-    let d = ensure_clone(st, &repo).await?;
+    let d = clone_to_read(st, &repo).await?;
     let tmp = st.paths.data.join("restore-pending.tmp");
     let _ = fs::remove_dir_all(&tmp);
     crate::paths::private_dir(&tmp)?;
@@ -634,14 +763,50 @@ pub async fn prepare_restore(st: &AppState, commit: &str) -> Result<()> {
     Ok(())
 }
 
-fn move_if_exists(from: &Path, to: &Path) -> Result<()> {
-    if from.exists() {
+/// Moves things one by one, and can move them back.
+#[derive(Default)]
+struct Moves(Vec<(PathBuf, PathBuf)>);
+impl Moves {
+    fn go(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if fs::symlink_metadata(from).is_err() {
+            return Ok(());
+        }
+        if fs::symlink_metadata(to).is_ok() {
+            bail!("{} is in the way", to.display());
+        }
         if let Some(p) = to.parent() {
             fs::create_dir_all(p)?;
         }
         fs::rename(from, to)?;
+        self.0.push((from.into(), to.into()));
+        Ok(())
     }
-    Ok(())
+    fn undo(self) {
+        for (from, to) in self.0.into_iter().rev() {
+            let _ = fs::rename(to, from);
+        }
+    }
+}
+
+/// Everything of `data` that a backup replaces, as (in `data`, in `keep`), for the projects in `of`.
+fn replaced(paths: &Paths, keep: &Path, of: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut v: Vec<_> = ["council.db", "council.db-wal", "council.db-shm", "artifacts"].iter().map(|f| (paths.data.join(f), keep.join(f))).collect();
+    for e in fs::read_dir(of).into_iter().flatten().flatten() {
+        v.extend(PROJECT_PARTS.iter().map(|part| (paths.projects().join(e.file_name()).join(part), keep.join("projects").join(e.file_name()).join(part))));
+    }
+    v
+}
+
+/// A name in `data` that isn't taken.
+fn unused(data: &Path, name: &str) -> String {
+    (1..).map(|n| if n == 1 { name.to_string() } else { format!("{name}-{n}") }).find(|n| fs::symlink_metadata(data.join(n)).is_err()).unwrap()
+}
+
+fn write_through(p: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let mut f = fs::File::create(p)?;
+    f.write_all(text.as_bytes())?;
+    Ok(f.sync_all()?)
 }
 
 /// Settings at start-up, after bringing in a pending restore or newer synced data. Approval choices
@@ -674,53 +839,80 @@ pub fn startup_settings(paths: &Paths) -> Settings {
     load().unwrap_or(settings)
 }
 
-/// At start-up, before the database opens: swap a pending restore in. The data it replaces is kept.
+/// At start-up, before the database opens: swap a pending restore in. The data it replaces is kept, in a
+/// folder of its own each time (`tidy_kept` thins out what sync pulls leave). Cut off halfway, the next
+/// start goes on where it was; when it fails, everything goes back.
 pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     let pending = pending_dir(paths);
-    if !pending.join("council.db").exists() {
+    if !pending.join("council.db").exists() && !pending.join(MOVED).exists() {
         return Ok(None);
     }
-    // A sync pull replaces data that is already on GitHub (unchanged since its last sync), so only the
-    // latest copy is kept; a restore the user chose keeps each previous state.
-    let is_sync = pending.join(".sync").exists();
-    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let keep = if is_sync { paths.data.join("before-sync") } else { paths.data.join(format!("before-restore-{}", chrono_like(stamp as i64 * 1000).replace([' ', ':'], "-"))) };
-    if is_sync && keep.exists() {
-        // The workers' raw output isn't in any backup, so a copy that has it stays.
-        if keep.join(".only-copy").exists() {
-            fs::rename(&keep, paths.data.join(format!("before-sync-with-logs-{stamp}")))?;
-        } else {
-            fs::remove_dir_all(&keep)?;
+    let named = fs::read_to_string(pending.join(KEEP)).ok().filter(|n| n.starts_with("before-") && !n.contains('/') && paths.data.join(n).is_dir());
+    let name = match named {
+        Some(n) => n,
+        None => {
+            let kind = if pending.join(".sync").exists() { "before-sync" } else { "before-restore" };
+            let now = chrono_like(crate::store::now_ms()).replace([' ', ':'], "-");
+            let n = unused(&paths.data, &format!("{kind}-{now}"));
+            crate::paths::private_dir(&paths.data.join(&n))?;
+            write_through(&pending.join(KEEP), &n)?;
+            n
         }
+    };
+    let keep = paths.data.join(name);
+    let mut moves = Moves::default();
+    if let Err(e) = swap(paths, &pending, &keep, &mut moves) {
+        moves.undo();
+        // Also what an earlier start had moved.
+        for (here, kept) in replaced(paths, &keep, &keep.join("projects")) {
+            let _ = Moves::default().go(&kept, &here);
+        }
+        if keep.join("settings.toml").exists() {
+            let _ = fs::rename(keep.join("settings.toml"), paths.settings_file());
+        }
+        for f in [MOVED, KEEP] {
+            let _ = fs::remove_file(pending.join(f));
+        }
+        let _ = fs::remove_file(keep.join(ONLY_COPY));
+        remove_empty(&keep);
+        return Err(e);
     }
+    Ok(Some(keep))
+}
+
+/// In a pending restore: the folder the current data goes to, and that all of it is there.
+const KEEP: &str = ".keep";
+const MOVED: &str = ".moved";
+const ONLY_COPY: &str = ".only-copy";
+
+fn swap(paths: &Paths, pending: &Path, keep: &Path, moves: &mut Moves) -> Result<()> {
+    let is_sync = pending.join(".sync").exists();
     let _ = fs::remove_file(scan_file(paths));
-    fs::create_dir_all(&keep)?;
-    let size = |p: PathBuf| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    if size(paths.db()) > size(pending.join("council.db")) + MAX_FILE {
-        fs::write(keep.join(".only-copy"), "This database has workers' raw output that no backup has.\n")?;
-    }
-    // Current data aside.
-    for f in ["council.db", "council.db-wal", "council.db-shm"] {
-        move_if_exists(&paths.data.join(f), &keep.join(f))?;
-    }
     // Defaults when there are none yet (a new computer); None when the file here can't be read.
     let old_settings = Settings::load(&paths.settings_file()).ok();
-    if paths.settings_file().exists() {
-        fs::copy(paths.settings_file(), keep.join("settings.toml"))?;
-    }
-    move_if_exists(&paths.data.join("artifacts"), &keep.join("artifacts"))?;
-    for e in fs::read_dir(paths.projects()).into_iter().flatten().flatten() {
-        for part in PROJECT_PARTS {
-            move_if_exists(&e.path().join(part), &keep.join("projects").join(e.file_name()).join(part))?;
+    if !pending.join(MOVED).exists() {
+        let size = |p: PathBuf| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if size(paths.db()) > size(pending.join("council.db")) + MAX_FILE {
+            fs::write(keep.join(ONLY_COPY), "This database has workers' raw output that no backup has.\n")?;
         }
+        if paths.settings_file().exists() {
+            fs::copy(paths.settings_file(), keep.join("settings.toml"))?;
+        }
+        // Current data aside.
+        for (here, kept) in replaced(paths, keep, &paths.projects()) {
+            moves.go(&here, &kept)?;
+        }
+        write_through(&pending.join(MOVED), "")?;
     }
     // Backup in.
-    fs::rename(pending.join("council.db"), paths.db())?;
+    moves.go(&pending.join("council.db"), &paths.db())?;
     // With settings here that can't be read, this computer's own choices are unknown: leave the file
     // alone rather than replace them with defaults.
     // A backup from a newer or older Council may hold a value this one can't read: the rest still
     // comes in.
-    if let (Ok((mut s, _)), Some(old_settings)) = (Settings::load_lenient(&pending.join("settings.toml")), old_settings) {
+    let incoming = Settings::load_lenient(&pending.join("settings.toml")).ok().map(|(s, _)| s);
+    let without_media = incoming.as_ref().is_some_and(|s| !s.backup_media);
+    if let (Some(mut s), Some(old_settings)) = (incoming, old_settings) {
         // Fill blanked environment values back in from this computer's settings.
         for m in &mut s.mcp_servers {
             if let Some(old) = old_settings.mcp_servers.iter().find(|o| o.name == m.name) {
@@ -736,24 +928,23 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
         keep_local(&mut s, &old_settings);
         s.save(&paths.settings_file())?;
     }
-    move_if_exists(&pending.join("data/artifacts"), &paths.data.join("artifacts"))?;
+    moves.go(&pending.join("data/artifacts"), &paths.data.join("artifacts"))?;
     for e in fs::read_dir(pending.join("data/projects")).into_iter().flatten().flatten() {
         for part in PROJECT_PARTS {
-            move_if_exists(&e.path().join(part), &paths.projects().join(e.file_name()).join(part))?;
+            moves.go(&e.path().join(part), &paths.projects().join(e.file_name()).join(part))?;
         }
     }
     // What no backup has stays where it was.
     for rel in load_state(paths).left_out {
         let Some(rel) = rel.strip_prefix("data/") else { continue };
-        let (old, new) = (keep.join(rel), paths.data.join(rel));
-        if old.exists() && !new.exists() && new.parent().is_some_and(|p| p.exists() || fs::create_dir_all(p).is_ok()) {
-            let _ = fs::rename(&old, &new);
-        }
+        let _ = moves.go(&keep.join(rel), &paths.data.join(rel));
+    }
+    for e in fs::read_dir(keep.join("projects")).into_iter().flatten().flatten().filter(|_| without_media) {
+        let _ = moves.go(&e.path().join("visuals"), &paths.projects().join(e.file_name()).join("visuals"));
     }
     let from = fs::read_to_string(pending.join(".from")).unwrap_or_default();
     let from = from.trim().to_string();
     let pending_msg = fs::read_to_string(pending.join(".msg")).ok();
-    fs::remove_dir_all(&pending)?;
     let mut s = load_state(paths);
     if is_sync {
         let msg = pending_msg;
@@ -768,7 +959,70 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     s.dirty = false;
     s.conflict = None;
     save_state(paths, &s);
-    Ok(Some(keep))
+    let _ = fs::remove_dir_all(pending);
+    Ok(())
+}
+
+/// Remove `d` and the folders in it, as far as they are empty.
+fn remove_empty(d: &Path) {
+    for e in fs::read_dir(d).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty(&e.path());
+        }
+    }
+    let _ = fs::remove_dir(d);
+}
+
+fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let is_file = |p: &Path| fs::symlink_metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len());
+    if is_file(a).is_none() || is_file(a) != is_file(b) {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    let (mut x, mut y) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Sync pulls set this computer's data aside each time. Delete from there what is still in use, byte for
+/// byte, and all but the newest database (they are on GitHub), unless one has much raw output. A file that
+/// is nowhere else stays.
+fn tidy_kept(paths: &Paths) {
+    fn thin(kept: &Path, here: &Path) {
+        for e in fs::read_dir(kept).into_iter().flatten().flatten() {
+            let here = here.join(e.file_name());
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                thin(&e.path(), &here);
+            } else if same_file(&e.path(), &here).unwrap_or(false) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        // Only when nothing is left in it.
+        let _ = fs::remove_dir(kept);
+    }
+    let mut all: Vec<PathBuf> = fs::read_dir(&paths.data).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("before-sync")).map(|e| e.path()).collect();
+    all.sort();
+    let newest = all.last().cloned();
+    for d in all {
+        for part in ["projects", "artifacts"] {
+            thin(&d.join(part), &paths.data.join(part));
+        }
+        if Some(&d) != newest.as_ref() && !d.join(ONLY_COPY).exists() {
+            for f in ["council.db", "council.db-wal", "council.db-shm", "settings.toml"] {
+                let _ = fs::remove_file(d.join(f));
+            }
+            let _ = fs::remove_dir(&d);
+        }
+    }
 }
 
 /// Settings that belong to this computer, not to the data: they stay as they are when another
@@ -844,6 +1098,8 @@ pub fn sync_on_start(paths: &Paths, settings: &Settings) -> Result<()> {
     }
     let gh = if settings.gh_path.trim().is_empty() { crate::paths::which("gh") } else { Some(PathBuf::from(settings.gh_path.trim())) };
     let helper = gh.map(|g| format!("credential.helper=!{} auth git-credential", g.display()));
+    clear_locks(&d.join(".git"));
+    byte_for_byte(&d)?;
     git_blocking(&d, helper.as_deref(), &["fetch", "-q", "--filter=blob:none", "origin", "main"], 8)?;
     let remote = git_blocking(&d, None, &["rev-parse", "origin/main"], 5)?.trim().to_string();
     let mut s = load_state(paths);
@@ -852,7 +1108,15 @@ pub fn sync_on_start(paths: &Paths, settings: &Settings) -> Result<()> {
     }
     let message = git_blocking(&d, None, &["log", "-1", "--format=%s", &remote], 5).unwrap_or_default().trim().to_string();
     if s.base.is_none() || s.dirty {
-        s.conflict = Some(SyncConflict::new(remote, message, s.base.is_none(), None, None));
+        // Nothing on the other side to choose, or already asked.
+        if s.conflict.as_ref().is_some_and(|c| c.commit == remote && c.there.is_some() && c.here.is_some()) {
+            return Ok(());
+        }
+        let there = contents_of_blocking(paths, &d, helper.as_deref(), &remote);
+        if there.as_ref().is_ok_and(|t| t.as_ref().is_none_or(|t| t.is_empty())) {
+            return Ok(());
+        }
+        s.conflict = Some(SyncConflict::new(remote, message, s.base.is_none(), there.ok().flatten(), Contents::of_file(&paths.db()).ok()));
         save_state(paths, &s);
         return Ok(());
     }
@@ -863,7 +1127,7 @@ pub fn sync_on_start(paths: &Paths, settings: &Settings) -> Result<()> {
     if let Err(e) = git_blocking(&d, helper.as_deref(), &[&wt, "restore", "--source", &remote, "--worktree", "--", ":/"], 120) {
         // Too much to fetch while the window waits. Taking it from the banner has all the time it needs.
         let _ = fs::remove_dir_all(&tmp);
-        s.conflict = Some(SyncConflict::new(remote, message, false, None, None));
+        s.conflict = Some(SyncConflict::new(remote, message, false, None, Contents::of_file(&paths.db()).ok()));
         save_state(paths, &s);
         return Err(e);
     }
@@ -946,7 +1210,7 @@ pub fn watch_changes(st: std::sync::Arc<AppState>) {
             let overdue = first_change.is_some_and(|t| now - t >= 300_000);
             if (quiet || overdue) && load_state(&st.paths).dirty {
                 let r = backup_now(&st).await;
-                if r.last_error.is_none() {
+                if r.last_error.is_none() && !r.running {
                     changed_at = None;
                     first_change = None;
                 }
@@ -969,6 +1233,8 @@ pub fn sync_on_exit(st: &std::sync::Arc<AppState>) {
 pub fn start(st: std::sync::Arc<AppState>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;
+        let paths = st.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || tidy_kept(&paths)).await;
         loop {
             let s = st.settings();
             if s.backup_hours > 0 && !s.backup_repo.trim().is_empty() {
@@ -1417,12 +1683,12 @@ mod tests {
             fs::create_dir_all(to.parent().unwrap()).unwrap();
             fs::write(to, vec![1; n]).unwrap();
         }
-        let mut m = Mirror::default();
+        let mut m = Mirror { root: t.path().join("out"), ..Default::default() };
         let e = m.entries(&src, &t.path().join("out"), "f").unwrap();
         m.copy_all(e, 200, 150).unwrap();
         let mut kept: Vec<_> = m.kept.iter().map(|p| p.display().to_string()).collect();
         kept.sort();
-        assert_eq!(kept, ["f/small/a", "f/small/b", "f/two"]);
+        assert_eq!(kept, ["small/a", "small/b", "two"]);
         assert_eq!(m.skipped, ["f/one (0 MB)", "f/trial (0 MB)"]);
         assert_eq!((m.files, m.bytes), (3, 110));
     }
@@ -1454,15 +1720,283 @@ mod tests {
         Settings::default().save(&p.settings_file()).unwrap();
         fs::File::create(p.db()).unwrap().set_len(MAX_FILE * 2).unwrap();
         for i in 0..3 {
-            let pend = pending_dir(&p);
-            fs::create_dir_all(&pend).unwrap();
-            fs::write(pend.join("council.db"), format!("{i}")).unwrap();
-            fs::write(pend.join("settings.toml"), "").unwrap();
-            fs::write(pend.join(".sync"), "").unwrap();
+            pull(&p, &format!("{i}"));
             apply_pending(&p).unwrap().unwrap();
         }
+        tidy_kept(&p);
         let sizes: Vec<u64> = fs::read_dir(&p.data).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("before-sync")).map(|e| fs::metadata(e.path().join("council.db")).unwrap().len()).collect();
         assert!(sizes.contains(&(MAX_FILE * 2)) && sizes.len() == 2, "{sizes:?}");
+    }
+
+    fn put(p: &Path, s: impl AsRef<[u8]>) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, s).unwrap();
+    }
+    /// A sync pull that waits to be applied.
+    fn pull(p: &Paths, db: &str) {
+        let pend = pending_dir(p);
+        put(&pend.join("council.db"), db);
+        put(&pend.join("settings.toml"), "");
+        put(&pend.join(".sync"), "");
+    }
+    fn holding(d: &Path, text: &str) -> Vec<String> {
+        let o = std::process::Command::new("grep").args(["-rl", text]).arg(d).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).lines().map(Into::into).collect()
+    }
+
+    /// Council, or the computer, stops at any point of the swap: the next start finishes it.
+    #[test]
+    fn a_swap_cut_off_anywhere_is_finished() {
+        for stop in 0..6 {
+            let t = tempfile::tempdir().unwrap();
+            let p = Paths::under(t.path());
+            p.ensure().unwrap();
+            Settings::default().save(&p.settings_file()).unwrap();
+            put(&p.db(), "OLD DB");
+            let video = p.projects().join("p/files/video.mp4");
+            put(&video, "NEVER BACKED UP");
+            put(&p.projects().join("p/files/by-hand.txt"), "ADDED BY HAND");
+            save_state(&p, &BackupState { left_out: vec!["data/projects/p/files/video.mp4".into()], ..Default::default() });
+            pull(&p, "NEW DB");
+            let pend = pending_dir(&p);
+            put(&pend.join("data/projects/p/files/new.txt"), "NEW FILE");
+            // What was done by then, step by step.
+            let keep = p.data.join("before-sync-2026-01-01-00-00-UTC");
+            fs::create_dir_all(keep.join("projects/p")).unwrap();
+            let done: [&dyn Fn(); 5] = [
+                &|| fs::write(pend.join(KEEP), "before-sync-2026-01-01-00-00-UTC").unwrap(),
+                &|| fs::rename(p.db(), keep.join("council.db")).unwrap(),
+                &|| fs::rename(p.projects().join("p/files"), keep.join("projects/p/files")).unwrap(),
+                &|| fs::write(pend.join(MOVED), "").unwrap(),
+                &|| fs::rename(pend.join("council.db"), p.db()).unwrap(),
+            ];
+            done[..stop].iter().for_each(|f| f());
+            assert!(apply_pending(&p).unwrap().is_some(), "{stop}");
+            assert_eq!(fs::read(p.db()).unwrap(), b"NEW DB", "{stop}");
+            assert_eq!(fs::read(&video).unwrap(), b"NEVER BACKED UP", "{stop}");
+            assert!(p.projects().join("p/files/new.txt").exists() && !pend.exists(), "{stop}");
+            // Two more pulls, and tidying up after each.
+            for i in 0..2 {
+                pull(&p, &format!("db {i}"));
+                apply_pending(&p).unwrap().unwrap();
+                tidy_kept(&p);
+            }
+            for text in ["NEVER BACKED UP", "ADDED BY HAND"] {
+                assert_eq!(holding(&p.data, text).len(), 1, "{stop}: {text}");
+            }
+            assert!(holding(&p.data, "OLD DB").is_empty(), "{stop}: only the newest database stays");
+        }
+    }
+
+    #[test]
+    fn pictures_a_backup_leaves_out_stay_in_place() {
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths::under(t.path());
+        p.ensure().unwrap();
+        put(&p.db(), "old");
+        let v = p.projects().join("p/visuals/v.png");
+        put(&v, "x");
+        for _ in 0..2 {
+            pull(&p, "new");
+            fs::write(pending_dir(&p).join("settings.toml"), "backup_media = false\n").unwrap();
+            apply_pending(&p).unwrap().unwrap();
+            assert!(v.exists());
+        }
+    }
+
+    #[test]
+    fn a_restore_that_fails_puts_everything_back() {
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths::under(t.path());
+        p.ensure().unwrap();
+        Settings { user_name: "Here".into(), ..Default::default() }.save(&p.settings_file()).unwrap();
+        put(&p.db(), "OLD DB");
+        put(&p.projects().join("a/files/f"), "OLD FILE");
+        // In the way of a project's folder.
+        put(&p.projects().join("b"), "a file");
+        put(&pending_dir(&p).join("council.db"), "NEW DB");
+        put(&pending_dir(&p).join("settings.toml"), "user_name = \"There\"\n");
+        put(&pending_dir(&p).join("data/projects/b/files/f"), "new");
+        for _ in 0..2 {
+            assert!(apply_pending(&p).is_err());
+            assert_eq!(fs::read(p.db()).unwrap(), b"OLD DB");
+            assert_eq!(fs::read(p.projects().join("a/files/f")).unwrap(), b"OLD FILE");
+            assert_eq!(Settings::load(&p.settings_file()).unwrap().user_name, "Here");
+            assert!(!fs::read_dir(&p.data).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("before-")));
+        }
+        fs::remove_file(p.projects().join("b")).unwrap();
+        let one = apply_pending(&p).unwrap().unwrap();
+        put(&pending_dir(&p).join("council.db"), "NEWER DB");
+        let two = apply_pending(&p).unwrap().unwrap();
+        assert_ne!(one, two, "in the same minute");
+        assert_eq!((fs::read(one.join("council.db")).unwrap(), fs::read(two.join("council.db")).unwrap()), (b"OLD DB".to_vec(), b"NEW DB".to_vec()));
+    }
+
+    /// The first upload to an empty repository is refused: no try counts until the backup is there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_upload_is_never_a_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let desk = computer(t.path(), "desktop", &bare, false, 3);
+        let d = repo_dir(&desk.paths);
+        // What an older Council left: the whole database in a commit GitHub won't take.
+        fs::File::create(d.join("council.db")).unwrap().set_len(101 * 1024 * 1024).unwrap();
+        sh(&d, &["add", "-A"]);
+        sh(&d, &["-c", "user.name=t", "-c", "user.email=t@l", "commit", "-q", "-m", "old"]);
+        let hook = bare.join("hooks/pre-receive");
+        put(&hook, "#!/bin/sh\nexit 1\n");
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..2 {
+            let s = backup_now(&desk).await;
+            assert!(s.last_error.is_some() && s.last_at.is_none());
+        }
+        fs::remove_file(&hook).unwrap();
+        let s = backup_now(&desk).await;
+        assert_eq!((s.last_error, s.last_commit.as_deref()), (None, Some(sh(&bare, &["rev-parse", "main"]).as_str())));
+        assert_eq!(sh(&bare, &["rev-list", "--count", "main"]), "1", "without the old commit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leftovers_of_a_killed_git_and_changed_kinds_dont_stop_backups() {
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let desk = computer(t.path(), "desktop", &bare, false, 3);
+        let f = desk.paths.projects().join("p/files");
+        put(&f.join("one"), "a file");
+        put(&f.join("two/x"), "in a folder");
+        assert_eq!(backup_now(&desk).await.last_error, None);
+        fs::remove_file(f.join("one")).unwrap();
+        fs::remove_dir_all(f.join("two")).unwrap();
+        put(&f.join("one/x"), "in a folder");
+        put(&f.join("two"), "a file");
+        for l in ["index.lock", "HEAD.lock", "config.lock", "packed-refs.lock", "refs/heads/main.lock", "refs/remotes/origin/main.lock", "gc.pid"] {
+            put(&repo_dir(&desk.paths).join(".git").join(l), "");
+        }
+        assert_eq!(backup_now(&desk).await.last_error, None);
+        let names = sh(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+        assert!(names.contains("files/one/x") && names.contains("files/two\n") | names.ends_with("files/two"), "{names}");
+    }
+
+    /// Folders git would store as a mere number, and names that aren't text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_file_is_stored_or_named() {
+        use std::os::unix::ffi::OsStrExt;
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let desk = computer(t.path(), "desktop", &bare, false, 3);
+        let f = desk.paths.projects().join("p/files");
+        let main = t.path().join("elsewhere");
+        fs::create_dir_all(&main).unwrap();
+        fs::create_dir_all(&f).unwrap();
+        sh(&main, &["init", "-q", "-b", "main"]);
+        sh(&main, &["-c", "user.name=t", "-c", "user.email=t@l", "commit", "-q", "--allow-empty", "-m", "a"]);
+        sh(&main, &["worktree", "add", "-q", f.join("site").to_str().unwrap()]);
+        put(&f.join("site/my-notes.md"), "the only copy");
+        let odd = f.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+        put(&odd, "latin-1");
+        let s = backup_now(&desk).await;
+        assert_eq!((s.last_error, s.left_out), (None, vec!["data/projects/p/files/site/.git".to_string()]));
+        prepare_restore(&desk, s.last_commit.as_deref().unwrap()).await.unwrap();
+        apply_pending(&desk.paths).unwrap().unwrap();
+        assert_eq!(fs::read(f.join("site/my-notes.md")).unwrap(), b"the only copy");
+        assert_eq!(fs::read(odd).unwrap(), b"latin-1");
+        assert!(f.join("site/.git").exists());
+
+        let listed = b"100644 aa 0\tdata/a\x00160000 bb 0\tdata/sub\x00";
+        assert_eq!(not_stored(listed, &["data/a", "data/sub", "data/c"].map(PathBuf::from).into()), ["data/c", "data/sub"].map(PathBuf::from));
+    }
+
+    /// The user picks a new, empty repository, when the old one also held another computer's backups.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_repository_gets_everything() {
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let small = computer(t.path(), "laptop", &bare, false, 1);
+        put(&small.paths.projects().join("p/files/laptop.txt"), "laptop only");
+        assert_eq!(backup_now(&small).await.last_error, None);
+        let desk = computer(t.path(), "desktop", &bare, false, 5);
+        assert_eq!(backup_now(&desk).await.last_error, None);
+        let second = t.path().join("second.git");
+        fs::create_dir_all(&second).unwrap();
+        sh(&second, &["init", "-q", "--bare", "-b", "main"]);
+        sh(&repo_dir(&desk.paths), &["config", &format!("url.file://{}.insteadOf", second.display()), "https://github.com/me/second.git"]);
+        desk.settings.write().unwrap().backup_repo = "me/second".into();
+        assert_eq!(backup_now(&desk).await.last_error, None);
+        assert_eq!(sh(&second, &["rev-list", "--count", "main"]), "1");
+        sh(&second, &["fsck", "--connectivity-only"]);
+        assert_eq!(list(&desk).await.unwrap().len(), 1);
+        // And one that was emptied under the same name.
+        sh(&second, &["update-ref", "-d", "refs/heads/main"]);
+        assert_eq!(backup_now(&desk).await.last_error, None);
+        assert_eq!(sh(&second, &["rev-list", "--count", "main"]), "1");
+    }
+
+    /// A start finds the question open, or has to ask it itself: it says how much each side holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_asks_the_same_question() {
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let small = computer(t.path(), "laptop", &bare, false, 1);
+        assert_eq!(backup_now(&small).await.last_error, None);
+        let big = computer(t.path(), "desktop", &bare, true, 20);
+        let asked = backup_now(&big).await.conflict.unwrap();
+        let (p, set) = (big.paths.clone(), big.settings());
+        drop(big);
+        sync_on_start(&p, &set).unwrap();
+        assert_eq!(load_state(&p).conflict.as_ref(), Some(&asked));
+        save_state(&p, &BackupState::default());
+        sync_on_start(&p, &set).unwrap();
+        let again = load_state(&p).conflict.unwrap();
+        assert!(again.much_less && again.there == asked.there && again.here == asked.here);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_council_never_replaces_a_small_one() {
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let desk = computer(t.path(), "desktop", &bare, true, 1);
+        desk.store.conn().execute("DELETE FROM thread_items WHERE rowid>5", []).unwrap();
+        assert_eq!(backup_now(&desk).await.last_error, None);
+        let new = computer(t.path(), "laptop", &bare, false, 0);
+        assert!(backup_now(&new).await.conflict.is_some(), "nor goes on top of it unasked");
+        assert_eq!(resolve(&new, true).await.unwrap(), false);
+        let (p, set) = (desk.paths.clone(), desk.settings());
+        let before = Contents::of(&desk.store.conn()).unwrap();
+        drop(desk);
+        sync_on_start(&p, &set).unwrap();
+        assert_eq!(Contents::of_file(&p.db()).unwrap(), before);
+        assert!(load_state(&p).conflict.unwrap().much_less);
+    }
+
+    /// Start-up pulls into a clone an older Council made keep every byte, and an older Council's backup
+    /// on top of a newer one is pointed out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn older_councils_beside_this_one() {
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let desk = computer(t.path(), "desktop", &bare, false, 5);
+        let f = desk.paths.projects().join("p/files/k");
+        put(&f.join(".gitattributes"), "*.txt text eol=crlf\n");
+        put(&f.join("a.txt"), "a\nb\n");
+        assert_eq!(backup_now(&desk).await.last_error, None);
+        let lap = computer(t.path(), "laptop", &bare, true, 0);
+        let (p, set) = (lap.paths.clone(), lap.settings());
+        drop(lap);
+        save_state(&p, &BackupState { base: Some("aaaaaaaa".into()), ..Default::default() });
+        sync_on_start(&p, &set).unwrap();
+        assert_eq!(fs::read(p.projects().join("p/files/k/a.txt")).unwrap(), b"a\nb\n");
+
+        let log = "a\t3\t\tBackup from laptop\nb\t2\t9000\tBackup from desktop\nc\t1\t\tBackup from desktop";
+        let seen: Vec<_> = entries(log).into_iter().map(|b| (b.much_less, b.unknown)).collect();
+        assert_eq!(seen, [(false, true), (false, false), (false, false)]);
     }
 
     /// The other computer synced newer data; this one hasn't changed since its last sync: start-up

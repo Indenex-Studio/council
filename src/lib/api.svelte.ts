@@ -740,7 +740,7 @@ export interface BackupState {
   pulled?: string | null;
 }
 export interface BackupStatus { problem?: string | null; state: BackupState; running: boolean; repo: string; hours: number; media: boolean; sync: boolean; device: string; device_name: string }
-export interface BackupEntry { commit: string; at: number; message: string; much_less?: boolean }
+export interface BackupEntry { commit: string; at: number; message: string; much_less?: boolean; unknown?: boolean }
 
 export interface VoiceStatus { ready: boolean; downloading: boolean; progress: number; error: string | null; model_bytes: number; loaded: boolean }
 
