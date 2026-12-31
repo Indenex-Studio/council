@@ -131,9 +131,10 @@ pub fn done_line(t: &Thread, turn: i64) -> String {
 fn review_rule(t: &Thread, turn: i64) -> String {
     let branch = t.branch.as_deref().unwrap_or_default();
     format!(
-        "Your reply doesn't reach Council, so hand in the review as one empty commit on your own branch: `git checkout -B {branch} origin/{base}`, `git commit --allow-empty -F <file>`, `git push origin {branch}` (add another empty commit if you already pushed one; never force). Change no files and push nowhere else. The message starts with a subject line and your summary, which everyone who can see the repository can read, so quote no secrets. It ends with exactly these two lines: `{}` and then your `{} PASS|FAIL|BLOCKED <full commit SHA>` line. Push only when the review is finished.",
+        "Your reply doesn't reach Council, so hand in the review as one empty commit on your own branch: `git checkout -B {branch} origin/{base}`, `git commit --allow-empty -F <file>`, `git push origin {branch}` (add another empty commit if you already pushed one; never force). Change no files and push nowhere else. The message starts with a subject line and your summary, which everyone who can see the repository can read, so quote no secrets. It ends with exactly these two lines: `{}` and then your `{} PASS|FAIL|BLOCKED <full commit SHA>` line. Push only when the review is finished. The one exception are check-ins, which go to a branch of their own. {}",
         done_line(t, turn),
         cloud::VERDICT_PREFIX,
+        web_watch::check_in_rule(t, turn),
         base = t.base.as_deref().unwrap_or("main"),
     )
 }
@@ -396,6 +397,9 @@ pub(super) async fn launch(
     // only evidence of completion (see autopilot::claude_facts).
     if let Err(e) = super::autopilot::promise_finish_marker(st, &t.id) {
         eprintln!("council: couldn't record the finish-trailer request for thread {}: {e:#}", t.number);
+    }
+    if t.profile == "read_only" {
+        super::autopilot::web_session_event(&st.store, &t.id, web_watch::CHECKS_IN)?;
     }
     let _use = st.gate.try_enter(&account.id).ok_or_else(|| crate::account_gate::held(account))?;
     Client {

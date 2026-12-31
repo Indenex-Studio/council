@@ -204,8 +204,14 @@ pub async fn get(st: &AppState, project: &str, minutes: i64) -> Result<Recent> {
     }
     let mut merged_at: HashMap<String, i64> = HashMap::new();
     for (url, number, at) in &told.merged {
-        let Some(t) = threads.iter().find(|t| t.pr_url.as_deref().is_some_and(|u| u.to_lowercase() == *url)) else { continue };
-        let Some((key, blank)) = place(&t.id) else { continue };
+        let (key, blank) = match threads.iter().find(|t| t.pr_url.as_deref().is_some_and(|u| u.to_lowercase() == *url)) {
+            Some(t) => match place(&t.id) { Some(found) => found, None => continue },
+            // Made outside Council.
+            None => match plan.cards.iter().find(|c| c.pulls.iter().any(|u| u.to_lowercase() == *url) || (c.kind == "pull_request" && c.number == Some(*number))) {
+                Some(c) => (c.id.clone(), of_card(c)),
+                None => continue,
+            },
+        };
         let last = merged_at.entry(key.clone()).or_insert(*at);
         *last = (*last).max(*at);
         let pushed = items.entry(key).or_insert(blank).pushed.get_or_insert_with(Default::default);

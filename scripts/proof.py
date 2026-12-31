@@ -193,8 +193,8 @@ IN_APP = set()
 def rust(name):
     IN_APP.clear()
     programs = (["--lib"], ["--test", "integration"], ["--test", "devices"])
-    # Built together, so cargo compiles their parts side by side.
-    run(name, ["cargo", "test", "--locked", *(a for p in programs for a in p), "--no-run"], ROOT / "src-tauri")
+    # Built together, so cargo compiles their parts side by side. The busy project runs later, on a quiet machine.
+    run(name, ["cargo", "test", "--locked", *(a for p in (*programs, BUSY) for a in p), "--no-run"], ROOT / "src-tauri")
     passed = skipped = 0
     # The integration tests start the real `council mcp` helper with stand-in Claude and Codex programs.
     for program in programs:
@@ -203,6 +203,19 @@ def rust(name):
         if program == ["--lib"]:
             IN_APP.update(ran)
     return f"{passed} tests passed, {skipped} skipped"
+
+
+BUSY = ["--test", "busy"]
+
+
+def busy(name):
+    """Council on a made-up project as large and busy as a real one. It has time limits, so nothing else runs meanwhile.
+    The report shows its times: they say when a step comes close to its limit."""
+    output = run(name, ["cargo", "test", "--locked", *BUSY, "--", "--nocapture"], ROOT / "src-tauri", unsigned(), timeout=15 * 60)
+    times = re.findall(r"^(\S.*?) +(\d+\.\d+) s$", output, re.M)
+    if tests_run(output, CARGO) != (1, 0) or not times:
+        raise Failed("the busy project's test did not run")
+    return "; ".join(f"{what} {float(took):.1f} s" for what, took in times)
 
 
 def headless_only():
@@ -277,11 +290,12 @@ STEPS = {
     "build": (build, "Whole app build"),
     "rust": (rust, "Rust, coordinator and worker, and device tests"),
     "offline": (offline, "Orchestration without the desktop"),
+    "busy": (busy, "A large, busy project"),
     "sandbox": (sandbox, "Artifact sandbox in the real app"),
     "restart": (restart, "Real app opens, closes and reopens"),
 }
 COLUMNS = [["frontend", "types", "tools"], ["build", "rust", "offline"]]
-AFTER = ["sandbox", "restart"]  # need the built app, and a quiet machine to draw in time
+AFTER = ["busy", "sandbox", "restart"]  # need a quiet machine to be in time, and the last two the built app
 
 
 def refuse_reason(environ, dirty, has_base, base):

@@ -30,6 +30,10 @@ export interface PlanCard {
   waiting: string | null;
   /** The part of the design it belongs to. */
   part: string | null;
+  /** The number of the card it is in. That one is completed only when every card in it is. */
+  under?: number | null;
+  /** Pull requests for it that no worker made. */
+  pulls?: string[];
   updated_at: number;
 }
 export interface PlanDoc {
@@ -48,7 +52,7 @@ export interface Plan {
   columns: string[]; lanes: Record<Lane, string | null>;
   cards: PlanCard[]; docs: PlanDoc[]; parts: Part[]; log: PlanMove[]; fetched_at: number;
 }
-export interface NewCard { title: string; body: string; category: Category | null; tags: string[]; part?: string | null }
+export interface NewCard { title: string; body: string; category: Category | null; tags: string[]; part?: string | null; under?: number }
 
 /** Where a worker is, in a few words. `stage` comes from src-tauri/src/orchestration/dashboard.rs. */
 const STAGES: Record<string, [string, "ok" | "warn" | "bad" | "busy" | ""]> = {
@@ -77,6 +81,9 @@ export function lanesOf(cards: PlanCard[], f: Filter, all = cards): { id: Lane |
   return [...LANES.map(l => ({ ...l, cards: shown.filter(c => c.lane === l.id) })),
     ...(rest ? [{ id: null, name: "Not sorted", help: "In a column on GitHub that belongs to none of the four.", cards: shown.filter(c => !c.lane) }] : [])];
 }
+/** The cards in a card, in the order they were planned, and the card that it is in. */
+export const inCard = (cards: PlanCard[], c: PlanCard) => c.number === null ? [] : cards.filter(x => x.under === c.number).sort((a, b) => (a.number ?? Infinity) - (b.number ?? Infinity));
+export const wholeOf = (cards: PlanCard[], c: PlanCard) => cards.find(x => !!c.under && x.number === c.under && x.kind === "issue") ?? null;
 /** The tags in use, most used first. */
 export function tagCounts(cards: PlanCard[]): [string, number][] {
   const n = new Map<string, number>();

@@ -104,10 +104,20 @@ elif a[:2]==['pr','create']:
     print(url)
 elif a[:2]==['pr','list']:
     assert a[2:6]==['--repo',canonical,'--state','open']
-    print(json.dumps([dict(url=url,labels=labels())] if (root/'created').exists() and not (root/'merged').exists() else []))
+    print(json.dumps([dict(url=url,labels=labels(),headRefOid=(root/'head').read_text())] if (root/'created').exists() and not (root/'merged').exists() else []))
 elif a[:2]==['pr','ready']:
     assert a[2:]==[url]
     (root/'readied').touch()
+# "robot" is the script of the repository's merge robot. "pushed" says when the head was pushed, by GitHub's log.
+elif a[0]=='api' and a[1]==f'repos/{canonical}/actions/workflows?per_page=100':
+    if (root/'fail-robot').exists(): sys.exit('error connecting to api.github.com')
+    print(json.dumps(dict(workflows=[dict(id=5,state='active',path='.github/workflows/auto-merge.yml')] if (root/'robot').exists() else [])))
+elif a[0]=='api' and a[1].startswith(f'repos/{canonical}/contents/'):
+    assert a[2:]==['--method','GET','-H','Accept: application/vnd.github.raw+json']
+    print((root/'robot').read_text() if a[1].endswith('/tools/ci/auto-merge.sh') else 'run: bash tools/ci/auto-merge.sh')
+elif a[0]=='api' and a[1]==f'repos/{canonical}/activity':
+    assert a[2:4]==['--method','GET'] and 'ref=refs/heads/'+(root/'created').read_text() in a
+    print(json.dumps([dict(after=(root/'head').read_text(),timestamp=(root/'pushed').read_text())] if (root/'pushed').exists() else []))
 elif a[0]=='api' and a[1]==f'repos/{canonical}/issues/7/events?per_page=100':
     assert a[2:5]==['--method','GET','--paginate']
     print('0\n'+('1' if (root/'redrafted').exists() else '0'))

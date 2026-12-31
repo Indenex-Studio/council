@@ -99,6 +99,47 @@ async fn a_session_silent_after_a_correction_is_replaced_from_its_last_push() {
     assert_eq!(reviewers(st, t).len(), 2, "{:?}", autopilot::history(st, &t.id));
 }
 
+/// Another web worker of the project checked in, so check-ins are known to arrive.
+fn others_check_in(f: &Fixture) {
+    let (st, t) = (&f.1, &f.3);
+    let o = st.store.create_thread(&t.project_id, "Other", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+    st.store.set_thread_status(&o.id, "done", None).unwrap();
+    st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,'x','report','{\"turn\":0,\"waiting\":false,\"text\":\"x\"}',?2,1)",
+        rusqlite::params![o.id, crate::store::now_ms()]).unwrap();
+}
+
+/// Where check-ins arrive, a session that never gave a sign is replaced after 65 minutes instead of 90.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_never_gave_a_sign_is_replaced_sooner() {
+    for sign in [false, true] {
+        let f = started().await;
+        let (root, st, t) = (f.0.path(), &f.1, &f.3);
+        others_check_in(&f);
+        after(&f, 27).await;
+        assert_eq!(said(st, t, "Council has seen no push"), 0);
+        after(&f, 5).await;
+        assert_eq!(said(st, t, "Council has seen no push"), 1);
+        after(&f, 25).await;
+        assert_eq!(lines(root, "launches"), 1);
+        if sign {
+            check_in(&f, 1, "working: a long build");
+        }
+        after(&f, 12).await;
+        assert_eq!(lines(root, "launches"), if sign { 1 } else { 2 }, "{sign}");
+        // The one that answered is at work. It has the full time again.
+        if sign {
+            after(&f, 40).await;
+            assert_eq!((said(st, t, "Council has seen no push"), lines(root, "launches")), (1, 1));
+            after(&f, 7).await;
+            assert_eq!(said(st, t, "Council has seen no push"), 2);
+            after(&f, 25).await;
+            assert_eq!(lines(root, "launches"), 1);
+            after(&f, 7).await;
+            assert_eq!(lines(root, "launches"), 2);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_in_is_a_sign_of_life_and_a_question_reaches_the_coordinator() {
     let (f, _) = corrected().await;

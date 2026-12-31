@@ -1491,6 +1491,135 @@ async fn requested_visual_changes_take_the_label_off() {
     assert!(!cleared(d.path()));
 }
 
+/// GitHub's own form of a time so many minutes ago.
+fn minutes_ago(minutes: i64) -> String {
+    let out = std::process::Command::new("date").args(["-u", "-d", &format!("-{minutes} minutes"), "+%Y-%m-%dT%H:%M:%SZ"]).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// A repository whose robot refuses `cleared` on a commit pushed less than 10 minutes ago.
+fn strict_robot(root: &Path, pushed: i64) {
+    fs::write(root.join("robot"), "#!/bin/bash\n# CLEAR_WINDOW=99 is a comment\nCLEAR_WINDOW=${CLEAR_WINDOW:-10}   # minutes\n").unwrap();
+    fs::write(root.join("pushed"), minutes_ago(pushed)).unwrap();
+}
+
+/// So many minutes go by.
+async fn later(root: &Path, st: &Arc<AppState>, sink: &Sink, sha: &str, minutes: i64) {
+    st.store.conn().execute(
+        "UPDATE autopilot_actions SET detail=json_set(detail,'$.until',json_extract(detail,'$.until')-?2) WHERE sha=?1 AND action='clear-wait'",
+        rusqlite::params![sha, minutes * 60_000],
+    ).unwrap();
+    if root.join("pushed").exists() {
+        fs::write(root.join("pushed"), minutes_ago(minutes)).unwrap();
+    }
+    st.claude_polls.lock().unwrap().clear();
+    clear_sweep::run(st, sink).await;
+}
+
+#[tokio::test]
+async fn a_commit_too_new_for_the_robot_is_cleared_when_its_time_has_come() {
+    // Also where Council may not write by itself: publishing this commit was somebody's decision.
+    for asks_first in [false, true] {
+        let (d, st, sink, t, sha) = clearing_fixture();
+        let root = d.path();
+        strict_robot(root, 0);
+        {
+            let mut s = st.settings.write().unwrap();
+            s.github_confirm_writes = asks_first;
+            s.autonomous_handoffs = !asks_first;
+        }
+        publish(&st, &sink, &t).await.unwrap();
+        assert!(!cleared(root) && label_writes(root).is_empty() && root.join("readied").exists());
+        assert!(said(&st, &t, "less than 10 minutes ago, so Council adds it by itself in about 11 minutes"));
+        st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+        let now = st.store.thread(&t.id).unwrap();
+        let facts = publication_facts(&st, &now).await;
+        assert!(facts["github_now"].as_str().unwrap().contains("Council adds the label by itself"), "{facts}");
+        // Too early, by Council's own reckoning and by GitHub's.
+        later(root, &st, &sink, &sha, 9).await;
+        assert!(label_writes(root).is_empty());
+        later(root, &st, &sink, &sha, 12).await;
+        assert_eq!(label_writes(root), [format!("POST {sha}")], "{:?}", st.store.items(&t.id, None).unwrap());
+        // Settled like any other: nothing is left to wait for, and the review still stands.
+        assert!(autopilot::clear_wait(&st, &t.id, &sha).is_none() && autopilot::cleared(&st, &t.id, &sha));
+        assert!(!said(&st, &t, "is open without `cleared`"));
+    }
+}
+
+#[tokio::test]
+async fn a_commit_old_enough_for_the_robot_is_cleared_at_once() {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    strict_robot(d.path(), 12);
+    publish(&st, &sink, &t).await.unwrap();
+    assert_eq!(label_writes(d.path()), [format!("POST {sha}")]);
+}
+
+/// GitHub's log can lag behind a push. That counts as a push just now, but only once.
+#[tokio::test]
+async fn a_push_that_github_never_logs_waits_only_once() {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    let root = d.path();
+    strict_robot(root, 0);
+    fs::remove_file(root.join("pushed")).unwrap();
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    publish(&st, &sink, &t).await.unwrap();
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+    later(root, &st, &sink, &sha, 5).await;
+    assert!(!cleared(root));
+    later(root, &st, &sink, &sha, 12).await;
+    assert!(cleared(root));
+}
+
+#[tokio::test]
+async fn what_happens_during_the_wait_still_counts() {
+    for case in ["message", "failed review", "hold", "ask first", "taken over"] {
+        let (d, st, sink, t, sha) = clearing_fixture();
+        let root = d.path();
+        strict_robot(root, 0);
+        {
+            let mut s = st.settings.write().unwrap();
+            s.github_confirm_writes = false;
+            s.autonomous_handoffs = true;
+        }
+        publish(&st, &sink, &t).await.unwrap();
+        st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        match case {
+            "message" => { st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap(); }
+            "failed review" => {
+                verdict(&st, &t, &sha, false);
+                publication::withdraw_clearance(&st, &sink, &t, &sha, publication::Withdrawn::FailedReview).await;
+                assert!(autopilot::clear_wait(&st, &t.id, &sha).is_none());
+            }
+            "hold" => auto_publish::set_aside(&st, &t.id, "wait for the user").unwrap(),
+            "ask first" => st.settings.write().unwrap().github_confirm_writes = true,
+            _ => fs::write(root.join("head"), "b".repeat(40)).unwrap(),
+        }
+        later(root, &st, &sink, &sha, 12).await;
+        assert!(!cleared(root) && label_writes(root).is_empty(), "{case}");
+    }
+}
+
+/// The pass itself, on a commit that the worker has just pushed.
+#[tokio::test]
+async fn a_pass_on_a_new_push_says_that_nothing_more_is_needed() {
+    let (d, st, sink, t, _) = clearing_fixture();
+    let root = d.path();
+    publish(&st, &sink, &t).await.unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    fs::remove_file(root.join("labels")).unwrap();
+    reviewed_commit(&d, &st, &t);
+    st.settings.write().unwrap().github_confirm_writes = false;
+    strict_robot(root, 4);
+    let text = publication::clear_reviewed(&st, &sink, &t).await.unwrap();
+    assert!(text.contains("in about 7 minutes") && text.contains("needs no new review"), "{text}");
+    assert!(!cleared(root));
+    // Whether there is such a rule can't be read: it isn't cleared blindly.
+    fs::write(root.join("fail-robot"), "").unwrap();
+    assert!(publication::clear_reviewed(&st, &sink, &t).await.unwrap().contains("Couldn't clear"));
+    assert!(!cleared(root));
+}
+
 /// A worker's own later push: once that commit passes review, Council clears it without open_pr.
 #[tokio::test]
 async fn a_pull_request_already_at_the_reviewed_commit_is_cleared_after_the_pass() {
@@ -1654,7 +1783,7 @@ async fn a_label_already_on_comes_off_when_verification_fails() {
     fs::write(root.join("created"), "codex/task").unwrap();
     fs::write(root.join("labels"), "cleared").unwrap();
     fs::write(root.join("head"), "b".repeat(40)).unwrap();
-    let e = crate::github::clearance::add(&st, "org/demo", URL, t.branch.as_deref().unwrap(), "main", &sha, &|| Ok(())).await;
+    let e = crate::github::clearance::add(&st, "org/demo", URL, t.branch.as_deref().unwrap(), "main", &sha, false, &|| Ok(())).await;
     println!("{e:?}; cleared: {}", cleared(root));
     assert!(e.is_err() && !cleared(root), "the caller now says GitHub won't merge it by itself");
 }
@@ -2332,4 +2461,155 @@ async fn a_pause_during_publishing_opens_and_clears_nothing() {
     pause::resume(&st, &sink, &t.project_id).await.unwrap();
     sweep(&st, &sink).await;
     assert_eq!((creates(root), cleared(root)), (1, true), "after the resume");
+}
+
+
+fn unattended(st: &AppState) {
+    let mut s = st.settings.write().unwrap();
+    s.github_confirm_writes = false;
+    s.autonomous_handoffs = true;
+}
+async fn waiting_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    strict_robot(d.path(), 0);
+    unattended(&st);
+    publish(&st, &sink, &t).await.unwrap();
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+    assert!(!cleared(d.path()) && autopilot::clear_wait(&st, &t.id, &sha).is_some());
+    let t = st.store.thread(&t.id).unwrap();
+    (d, st, sink, t, sha)
+}
+fn log(st: &AppState, t: &Thread) -> Vec<String> {
+    st.store.items(&t.id, None).unwrap().into_iter().map(|i| format!("{}: {}", i.kind, i.text)).collect()
+}
+
+/// A message that comes in while Council reads the push log. `pushed` 20 is the control without a wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_while_the_push_log_is_read_counts() {
+    let mut wrong = vec![];
+    for pushed in [20, 0] {
+        let (d, st, sink, t, sha) = unpublished(false).await;
+        let root = d.path();
+        strict_robot(root, pushed);
+        fs::write(root.join("pause"), "api repos/org/demo/activity").unwrap();
+        let write = async {
+            while !root.join("waiting").exists() { tokio::time::sleep(Duration::from_millis(10)).await }
+            st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            fs::write(root.join("release"), "").unwrap();
+        };
+        tokio::join!(sweep(&st, &sink), write);
+        assert!(!cleared(root), "{pushed}: at once");
+        st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+        later(root, &st, &sink, &sha, 12).await;
+        if cleared(root) { wrong.push(pushed) }
+    }
+    assert!(wrong.is_empty(), "cleared although the worker was sent a message: {wrong:?}");
+}
+
+/// What list_workers says once the wait can't end by itself any more.
+#[tokio::test]
+async fn list_workers_says_when_a_wait_cannot_end_by_itself() {
+    let mut wrong = vec![];
+    for case in ["message", "ask first", "archived", "paused", "new commit"] {
+        let (d, st, sink, t, sha) = waiting_fixture().await;
+        let root = d.path();
+        match case {
+            "message" => { st.store.add_item(&t.id, "user", "You", "Why this way?", None, None, None).unwrap(); }
+            "ask first" => st.settings.write().unwrap().github_confirm_writes = true,
+            "archived" => { crate::orchestration::archive::archive(&st.store.conn(), &t.project_id, &[t.id.clone()], "tidy", 1).unwrap(); }
+            "paused" => { pause::pause(&st, &sink, &t.project_id, None).await.unwrap(); }
+            _ => fs::write(root.join("head"), "b".repeat(40)).unwrap(),
+        }
+        for _ in 0..3 { later(root, &st, &sink, &sha, 60).await; }
+        let facts = publication_facts(&st, &t).await;
+        let says = facts["github_now"].as_str().unwrap().contains("needs no new review");
+        assert_eq!(cleared(root), case == "archived", "{case}");
+        if !cleared(root) && says { wrong.push(case) }
+    }
+    assert!(wrong.is_empty(), "still says it is cleared by itself in a few minutes: {wrong:?}");
+}
+
+#[tokio::test]
+async fn a_wait_that_goes_on_ends_in_one_label() {
+    for case in ["hold and release", "open_pr again", "fail then pass", "github away", "message then open_pr", "pause and resume", "rewait"] {
+        let (d, st, sink, t, sha) = waiting_fixture().await;
+        let root = d.path();
+        match case {
+            "hold and release" => {
+                as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":true,"reason":"x"})).await.unwrap();
+                later(root, &st, &sink, &sha, 12).await;
+                assert!(!cleared(root));
+                as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":false})).await.unwrap();
+            }
+            "open_pr again" => {
+                as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await.unwrap();
+                assert!(!cleared(root));
+            }
+            "fail then pass" => {
+                verdict(&st, &t, &sha, false);
+                publication::withdraw_clearance(&st, &sink, &t, &sha, publication::Withdrawn::FailedReview).await;
+                verdict(&st, &t, &sha, true);
+                clear_sweep::run(&st, &sink).await;
+                assert!(!cleared(root) && autopilot::clear_wait(&st, &t.id, &sha).is_some());
+            }
+            "github away" => {
+                fs::write(root.join("fail-robot"), "").unwrap();
+                later(root, &st, &sink, &sha, 12).await;
+                assert!(!cleared(root));
+                fs::remove_file(root.join("fail-robot")).unwrap();
+            }
+            "message then open_pr" => {
+                st.store.add_item(&t.id, "user", "You", "Why this way?", None, None, None).unwrap();
+                later(root, &st, &sink, &sha, 12).await;
+                assert!(!cleared(root));
+                as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await.unwrap();
+            }
+            "pause and resume" => {
+                pause::pause(&st, &sink, &t.project_id, None).await.unwrap();
+                later(root, &st, &sink, &sha, 12).await;
+                assert!(!cleared(root));
+                pause::resume(&st, &sink, &t.project_id).await.unwrap();
+            }
+            _ => {
+                // The log shows the push only later than Council assumed.
+                st.store.conn().execute("UPDATE autopilot_actions SET detail=json_set(detail,'$.until',1) WHERE action='clear-wait'", []).unwrap();
+                clear_sweep::run(&st, &sink).await;
+                assert!(!cleared(root), "robot would still refuse");
+            }
+        }
+        if case != "message then open_pr" || !cleared(root) { later(root, &st, &sink, &sha, 12).await; }
+        assert!(cleared(root), "{case}: {:#?}", log(&st, &t));
+    }
+}
+
+/// The user's own click, in a project that is paused.
+#[tokio::test]
+async fn the_users_own_click_counts_in_a_paused_project() {
+    for pushed in [20, 0] {
+        let (d, st, sink, t, sha) = clearing_fixture();
+        let root = d.path();
+        strict_robot(root, pushed);
+        unattended(&st);
+        pause::pause(&st, &sink, &t.project_id, None).await.unwrap();
+        let r = publication::open_pr(&st, &sink, &t.id, "Work", false).await;
+        st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+        later(root, &st, &sink, &sha, 12).await;
+        assert!(r.is_ok() && cleared(root), "{pushed}: {r:?} {:#?}", log(&st, &t));
+    }
+}
+
+/// Newer work that replaces this one is started during the wait.
+#[tokio::test]
+async fn work_replaced_during_the_wait_is_not_cleared() {
+    let (d, st, sink, t, sha) = waiting_fixture().await;
+    let root = d.path();
+    st.store.create_thread(&t.project_id, &format!("Work again (replaces T{})", t.number), "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+    later(root, &st, &sink, &sha, 12).await;
+    assert!(!cleared(root) && said(&st, &t, "replaces or continues it"), "{:#?}", log(&st, &t));
+    assert!(publication_facts(&st, &t).await["github_now"].as_str().unwrap().contains("replaces or continues it"));
+    // Somebody who knows of the newer thread wants this one to merge too.
+    as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await.unwrap();
+    later(root, &st, &sink, &sha, 12).await;
+    assert!(cleared(root), "{:#?}", log(&st, &t));
 }

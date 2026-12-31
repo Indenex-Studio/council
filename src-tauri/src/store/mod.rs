@@ -2,7 +2,7 @@
 
 mod chats;
 mod projects;
-mod schema;
+pub(crate) mod schema;
 mod signoff;
 mod visuals;
 mod devices;

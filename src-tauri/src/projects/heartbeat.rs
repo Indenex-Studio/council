@@ -42,6 +42,11 @@ pub fn start(st: Arc<AppState>) {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let sink = st.sink();
+            // On its own, so that whatever holds up the rest can't hold up the word about it.
+            let (watched, told) = (st.clone(), sink.clone());
+            tokio::spawn(async move {
+                steps::run(&watched, &told, "stall".into(), PART, |st, sink| Box::pin(async move { super::stall::check(&st, &sink, crate::store::now_ms()).await })).await;
+            });
             let Ok(running) = busy.clone().try_lock_owned() else {
                 deliver_due(&st, &sink, crate::store::now_ms()).await;
                 continue;

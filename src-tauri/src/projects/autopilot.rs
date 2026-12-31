@@ -62,7 +62,7 @@
 //! or a launch never returned a task ID, Council tells the coordinator and the user once
 //! (`escalate_lost_reviews`). A verdict that arrives later counts.
 use super::cloud::Outcome;
-use super::{coordinator, delivery, git, parts, split_review, Sink};
+use super::{coordinator, delivery, git, parts, split_review, web_watch::Signs, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
 use crate::store::{now_ms, CloudMonitor, Item, Store, Thread};
@@ -173,8 +173,46 @@ pub(super) fn unsettle(st: &AppState, thread: &str, sha: &str) {
     release(st, thread, sha, "clear");
 }
 
+const CLEAR_WAIT: &str = "clear-wait";
+
+/// A commit that has passed everything and gets `cleared` once the repository's robot accepts it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct ClearWait {
+    /// When its evidence was about to be checked. What the worker is asked from then on may change it.
+    pub at: i64,
+    pub until: i64,
+    /// Decided while Council could write to GitHub by itself, so it needs that still. Otherwise the
+    /// user or the coordinator published exactly this commit.
+    pub unattended: bool,
+    /// The user's own click, which also counts in a paused project.
+    pub by_user: bool,
+    /// The newer thread that already replaced or continued this work when that was decided.
+    pub successor: Option<String>,
+}
+
+/// Remember it, also across a restart: `clear_sweep` puts the label on.
+pub(super) fn wait_to_clear(st: &AppState, thread: &str, sha: &str, wait: &ClearWait) -> Result<()> {
+    let c = st.store.conn();
+    init(&c)?;
+    c.execute(
+        "INSERT OR REPLACE INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,?3,?4,?5,1)",
+        params![thread, sha, CLEAR_WAIT, serde_json::to_string(wait)?, wait.at],
+    )?;
+    Ok(())
+}
+
+pub(super) fn clear_wait(st: &AppState, thread: &str, sha: &str) -> Option<ClearWait> {
+    let detail: String = st.store.conn().query_row(
+        "SELECT detail FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action=?3",
+        params![thread, sha, CLEAR_WAIT],
+        |r| r.get(0),
+    ).ok()?;
+    serde_json::from_str(&detail).ok()
+}
+
 /// This commit was cleared.
 pub(super) fn settle(st: &AppState, thread: &str, sha: &str) {
+    release(st, thread, sha, CLEAR_WAIT);
     let _ = claim(st, thread, sha, "clear", None);
     complete(st, thread, sha, "clear");
 }
@@ -209,7 +247,7 @@ pub(super) fn turn_down(st: &AppState, thread: &str, sha: &str, kind: &str) {
         params![thread, sha, format!("clear-refused:{kind}"), entry, now_ms()],
     );
     // Council takes its own label off, so once the commit has passed again it can go back on.
-    let _ = c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action='clear'", params![thread, sha]);
+    let _ = c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action IN ('clear',?3)", params![thread, sha, CLEAR_WAIT]);
 }
 
 pub(super) fn turned_down(st: &AppState, thread: &str, sha: &str) -> bool {
@@ -947,7 +985,7 @@ fn review_unknown(st: &AppState, r: &Thread) -> bool {
 
 /// The last thing Council saw of a cloud task or tried with it. Restoring its monitor after a
 /// restart is neither, so that never moves this.
-fn last_sign(r: &Thread, now: i64) -> i64 {
+pub(super) fn last_sign(r: &Thread, now: i64) -> i64 {
     let Some(m) = &r.cloud_monitor else { return 0 };
     [Some(m.since), m.last_event, m.last_activity, m.last_check, m.last_busy, m.transport_error]
         .into_iter()
@@ -3548,13 +3586,27 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     if let Err(e) = super::web_watch::hear_turn(st, sink, r).await {
         eprintln!("council: couldn't read the turn reports of thread {}: {e:#}", r.number);
     }
-    if web_session_active(&st.store, r)? && !super::web_watch::stopped(&st.store, &r.id)? {
+    // A review only reads, and a reviewer that is at work says so. So its silence counts much sooner
+    // than `CLAUDE_SILENT_MS`, unless its check-ins can't be read.
+    let reminded = completed_at(st, &r.id, "", "remind").is_some();
+    let signs = super::web_watch::reviewer_signs(st, sink, r, reminded).await.unwrap_or_else(|e| {
+        eprintln!("council: couldn't read the check-ins of thread {}: {e:#}", r.number);
+        Signs::Fine
+    });
+    let wait = match signs {
+        // Ended turn or not, it goes on when it gets its answer.
+        Signs::Waiting => web_session_active(&st.store, r)?,
+        Signs::Silent => false,
+        Signs::Fine => web_session_active(&st.store, r)? && !super::web_watch::stopped(&st.store, &r.id)?,
+    };
+    if wait {
         return Ok(());
     }
     if claim(st, &r.id, "", "remind", None)? {
         let text = format!("{}You haven't given a verdict that counts yet. Finish the review and push it as described in your task.", missing(st, r));
         send_step(st, sink, &r.id, &text, || release(st, &r.id, "", "remind")).await?;
         complete(st, &r.id, "", "remind");
+        web_session_event(&st.store, &r.id, "nudged")?;
     } else if completed_at(st, &r.id, "", "remind").is_some() && claim(st, &r.id, "", "silent", None)? {
         if !super::mark_done_if(st, sink, r).await? {
             release(st, &r.id, "", "silent");
