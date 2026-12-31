@@ -16,7 +16,7 @@ use crate::{backends::BackendKind, settings::Settings, store::Store};
 use anyhow::{bail, ensure, Context, Result};
 pub use routing::{delegate, delegate_blocked, delegate_or_default, rerouted_from};
 pub(crate) use routing::open_windows;
-pub(crate) use routing::{exhausted_window, has_exhausted_window, nearly_exhausted, UNDATED_HOLD_MS};
+pub(crate) use routing::{exhausted_window, has_exhausted_window, nearly_exhausted, window_back, NEARLY_OUT_PCT, UNDATED_HOLD_MS};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 

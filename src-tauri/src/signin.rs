@@ -476,6 +476,13 @@ async fn status(cli: &Path, a: &Account, home: &Path) -> Held {
     }
 }
 
+/// Whether work may move to this account without asking: not when it is signed out, or signed in with an
+/// API key or the like, which costs money per use. An unclear answer counts as usable.
+pub(crate) async fn may_take_work(st: &AppState, a: &Account) -> bool {
+    let Ok(cli) = crate::setup::find_cli(a.kind, &st.settings(), &st.paths.home) else { return false };
+    !matches!(status(&cli, a, &st.paths.home).await, Held::SignedOut | Held::OtherMethod)
+}
+
 /// Anything contradictory, or about another folder, is Unknown and never "signed out".
 fn claude_held(code: Option<i32>, out: &str, folder: &Path) -> Held {
     let Some(v) = out.find('{').and_then(|i| serde_json::from_str::<serde_json::Value>(&out[i..]).ok()) else { return Held::Unknown };

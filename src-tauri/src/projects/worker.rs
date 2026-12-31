@@ -2073,8 +2073,15 @@ impl CloudStream {
 /// How long to keep checking a finished turn's output before recording it.
 const COMPLETION_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// None means Stop won before spawn, or arrived after a completion that is
-/// now recorded. Any other stop after spawn leaves delivery uncertain. The
+/// After Stop, output is read until none has come for this long. What the launcher had already
+/// written arrives well within it, also when Council was too busy to have read it yet.
+const STOP_QUIET: std::time::Duration = std::time::Duration::from_millis(50);
+/// A launcher that keeps writing can't hold off Stop for longer than this. With the two waits of
+/// 2 seconds that can follow, a stop stays within the 5 seconds its callers give it.
+const STOP_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// None means Stop won before spawn, or found a completion that is now
+/// recorded, read or still waiting to be. Any other stop after spawn leaves delivery uncertain. The
 /// caller pauses any remaining unsent FIFO rows.
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor, item: Option<&Item>) -> Result<Option<CloudTurn>> {
     let stopped = {
@@ -2222,6 +2229,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let mut completion = None;
     let mut commit_at = tokio::time::Instant::now();
     let mut stopping = false;
+    let mut stop_by = commit_at;
     let mut eof = false;
     let mut failure = None;
     let mut busy = false;
@@ -2243,8 +2251,13 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 exit = Some((status.ok(), disconnect::When { at: now_ms(), last_progress: monitor.last_activity }));
             }
             _ = quiet_timer(monitor), if !monitor.warned && !done && failure.is_none() => warn_quiet(ctx, monitor).await?,
-            line = lines.next_line() => match line {
-                Ok(Some(l)) => {
+            line = async {
+                if !stopping { return Some(lines.next_line().await); }
+                // Looks for output before it looks at the time.
+                tokio::time::timeout(STOP_QUIET, lines.next_line()).await.ok()
+            } => match line {
+                None => break,
+                Some(Ok(Some(l))) => {
                     any_output = true;
                     let Ok(v) = serde_json::from_str::<Value>(&l) else {
                         seen.note(Cause::MalformedStream, now_ms(), monitor.last_activity);
@@ -2358,9 +2371,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         ctx.apply(e);
                     }
                 }
-                Ok(None) => { eof = true; break; }
+                Some(Ok(None)) => { eof = true; break; }
                 // This cannot undo a completion that was already verified.
-                Err(_) => {
+                Some(Err(_)) => {
                     seen.note(Cause::ReadFailure, now_ms(), monitor.last_activity);
                     any_output = true;
                     outcome_unknown = true;
@@ -2368,25 +2381,31 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 }
             },
             _ = tokio::time::sleep_until(commit_at), if completion.is_some() => break,
-            c = rx.recv() => match c {
+            _ = tokio::time::sleep_until(stop_by), if stopping => break,
+            c = rx.recv(), if !stopping => match c {
                 Some(Cmd::Send(_) | Cmd::CloudWake | Cmd::CloudRelease) => {},
                 Some(Cmd::Stop) | None => {
-                    // A launcher that ignores SIGTERM must not hold the seat.
-                    // Dropping the group then kills whatever is left.
-                    terminate(pid);
-                    if completion.is_some() {
-                        stopping = true;
-                        break;
-                    }
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
-                    ctx.flush_raw();
-                    return Ok(Some(CloudTurn::Stopped));
+                    stopping = true;
+                    // The result, or a task ID that contradicts it, may be written but not read yet.
+                    // Read what is waiting before ending the launcher, whose output then says nothing more.
+                    stop_by = tokio::time::Instant::now() + STOP_LIMIT;
                 }
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
                 }
                 Some(Cmd::Answer { .. } | Cmd::AllowSite { .. }) => {}
             }
+        }
+    }
+    if stopping {
+        // Also when the launcher has just exited: it can leave processes behind.
+        // One that ignores SIGTERM must not hold the seat. Dropping the group
+        // then kills whatever is left.
+        terminate(pid);
+        if completion.is_none() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+            ctx.flush_raw();
+            return Ok(Some(CloudTurn::Stopped));
         }
     }
     // When reading stopped, before any wait on the local process.
@@ -2440,6 +2459,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     if done {
         return Ok((!stopping).then_some(CloudTurn::Done));
     }
+    // Its completion could not be recorded.
     if stopping {
         return Ok(Some(CloudTurn::Stopped));
     }

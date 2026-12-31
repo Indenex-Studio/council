@@ -569,6 +569,8 @@ export interface ProjectChat {
   reviewer: Thread | null;
   coordinator_running: boolean;
   reviewer_running: boolean;
+  /** While no account can take the coordinator's next turn: when one can again (unix ms), if known. */
+  out_of_usage?: { until: number | null } | null;
   items: Item[];
   decisions: Decision[];
 }

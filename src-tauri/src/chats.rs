@@ -402,6 +402,14 @@ pub(crate) fn nearly_out(st: &AppState, account_id: &str) -> bool {
     exhausted(st, account_id) || crate::orchestration::nearly_exhausted(&st.store, account_id)
 }
 
+/// When an account that is out of usage has some again (unix ms), as far as its CLI said. `left` is
+/// the percentage a window needs to count as more than used up. None when no date is known.
+pub(crate) fn usage_back(st: &AppState, account_id: &str, left: f64) -> Option<i64> {
+    let limit = limits(st).into_iter().find(|l| l.account_id == account_id && l.limited).and_then(|l| l.resets_at).map(|r| r.saturating_mul(1000));
+    let window = crate::orchestration::window_back(&st.store, account_id, left);
+    limit.max(window).filter(|at| *at > crate::store::now_ms())
+}
+
 /// What each account's CLI last said about its usage. A limit that is over is dropped here, and the
 /// window is told.
 pub fn limits(st: &AppState) -> Vec<AccountLimit> {
