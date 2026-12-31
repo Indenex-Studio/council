@@ -748,9 +748,22 @@ async fn a_worker_that_is_about_to_go_on_gets_no_second_message() {
 }
 
 /// Another pass saves "go on" while this one looks. The pass sees the drop or the message, never neither:
-/// neither would make the drop a crash. The save sweeps across the look, so that some round hits any gap.
+/// neither would make the drop a crash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_saved_while_a_pass_looks_never_turns_a_drop_into_a_crash() {
+    changed_while_a_pass_looks(false).await;
+}
+
+/// The other way round: another pass's "go on" was on its way when this one began to look, and is refused
+/// (every place is taken, say) while it looks. The drop shows again, and it still is no crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_refused_while_a_pass_looks_never_turns_a_drop_into_a_crash() {
+    changed_while_a_pass_looks(true).await;
+}
+
+/// The message is saved, or a saved one is refused, during a pass. The change sweeps across the look, so that
+/// some round hits any gap.
+async fn changed_while_a_pass_looks(refused: bool) {
     let mut r = rig(6, 1);
     let sink = r.st().sink();
     let id = cut_off_worker(&mut r, "Parser").await;
@@ -762,21 +775,26 @@ async fn a_message_saved_while_a_pass_looks_never_turns_a_drop_into_a_crash() {
     autopilot::advance(r.st(), &sink, &id).await;
     let look = look.elapsed();
     const ROUNDS: u32 = 400;
+    let save = |st: &AppState, id: &str| st.store.add_item(id, "user", "Council", net::GO_ON, None, Some("sending"), None).unwrap();
     let mut crashes = 0;
     for n in 0..ROUNDS {
+        let sent = refused.then(|| save(r.st(), &id));
         let start = Arc::new(std::sync::Barrier::new(2));
         let (st, thread, go) = (r.st().clone(), id.clone(), start.clone());
-        let save = std::thread::spawn(move || {
+        let change = std::thread::spawn(move || {
             go.wait();
             let from = Instant::now();
             while from.elapsed() < look * n / ROUNDS {
                 std::hint::spin_loop();
             }
-            st.store.add_item(&thread, "user", "Council", net::GO_ON, None, Some("sending"), None).unwrap().id
+            match sent {
+                Some(sent) => st.store.record_delivery(&sent, "failed").unwrap().id,
+                None => save(&st, &thread).id,
+            }
         });
         tokio::task::block_in_place(|| start.wait());
         autopilot::advance(r.st(), &sink, &id).await;
-        let message = tokio::task::block_in_place(|| save.join().unwrap());
+        let message = tokio::task::block_in_place(|| change.join().unwrap());
         crashes += r.actions(&id).iter().filter(|x| x.starts_with("crash:")).count();
         // As it was before the round.
         let c = r.st().store.conn();
