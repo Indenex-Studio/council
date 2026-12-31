@@ -56,7 +56,7 @@
   async function restore(b: BackupEntry) {
     if (!await ask(`Restore the backup from ${new Date(b.at).toLocaleString()}?`, {
       ok: "Restore", danger: true,
-      detail: "Council restarts and replaces its chats, projects, Knowledge, settings and project files with that backup. Running workers stop. Your current data is kept in a before-restore folder next to Council's data, so nothing is lost.",
+      detail: (b.much_less ? "This backup holds much less than an earlier one. " : "") + "Council restarts and replaces its chats, projects, Knowledge, settings and project files with that backup. Running workers stop. Your current data is kept in a before-restore folder next to Council's data, so nothing is lost.",
     })) return;
     await act(() => api.backupRestore(b.commit));
   }
@@ -65,7 +65,7 @@
   const size = (b: number) => (b > 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.ceil(b / 1e3)} KB`);
 </script>
 
-<p class="small muted">Council copies its own data to a <b>private</b> GitHub repository: chats, projects, threads, decisions, Knowledge, settings, and each project's files, visuals and artifacts. Every backup is a commit, so you can go back to any of them. Shared tools' secret values (their environment settings) are left out; your CLIs' sign-ins are never touched. Uses your <code>gh</code> sign-in.</p>
+<p class="small muted">Council copies its own data to a <b>private</b> GitHub repository: chats, projects, threads, decisions, Knowledge, settings, and each project's files, visuals and artifacts. Every backup is a commit, so you can go back to any of them. The raw output of workers' tools stays on this computer; the conversations are backed up whole. Shared tools' secret values (their environment settings) are left out; your CLIs' sign-ins are never touched. Uses your <code>gh</code> sign-in.</p>
 {#if err}<div class="error-box small">{err}</div>{/if}
 {#if st}
   {#if st.state.restored_from}<p class="small ok-text">Restored from backup {st.state.restored_from}.</p>{/if}
@@ -99,14 +99,14 @@
       {#if !isRemote}<button class="ghost" onclick={browse} disabled={busy}>Restore…</button>{/if}
     </div>
     {#if st.state.skipped.length}
-      <div class="small muted">{st.state.skipped.length} file{st.state.skipped.length === 1 ? " was" : "s were"} too large for GitHub (over 95 MB) and left out. <button class="ghost link" onclick={() => (showSkipped = !showSkipped)}>{showSkipped ? "Hide" : "Show"}</button></div>
+      <div class="small muted">{st.state.skipped.length} file{st.state.skipped.length === 1 ? " or folder was" : "s and folders were"} left out: too large for GitHub, made by a build, or not ordinary files. <button class="ghost link" onclick={() => (showSkipped = !showSkipped)}>{showSkipped ? "Hide" : "Show"}</button></div>
       {#if showSkipped}<ul class="small muted skipped">{#each st.state.skipped as s (s)}<li><code>{s}</code></li>{/each}</ul>{/if}
     {/if}
     {#if list}
       <div class="card backups">
         <div class="row small"><strong class="grow">Backups on GitHub</strong><button class="ghost" onclick={() => (list = null)} aria-label="Close">×</button></div>
         {#each list as b, i (b.commit)}
-          <div class="row small brow"><span class="grow">{new Date(b.at).toLocaleString()}{i === 0 ? " (latest)" : ""}</span><code class="muted">{b.commit.slice(0, 7)}</code><button onclick={() => restore(b)} disabled={busy}>Restore this</button></div>
+          <div class="row small brow"><span class="grow">{new Date(b.at).toLocaleString()}{i === 0 ? " (latest)" : ""}<br /><span class="muted">{b.message}</span>{#if b.much_less}<br /><span class="bad-text">Holds much less than an earlier backup</span>{/if}</span><code class="muted">{b.commit.slice(0, 7)}</code><button onclick={() => restore(b)} disabled={busy}>Restore this</button></div>
         {:else}<p class="small muted">No backups yet.</p>{/each}
       </div>
     {/if}

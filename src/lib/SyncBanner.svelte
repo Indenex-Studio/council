@@ -1,12 +1,15 @@
 <script lang="ts">
   // Sync between computers: newer data came in, or both computers changed and the user picks one.
+  // Also says when Council's data isn't being backed up as asked.
   import { onMount } from "svelte";
-  import { api, isRemote, onEvent, type BackupStatus } from "./api.svelte";
+  import { ask } from "./ask";
+  import { api, isRemote, onEvent, type BackupContents, type BackupStatus } from "./api.svelte";
 
   let st = $state<BackupStatus | null>(null);
   let busy = $state(false);
   let err = $state<string | null>(null);
   let hidePulled = $state(false);
+  let hideProblem = $state(false);
   async function load() {
     try {
       st = await api.backupStatus();
@@ -21,6 +24,11 @@
     return () => off?.();
   });
   async function choose(mine: boolean) {
+    const now = c;
+    if (!mine && now?.much_less && !await ask("Replace this computer's data with much less?", {
+      ok: "Replace it", danger: true,
+      detail: `The backup holds ${amount(now.there)}. This computer holds ${amount(now.here)}. Council restarts, and this computer's data is kept in a folder next to Council's data.`,
+    })) return;
     busy = true;
     err = null;
     try {
@@ -33,6 +41,8 @@
     }
   }
   const c = $derived(st?.state.conflict ?? null);
+  const some = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
+  const amount = (h?: BackupContents | null) => (h ? `${some(h.projects, "project")}, ${some(h.threads, "worker")} and ${some(h.entries, "message")}` : "an unknown amount");
 </script>
 
 {#if c && !isRemote}
@@ -43,11 +53,17 @@
       {:else}
         <b>Your other computer saved newer data</b> ({c.message}) while this one also has changes. Which do you want to keep?
       {/if}
+      {#if c.there && c.here}<div class="small">The backup holds {amount(c.there)}. This computer holds {amount(c.here)}.</div>{/if}
       <div class="small muted">Nothing is lost either way: the other version stays in the backup history{c.first ? "" : " and this computer's data is kept in a folder next to Council's data"}.</div>
       {#if err}<div class="small bad">{err}</div>{/if}
     </div>
-    <button class="primary" onclick={() => choose(false)} disabled={busy}>{c.first ? "Use the backup" : "Use the other computer's"}</button>
-    <button onclick={() => choose(true)} disabled={busy}>{c.first ? "Replace it with this computer's" : "Keep this computer's"}</button>
+    <button class:primary={!c.much_less} onclick={() => choose(false)} disabled={busy}>{c.first ? "Use the backup" : "Use the other computer's"}</button>
+    <button class:primary={c.much_less} onclick={() => choose(true)} disabled={busy}>{c.first ? "Replace it with this computer's" : "Keep this computer's"}</button>
+  </div>
+{:else if st?.problem && !hideProblem}
+  <div class="sync card small" role="alert">
+    <span class="grow">{st.problem} <span class="muted">See Settings → GitHub and backup.</span></span>
+    <button class="ghost" onclick={() => (hideProblem = true)} aria-label="Dismiss">×</button>
   </div>
 {:else if st?.state.pulled && !hidePulled}
   <div class="sync card small">

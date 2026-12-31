@@ -500,7 +500,7 @@ Per-project knowledge base (`knowledge`, `knowledge_files`, FTS5 `knowledge_fts`
 
 ### Backup to GitHub (v0.1.21)
 
-`backup.rs`: VACUUM INTO snapshot + redacted settings + project files/visuals/artifacts, mirrored into a local clone (data/backup/repo, partial clone) and pushed as one commit per backup. The repo must be private (checked through `gh api` every time). Restore = checkout into data/restore-pending + restart; `apply_pending` swaps it in before the database opens and keeps the old data. Configuration and restore are desktop-only.
+`backup.rs`: the database in parts (`backup/archive.rs`: every table but `thread_items` as a SQLite file cut in parts, `thread_items` as JSON lines in blocks of 2000 row numbers, and of `events` only the lines Council reads back) + redacted settings + project files/visuals/artifacts, mirrored into a local clone (data/backup/repo, partial clone) and pushed as one commit per backup. The repo must be private (checked through `gh api` every time). Restore = checkout into data/restore-pending + restart; `apply_pending` swaps it in before the database opens and keeps the old data. Configuration and restore are desktop-only.
 
 ### Clone from GitHub (v0.1.21)
 
