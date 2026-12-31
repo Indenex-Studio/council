@@ -1716,12 +1716,12 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
     }
     let mut slots = (1..).map(|n| format!("review:{n}")).filter(|a| !taken.contains(a));
     let owned = delivery::enrolled(&st.store, &t.id)?;
-    // Before its first reviewer starts, so an exit in between can't leave that one's pass to count alone.
-    if place == Place::CloudBeforeCodex {
-        split_review::begin(st, &t.id, head)?;
-    }
+    // Marks the commit right before its tester is recorded or started, so an exit in between can't leave
+    // that one's pass to count alone. Never sooner: a mark without a tester discounts everybody's review.
+    let mark = || if place == Place::CloudBeforeCodex { split_review::begin(st, &t.id, head) } else { Ok(()) };
+    let need = if place == Place::CloudBeforeCodex { 2 } else { required(st, t, head) };
     let picked: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
-    let mut rounds = if owned { delivery::plan_rounds(&st.store, t, head, required(st, t, head), &picked)?.into_iter() } else { vec![].into_iter() };
+    let mut rounds = if owned { delivery::plan_rounds(&st.store, t, head, need, &picked)?.into_iter() } else { vec![].into_iter() };
     for account in accounts {
         let round = rounds.next();
         let action = slots.next().context("No review slot")?;
@@ -1746,6 +1746,7 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
         // A launch that got as far as creating its reviewer before an exit is adopted,
         // never started twice.
         if let Some(orphan) = orphan_reviewer(st, t, head)? {
+            mark()?;
             record_reviewer(st, &t.id, head, &action, &orphan, &place);
             complete(st, &t.id, head, &action);
             continue;
@@ -1754,6 +1755,7 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
             release(st, &t.id, head, &action);
             return Ok(());
         }
+        mark()?;
         match start_reviewer(st, sink, project, t, head, &account, &place, round.as_ref()).await {
             Ok(reviewer) => {
                 record_reviewer(st, &t.id, head, &action, &reviewer.id, &place);
