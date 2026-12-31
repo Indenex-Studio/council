@@ -1131,6 +1131,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_background_call_skips_an_account_until_its_limit_resets() {
+        let t = tempfile::tempdir().unwrap();
+        let st = fake_state(t.path(), "claude-chat.jsonl");
+        let claude = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap().id;
+        let asked = || async { crate::knowledge::quick_any(&st, Some(&claude), "Hello", Duration::from_secs(20)).await.unwrap().1 };
+        assert_eq!(asked().await, "Claude");
+        // Resets are in seconds, as the CLIs give them.
+        set_limit(&st, &st.sink(), &claude, true, Some(crate::store::now_ms() / 1000 + 3600));
+        assert_eq!(asked().await, "ChatGPT");
+        // Over: that limit was hit two hours ago and ended a minute ago.
+        {
+            let mut l = st.limits.lock().unwrap();
+            let e = l.get_mut(&claude).unwrap();
+            (e.limited_at, e.resets_at) = (Some(crate::store::now_ms() - 7_200_000), Some(crate::store::now_ms() / 1000 - 60));
+        }
+        assert_eq!(asked().await, "Claude");
+        // Without a date it holds for an hour.
+        set_limit(&st, &st.sink(), &claude, true, None);
+        assert_eq!(asked().await, "ChatGPT");
+    }
+
+    #[tokio::test]
     async fn ask_then_group_with_fake_clis() {
         let t = tempfile::tempdir().unwrap();
         let st = fake_state(t.path(), "claude-chat.jsonl");
