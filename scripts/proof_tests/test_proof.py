@@ -81,9 +81,26 @@ class Plan(unittest.TestCase):
         self.assertIn("**Run 2 of this commit in this container.** Earlier: FAIL (rust).", text)
 
 
+class Busy(unittest.TestCase):
+    RAN = "running 1 test\nlist of workers              0.86 s\nan app message\ntotal   12.30 s\n" \
+          "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.00s\n"
+
+    def says(self, output):
+        with mock.patch.object(proof, "run", return_value=output):
+            return proof.busy("busy")
+
+    def test_the_report_shows_how_long_each_step_took(self):
+        self.assertEqual(self.says(self.RAN), "list of workers 0.9 s; total 12.3 s")
+
+    def test_a_run_without_the_test_is_no_pass(self):
+        for output in (self.RAN.replace("1 passed; 0 failed; 0 ignored", "0 passed; 0 failed; 1 ignored"), self.RAN.replace(" s\n", "\n"), ""):
+            with self.assertRaises(proof.Failed):
+                self.says(output)
+
+
 class RustPrograms(unittest.TestCase):
     """Every compiled test runs, and passes, in at least one of the two builds of the library. The one that ships comes first."""
-    BUILD = "cargo test --locked --lib --test integration --test devices --no-run"
+    BUILD = "cargo test --locked --lib --test integration --test devices --test busy --no-run"
     LIB = "cargo test --locked --lib"
     HEADLESS = "cargo test --manifest-path target/core/Cargo.toml --lib"
     CONTRACT = f"{sys.executable} -B scripts/orchestration-offline.py"
