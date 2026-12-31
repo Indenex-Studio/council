@@ -1936,6 +1936,12 @@ pub async fn design_plan_recent(st: State<'_, Shared>, project_id: String, minut
     crate::design::plan::recent::get(&st, &project_id, minutes).await.map_err(err)
 }
 
+/// A model's few sentences about the same work. It uses the person's account, so only they ask for it.
+#[tauri::command]
+pub async fn design_plan_summary(st: State<'_, Shared>, project_id: String, minutes: i64) -> R<crate::design::plan::summary::Summary> {
+    crate::design::plan::summary::get(&st, &project_id, minutes).await.map_err(err)
+}
+
 /// Let Council keep the board up to date by itself, or stop it.
 #[tauri::command]
 pub async fn design_plan_set(st: State<'_, Shared>, project_id: String, auto: bool, lanes: crate::design::plan::lanes::Columns) -> R<crate::design::plan::Plan> {

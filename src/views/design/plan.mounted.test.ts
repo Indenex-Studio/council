@@ -4,6 +4,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { api, type Project } from "../../lib/api.svelte";
 import type { Lane, Part, Plan, PlanCard, Recent, RecentItem } from "../../lib/design/plan";
 import { Studio } from "../../lib/design/studio.svelte";
+import { summaries } from "../../lib/design/planSummary.svelte";
 import { planLink } from "../../lib/design/openPlan.svelte";
 import { app } from "../../lib/state.svelte";
 import { features } from "../../lib/features.svelte";
@@ -41,7 +42,7 @@ const drag = async (from: Element, to: Element) => {
 const node = (title: string) => [...target.querySelectorAll(".node")].find(n => n.querySelector("strong")!.textContent === title)!;
 
 beforeEach(() => { document.body.append(target); localStorage.clear(); });
-afterEach(() => { features.projectId = features.plan = null; if (shown) void unmount(shown); shown = undefined; vi.restoreAllMocks(); target.remove(); });
+afterEach(() => { features.projectId = features.plan = null; delete summaries.p; if (shown) void unmount(shown); shown = undefined; vi.restoreAllMocks(); target.remove(); });
 
 it("plans what was asked for, then asks the coordinator to start on it", async () => {
   await show(plan());
@@ -553,15 +554,19 @@ it("sums up what was worked on, completed and pushed in the time that was chosen
     item({ card: "c1", number: 1, title: "Rain sounds", worked: { at: 1, workers: [4, 6], said: "It rains now" }, pushed: { at: 1, times: 3, merged: null } }),
     item({ card: "c2", number: 2, title: "Reed baskets", completed: { at: 1, why: "Pull request 9 was merged" }, pushed: { at: 1, times: 0, merged: 9 } }),
     item({ thread: "t9", title: "Look around", worked: { at: 1, workers: [9], said: "" } }),
+    item({ thread: "t8", title: "Faster checks", pushed: { at: 1, times: 1, merged: 12 } }),
   ], "GitHub is slow"));
   await press("Recent work");
   expect(read).toHaveBeenLastCalledWith("p", 60);
-  expect([...target.querySelectorAll(".facts button")].map(b => b.textContent)).toEqual(["2Worked on", "1Completed", "2Pushed"]);
+  expect([...target.querySelectorAll(".facts button")].map(b => b.textContent)).toEqual(["2Worked on", "1Completed", "2Merged", "3Pushed"]);
   const text = target.querySelector("ol")!.textContent!;
   for (const t of ["It rains now", "Pushed 3 times", "T4, T6", "#1 · The marsh", "Merged #9", "Not on the board"]) expect(text).toContain(t);
   expect(target.querySelector(".warn")!.textContent).toBe("GitHub is slow");
   target.querySelectorAll<HTMLElement>(".facts button")[1].click(); await settle();
   expect([...target.querySelectorAll("ol .top strong")].map(e => e.textContent)).toEqual(["Reed baskets"]);
+  // Merged work counts there whether or not its card is completed.
+  target.querySelectorAll<HTMLElement>(".facts button")[2].click(); await settle();
+  expect([...target.querySelectorAll("ol .top strong")].map(e => e.textContent)).toEqual(["Reed baskets", "Faster checks"]);
   await press("15 minutes");
   expect(read).toHaveBeenLastCalledWith("p", 15);
   const own = target.querySelector<HTMLInputElement>(".times input")!;
@@ -580,4 +585,41 @@ it("keeps the newest answer when an older one comes late, and opens a worker tha
   expect(target.querySelector("ol .top strong")!.textContent).toBe("New");
   target.querySelector<HTMLElement>("ol button")!.click(); await settle();
   expect(app.view).toEqual({ kind: "thread", id: "t9", projectId: "p" });
+});
+
+it("writes a summary only when it is asked for, and keeps it while the reader looks elsewhere", async () => {
+  await show(plan());
+  vi.spyOn(api, "designPlanRecent").mockResolvedValue(happened([item({ card: "c1", number: 1, title: "Rain sounds", worked: { at: 1, workers: [4], said: "" } })]));
+  let answer!: (s: Awaited<ReturnType<typeof api.designPlanSummary>>) => void;
+  const ask = vi.spyOn(api, "designPlanSummary").mockImplementation(() => new Promise(done => { answer = done; }));
+  await press("Recent work");
+  await press("15 minutes");
+  expect(ask).not.toHaveBeenCalled();
+  await press("Summarize the last 15 minutes");
+  expect(button("Summarizing…").disabled).toBe(true);
+  // It is written while another view is open, and a new time doesn't ask again.
+  await press("Phases");
+  answer({ text: "**Finished**\n- It rains now (#1)", account: "Claude", since: 0, until: Date.now(), cards: 1, left_out: 2, problem: null }); await settle();
+  await press("Recent work");
+  await press("4 hours");
+  const text = target.querySelector(".summary")!.textContent!;
+  for (const t of ["It rains now (#1)", "The last 15 minutes, written just now by Claude", "2 older ones didn't fit"]) expect(text).toContain(t);
+  expect(ask.mock.calls).toEqual([["p", 15]]);
+});
+it("says why a summary couldn't be written, and keeps the last one", async () => {
+  await show(plan());
+  vi.spyOn(api, "designPlanRecent").mockResolvedValue(happened([item({ card: "c1", number: 1, title: "Rain sounds", worked: { at: 1, workers: [4], said: "" } })]));
+  const ask = vi.spyOn(api, "designPlanSummary").mockResolvedValueOnce({ text: "It rains now", account: "Claude", since: 0, until: Date.now(), cards: 1, left_out: 0, problem: null }).mockRejectedValue("Every account is at its usage limit right now");
+  await press("Recent work");
+  await press("Summarize the last hour");
+  await press("Summarize the last hour");
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect(target.querySelector(".summary [role=alert]")!.textContent).toContain("usage limit");
+  expect(target.querySelector(".summary .text")!.textContent).toContain("It rains now");
+});
+it("offers no summary when nothing happened", async () => {
+  await show(plan());
+  vi.spyOn(api, "designPlanRecent").mockResolvedValue(happened([]));
+  await press("Recent work");
+  expect(target.querySelector(".summary")).toBeNull();
 });
