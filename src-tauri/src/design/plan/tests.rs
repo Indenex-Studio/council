@@ -1249,7 +1249,7 @@ async fn the_pull_request_of_an_archived_worker_still_counts() {
             f.built(a, 51, "MERGED").await;
             let on = if on_whole { f.built(b, 53, "MERGED").await; whole } else { b };
             let w = f.built(on, 52, "OPEN").await;
-            crate::orchestration::archive::archive(&f.st.store.conn(), &f.p, &[w.clone()], "tidy", 1).unwrap();
+            tidy(&f, &w);
             for _ in 0..2 { f.pass().await; }
             let (c, o) = (f.card(whole).await, f.card(on).await);
             assert!(c.lane != Some("done") && c.open && f.gh()["issues"][whole.to_string()]["state"] != "CLOSED");
@@ -1313,5 +1313,47 @@ async fn an_old_error_goes_when_the_retry_works() {
         for _ in 0..2 { f.pass().await; }
         let c = f.card(whole).await;
         assert!(c.lane != Some("done") && c.open && c.waiting.is_none(), "{call}: {:?}", c.waiting);
+    }
+}
+
+fn tidy(f: &Fix, w: &str) {
+    let o = crate::orchestration::archive::archive(&f.st.store.conn(), &f.p, &[w.to_string()], "tidy", 1).unwrap();
+    assert_eq!(o.archived.len(), 1);
+}
+
+#[tokio::test]
+async fn putting_a_replaced_worker_away_doesnt_open_its_completed_card() {
+    for status in ["failed", "stopped"] {
+        let f = fix(&FOUR);
+        f.on().await;
+        let n = f.feature().await;
+        let t1 = f.built(n, 51, "OPEN").await;
+        f.is(&t1, status);
+        f.built(n, 52, "MERGED").await;
+        for _ in 0..2 { f.pass().await; }
+        assert_eq!(f.card(n).await.lane, Some("done"));
+        tidy(&f, &t1);
+        for _ in 0..3 { f.pass().await; }
+        assert_eq!((f.card(n).await.lane, f.calls("issue-reopen")), (Some("done"), 0), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_worker_put_away_alone_still_holds() {
+    for on_whole in [false, true] {
+        let f = fix(&FOUR);
+        f.on().await;
+        let whole = f.feature().await;
+        let (a, b) = (f.piece("Nets", whole).await, f.piece("Boats", whole).await);
+        f.built(a, 51, "MERGED").await;
+        if on_whole { f.built(b, 53, "MERGED").await; }
+        let w = f.built(if on_whole { whole } else { b }, 52, "OPEN").await;
+        f.is(&w, "failed");
+        tidy(&f, &w);
+        for _ in 0..3 { f.pass().await; }
+        assert_ne!(f.card(whole).await.lane, Some("done"), "{on_whole}");
+        f.change(|v| v["pulls"]["52"] = json!("MERGED"));
+        for _ in 0..3 { f.pass().await; }
+        assert_eq!(f.card(whole).await.lane, Some("done"), "{on_whole}");
     }
 }

@@ -335,10 +335,11 @@ fn workers(st: &AppState, project: &str, rows: &[Row]) -> Result<HashMap<i64, Ve
     let threads = st.store.threads(Some(project))?;
     let cards: HashMap<&str, i64> = rows.iter().filter_map(|r| Some((r.thread_id.as_deref()?, r.number?))).collect();
     let mut out: HashMap<i64, Vec<Worker>> = HashMap::new();
+    // Putting a worker away doesn't change what became of it: one that came to nothing still gives way to a later one.
     for t in tasks.into_iter().filter(|t| (!t.archived || t.pr_url.is_some()) && t.review_of.is_none()) {
         let Some(thread) = threads.iter().find(|x| x.id == t.id && !is_review(x)) else { continue };
         if let Some(n) = thread.issue.or_else(|| cards.get(t.id.as_str()).copied()) {
-            out.entry(n).or_default().push(Worker { id: t.id, number: t.number, title: t.title, stage: if t.archived { "done" } else { t.stage }.into(), pr_url: t.pr_url, read_only: thread.profile == "read_only", archived: t.archived });
+            out.entry(n).or_default().push(Worker { id: t.id, number: t.number, title: t.title, stage: if t.archived && !matches!(t.stage, "failed" | "stopped") { "done" } else { t.stage }.into(), pr_url: t.pr_url, read_only: thread.profile == "read_only", archived: t.archived });
         }
     }
     Ok(out)
