@@ -676,6 +676,12 @@ fn blocked(st: &AppState, sink: &Sink, c: &Thread, reason: &str, failed: bool, e
     }
 }
 
+/// The user is about to hear, in other words, that news waits for the coordinator (see `stall`). False
+/// when [blocked] told them about this outage already.
+pub(super) fn may_tell_waiting(st: &AppState, project_id: &str) -> bool {
+    !std::mem::replace(&mut st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default().escalated, true)
+}
+
 /// Notes reach the coordinator again.
 fn reached(st: &AppState, project_id: &str) {
     let mut map = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner());

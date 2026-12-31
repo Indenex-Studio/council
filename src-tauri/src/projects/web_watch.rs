@@ -11,7 +11,8 @@
 //!   without a finish line is then asked within minutes (`stopped`). A report never proves that work
 //!   is finished, and without the hook everything here works as it did.
 //! * Replacement. A session that owes work and shows nothing (no push, no check-in) for `SILENT_MS`
-//!   is asked once. When that brings nothing for `SILENT_MS` either, Council starts a fresh session
+//!   is asked once. When that brings nothing for `SILENT_MS` either (both are shorter where check-ins
+//!   are known to arrive, see `patience`), Council starts a fresh session
 //!   on the same thread and branch, from the last pushed commit and with everything the old one
 //!   never answered (`mind`, `restart`). Nobody has to look for the old session.
 //!
@@ -27,8 +28,23 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-/// A session that owes an answer is silent after this long without a push or a check-in.
+/// A session that owes an answer is silent after this long without a push or a check-in. Council asks
+/// it then, and replaces it after the same time again.
 pub(crate) const SILENT_MS: i64 = 45 * 60_000;
+/// Where check-ins are known to arrive, so that silence means more: a session that never gave a sign,
+/// though checking in is the first thing it is asked for, is asked after the first time and replaced
+/// after the second. Together that is longer than the slowest of 168 measured sessions took (63 minutes;
+/// 95% took under 28).
+const NEVER_HEARD_MS: (i64, i64) = (30 * 60_000, 35 * 60_000);
+/// One that gave signs before keeps `SILENT_MS` until it is asked, and then has this long. The longest
+/// silence measured in a session that finished was 48 minutes.
+const UNANSWERED_MS: i64 = 30 * 60_000;
+/// The same two times for a reviewer where reviewers' check-ins aren't known to arrive. Of 300 measured
+/// ones, none gave a verdict later than 74 minutes after its launch without being asked, and 18 of the 19
+/// that Council asked gave it within 76.
+const REVIEWER_MS: (i64, i64) = (75 * 60_000, 80 * 60_000);
+/// A check-in of any session in the project this recent shows that they arrive.
+const CHECKS_IN_MS: i64 = 7 * 24 * 60 * 60_000;
 /// A stopped session is asked this long after its report was read: by then its branch and check-ins
 /// were read again, with everything it pushed before it stopped.
 const STOPPED_MS: i64 = 60_000;
@@ -71,7 +87,13 @@ fn init(c: &rusqlite::Connection) -> Result<()> {
 
 /// The branch this worker's sessions check in on. It never holds files.
 pub(crate) fn status_branch(t: &Thread) -> String {
-    format!("council-status-{}", t.id.chars().filter(char::is_ascii_alphanumeric).take(12).collect::<String>())
+    format!("council-status-{}", named(t).chars().filter(char::is_ascii_alphanumeric).take(12).collect::<String>())
+}
+
+/// The thread as its check-ins name it. A reviewer signs its verdict with its thread's id, so that
+/// one never goes where others can read it before the verdict.
+fn named(t: &Thread) -> String {
+    if t.profile == "read_only" { public_id(t) } else { t.id.clone() }
 }
 
 /// How the session tells Council that it is alive and what it is doing.
@@ -82,7 +104,7 @@ pub(super) fn check_in_rule(t: &Thread, turn: i64) -> String {
          `p=; git fetch -q origin {b} 2>/dev/null && p=\"-p FETCH_HEAD\"; git push -q origin \"$(git commit-tree $(git mktree </dev/null) $p -m \"{REPORT}: {} {turn} working: WHAT YOU ARE DOING\")\":refs/heads/{b}`. \
          Do it right after you read this, before anything that takes longer than 20 minutes, and at least every 30 minutes while you work. If you need an answer, check in with `waiting:` and your question instead of `working:`, then end your turn: Council passes it on and sends you the answer. Everyone who can see the repository can read a check-in, so put no secrets in it. If the command fails, carry on without it. \
          Run builds and tests in the foreground, and never end your turn while something still runs in the background: nothing wakes you when it ends.",
-        t.id,
+        named(t),
     )
 }
 
@@ -94,7 +116,7 @@ struct Report {
 }
 
 fn parse(message: &str, t: &Thread) -> Option<Report> {
-    let line = message.lines().next()?.strip_prefix(REPORT)?.strip_prefix(": ")?.strip_prefix(t.id.as_str())?;
+    let line = message.lines().next()?.strip_prefix(REPORT)?.strip_prefix(": ")?.strip_prefix(named(t).as_str())?;
     let (turn, rest) = line.strip_prefix(' ')?.split_once(' ')?;
     let (state, first) = rest.split_once(':').unwrap_or((rest, ""));
     let waiting = match state.trim() {
@@ -428,6 +450,78 @@ pub(crate) fn successor(store: &Store, t: &Thread) -> Result<Option<Thread>> {
     Ok(None)
 }
 
+/// Whether check-ins of sessions like this one (reviewers, or workers that edit) arrive at all. Where a
+/// repository refuses the push, or nobody has checked in lately, silence says less.
+fn check_ins_arrive(store: &Store, t: &Thread) -> Result<bool> {
+    let c = store.conn();
+    autopilot::init(&c)?;
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM autopilot_actions a JOIN threads t ON t.id=a.thread_id
+            WHERE t.project_id=?1 AND (t.profile='read_only')=?3 AND a.action='report' AND a.completed=1 AND a.created_at>?2)",
+        params![t.project_id, now_ms() - CHECKS_IN_MS, t.profile == "read_only"], |r| r.get(0))?)
+}
+
+/// Whether the session that has the work now ever pushed or checked in.
+fn ever_heard(store: &Store, t: &Thread) -> Result<bool> {
+    let since: Option<i64> = {
+        let c = store.conn();
+        init(&c)?;
+        c.query_row("SELECT max(at) FROM web_restarts WHERE thread_id=?1 AND outcome<>'unsent'", [&t.id], |r| r.get(0))?
+    };
+    let since = since.or(t.started_at).unwrap_or(0);
+    Ok(pushed_at(store, &t.id)?.max(last_report(store, &t.id)?.map(|(at, _)| at)).is_some_and(|at| at > since))
+}
+
+/// How long the session may stay silent now: until Council asks it, or, once `asked`, until Council
+/// gives it up.
+fn patience(store: &Store, t: &Thread, asked: bool) -> Result<i64> {
+    let reviewer = t.profile == "read_only";
+    if !check_ins_arrive(store, t)? || (reviewer && event_at(store, &t.id, CHECKS_IN)?.is_none()) {
+        return Ok(match (reviewer, asked) {
+            (false, _) => SILENT_MS,
+            (true, false) => REVIEWER_MS.0,
+            (true, true) => REVIEWER_MS.1,
+        });
+    }
+    Ok(match (ever_heard(store, t)?, asked) {
+        (false, false) => NEVER_HEARD_MS.0,
+        (false, true) => NEVER_HEARD_MS.1,
+        (true, false) => SILENT_MS,
+        (true, true) => UNANSWERED_MS,
+    })
+}
+
+/// What a reviewer's check-ins say about its session.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Signs {
+    /// It asked something, and nobody has answered.
+    Waiting,
+    /// It has shown nothing for too long.
+    Silent,
+    /// Neither.
+    Fine,
+}
+
+/// Read a reviewer's check-ins. It is `reminded` only once. If it showed something after that, or was sent
+/// something, it has both waits again: the one before a reminder and the one after.
+pub(super) async fn reviewer_signs(st: &Arc<AppState>, sink: &Sink, r: &Thread, reminded: bool) -> Result<Signs> {
+    listen(st, sink, r).await?;
+    let last = last_event(&st.store, r)?;
+    if last_report(&st.store, &r.id)?.is_some_and(|(at, w)| w.waiting && at >= last) {
+        return Ok(Signs::Waiting);
+    }
+    let unanswered = reminded && event_at(&st.store, &r.id, "nudged")?.is_some_and(|at| at >= last);
+    let mut wait = patience(&st.store, r, unanswered)?;
+    if reminded && !unanswered {
+        wait += patience(&st.store, r, true)?;
+    }
+    let silent = now_ms() - last >= wait;
+    Ok(if silent { Signs::Silent } else { Signs::Fine })
+}
+
+/// The step that says that a reviewer's brief asked for check-ins. Those from before that weren't asked.
+pub(super) const CHECKS_IN: &str = "checks-in";
+
 /// Look after a session whose branch was just read: `head` is its pushed commit, if any. True when
 /// the session owes work, so that nothing else has to happen with this commit now.
 pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Option<&str>) -> Result<bool> {
@@ -460,7 +554,9 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
     }
     let now = now_ms();
     let spent = t.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a));
-    if now - last < SILENT_MS {
+    // Asked already, and nothing has happened since (the question itself is the last message).
+    let asked = event_at(&st.store, &t.id, "nudged")?.is_some_and(|at| at >= last);
+    if now - last < patience(&st.store, t, asked)? {
         // A branch that had work and is gone was most likely merged.
         let gone = head.is_none() && pushed_at(&st.store, &t.id)?.is_some();
         if owed && !gone && !spent && stopped(&st.store, &t.id)? && successor(&st.store, t)?.is_none() {
@@ -478,8 +574,6 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
         give_up(st, sink, t, "The work it had pushed is no longer on its branch, most likely because it was merged, so Council starts nothing over").await?;
         return Ok(true);
     }
-    // Asked already, and nothing has happened since (the question itself is the last message).
-    let asked = event_at(&st.store, &t.id, "nudged")?.is_some_and(|at| at >= last);
     let stale = !asked && now - last >= STALE_MS;
     if let Some(w) = next.filter(|_| asked || spent || stale) {
         give_up(st, sink, t, &format!("Thread {} \"{}\" continues its work, so Council starts no new session here", w.number, w.title)).await?;
