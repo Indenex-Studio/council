@@ -1095,7 +1095,7 @@ async fn local_events(
                     idle.reset();
                 },
                 _ = tokio::time::sleep_until(heard + LEFT_WORKING), if ctx.left_working() => {
-                    ctx.add("system", "Council", "The coordinator's turn was over, but it still counted as working, so no news reached it. Council put that right.", None, None, None);
+                    ctx.add("system", "Council", "The coordinator still counted as working, although no turn was open and it had been silent for a while. Council gives it its news now.", None, None, None);
                     ctx.set_status("idle", None);
                 },
             }
@@ -3045,7 +3045,7 @@ mod worker_tests {
             local_events(&mut ctx, tokio::io::sink(), stdout, &mut rx, true, || {}).await.unwrap();
             let (before, after, again) = watch.await.unwrap();
             assert_eq!((before.as_str(), after.as_str(), again.as_str()), ("working", if freed { "idle" } else { "working" }, "working"), "{case}");
-            let told = st.store.items(&thread.id, None).unwrap().iter().filter(|i| i.text.contains("Council put that right")).count();
+            let told = st.store.items(&thread.id, None).unwrap().iter().filter(|i| i.text.contains("Council gives it its news now")).count();
             assert_eq!(told, freed as usize, "{case}");
         }
     }

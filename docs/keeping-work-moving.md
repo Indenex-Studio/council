@@ -18,9 +18,13 @@ project chat and in a desktop notification that work has stalled, and why, when 
 
 - news waited for the coordinator, and it neither took any nor did anything. News that waited longer than
   that during a turn is fine as long as the turn shows something; or
-- workers were queued and none started, although Council finds nothing that holds one of them (it then says
-  whether its own queue check, the queue's rules or a launch that never came back is in the way), or although
-  nothing in the project is at work that they could wait for (it then names what holds them).
+- nothing held a queued worker back, and still it didn't start (it then says whether its own queue check, the
+  queue's rules or a launch that never came back is in the way). While other workers start it may only be
+  next in line, so then this takes an hour; or
+- all queued work was held, although neither a worker nor the coordinator was at work that it could wait
+  for (it then names what holds it).
+
+The time counts from when Council first sees this, not from the last start.
 
 A queue that waits for running work, a paused project, a coordinator nobody has used and the time a computer
 slept are no stall. While a stall lasts it is told again every three hours, and its end once. Queued work
@@ -85,7 +89,8 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
   of one that finished was 48.
 - **Reviewers** check in too, under the hash of their thread, because the id signs their verdict. One that
   shows nothing for 75 minutes is asked for its verdict, and 80 minutes later another review takes its place.
-  No measured reviewer gave a verdict later than 74 minutes without being asked. Once reviewers' check-ins are
+  No measured reviewer gave a verdict later than 74 minutes without being asked. One that shows
+  something after it was asked has both waits again. Once reviewers' check-ins are
   known to arrive, the times above hold. One that waits for an answer isn't silent.
 - **No double work.** The new session starts at a new message number, so a finish line or check-in of
   the old one doesn't count. The old one is told to stop. Nobody force-pushes, so neither can overwrite

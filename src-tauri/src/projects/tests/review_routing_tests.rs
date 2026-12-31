@@ -1139,3 +1139,29 @@ async fn a_queued_tester_without_usage_ends_the_two_steps() {
     let rs = council_reviewers(&st, &t);
     assert!(rs.iter().any(|r| r.id != tester.id && r.backend == "codex"), "{rs:?}");
 }
+
+/// Reminded once, it answered with a check-in and went on. It then has the time a working session has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminded_reviewer_that_answered_is_not_retired_after_half_an_hour() {
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    let named = crate::projects::web_watch::public_id(&r);
+    let after = async |minutes: i64| {
+        super::cloud_autopilot_tests::minutes_pass(&st, &r, minutes);
+        st.claude_polls.lock().unwrap().clear();
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+    };
+    let status = || st.store.thread(&r.id).unwrap().status;
+    after(76).await;
+    let asked = fs::read_to_string(d.path().join("followups")).unwrap_or_default().matches("haven't given a verdict").count();
+    assert_eq!((asked, status().as_str()), (1, "cloud_pending"));
+    fs::write(d.path().join("report"), format!("Council-Report: {named} 1 working: running the full proof")).unwrap();
+    after(5).await;
+    assert!(crate::projects::web_watch::last_words(&st.store, &r.id).unwrap().is_some_and(|(_, w)| w.contains("full proof")));
+    after(29).await;
+    assert_eq!(status(), "cloud_pending");
+    after(2).await;
+    assert_eq!(status(), "cloud_pending", "retired 31 minutes after a check-in");
+}

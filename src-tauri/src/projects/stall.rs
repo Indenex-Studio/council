@@ -4,8 +4,8 @@
 //! notices what nobody foresaw. It starts and stops nothing. Two things count as a stall:
 //!
 //! * News waits for the coordinator, and for [`STALL_MS`] it has neither taken any nor done anything.
-//! * Workers are queued and for [`STALL_MS`] none has started, although Council finds nothing that holds
-//!   one of them, or although nothing is at work that they could be waiting for.
+//! * For [`STALL_MS`] nothing holds a queued worker back and it doesn't start ([`IN_LINE_MS`] while
+//!   others start), or all queued work is held although nothing is at work that it could be waiting for.
 //!
 //! A queue that waits for running work is no stall, and neither is a paused project. A line in the chat
 //! is easy to miss, so a stall is told again every [`REPEAT_MS`] while it lasts, and its end once. Queued
@@ -36,8 +36,9 @@ const OLD_MS: i64 = 24 * 60 * 60_000;
 const GAP_MS: i64 = 5 * 60_000;
 /// Finding out why workers wait reads a lot, so it is done at most this often.
 const LOOK_MS: i64 = 5 * 60_000;
-/// Queued workers whose reasons are looked up, and how many of them are named.
-const LOOKED_AT: usize = 8;
+/// While other workers start, a ready one may be next in line this long.
+const IN_LINE_MS: i64 = 60 * 60_000;
+/// How many held workers are named with their reasons.
 const NAMED: usize = 3;
 /// No launch takes this long. One that does isn't work that others wait for.
 const LAUNCH_MS: i64 = 45 * 60_000;
@@ -49,11 +50,22 @@ pub(crate) struct Watch {
     news_since: Option<i64>,
     /// When this stall was told first, and last.
     news_told: Option<(i64, i64)>,
-    queue_since: Option<i64>,
-    queue_told: Option<(i64, i64)>,
+    /// Queued workers that nothing holds back, and since when.
+    ready_since: HashMap<String, i64>,
+    /// Since when all queued work is held although nothing is at work.
+    idle_since: Option<i64>,
+    queue_told: Option<Told>,
     /// Queued workers whose reason was told.
     held_told: HashSet<String>,
     looked: i64,
+}
+
+/// A stalled queue that was told: when first, when last, and the workers that could have started (none
+/// when all were held).
+struct Told {
+    first: i64,
+    last: i64,
+    ready: HashSet<String>,
 }
 
 /// By project.
@@ -76,7 +88,8 @@ pub(super) async fn check(st: &Arc<AppState>, sink: &Sink, now: i64) {
             let mut w = watches(st);
             let w = w.entry(p.id.clone()).or_default();
             if now - w.seen > GAP_MS {
-                (w.news_since, w.queue_since) = (None, None);
+                (w.news_since, w.idle_since) = (None, None);
+                w.ready_since.clear();
             }
             w.seen = now;
         }
@@ -167,41 +180,74 @@ fn queued(store: &Store, project: &str) -> Result<(Vec<String>, i64, i64)> {
 
 async fn queue(st: &Arc<AppState>, sink: &Sink, project: &str, seat: Option<&Thread>, now: i64) -> Result<()> {
     let (ids, here, any) = queued(&st.store, project)?;
-    let (over, since) = {
+    let (over, look) = {
         let mut w = watches(st);
         let w = w.entry(project.to_string()).or_default();
-        let over = w.queue_told.is_some_and(|(at, _)| here > at);
-        if over || ids.is_empty() {
+        w.ready_since.retain(|id, _| ids.contains(id));
+        w.held_told.retain(|id| ids.contains(id));
+        // Over once every worker that was told of has left the queue, or, when all were held, once one starts.
+        let gone = |t: &Told| if t.ready.is_empty() { here > t.first } else { !t.ready.iter().any(|id| ids.contains(id)) };
+        let over = w.queue_told.as_ref().is_some_and(|t| gone(t) && here > t.first);
+        if over || ids.is_empty() || w.queue_told.as_ref().is_some_and(gone) {
             w.queue_told = None;
         }
-        w.held_told.retain(|id| ids.contains(id));
-        w.queue_since = (!ids.is_empty()).then(|| w.queue_since.unwrap_or(now).max(here));
-        let since = w.queue_since.filter(|at| now - at >= STALL_MS && now - w.looked >= LOOK_MS && w.queue_told.is_none_or(|(_, last)| now - last >= REPEAT_MS));
-        if since.is_some() {
+        if ids.is_empty() {
+            w.idle_since = None;
+        }
+        let look = !ids.is_empty() && now - w.looked >= LOOK_MS;
+        if look {
             w.looked = now;
         }
-        (over, since)
+        (over, look)
     };
     if let (true, Some(c)) = (over, seat) {
         note(st, sink, &c.id, "Queued work is starting again.");
     }
-    let Some(since) = since else { return Ok(()) };
+    if !look {
+        return Ok(());
+    }
     let count = ids.len();
-    let (state, id) = (st.clone(), project.to_string());
-    let running: Vec<String> = st.workers.lock().await.keys().cloned().collect();
-    // Launches go out one at a time for all projects, so another one's may be next in line.
-    let others_start = now - any < STALL_MS;
-    let Some((why, held)) = tokio::task::spawn_blocking(move || reasons(&state, &id, &ids, &running, others_start, now)).await?? else { return Ok(()) };
-    if let Some(w) = watches(st).get_mut(project) {
-        if !held.is_empty() && held.iter().all(|id| w.held_told.contains(id)) {
+    let (state, id, seat_id) = (st.clone(), project.to_string(), seat.map(|c| c.id.clone()));
+    let Look { ready, held, busy } = tokio::task::spawn_blocking(move || look_at(&state, &id, &ids, seat_id.as_deref(), now)).await??;
+    // Each clock starts when Council first sees the condition itself, not when work last started.
+    let (stuck, idle, since) = {
+        let mut w = watches(st);
+        let w = w.entry(project.to_string()).or_default();
+        w.ready_since.retain(|id, _| ready.iter().any(|t| t.id == *id));
+        for t in &ready {
+            w.ready_since.entry(t.id.clone()).or_insert(now);
+        }
+        let idle = ready.is_empty() && !held.is_empty() && !busy;
+        w.idle_since = idle.then(|| w.idle_since.unwrap_or(now));
+        // Launches go out one at a time for all projects, so others may be next in line, but not for ever.
+        let wait = if now - any < STALL_MS { IN_LINE_MS } else { STALL_MS };
+        let stuck: Vec<Thread> = ready.into_iter().filter(|t| w.ready_since.get(&t.id).is_some_and(|at| now - at >= wait)).collect();
+        let since = stuck.iter().filter_map(|t| w.ready_since.get(&t.id)).min().copied().or(w.idle_since).unwrap_or(now);
+        let idle = w.idle_since.is_some_and(|at| now - at >= STALL_MS) && held.iter().any(|(t, _)| !w.held_told.contains(&t.id));
+        let again = w.queue_told.as_ref().is_none_or(|t| t.ready.is_empty() || now - t.last >= REPEAT_MS);
+        let stuck = if again { stuck } else { vec![] };
+        if stuck.is_empty() && !idle {
             return Ok(());
         }
-        w.held_told.extend(held);
-        w.queue_told = Some((w.queue_told.map_or(now, |(first, _)| first), now));
-    }
-    let text = format!(
-        "Work has stalled: {} to start, and none has started for {} minutes. {why}",
-        if count == 1 { "a worker waits".into() } else { format!("{count} workers wait") }, (now - since) / 60_000);
+        let first = w.queue_told.as_ref().map_or(now, |t| t.first);
+        w.queue_told = Some(Told { first, last: now, ready: stuck.iter().map(|t| t.id.clone()).collect() });
+        if stuck.is_empty() {
+            w.held_told.extend(held.iter().map(|(t, _)| t.id.clone()));
+        }
+        (stuck, idle, since)
+    };
+    let waits = if count == 1 { "a worker waits".into() } else { format!("{count} workers wait") };
+    let minutes = (now - since) / 60_000;
+    let text = if stuck.is_empty() {
+        debug_assert!(idle);
+        format!("Work has stalled: {waits} to start. Nothing has been at work for {minutes} minutes that they could be waiting for. {}", why_held(&held, count))
+    } else {
+        let running: Vec<String> = st.workers.lock().await.keys().cloned().collect();
+        let names = list(stuck.iter().map(|t| format!("T{}", t.number)).collect());
+        let state = st.clone();
+        let why = tokio::task::spawn_blocking(move || obstacle(&state, &stuck, &running, now)).await?;
+        format!("Work has stalled: {waits} to start. For {minutes} minutes Council has found nothing that holds {names} back. {why}")
+    };
     say(st, sink, seat, &text);
     if seat.is_some() {
         coordinator::hold_plain(st, project, format!("[Council] {text}\nThe user was told too. Settle what you can yourself, and don't repeat this to them."));
@@ -209,9 +255,16 @@ async fn queue(st: &Arc<AppState>, sink: &Sink, project: &str, seat: Option<&Thr
     Ok(())
 }
 
-/// Why nothing starts, or None when this is no stall after all. With it the workers that something
-/// known holds back.
-fn reasons(st: &AppState, project: &str, ids: &[String], running: &[String], others_start: bool, now: i64) -> Result<Option<(String, Vec<String>)>> {
+/// The queue as one look finds it.
+struct Look {
+    /// Nothing holds these back.
+    ready: Vec<Thread>,
+    held: Vec<(Thread, String)>,
+    /// Something is at work that the held ones could be waiting for.
+    busy: bool,
+}
+
+fn look_at(st: &AppState, project: &str, ids: &[String], seat: Option<&str>, now: i64) -> Result<Look> {
     let numbers: Vec<(String, i64)> = {
         let c = st.store.conn();
         let mut q = c.prepare("SELECT id,number FROM threads WHERE project_id=?1")?;
@@ -220,36 +273,41 @@ fn reasons(st: &AppState, project: &str, ids: &[String], running: &[String], oth
     };
     let numbers: HashMap<&str, i64> = numbers.iter().map(|(id, n)| (id.as_str(), *n)).collect();
     let (mut ready, mut held) = (vec![], vec![]);
-    for id in ids.iter().take(LOOKED_AT) {
+    for id in ids {
         let t = st.store.thread(id)?;
         if t.status != "queued" {
-            return Ok(None); // It moves.
+            continue; // It moves.
         }
         match overview::held_by(st, &t, &numbers) {
             Some(why) => held.push((t, why)),
             None => ready.push(t),
         }
     }
-    if !ready.is_empty() && !others_start {
-        let names = list(ready.iter().map(|t| format!("T{}", t.number)).collect());
-        return Ok(Some((format!("Council finds nothing that holds {names} back. {}", obstacle(st, &ready, running, now)), vec![])));
-    }
-    // What they wait for is under way, or another project's launches are.
-    if held.is_empty() || !ready.is_empty() || at_work(st, project, now)? {
-        return Ok(None);
-    }
     // A slot of this computer is only taken while other workers use it.
     held.retain(|(_, why)| !why.contains("local worker slot"));
-    if held.is_empty() {
-        return Ok(None);
-    }
-    let more = ids.len().saturating_sub(NAMED.min(held.len()));
+    let busy = at_work(st, project, now)? || match seat {
+        Some(id) => coordinating(st, &st.store.thread(id)?, now)?,
+        None => false,
+    };
+    Ok(Look { ready, held, busy })
+}
+
+/// The coordinator settles what others wait for. One that shows nothing for long doesn't count.
+fn coordinating(st: &AppState, c: &Thread, now: i64) -> Result<bool> {
+    Ok(match c.status.as_str() {
+        "waiting_for_you" => true, // The user has its card.
+        s if status::RUNNING.contains(&s) => now - last_sign(&st.store, &c.id)? < STALL_MS,
+        _ => false,
+    })
+}
+
+fn why_held(held: &[(Thread, String)], count: usize) -> String {
     let mut said: Vec<String> = held.iter().take(NAMED).map(|(t, why)| format!("T{} \"{}\": {}.", t.number, short(&t.title, 80), short(why, 300))).collect();
+    let more = count.saturating_sub(said.len());
     if more > 0 {
         said.push(format!("The Queue shows why the other {more} wait."));
     }
-    let ids = held.into_iter().map(|(t, _)| t.id).collect();
-    Ok(Some((format!("Nothing is at work that they could be waiting for. {}", said.join(" ")), ids)))
+    said.join(" ")
 }
 
 fn list(mut names: Vec<String>) -> String {

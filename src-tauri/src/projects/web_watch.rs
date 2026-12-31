@@ -502,14 +502,20 @@ pub(super) enum Signs {
     Fine,
 }
 
-/// Read a reviewer's check-ins. `asked`: it was reminded already.
-pub(super) async fn reviewer_signs(st: &Arc<AppState>, sink: &Sink, r: &Thread, asked: bool) -> Result<Signs> {
+/// Read a reviewer's check-ins. It is `reminded` only once. If it showed something after that, or was sent
+/// something, it has both waits again: the one before a reminder and the one after.
+pub(super) async fn reviewer_signs(st: &Arc<AppState>, sink: &Sink, r: &Thread, reminded: bool) -> Result<Signs> {
     listen(st, sink, r).await?;
     let last = last_event(&st.store, r)?;
     if last_report(&st.store, &r.id)?.is_some_and(|(at, w)| w.waiting && at >= last) {
         return Ok(Signs::Waiting);
     }
-    let silent = now_ms() - last >= patience(&st.store, r, asked)?;
+    let unanswered = reminded && event_at(&st.store, &r.id, "nudged")?.is_some_and(|at| at >= last);
+    let mut wait = patience(&st.store, r, unanswered)?;
+    if reminded && !unanswered {
+        wait += patience(&st.store, r, true)?;
+    }
+    let silent = now_ms() - last >= wait;
     Ok(if silent { Signs::Silent } else { Signs::Fine })
 }
 

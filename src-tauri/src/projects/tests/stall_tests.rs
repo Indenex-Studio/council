@@ -139,10 +139,12 @@ async fn held_work_is_told_once_and_only_when_nothing_is_at_work() {
     // Every place is free, but the project allows none.
     crate::orchestration::ipc::set_state(&s.st, json!({"scope":"project","project_id":s.t.project_id,"policy":{"max_parallel":0}})).unwrap();
     s.status(&s.t, "done");
-    s.pass(8).await;
-    assert_eq!((s.said("Nothing is at work"), s.said(&format!("T{} \"Next\": New work is paused", w.number))), (1, 1), "{}", s.dump());
+    s.pass(16).await;
+    assert_eq!(s.said(STALLED), 0, "the work has only just ended");
+    s.pass(16).await;
+    assert_eq!((s.said("Nothing has been at work"), s.said(&format!("T{} \"Next\": New work is paused", w.number))), (1, 1), "{}", s.dump());
     s.pass(400).await;
-    assert_eq!(s.said("Nothing is at work"), 1, "the reason is known by now");
+    assert_eq!(s.said("Nothing has been at work"), 1, "the reason is known by now");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -163,4 +165,73 @@ async fn work_lost_at_codex_is_left_alone_for_two_hours_and_then_told_once() {
     }
     let notes: i64 = st.store.conn().query_row("SELECT count(*) FROM coordinator_notes WHERE instr(text,'lost its connection to Codex')>0", [], |r| r.get(0)).unwrap();
     assert_eq!(notes, 1);
+}
+
+fn redo(s: &Stall, t: &Thread, task: serde_json::Value) {
+    s.st.store.conn().execute("DELETE FROM orchestration_tasks WHERE id=?1", [&t.id]).unwrap();
+    crate::orchestration::dispatch::attach(&s.st.store, t, &task).unwrap();
+}
+
+/// Work was under way for an hour and ended 30 seconds ago. Nothing has stood still for 20 minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_alarm_seconds_after_running_work_ended() {
+    let mut s = project().await;
+    s.queued();
+    crate::orchestration::ipc::set_state(&s.st, json!({"scope":"project","project_id":s.t.project_id,"policy":{"max_parallel":1}})).unwrap();
+    s.pass(60).await;
+    assert_eq!(s.said(STALLED), 0);
+    s.now += 4 * MIN + MIN / 2;
+    s.status(&s.t, "done");
+    s.now += MIN / 2;
+    // The first look after it: the heartbeat looks every 30 seconds.
+    stall::check(&s.st, &s.sink, s.now).await;
+    assert_eq!(s.said(STALLED), 0, "{}", s.dump());
+}
+
+/// The same, but what is queued waits for the result, which the coordinator is accepting now.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_alarm_while_the_coordinator_settles_the_result() {
+    let mut s = project().await;
+    let w = s.queued();
+    redo(&s, &w, json!({"files": ["docs/next.md"], "dependencies": [s.t.id]}));
+    s.status(&s.seat, "working");
+    s.pass(60).await;
+    assert_eq!(s.said(STALLED), 0, "{}", s.dump());
+    s.status(&s.t, "idle"); // ended its turn, result not accepted yet
+    s.now += 5 * MIN;
+    s.does_something();
+    stall::check(&s.st, &s.sink, s.now).await;
+    assert_eq!(s.said(STALLED), 0, "{}", s.dump());
+}
+
+/// Another project starts a worker every 15 minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_busy_project_does_not_hide_a_stall() {
+    let mut s = project().await;
+    s.queued();
+    let other = s.st.store.create_project(&crate::store::ProjectInput { name: "Other".into(), short: "oth".into(), ..Default::default() }).unwrap();
+    for _ in 0..24 {
+        let o = s.st.store.create_thread(&other.id, "Other", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        s.st.store.conn().execute("UPDATE threads SET status='done', started_at=?2 WHERE id=?1", rusqlite::params![o.id, s.now]).unwrap();
+        s.pass(15).await;
+    }
+    assert!(s.said(STALLED) > 0, "six hours, untold: {}", s.dump());
+}
+
+/// Eight older workers wait for good reason. The ninth is ready and never starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_worker_behind_eight_held_ones_is_told() {
+    let mut s = project().await;
+    redo(&s, &s.t, json!({"files": ["art"]}));
+    for _ in 0..8 {
+        let h = queued_behind(&s.st, &s.t);
+        redo(&s, &h, json!({"files": ["docs/next.md"], "dependencies": [s.t.id]}));
+    }
+    let w = queued_behind(&s.st, &s.t);
+    s.st.store.conn().execute("UPDATE threads SET account_id=?1 WHERE status='queued'", [&s.t.account_id]).unwrap();
+    redo(&s, &w, json!({"files": ["src/free.rs"]}));
+    let w = s.st.store.thread(&w.id).unwrap();
+    assert!(crate::projects::queue::waiting_for(&s.st, &w).is_none(), "{:?}", crate::projects::queue::waiting_for(&s.st, &w));
+    s.pass(360).await;
+    assert!(s.said(STALLED) > 0, "six hours, untold: {}", s.dump());
 }

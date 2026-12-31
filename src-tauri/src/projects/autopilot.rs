@@ -3550,8 +3550,8 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     }
     // A review only reads, and a reviewer that is at work says so. So its silence counts much sooner
     // than `CLAUDE_SILENT_MS`, unless its check-ins can't be read.
-    let asked = completed_at(st, &r.id, "", "remind").is_some();
-    let signs = super::web_watch::reviewer_signs(st, sink, r, asked).await.unwrap_or_else(|e| {
+    let reminded = completed_at(st, &r.id, "", "remind").is_some();
+    let signs = super::web_watch::reviewer_signs(st, sink, r, reminded).await.unwrap_or_else(|e| {
         eprintln!("council: couldn't read the check-ins of thread {}: {e:#}", r.number);
         Signs::Fine
     });
@@ -3568,6 +3568,7 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         let text = format!("{}You haven't given a verdict that counts yet. Finish the review and push it as described in your task.", missing(st, r));
         send_step(st, sink, &r.id, &text, || release(st, &r.id, "", "remind")).await?;
         complete(st, &r.id, "", "remind");
+        web_session_event(&st.store, &r.id, "nudged")?;
     } else if completed_at(st, &r.id, "", "remind").is_some() && claim(st, &r.id, "", "silent", None)? {
         if !super::mark_done_if(st, sink, r).await? {
             release(st, &r.id, "", "silent");
