@@ -1622,7 +1622,7 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
 
 /// Start `count` reviewers of this head, while `live` review slots are taken there. `asked`: the
 /// coordinator already sent this commit for review, so the worker's own finish isn't waited for.
-async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, count: usize, live: usize, asked: bool) -> Result<()> {
+pub(super) async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, count: usize, live: usize, asked: bool) -> Result<()> {
     let project = st.store.project(&t.project_id)?;
     let used: Vec<String> = history(st, &t.id)?
         .into_iter()
@@ -1716,12 +1716,12 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
     }
     let mut slots = (1..).map(|n| format!("review:{n}")).filter(|a| !taken.contains(a));
     let owned = delivery::enrolled(&st.store, &t.id)?;
-    // Before its first reviewer starts, so an exit in between can't leave that one's pass to count alone.
-    if place == Place::CloudBeforeCodex {
-        split_review::begin(st, &t.id, head)?;
-    }
+    // Marks the commit right before its tester is recorded or started, so an exit in between can't leave
+    // that one's pass to count alone. Never sooner: a mark without a tester discounts everybody's review.
+    let mark = || if place == Place::CloudBeforeCodex { split_review::begin(st, &t.id, head) } else { Ok(()) };
+    let need = if place == Place::CloudBeforeCodex { 2 } else { required(st, t, head) };
     let picked: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
-    let mut rounds = if owned { delivery::plan_rounds(&st.store, t, head, required(st, t, head), &picked)?.into_iter() } else { vec![].into_iter() };
+    let mut rounds = if owned { delivery::plan_rounds(&st.store, t, head, need, &picked)?.into_iter() } else { vec![].into_iter() };
     for account in accounts {
         let round = rounds.next();
         let action = slots.next().context("No review slot")?;
@@ -1737,9 +1737,16 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
             release(st, &t.id, head, &action);
             return Ok(());
         }
+        // What this pass decided on may be old by now: another pass can have ended the two steps, a
+        // verdict can have arrived, or the coordinator can have started its own review meanwhile.
+        if !still_owed(st, t, head, owned && !asked)? {
+            release(st, &t.id, head, &action);
+            return Ok(());
+        }
         // A launch that got as far as creating its reviewer before an exit is adopted,
         // never started twice.
         if let Some(orphan) = orphan_reviewer(st, t, head)? {
+            mark()?;
             record_reviewer(st, &t.id, head, &action, &orphan, &place);
             complete(st, &t.id, head, &action);
             continue;
@@ -1748,6 +1755,7 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
             release(st, &t.id, head, &action);
             return Ok(());
         }
+        mark()?;
         match start_reviewer(st, sink, project, t, head, &account, &place, round.as_ref()).await {
             Ok(reviewer) => {
                 record_reviewer(st, &t.id, head, &action, &reviewer.id, &place);
@@ -1772,6 +1780,19 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
         }
     }
     Ok(())
+}
+
+/// Whether this commit still needs another review, by what is recorded now. The caller holds a review
+/// slot, so no other pass starts one meanwhile. `beside`: a review the coordinator started also counts.
+fn still_owed(st: &AppState, t: &Thread, head: &str, beside: bool) -> Result<bool> {
+    let given = verdicts(&st.store.items(&t.id, None)?);
+    let mut latest = std::collections::HashMap::new();
+    for v in given.iter().filter(|v| v.sha == head) {
+        latest.insert(v.by_thread.as_str(), v.passed);
+    }
+    Ok(!latest.values().any(|passed| !passed)
+        && counted(st, t, head, &given) < required(st, t, head)
+        && !(beside && asked_live(st, &t.id, head, &given, &[])? > 0))
 }
 
 /// The slot's reviewer, and that it is the one who tests, in one write: an exit can't leave the first
