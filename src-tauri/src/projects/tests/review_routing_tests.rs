@@ -779,17 +779,23 @@ async fn a_pass_that_decided_before_the_review_was_complete_starts_no_other() {
     assert!(!autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action == "review:2"), "its slot is free again");
 }
 
-/// The coordinator starts its own review while a pass that found none is on its way to start one.
+/// The coordinator starts its own review while a pass that found none is on its way to start one. Only
+/// that review runs, and its pass is enough, as if the late pass had never come.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pass_starts_no_review_beside_one_the_coordinator_just_started() {
-    let (_d, st, t, head) = two_steps().await;
+    let (d, st, t, head) = two_steps().await;
     st.store.conn().execute("INSERT INTO deliveries(thread_id,created_at) VALUES(?1,1)", [&t.id]).unwrap();
     crate::projects::delivery::mark_ready(&st.store, &t, &head, "the test").unwrap();
-    let (r, row) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
-    st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&r.id]).unwrap();
+    let (r, row) = spawn(&st, &t, review(&t, json!({"backend":"claude"}))).await.unwrap();
+    assert!(r.cloud && r.backend == "claude" && r.status == "cloud_pending", "{row}");
     autopilot::start_reviews(&st, &st.sink(), &t, &head, 1, 0, false).await.unwrap();
-    assert_eq!(council_reviewers(&st, &t).len(), 0, "{row} {:?}", autopilot::history(&st, &t.id));
-    stop_and_wait(&st, &r.id).await;
+    assert_eq!(council_reviewers(&st, &t).len(), 0, "{:?}", autopilot::history(&st, &t.id));
+    assert!(!split_review::active(&st, &t.id, &head), "no tester started, so nobody waits for one");
+
+    tested(&d, &st, &r, &head, "PASS").await;
+    settle(&st, &t).await;
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "done", "{:?}", autopilot::history(&st, &t.id));
+    assert_eq!(council_reviewers(&st, &t).len(), 0, "{:?}", autopilot::history(&st, &t.id));
 }
 
 /// A Codex that ends without a verdict gets one more try, then the first review counts alone.
