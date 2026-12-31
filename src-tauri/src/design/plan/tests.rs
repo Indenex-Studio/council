@@ -39,7 +39,7 @@ elif what == 'project-item-edit': s['board'][flag('--id')[5:]] = flag('--single-
 elif what == 'pr-view': print(json.dumps({'state': s['pulls'][a[2].split('/')[-1]], 'url': a[2]}))
 elif what == 'api-graphql' and any('CLOSED_EVENT' in x for x in a):
     n = [x for x in a if x.startswith('number=')][0][7:]
-    print(json.dumps({'data': {'repository': {'issue': {'timelineItems': {'nodes': [{'closer': None if s['issues'][n].get('by_hand') else {'__typename': 'PullRequest'}}]}}}}}))
+    print(json.dumps({'data': {'repository': {'issue': {'timelineItems': {'nodes': [{'closer': {'__typename': s['issues'][n].get('closer', 'PullRequest')} if s['issues'][n].get('closer', 'PullRequest') else None}]}}}}}))
 elif what == 'api-graphql':
     nodes = [{'id': 'PVTI_' + n, 'type': 'ISSUE', 'updatedAt': '2026-12-17T00:00:00Z', 'status': {'name': c, 'optionId': c} if c else None,
         'content': {'__typename': 'Issue' if n in s['issues'] else 'PullRequest', 'number': int(n), 'title': s['issues'].get(n, {}).get('title', 'PR'), 'state': s['issues'].get(n, {}).get('state', 'OPEN'), 'url': R + ('issues/' if n in s['issues'] else 'pull/') + n,
@@ -1009,6 +1009,110 @@ fn an_interrupted_upgrade_goes_on() {
     }
 }
 
+/// GitHub closes an issue: for a person (null), a board or a pull request. Its own automation may move the card too.
+fn shut(f: &Fix, n: i64, closer: Value, column: Option<&str>) {
+    f.change(|v| { v["issues"][n.to_string()]["state"] = json!("CLOSED"); v["issues"][n.to_string()]["closer"] = closer; if let Some(c) = column { v["board"][n.to_string()] = json!(c); } });
+}
+
+#[tokio::test]
+async fn a_whole_with_a_card_made_on_github_goes_back() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let whole = f.feature().await;
+    f.change(|v| { v["issues"]["8"] = json!({"title": "By hand", "body": "", "labels": [], "parent": whole}); v["board"]["8"] = json!("Todo"); });
+    f.built(whole, 51, "OPEN").await;
+    f.pass().await;
+    f.change(|v| v["pulls"]["51"] = json!("MERGED"));
+    shut(&f, whole, json!("PullRequest"), Some("Done"));
+    for _ in 0..4 {
+        f.pass().await;
+        assert_ne!(f.card(whole).await.lane, Some("done"));
+    }
+    assert!(f.card(whole).await.open && f.calls("issue-reopen") == 1);
+}
+
+#[tokio::test]
+async fn a_merge_that_closes_the_middle_card_leaves_the_top_one() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let top = f.feature().await;
+    let mid = f.piece("Mid", top).await;
+    f.built(mid, 51, "OPEN").await;
+    f.pass().await;
+    f.piece("Low", mid).await;
+    f.pass().await;
+    f.change(|v| v["pulls"]["51"] = json!("MERGED"));
+    shut(&f, mid, json!("PullRequest"), Some("Done"));
+    for _ in 0..3 {
+        f.pass().await;
+        for n in [mid, top] { let c = f.card(n).await; assert!(c.lane != Some("done") && c.open, "{n}"); }
+    }
+}
+
+/// GitHub's own automation is a moment behind: Council reads the board after the closing and before the move.
+#[tokio::test]
+async fn a_late_move_by_github_is_undone_once() {
+    let f = fix(&FOUR);
+    f.on().await;
+    let whole = f.feature().await;
+    f.piece("Nets", whole).await;
+    f.built(whole, 51, "OPEN").await;
+    f.pass().await;
+    f.change(|v| v["pulls"]["51"] = json!("MERGED"));
+    shut(&f, whole, json!("PullRequest"), None);
+    f.pass().await;
+    f.change(|v| v["board"][whole.to_string()] = json!("Done"));
+    // The very next pass reads the board, however new the last answer is.
+    sync::keep(&f.st, &f.p).await.unwrap();
+    assert_eq!(f.card(whole).await.lane, Some("progress"));
+    // A second merge closes it again, and that is undone too.
+    shut(&f, whole, json!("Commit"), None);
+    f.pass().await;
+    f.pass().await;
+    assert_eq!((f.card(whole).await.open, f.calls("issue-reopen")), (true, 2));
+    // Later moves on GitHub are a person's.
+    f.pass().await;
+    f.change(|v| v["board"][whole.to_string()] = json!("Done"));
+    f.pass().await;
+    assert_eq!(f.card(whole).await.lane, Some("done"));
+}
+
+#[tokio::test]
+async fn an_issue_that_a_person_or_a_board_closed_isnt_opened() {
+    for column in [None, Some("Done")] {
+        for closer in [Value::Null, json!("ProjectV2")] {
+            let f = fix(&FOUR);
+            f.on().await;
+            let whole = f.feature().await;
+            let a = f.piece("Nets", whole).await;
+            let w = f.worker("Nets", Some(a), "edit_in_worktree");
+            f.is(&w, "working");
+            f.pass().await;
+            for n in [whole, a] { shut(&f, n, closer.clone(), column); }
+            for _ in 0..3 { f.pass().await; }
+            assert_eq!(f.calls("issue-reopen"), 0);
+            // The person opens it, and a merge closes it later.
+            f.change(|v| v["issues"][whole.to_string()]["state"] = json!("OPEN"));
+            f.pass().await;
+            shut(&f, whole, json!("PullRequest"), None);
+            f.pass().await;
+            assert_eq!((f.card(whole).await.open, f.calls("issue-reopen")), (true, 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_closed_card_that_council_never_moved_stays_so() {
+    let f = fix(&FOUR);
+    f.change(|v| { v["issues"]["8"] = json!({"title": "Old piece", "body": "", "labels": [], "parent": 7}); v["board"]["8"] = json!("Todo"); });
+    f.on().await;
+    f.pass().await;
+    row_of(&f.st, &place(&f.st, &f.p).unwrap(), 7, "Old idea").unwrap();
+    shut(&f, 7, json!("PullRequest"), Some("Done"));
+    for _ in 0..3 { f.pass().await; }
+    assert_eq!((f.calls("issue-reopen"), f.calls("issue-close"), f.calls("project-item-edit")), (0, 0, 0));
+}
+
 #[tokio::test]
 async fn what_a_person_closed_or_completed_stays_so() {
     let f = fix(&FOUR);
@@ -1019,7 +1123,7 @@ async fn what_a_person_closed_or_completed_stays_so() {
     f.is(&w, "working");
     f.pass().await;
     // The whole was called off on GitHub, while work goes on.
-    f.change(|v| { v["issues"][whole.to_string()]["state"] = json!("CLOSED"); v["issues"][whole.to_string()]["by_hand"] = json!(true); });
+    shut(&f, whole, Value::Null, None);
     for _ in 0..3 { f.pass().await; }
     assert_eq!((f.calls("issue-reopen"), f.gh()["issues"][whole.to_string()]["state"].as_str()), (0, Some("CLOSED")));
     f.change(|v| v["issues"][whole.to_string()]["state"] = json!("OPEN"));

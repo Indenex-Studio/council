@@ -138,7 +138,8 @@ async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
     // board said within the last minute, and completed only on what it says now: it may have got a card in it.
     let before = b.as_ref().map(|b| cards_in(b, &rows)).unwrap_or_default();
     let to_move = |n: i64, lane: &str| !rows.iter().any(|r| r.number == Some(n) && (r.seen.as_deref() == Some(lane) || r.retry_at > now_ms()));
-    let mut age = 10 * MINUTE;
+    let reopened = rows.iter().any(|r| r.closed == Some(REOPENED) && r.retry_at <= now_ms());
+    let mut age = if reopened { 0 } else { 10 * MINUTE };
     for d in &due {
         if let Some(Some((lane, _))) = said.get(&d.number).filter(|_| !unfinished_in(&before, d.number)) {
             if to_move(d.number, lane) {
@@ -190,6 +191,9 @@ async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
     Ok(moved)
 }
 
+/// In `closed`: Council opened the issue in the last pass, after a merge had closed it too early.
+const REOPENED: i64 = 3;
+
 /// A pull request that says "Closes #n" closes the issue at its merge, also while others are still at that card or
 /// at cards in it. Such an issue is opened again, and its card goes back to where the work stands. One that a person
 /// closed stays closed.
@@ -200,36 +204,45 @@ async fn undo_closing(st: &AppState, p: &Place, board: &mut Board, rows: &[Row],
         let c = board.cards[i].clone();
         let Some(r) = rows.iter().find(|r| r.number.is_some() && r.number == c.number).filter(|_| c.kind == "issue" && in_repo(&c, &p.repo)) else { continue };
         let number = r.number.context("No issue")?;
-        if c.state != "CLOSED" {
-            if r.closed == Some(2) {
-                st.store.conn().execute("UPDATE plan_cards SET closed=NULL WHERE id=?1", [&r.id])?;
-            }
-            continue;
+        let shut = c.state == "CLOSED";
+        if !shut && r.closed == Some(2) {
+            st.store.conn().execute("UPDATE plan_cards SET closed=NULL WHERE id=?1", [&r.id])?;
         }
+        // Council opened it in the last pass. GitHub's own move to the last column may have come only after that.
+        let late = !shut && r.closed == Some(REOPENED);
         let goes_on = open.contains_key(&number) || cards.get(&number).is_some_and(|c| c.iter().any(|l| *l != Some(lanes::DONE)));
         // Council never moved it, or it was completed here, by Council or by hand: `issues` looks after those.
-        if !goes_on || r.seen.is_none() || r.closed.is_some() || r.lane.as_deref() == Some(lanes::DONE) || r.retry_at > now_ms() || !ours(r, &c, cards) {
+        let leave = !goes_on || r.seen.is_none() || r.lane.as_deref() == Some(lanes::DONE) || !ours(r, &c, cards);
+        if r.retry_at > now_ms() || !(late || (shut && !leave && matches!(r.closed, None | Some(REOPENED)))) {
             continue;
         }
         let done = async {
-            if !github::closed_by_code(st, &p.repo, number).await? {
+            if shut && !github::closed_by_code(st, &p.repo, number).await? {
                 st.store.conn().execute("UPDATE plan_cards SET closed=2 WHERE id=?1", [&r.id])?;
                 return anyhow::Ok(false);
             }
-            p.going(st)?;
-            github::reopen_issue(st, &p.repo, number).await?;
-            Ok(true)
+            // GitHub may have moved it to its last column too. It goes back before the issue is opened: while that is
+            // closed, a failure here is tried again.
+            let back = !leave && stands(Some(r), &c, &columns).0 == Some(lanes::DONE);
+            if back {
+                let lane = LANES.into_iter().find(|l| r.seen.as_deref() == Some(*l)).unwrap_or(lanes::PROGRESS);
+                put(st, p, board, r, if lane == lanes::DONE { lanes::PROGRESS } else { lane }, &r.reason, "Council").await?;
+            }
+            if shut {
+                p.going(st)?;
+                github::reopen_issue(st, &p.repo, number).await?;
+            }
+            st.store.conn().execute("UPDATE plan_cards SET closed=?2 WHERE id=?1", params![r.id, shut.then_some(REOPENED)])?;
+            Ok(back || shut)
         };
         match done.await {
             Ok(false) => {}
             Ok(true) => {
-                board.cards[i].state = "OPEN".into();
-                remember(st, &p.project.id, board, &board.cards[i])?;
-                // GitHub may have moved it to its last column too. Then it isn't where Council saw it last.
-                if stands(Some(r), &c, &columns).0 == Some(lanes::DONE) {
-                    st.store.conn().execute("UPDATE plan_cards SET seen=NULL WHERE id=?1", [&r.id])?;
+                if shut {
+                    board.cards[i].state = "OPEN".into();
+                    remember(st, &p.project.id, board, &board.cards[i])?;
+                    log(st, &p.project.id, Some(number), &c.title, "Issue opened again", "A merge closed it, and there is more to do", "Council")?;
                 }
-                log(st, &p.project.id, Some(number), &c.title, "Issue opened again", "A merge closed it, and there is more to do", "Council")?;
                 any = true;
             }
             Err(e) if stops_all(&e) || crate::projects::pause::caused(&e) => return Err(e),

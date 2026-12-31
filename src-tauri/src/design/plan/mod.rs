@@ -170,7 +170,7 @@ struct Row {
     /// The card it still has to be put into on GitHub. Once it is, GitHub knows.
     under: Option<i64>,
     /// Its issue on GitHub: 0 to be closed with the card, 1 closed by Council, 2 closed by a person, who meant it.
-    /// None: nothing to do.
+    /// 3 opened again by Council in the last pass. None: nothing to do.
     closed: Option<i64>,
     /// It is a pull request, not an issue.
     pull: bool,
