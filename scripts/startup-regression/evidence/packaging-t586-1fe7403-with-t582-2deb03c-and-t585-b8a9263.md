@@ -6,10 +6,10 @@ Limits: open 30 s, fail 150 s. Real distrobox script: no. Real failure window pr
 
 | Scenario | Result | Seconds | Notes and failed checks |
 |---|---|---|---|
-| first_install_then_menu_entry | PASS | 17.1 |  |
-| old_entry_is_replaced_once | PASS | 18.3 |  |
-| old_program_is_replaced_while_it_is_open | PASS | 14.9 |  |
-| entry_is_regenerated_after_an_update | PASS | 14.8 |  |
-| a_refused_download_changes_nothing | PASS | 11.3 |  |
-| launcher_is_put_back_by_installing_again | PASS | 16.6 |  |
-| own_menu_entry_is_kept | PASS | 18.0 |  |
+| first_install_then_menu_entry | PASS | 19.4 |  |
+| old_entry_is_replaced_once | PASS | 19.8 |  |
+| old_program_is_replaced_while_it_is_open | PASS | 17.3 |  |
+| entry_is_regenerated_after_an_update | PASS | 16.8 |  |
+| a_refused_download_changes_nothing | PASS | 13.6 |  |
+| launcher_is_put_back_by_installing_again | PASS | 18.6 |  |
+| own_menu_entry_is_kept | PASS | 19.5 |  |

@@ -6,11 +6,11 @@ Limits: open 12 s, fail 12 s. Real distrobox script: yes. Real failure window pr
 
 | Scenario | Result | Seconds | Notes and failed checks |
 |---|---|---|---|
-| already_running | PASS | 4.5 | opened after 0.54 s |
-| cold_after_reboot | PASS | 6.5 | opened after 2.72 s |
-| delayed_setup | PASS | 13.3 | opened after 9.52 s |
-| setup_marker_missing | FAIL | 24.2 | opened after None s; **Council opens**; **launcher ends**; **no leftover processes** |
+| already_running | PASS | 4.3 | opened after 0.37 s |
+| cold_after_reboot | PASS | 6.3 | opened after 2.58 s |
+| delayed_setup | PASS | 13.3 | opened after 9.57 s |
+| setup_marker_missing | FAIL | 24.1 | opened after None s; **Council opens**; **launcher ends**; **no leftover processes** |
 | log_rate_limited | FAIL | 24.1 | opened after None s; **Council opens**; **launcher ends**; **no leftover processes** |
-| passwd_125_once | FAIL | 16.1 | opened after None s; **Council opens**; **starts it once more** |
+| passwd_125_once | FAIL | 16.0 | opened after None s; **Council opens**; **starts it once more** |
 | passwd_125_lasting | FAIL | 0.3 | 1 start attempts; **tells the user** |
 | container_missing | FAIL | 0.2 | **tells the user** |

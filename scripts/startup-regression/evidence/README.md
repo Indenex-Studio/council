@@ -1,6 +1,6 @@
-# Results on 2026-12-28, UTC
+# Results on 2026-12-31, UTC
 
-Base: main `afa015e47d5ddbfa2a7ae506106873cc41c8487a`. All in a Claude cloud container, on the synthetic host, with
+Base: main `cac77c0272093d4705de2a189666355755c8e41a`. The launcher, window and packaging branches still start from `afa015e`. All in a Claude cloud container, on the synthetic host, with
 `TMPDIR=/run/media/system/NVME2TB/WAR/council-test`.
 
 **Real launcher, window and packaging**
@@ -11,7 +11,8 @@ Base: main `afa015e47d5ddbfa2a7ae506106873cc41c8487a`. All in a Claude cloud con
 | That launcher with distrobox 1.7.0's own script | 10 of 10 chosen | [launcher-t582-2deb03c-real-distrobox.md](launcher-t582-2deb03c-real-distrobox.md) |
 | T586 `1fe7403b88acaeea9d0bacbf38b6550eacc314d6`, switched on, with those two, in a throwaway integration | 7 of 7 | [packaging-t586-1fe7403-with-t582-2deb03c-and-t585-b8a9263.md](packaging-t586-1fe7403-with-t582-2deb03c-and-t585-b8a9263.md) |
 
-The seven scenarios about crashes, the update and doing without the window were run five more times with that launcher: 35 of 35.
+The seven scenarios about crashes, the update and doing without the window were run five more times with that launcher on 2026-12-28: 35 of 35.
+The three about a killed launcher or Council were run three more times with the new check of the log folder: 9 of 9.
 An earlier T582 commit, `5fa19af`, ignored `HOME` when `XDG_STATE_HOME` was unset and wrote its log under the account's home
 folder. The suite found that, and it was fixed in `6f07951`.
 
@@ -25,7 +26,7 @@ folder. The suite found that, and it was fixed in `6f07951`.
 | T586 `1fe7403` as pushed, switched off | fails 5 of 7, as it should until it is on | [packaging-t586-1fe7403-switched-off.md](packaging-t586-1fe7403-switched-off.md) |
 
 `test_suite.py` adds the negative controls for single checks: 45 broken launchers, 13 broken installers or updates, 34 ways to a sign-in or
-another file outside the fixture, and 19 faults that an earlier version of this suite let pass. For those, see
+another file outside the fixture, and 26 faults that an earlier version of this suite let pass. For those, see
 [gaps-before-and-after.md](gaps-before-and-after.md).
 
 The incident is reproduced on the fixture: with a box that is up but whose log never says `container_setup_done`, the old

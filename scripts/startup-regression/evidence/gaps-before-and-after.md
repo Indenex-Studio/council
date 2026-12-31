@@ -85,7 +85,7 @@ Negative controls: every line is a program that was broken on purpose. The same 
 
 ## Later: the log, arguments and leftovers
 
-The reference launcher with a fault, run with the suite as it was in `f56bb9f` ("before") and with this one ("after"). 14 runs
+The reference launcher with a fault, run with the suite as it was in `f56bb9f` ("before") and as it was in `3bf988e` ("after"). 14 runs
 that passed before fail now.
 
 | Fault | Scenario | Before | After |
@@ -104,3 +104,19 @@ that passed before fail now.
 | leaves a runtime file | cold_after_reboot | PASS | FAIL: no runtime files left |
 | a killed launcher leaves a runtime file | after_a_launcher_killed_during_setup | PASS | FAIL: no runtime files left |
 | leaves half a log | cold_after_reboot | PASS | FAIL: no half-written files left |
+
+## T806, F1: what may stay in the log folder
+
+The same with the suite as it was in `3bf988e` ("before") and with this one ("after"). 7 of these 8 passed before. "When killed" removes the
+file after setup, so an ordinary launch leaves nothing and passes, and only the killed launcher leaves it.
+
+| Fault | Scenario | Before | After |
+|---|---|---|---|
+| leaves launcher.log.tmp.PID after a launch | cold_after_reboot | PASS | FAIL: only finished logs left |
+| leaves launcher.log.tmp-123 after a launch | cold_after_reboot | PASS | FAIL: only finished logs left |
+| leaves launcher.log.partial after a launch | cold_after_reboot | PASS | FAIL: only finished logs left |
+| leaves launcher.log.PID after a launch | cold_after_reboot | PASS | FAIL: only finished logs left |
+| leaves .launcher.log.tmp after a launch | cold_after_reboot | FAIL: no half-written files left | FAIL: only finished logs left |
+| leaves launcher.log.tmp.PID when killed | after_a_launcher_killed_during_setup | PASS | FAIL: only finished logs left |
+| leaves launcher.log.partial-PID when killed | after_a_launcher_killed_during_setup | PASS | FAIL: only finished logs left |
+| leaves launcher.log.PID when killed | after_a_launcher_killed_during_setup | PASS | FAIL: only finished logs left |
