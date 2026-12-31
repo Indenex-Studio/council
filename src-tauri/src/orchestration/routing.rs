@@ -154,7 +154,7 @@ pub(crate) fn exhausted_window(store: &Store, account: &str) -> bool {
 }
 
 /// A window with at most this much left runs out in the middle of most tasks.
-const NEARLY_OUT_PCT: f64 = 5.;
+pub(crate) const NEARLY_OUT_PCT: f64 = 5.;
 
 /// [`exhausted_window`], or so little left that a task would likely be cut off.
 pub(crate) fn nearly_exhausted(store: &Store, account: &str) -> bool {
@@ -183,6 +183,18 @@ fn window_left(store: &Store, account: &str, left: f64) -> Result<bool> {
                     }
             })
     }))
+}
+
+/// When the last window with at most `left` percent starts over (unix ms), if it said so.
+pub(crate) fn window_back(store: &Store, account: &str, left: f64) -> Option<i64> {
+    let kind = store.account(account).ok()?.kind;
+    let now = crate::store::now_ms();
+    let open = windows(&store.conn(), kind.as_str(), account, true).ok()?;
+    open.iter()
+        .flat_map(|u| [("remaining_pct", "reset_at_ms"), ("weekly_remaining_pct", "weekly_reset_at_ms")].map(|(pct, reset)| (u[pct].as_f64(), u[reset].as_i64())))
+        .filter(|(pct, _)| pct.is_some_and(|p| p <= left))
+        .filter_map(|(_, reset)| reset.filter(|r| *r > now))
+        .max()
 }
 
 /// The newest balance of each usage window, for showing to the user, unless that window has started

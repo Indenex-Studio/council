@@ -52,6 +52,7 @@ pub(crate) mod web_turns;
 pub(crate) mod web_watch;
 pub(crate) mod lifecycle;
 mod review;
+mod seat_move;
 pub(crate) mod review_gate;
 use review::GITHUB_REVIEW;
 #[cfg(test)]
@@ -3150,11 +3151,20 @@ done
         let c = coordinator::seat(&st, &proj, "coordinator").unwrap();
         st.store.set_thread_session(&c.id, Some("sess-1")).unwrap();
         st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
-        crate::chats::set_limit(&st, &sink, &claude.id, true, Some(crate::store::now_ms() / 1000 + 3600));
+        let reset = crate::store::now_ms() / 1000 + 3600;
+        crate::chats::set_limit(&st, &sink, &claude.id, true, Some(reset));
+        // The only other account is out as well, for longer.
+        let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        crate::chats::set_limit(&st, &sink, &codex.id, true, Some(reset + 3600));
+        let shown = || async { serde_json::to_value(coordinator::chat_view(&st, &proj.id, Some(50), None).await.unwrap().out_of_usage).unwrap() };
+        assert_eq!(shown().await["until"], reset * 1000, "the chat says when it is back");
         coordinator::on_status(&st, &sink, &StatusChange { thread_id: c.id.clone(), old: "working".into(), new: "usage_limit".into(), request: None }).await;
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
         heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
         assert!(!is_running(&st, &c.id).await, "nothing starts on an account at its limit");
         assert_eq!(st.store.coordinator_notes().unwrap().len(), 1, "it still has to be told to go on");
+        let told = st.store.items(&c.id, None).unwrap().iter().filter(|i| i.kind == "system" && i.text.contains("no other account can take over")).count();
+        assert_eq!(told, 1, "said once");
         // The reset passes. No new reading comes, because nothing runs on this account.
         {
             let mut l = st.limits.lock().unwrap();
@@ -3162,12 +3172,123 @@ done
             e.limited_at = Some(crate::store::now_ms() - 7_200_000);
             e.resets_at = Some(crate::store::now_ms() / 1000 - 1);
         }
+        assert!(shown().await.is_null());
         heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
         let items = st.store.items(&c.id, None).unwrap();
         assert!(items.iter().any(|i| i.kind == "note" && i.text.contains("continue where you left off")));
         assert!(st.store.coordinator_notes().unwrap().is_empty());
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
         let _ = stop(&st, &c.id).await;
+    }
+
+    /// A coordinator on Claude that was used before, and the account it can move to.
+    fn coordinator_with_spare() -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project, Thread, Account) {
+        let (t, st, sink, ev, proj) = setup(false);
+        let accounts = st.store.accounts().unwrap();
+        let claude = accounts.iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+        let spare = accounts.iter().find(|a| a.kind == BackendKind::Codex).unwrap().clone();
+        let mut input = project_input(&proj);
+        input.coordinator_account_id = Some(claude.id.clone());
+        let proj = update_project(&st, &proj.id, input).unwrap();
+        let c = coordinator::seat(&st, &proj, "coordinator").unwrap();
+        st.store.set_thread_session(&c.id, Some("sess-1")).unwrap();
+        crate::chats::set_limit(&st, &sink, &claude.id, true, Some(crate::store::now_ms() / 1000 + 3600));
+        (t, st, sink, ev, proj, c, spare)
+    }
+
+    async fn end(st: &AppState, id: &str) {
+        stop_and_wait(st, id).await;
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_out_of_usage_moves_to_an_account_that_has_some() {
+        let (_t, st, sink, ev, proj, c, spare) = coordinator_with_spare();
+        st.store.add_item(&c.id, "user", "Justin", "Build the crafting page", None, None, None).unwrap();
+        st.store.add_item(&c.id, "assistant", "Claude", "I started thread 7 on it.", None, None, None).unwrap();
+        st.store.add_item(&c.id, "user", "Justin", "Also add a search box", None, None, None).unwrap();
+        st.store.add_item(&c.id, "note", "Council", "[Council] Thread 7 finished", None, None, None).unwrap();
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        // With the heartbeat off nothing else would come back to it.
+        st.settings.write().unwrap().heartbeat_minutes = 0;
+        coordinator::note(&st, &sink, &proj.id, "[Council] Thread 8 finished".into()).await;
+        assert!(coordinator::chat_view(&st, &proj.id, None, None).await.unwrap().out_of_usage.is_none(), "another account can take over");
+        coordinator::on_status(&st, &sink, &StatusChange { thread_id: c.id.clone(), old: "working".into(), new: "usage_limit".into(), request: None }).await;
+        for _ in 0..200 {
+            if st.store.coordinator_notes().unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let now = st.store.thread(&c.id).unwrap();
+        assert_eq!((now.account_id.as_deref(), now.backend.as_str()), (Some(spare.id.as_str()), "codex"));
+        assert_eq!(st.store.project(&proj.id).unwrap().coordinator_account_id.as_ref(), Some(&spare.id), "Seats shows it, and the user's next message goes there");
+        assert!(ev.lock().unwrap().iter().any(|(n, _)| n == "projects-changed"));
+        assert!(st.store.coordinator_notes().unwrap().is_empty(), "the summary and the waiting news were taken");
+        let items = st.store.items(&c.id, None).unwrap();
+        assert!(items.iter().any(|i| i.kind == "system" && i.text.contains("Claude is out of usage, so Council moved the coordinator to ChatGPT")));
+        assert!(items.iter().any(|i| i.kind == "note" && i.text.contains("Thread 8 finished")));
+        assert!(!items.iter().any(|i| i.kind == "note" && (i.text.contains("taking over") || i.text.contains("which is over now"))), "the chat doesn't repeat itself");
+        end(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn the_new_coordinator_session_starts_with_the_chat() {
+        let (_t, st, sink, _ev, proj, c, _) = coordinator_with_spare();
+        for n in 0..60 {
+            st.store.add_item(&c.id, "user", "Justin", &format!("old {n} {}", "x".repeat(900)), None, None, None).unwrap();
+        }
+        st.store.add_item(&c.id, "assistant", "Claude", "I started thread 7 on it.", None, None, None).unwrap();
+        st.store.add_item(&c.id, "user", "Justin", "Also add a search box", Some(&json!({"files": [{"name": "wishes.md", "chars": 9}]})), None, None).unwrap();
+        st.store.add_item(&c.id, "tool", "mcp", "spawn_worker search", None, Some("ok"), None).unwrap();
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        coordinator::hold_plain(&st, &proj.id, "[Council] Thread 8 finished".into());
+        let c = st.store.thread(&c.id).unwrap();
+        assert!(seat_move::go(&st, &sink, &c).await.unwrap());
+        assert!(!seat_move::go(&st, &sink, &c).await.unwrap(), "a second pass that saw the same coordinator does nothing");
+        // Also after a restart, the summary goes ahead of news that is older.
+        *st.pending_notes.lock().unwrap() = coordinator::restore(&st.store);
+        let waiting = st.store.coordinator_notes().unwrap();
+        assert_eq!(waiting.len(), 2);
+        let text = &waiting[1].text;
+        assert!(seat_move::is_summary(text), "{text}");
+        for part in ["Coordinator: I started thread 7", "Justin: Also add a search box [with the text file wishes.md", "tool call: spawn_worker search [ok]", "Earlier messages are left out", "cut off in the middle"] {
+            assert!(text.contains(part), "{part} is missing in {text}");
+        }
+        assert!(!text.contains("old 0 ") && text.chars().count() < 30_000);
+        // The user's message takes it along, whoever comes first.
+        coordinator::chat_send(st.clone(), sink.clone(), &proj.id, "Are you there?").await.unwrap();
+        assert!(st.store.coordinator_notes().unwrap().is_empty());
+        end(&st, &c.id).await;
+    }
+
+    /// Its workers use the same account, so it can run out while the coordinator does nothing.
+    #[tokio::test]
+    async fn an_idle_coordinator_moves_once_there_is_news() {
+        let (_t, st, sink, _ev, proj, c, spare) = coordinator_with_spare();
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        assert_ne!(st.store.thread(&c.id).unwrap().account_id.as_ref(), Some(&spare.id), "nothing to do yet");
+        coordinator::hold_plain(&st, &proj.id, "[Council] Thread 8 finished".into());
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        assert_eq!(st.store.thread(&c.id).unwrap().account_id.as_ref(), Some(&spare.id));
+        assert!(st.store.coordinator_notes().unwrap().is_empty());
+        end(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_stays_when_paused_or_changed_by_the_user() {
+        let (_t, st, sink, _ev, proj, c, spare) = coordinator_with_spare();
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        let seen = st.store.thread(&c.id).unwrap();
+        // The user picked another account while Council was at it.
+        let mut input = project_input(&proj);
+        input.coordinator_account_id = Some(spare.id.clone());
+        update_project(&st, &proj.id, input).unwrap();
+        assert!(!seat_move::go(&st, &sink, &seen).await.unwrap());
+        assert!(st.store.coordinator_notes().unwrap().is_empty());
+        assert_eq!(st.store.thread(&c.id).unwrap().generation, seen.generation, "nothing half done");
+        update_project(&st, &proj.id, project_input(&proj)).unwrap();
+        st.store.conn().execute("INSERT INTO project_pauses(project_id,since) VALUES(?1,1)", [&proj.id]).unwrap();
+        coordinator::hold_plain(&st, &proj.id, "[Council] Thread 8 finished".into());
+        coordinator::wake(&st, &sink, &seen).await;
+        assert_eq!(st.store.thread(&c.id).unwrap().account_id, seen.account_id);
     }
 
     #[test]

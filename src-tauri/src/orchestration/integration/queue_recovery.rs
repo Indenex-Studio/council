@@ -914,23 +914,14 @@ async fn busy_coordinator_recovers_a_single_batch_after_restart() {
     st.store
         .set_run_status(&c.id, c.generation, "idle", None)
         .unwrap();
-    let recipient = c.account_id.clone().unwrap();
-    st.limits.lock().unwrap().insert(
-        recipient.clone(),
-        crate::chats::AccountLimit {
-            account_id: recipient.clone(),
-            limited: true,
-            resets_at: None,
-            used_pct: None,
-            usage_resets_at: None,
-            checked_at: None,
-            limited_at: None,
-        },
-    );
+    // Every account is out, so none can take over (see `projects::seat_move`).
+    for a in st.store.accounts().unwrap() {
+        crate::chats::set_limit(&st, &st.sink(), &a.id, true, None);
+    }
     coordinator::wake(&st, &st.sink(), &c).await;
     assert!(messages.try_recv().is_err());
     assert!(notices::pending(&st, &projects[0]));
-    st.limits.lock().unwrap().remove(&recipient);
+    st.limits.lock().unwrap().clear();
     notices::startup(&st).unwrap();
     notices::startup(&st).unwrap();
     let Some(worker::Cmd::Send(batch)) =
@@ -950,7 +941,8 @@ async fn busy_coordinator_recovers_a_single_batch_after_restart() {
     );
     coordinator::wake(&st, &st.sink(), &c).await;
     assert!(messages.try_recv().is_err());
-    assert_eq!(st.store.items(&c.id, None).unwrap().len(), 1);
+    let items = st.store.items(&c.id, None).unwrap();
+    assert_eq!(items.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(), ["system", "note"], "told that it is out of usage, then the batch");
     assert!(st.store.items(&other.id, None).unwrap().is_empty());
     assert!(!notices::pending(&st, &projects[0]));
     // A second report for the same failed turn can carry more detail.

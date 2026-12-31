@@ -2145,6 +2145,28 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Give the project's coordinator another account and leave `summary` for its new session, all or
+    /// nothing. None when the coordinator, or the account the user picked for it, isn't as in `seen`.
+    pub(crate) fn move_coordinator(&self, seen: &Thread, to: &crate::backends::Account, model: Option<&str>, summary: &str) -> Result<Option<i64>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let now = now_ms();
+        let project = tx.execute(
+            "UPDATE projects SET coordinator_account_id=?1, updated_at=?2 WHERE id=?3 AND coordinator_account_id=?4",
+            params![to.id, now, seen.project_id, seen.account_id],
+        )?;
+        let thread = tx.execute(
+            "UPDATE threads SET backend=?1, account_id=?2, model=?3, session_id=NULL, last_activity=NULL, plan=NULL, error=NULL,
+             status='idle', generation=generation+1, updated_at=?4 WHERE id=?5 AND kind='coordinator' AND generation=?6",
+            params![to.kind.as_str(), to.id, model, now, seen.id, seen.generation],
+        )?;
+        if (project, thread) != (1, 1) {
+            return Ok(None);
+        }
+        let seq = super::coordinator_notes::insert_coordinator_note(&tx, &seen.project_id, summary)?;
+        tx.commit()?;
+        Ok(Some(seq))
+    }
     pub fn set_thread_issue(&self, id: &str, issue: i64) -> Result<()> {
         self.set_thread(id, "issue", &issue)
     }
