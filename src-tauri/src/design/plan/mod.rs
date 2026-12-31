@@ -9,6 +9,7 @@ pub mod docs;
 pub mod lanes;
 pub mod parts;
 pub mod recent;
+pub mod summary;
 mod sync;
 #[cfg(test)]
 mod tests;

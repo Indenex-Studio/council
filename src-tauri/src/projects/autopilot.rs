@@ -3619,6 +3619,7 @@ pub(super) fn may_pass(e: &anyhow::Error) -> bool {
     text.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "502" | "503" | "504"))
         || ["timed out", "timeout", "took too long", "connection", "temporarily", "rate limit",
             "could not resolve", "error connecting", "unreachable", "early eof"].iter().any(|w| text.contains(w))
+        || text.contains(&super::claude_cloud::BASE_MOVED.to_lowercase())
 }
 
 /// Network failures a cloud verdict is retried through before it counts as refused.

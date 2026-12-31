@@ -47,6 +47,9 @@ queue (`cloud_capacity::try_later`). `cloud_phase` proves it: it becomes `sent` 
 request. The wait doubles from 1 to 30 minutes, and after 12 tries the worker fails as before.
 The thread and its queue entry change together under `queue_lock`.
 
+A merge to the base while Claude's launcher downloads the repository makes that download outdated.
+The launch downloads it once more, and after a second merge goes back to the queue like above.
+
 Git commands that use the network end after 10 minutes with their whole process group
 (`git::output`). When that happens in Council's own launcher checkout, the locks that Git left are
 removed at once. Locks from a crash are removed after 20 minutes, and launches try again until then. A
@@ -154,6 +157,9 @@ A coordinator whose account is out of usage moves to one with more than 5% left
 - **Afterwards** it stays on the new account until that one runs out. The chat says that it moved, and Seats shows where.
 - **No account left.** It keeps its session and continues once its limit is over, or moves as soon as another
   account has usage again. Meanwhile the project chat shows that, the time if known, and what the workers are doing.
+  In a paused project it says that the coordinator also waits for the resume.
+- **Council closes meanwhile.** One that a limit cut off in a turn goes on after the restart, also with the heartbeat off,
+  unless the user stopped it. Stopped by hand, only other news brings it back, and only with the heartbeat on.
 - An idle coordinator that was never used stays where it is, as does any idle one with the heartbeat off, or in a paused project. The second seat never moves.
 
 ## Crashes

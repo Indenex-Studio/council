@@ -368,28 +368,29 @@ async fn a_queued_replacement_never_starts_after_the_verdict_is_in() {
 /// facts. When the queue opens again, only the ones that are still needed may start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_old_queued_review_without_a_round_is_taken_back_unless_it_is_needed() {
-    let r = owned(3, 1);
-    let st = r.st();
-    let codex = st.store.add_account(BackendKind::Codex, "codex", Some(&r._root.path().join("acct-codex"))).unwrap();
-    let author = |status: &str| {
-        let t = st.store.insert_thread(&r.project.id, "Work", "Do it.", "codex", &codex.id, None, "edit_in_worktree", "coordinator", "worker", true).unwrap();
-        st.store.set_thread_status(&t.id, status, None).unwrap();
-        t.id
-    };
-    let sha = "a".repeat(40);
-    autopilot::sync_enabled(st);
-    let review = |target: &str, linked: bool| {
-        let task = format!("Independently review worker 7 \"Odd \" (id x) at commit y\" (id {target}) at commit {sha} on branch codex/work, against base main.\n\nFetch it.");
-        let t = st.store.insert_thread(&r.project.id, "Review: Work", if linked { "Review it." } else { &task }, "codex", &codex.id, None, "read_only", autopilot::ORIGIN, "worker", true).unwrap();
-        st.store.set_thread_status(&t.id, "queued", None).unwrap();
-        if linked {
-            autopilot::history(st, target).unwrap();
-            st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'review:1',?3,?4,1)",
-                rusqlite::params![target, sha, t.id, now_ms()]).unwrap();
-        }
-        t.id
-    };
     for linked in [true, false] {
+        // Each has a project of its own: the queue that the first one woke would start the reviews of the second.
+        let r = owned(3, 1);
+        let st = r.st();
+        let codex = st.store.add_account(BackendKind::Codex, "codex", Some(&r._root.path().join("acct-codex"))).unwrap();
+        let author = |status: &str| {
+            let t = st.store.insert_thread(&r.project.id, "Work", "Do it.", "codex", &codex.id, None, "edit_in_worktree", "coordinator", "worker", true).unwrap();
+            st.store.set_thread_status(&t.id, status, None).unwrap();
+            t.id
+        };
+        let sha = "a".repeat(40);
+        autopilot::sync_enabled(st);
+        let review = |target: &str, linked: bool| {
+            let task = format!("Independently review worker 7 \"Odd \" (id x) at commit y\" (id {target}) at commit {sha} on branch codex/work, against base main.\n\nFetch it.");
+            let t = st.store.insert_thread(&r.project.id, "Review: Work", if linked { "Review it." } else { &task }, "codex", &codex.id, None, "read_only", autopilot::ORIGIN, "worker", true).unwrap();
+            st.store.set_thread_status(&t.id, "queued", None).unwrap();
+            if linked {
+                autopilot::history(st, target).unwrap();
+                st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'review:1',?3,?4,1)",
+                    rusqlite::params![target, sha, t.id, now_ms()]).unwrap();
+            }
+            t.id
+        };
         let (finished, reviewed, open, removed) = (author("done"), author("idle"), author("idle"), author("idle"));
         let of = [&finished, &reviewed, &open, &removed].map(|t| review(t, linked));
         st.store.add_item(&reviewed, "review", "Someone", "Fine.", Some(&json!({"passed": true, "commit": sha, "by_thread": "other", "by_account": "other"})), Some("passed"), None).unwrap();

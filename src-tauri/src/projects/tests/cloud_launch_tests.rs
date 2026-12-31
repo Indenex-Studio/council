@@ -322,6 +322,36 @@ async fn a_cloud_launch_that_github_held_up_starts_again_by_itself() {
     assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 1);
 }
 
+/// A merge to main during the download used to fail the launch for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_during_the_download_does_not_fail_a_cloud_launch() {
+    let (d, st, sink, proj) = web_fixture();
+    let start = |title: &str| {
+        let mut req = new(&proj, &st, BackendKind::Claude, title);
+        req.cloud = true;
+        start_thread(st.clone(), sink.clone(), req)
+    };
+    let waits = |id: &str| texts(&st, id).iter().filter(|x| x.contains("kept moving on GitHub")).count();
+    let head = || git::git(&d.path().join("repo"), &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+    let launches = || fs::read_to_string(d.path().join("launches")).unwrap().lines().count();
+
+    // One merge: the download is made again within the same launch, and pins the new commit.
+    let before = head();
+    fs::write(d.path().join("main-moves"), "1").unwrap();
+    let t = start("one merge").await.unwrap();
+    assert_eq!(t.status, "cloud_pending", "{:?}", t.error);
+    assert_ne!(head(), before, "main moved");
+    assert_eq!(st.store.thread(&t.id).unwrap().cloud_env.unwrap(), format!("org/demo@{}", head()));
+    assert_eq!((waits(&t.id), launches()), (0, 1));
+
+    // Merges during every download of the first try: it waits in the queue and starts by itself.
+    fs::write(d.path().join("main-moves"), "2").unwrap();
+    let t = start("many merges").await.unwrap();
+    until("the launch to go through", || st.store.thread(&t.id).unwrap().status == "cloud_pending").await;
+    assert_eq!(st.store.thread(&t.id).unwrap().cloud_env.unwrap(), format!("org/demo@{}", head()));
+    assert_eq!((waits(&t.id), launches()), (1, 2), "{:?}", texts(&st, &t.id));
+}
+
 /// The connection being away for longer than all its tries is no reason to give a launch up.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cloud_launch_waits_out_a_lost_connection_and_starts_when_it_is_back() {

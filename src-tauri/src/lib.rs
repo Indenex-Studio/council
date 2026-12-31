@@ -307,6 +307,7 @@ pub fn run() {
             commands::design_enable,
             commands::design_plan,
             commands::design_plan_recent,
+            commands::design_plan_summary,
             commands::design_plan_set,
             commands::design_plan_add,
             commands::design_plan_start,

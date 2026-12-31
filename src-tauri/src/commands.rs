@@ -986,10 +986,7 @@ pub fn decisions_open(st: State<'_, Shared>) -> R<Vec<crate::store::Decision>> {
 }
 
 async fn control_seat(st: &AppState, project: &str, kind: &str, id: &str, account: &str, generation: i64, cmd: projects::worker::Cmd) -> R<()> {
-    let workers = st.workers.lock().await;
-    let stopping = matches!(&cmd, projects::worker::Cmd::Stop);
-    st.store.check_seat(project, kind, id, account, generation, stopping).map_err(err)?;
-    workers.get(id).ok_or("This seat is no longer running")?.send_for_generation(generation, cmd).map_err(err)
+    projects::control_seat(st, project, kind, id, account, generation, cmd).await.map_err(err)
 }
 
 #[tauri::command]
@@ -1937,6 +1934,12 @@ pub async fn design_plan(st: State<'_, Shared>, project_id: String, refresh: boo
 #[tauri::command]
 pub async fn design_plan_recent(st: State<'_, Shared>, project_id: String, minutes: i64) -> R<crate::design::plan::recent::Recent> {
     crate::design::plan::recent::get(&st, &project_id, minutes).await.map_err(err)
+}
+
+/// A model's few sentences about the same work. It uses the person's account, so only they ask for it.
+#[tauri::command]
+pub async fn design_plan_summary(st: State<'_, Shared>, project_id: String, minutes: i64) -> R<crate::design::plan::summary::Summary> {
+    crate::design::plan::summary::get(&st, &project_id, minutes).await.map_err(err)
 }
 
 /// Let Council keep the board up to date by itself, or stop it.

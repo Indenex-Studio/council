@@ -846,7 +846,49 @@ async fn hold_note(st: &Arc<AppState>, sink: &Sink, project_id: &str, note: Pend
 
 /// For a coordinator that a usage limit cut off, once that is over. One that moves to another account
 /// gets a summary instead (`seat_move`).
-const LIMIT_OVER: &str = "[Council] Your last turn was cut off by your account's usage limit, which is over now. Check where the work stands (list_workers) and continue where you left off.";
+pub(super) const LIMIT_OVER: &str = "[Council] Your last turn was cut off by your account's usage limit, which is over now. Check where the work stands (list_workers) and continue where you left off.";
+
+/// Hold [LIMIT_OVER] for a coordinator that its account's limit cut off, once. Council can hear of the
+/// limit late, when the coordinator is on another account already and nothing cut that session off. The
+/// status is read under the lock that `moved` needs to drop this note, so a move at the same time
+/// doesn't leave it behind.
+pub(super) fn hold_limit_over(st: &AppState, c: &Thread) {
+    let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+    if !st.store.thread(&c.id).is_ok_and(|t| t.status == "usage_limit") {
+        return;
+    }
+    let held = pending.entry(c.project_id.clone()).or_default();
+    if held.iter().any(|n| n.text == LIMIT_OVER) {
+        return;
+    }
+    let seq = st.store.add_coordinator_note(&c.project_id, LIMIT_OVER, None, None).unwrap_or_else(|e| {
+        eprintln!("council: couldn't store a note for the coordinator, holding it in memory only: {e:#}");
+        None
+    });
+    held.push(PendingNote { seq, ..PendingNote::plain(LIMIT_OVER.into()) });
+}
+
+/// The user stopped the coordinator, so its limit is no longer what keeps it from going on.
+pub(super) fn drop_limit_over(st: &AppState, project_id: &str) {
+    let dropped: Vec<i64> = {
+        let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(held) = pending.get_mut(project_id) else { return };
+        let (dropped, keep): (Vec<_>, Vec<_>) = std::mem::take(held).into_iter().partition(|n| n.text == LIMIT_OVER);
+        *held = keep;
+        dropped.iter().filter_map(|n| n.seq).collect()
+    };
+    if let Err(e) = st.store.drop_coordinator_notes(&dropped) {
+        eprintln!("council: couldn't forget a note of the stopped coordinator: {e:#}");
+    }
+}
+
+/// A limit cut its last turn off and it hasn't gone on since. It can be "stopped" by now: Council
+/// closed after it, or while it stopped the old process for a move.
+fn limit_cut_off(st: &AppState, t: &Thread) -> bool {
+    matches!(t.status.as_str(), "usage_limit" | "stopped") && t.session_id.as_deref().is_some_and(|s| !s.is_empty())
+        && st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).get(&t.project_id).is_some_and(|v| v.iter().any(|n| n.text == LIMIT_OVER))
+}
+
 /// The process may still be reporting the limit and its reset when the status changes.
 const LIMIT_SETTLES: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -908,7 +950,7 @@ fn may_restart(st: &AppState, sink: &Sink, t: &Thread, cut: bool) -> bool {
 
 /// Bring the coordinator to its waiting notes: flush them now if it's running and idle; start it
 /// with them if it isn't running, provided the user has used it before (it has a session), the
-/// heartbeat is on, and it isn't at a usage limit. One whose turn lost its connection is sent on
+/// heartbeat is on or a usage limit cut it off, and it isn't at a usage limit. One whose turn lost its connection is sent on
 /// even without notes.
 pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     // Notes keep until the user resumes the project. The user's own messages still start a turn.
@@ -923,7 +965,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     if let Some(t) = st.store.thread(&c.id).ok().filter(|t| super::seat_move::spent(st, t)) {
         // Council starts an idle one only if it was used before and the heartbeat is on.
         let may_start = has_summary(st, &t.project_id) || (st.settings().heartbeat_minutes > 0 && t.session_id.as_deref().is_some_and(|s| !s.is_empty()));
-        if t.status == "usage_limit" || (may_start && (has_notes(st, &t.project_id) || notices::pending(st, &t.project_id))) {
+        if t.status == "usage_limit" || limit_cut_off(st, &t) || (may_start && (has_notes(st, &t.project_id) || notices::pending(st, &t.project_id))) {
             match super::seat_move::go(st, sink, &t).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -975,9 +1017,10 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     // A coordinator that failed takes its notes in a new turn of the same session (no prompt is
     // replayed), a few times in a row and with a backoff, before Council waits for the user.
     let restart_failed = t.status == "failed" && !legacy_start && (waiting || cut);
-    // One that just moved to another account was in use, and goes on whatever the heartbeat.
-    let moved = has_summary(st, &t.project_id);
-    if !moved && (t.session_id.as_deref().unwrap_or("").is_empty() || st.settings().heartbeat_minutes == 0) {
+    // One that just moved to another account, or that a limit cut off, was in use. It goes on whatever
+    // the heartbeat.
+    let in_use = has_summary(st, &t.project_id) || limit_cut_off(st, &t);
+    if !in_use && (t.session_id.as_deref().unwrap_or("").is_empty() || st.settings().heartbeat_minutes == 0) {
         // Council never starts a coordinator nobody has used, or with the heartbeat off.
         if waiting {
             let why = if st.settings().heartbeat_minutes == 0 { "the heartbeat is off" } else { "it hasn't been started yet" };
@@ -1272,10 +1315,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
         // It moves to an account with usage left, or takes this note, like any other, once the limit
         // is over (see `wake`).
         "coordinator" if ch.new == "usage_limit" => {
-            let held = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).get(&t.project_id).is_some_and(|v| v.iter().any(|n| n.text == LIMIT_OVER));
-            if !held {
-                hold_plain(st, &t.project_id, LIMIT_OVER.into());
-            }
+            hold_limit_over(st, &t);
             let (st, sink) = (st.clone(), sink.clone());
             tokio::spawn(async move {
                 tokio::time::sleep(LIMIT_SETTLES).await;
