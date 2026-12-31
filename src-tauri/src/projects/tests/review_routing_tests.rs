@@ -1084,3 +1084,31 @@ async fn a_queued_tester_without_usage_ends_the_two_steps() {
     let rs = council_reviewers(&st, &t);
     assert!(rs.iter().any(|r| r.id != tester.id && r.backend == "codex"), "{rs:?}");
 }
+
+/// Council's own handoff after a worker finished, while main moves during both downloads.
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_automatic_review_waits_out_merges() {
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    autopilot::sync_enabled(&st);
+    std::thread::sleep(Duration::from_millis(2));
+    let monitor = crate::store::CloudMonitor { state: "completed".into(), since: crate::store::now_ms(), last_event: Some(crate::store::now_ms()), ..Default::default() };
+    st.store.conn().execute("UPDATE threads SET started_at=?2, cloud_monitor=?3 WHERE id=?1",
+        rusqlite::params![t.id, crate::store::now_ms(), serde_json::to_string(&monitor).unwrap()]).unwrap();
+    fs::write(d.path().join("main-moves"), "2").unwrap();
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let of = || st.store.threads(Some(&t.project_id)).unwrap().into_iter().filter(|r| autopilot::is_reviewer(r)).collect::<Vec<_>>();
+    assert_eq!(of().len(), 1, "{:?}", autopilot::history(&st, &t.id));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while of()[0].status != "cloud_pending" {
+        assert!(std::time::Instant::now() < deadline, "{:?} {:?}", of()[0].status, of()[0].error);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r = &of()[0];
+    let waits = st.store.items(&r.id, None).unwrap().iter().filter(|i| i.text.contains("kept moving on GitHub")).count();
+    assert_eq!((waits, fs::read_to_string(d.path().join("main-moves")).unwrap().as_str()), (1, "0"));
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    assert_eq!(of().len(), 1, "one review only");
+}

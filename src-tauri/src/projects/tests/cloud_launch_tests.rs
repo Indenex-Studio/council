@@ -546,3 +546,47 @@ async fn a_pause_while_the_codex_checkout_is_prepared_keeps_the_work_queued() {
     said.unwrap();
     assert_eq!(st.store.thread(&t.id).unwrap().status, "queued", "{:?}", texts(&st, &t.id));
 }
+
+fn launch_probe_leftovers(root: &std::path::Path) -> Vec<String> {
+    let mut found = vec![];
+    for slot in fs::read_dir(root.join("data/claude-launchers")).into_iter().flatten().flatten() {
+        for e in fs::read_dir(slot.path()).into_iter().flatten().flatten() {
+            let n = fs::read_dir(e.path()).map(|d| d.count()).unwrap_or(9);
+            if e.file_name() != "repo" || n > 0 { found.push(format!("{:?} ({n})", e.path())); }
+        }
+    }
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_slow_download_then_merge_in_one_try() {
+    let (d, st, sink, proj) = web_fixture();
+    fs::write(d.path().join("slow-clones"), "1").unwrap();
+    fs::write(d.path().join("main-moves"), "1").unwrap();
+    let mut req = new(&proj, &st, BackendKind::Claude, "mixed");
+    req.cloud = true;
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    assert_eq!(t.status, "cloud_pending", "{:?}", t.error);
+    let head = git::git(&d.path().join("repo"), &["rev-parse", "HEAD"]).unwrap();
+    assert_eq!(t.cloud_env.unwrap(), format!("org/demo@{}", head.trim()));
+    assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 1);
+    assert_eq!(launch_probe_leftovers(d.path()), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_main_that_never_stops_moving_gives_up_and_says_why() {
+    let (d, st, sink, proj) = web_fixture();
+    fs::write(d.path().join("main-moves"), "100000").unwrap();
+    let mut req = new(&proj, &st, BackendKind::Claude, "never");
+    req.cloud = true;
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    assert_eq!(t.status, "queued", "{:?}", t.error);
+    assert!(t.cloud_env.as_deref().unwrap_or_default().is_empty(), "nothing pinned: {:?}", t.cloud_env);
+    st.cloud_waits.lock().unwrap().insert(t.id.clone(), (12, 0));
+    until("the launch to be given up", || st.store.thread(&t.id).unwrap().status == "failed").await;
+    let error = st.store.thread(&t.id).unwrap().error.unwrap();
+    eprintln!("PROBE final error: {error}");
+    assert!(error.contains("kept moving on GitHub"), "{error}");
+    assert!(!d.path().join("launches").exists(), "Claude was never asked");
+    assert_eq!(launch_probe_leftovers(d.path()), Vec::<String>::new());
+}

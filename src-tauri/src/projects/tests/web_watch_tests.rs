@@ -491,3 +491,34 @@ async fn both_status_branches_go_when_the_worker_is_done() {
     turn_ended(&f, 0, "finished");
     eventually("the second look", || !left()).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_replacement_survives_one_merge() {
+    let (f, _) = corrected().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    after(&f, 50).await;
+    fs::write(root.join("main-moves"), "1").unwrap();
+    after(&f, 50).await;
+    let now = st.store.thread(&t.id).unwrap();
+    assert_eq!((now.status.as_str(), lines(root, "launches"), &now.cloud_env), ("cloud_pending", 2, &t.cloud_env), "keeps its first pin");
+    assert_ne!(now.session_id, t.session_id);
+    let head = crate::projects::git::git(&root.join("repo"), &["rev-parse", "HEAD"]).unwrap();
+    let briefs = fs::read_to_string(root.join("briefs")).unwrap();
+    assert!(briefs.rsplit("Council requires").next().unwrap().contains(head.trim()), "told the newest commit");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_replacement_after_two_merges_keeps_the_old_session_and_retries() {
+    let (f, _) = corrected().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    after(&f, 50).await;
+    fs::write(root.join("main-moves"), "2").unwrap();
+    after(&f, 50).await;
+    let now = || st.store.thread(&t.id).unwrap();
+    assert_eq!((now().session_id, now().status.as_str(), lines(root, "launches")), (t.session_id.clone(), "cloud_pending", 1));
+    assert_eq!((said(st, t, "kept moving on GitHub"), notes(st, t, "Settle it yourself")), (1, 0));
+    assert!(st.cloud_waits.lock().unwrap().is_empty(), "not in the launch queue");
+    after(&f, 11).await;
+    assert_eq!(lines(root, "launches"), 2, "its own retry");
+    assert_ne!(now().session_id, t.session_id);
+}
