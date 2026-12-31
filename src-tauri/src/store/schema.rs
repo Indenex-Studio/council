@@ -443,6 +443,10 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS plan_log_project ON plan_log(project_id, id);
     "#,
+    // The worker dashboard looks for reviews in every worker's timeline, each time the plan is read.
+    r#"
+    CREATE INDEX IF NOT EXISTS timeline_review ON thread_items(thread_id) WHERE kind = 'review';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

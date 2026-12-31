@@ -146,7 +146,7 @@ async fn a_lead_is_refused_everything_else() {
         r.refused(Owner::Lead, &lead.id, tool, json!({"id": lead.id, "text": "x"}), "isn't one of your workers").await;
     }
     let seen = r.call(Owner::Lead, &lead.id, "list_workers", json!({})).await.unwrap();
-    assert_eq!(seen.as_array().unwrap().iter().map(|w| &w["id"]).collect::<Vec<_>>(), [&json!(owner.id)]);
+    assert_eq!(seen["workers"].as_array().unwrap().iter().map(|w| &w["id"]).collect::<Vec<_>>(), [&json!(owner.id)]);
     // The grant alone isn't enough: the thread has to be a lead.
     r.refused(Owner::Lead, &foreign.id, "spawn_worker", owner_args(), "Only a lead can do this").await;
 }

@@ -128,3 +128,47 @@ export function rowsOf(plan: Plan, f: Filter): { node: Node | null; lanes: Retur
   return [...nodes.filter(n => n.cards.length).map(node => ({ node, cards: node.cards })), ...(rest.length ? [{ node: null, cards: rest }] : [])]
     .map(r => ({ node: r.node, lanes: lanesOf(r.cards, f, plan.cards) })).filter(r => r.lanes.some(l => l.cards.length));
 }
+
+// ---- the roadmap: the phases of the design tree side by side
+const PHASE = /^(phase|milestone|stage)\s+(\d+)\b\s*[:.,\u2013\u2014-]*\s*/i;
+export interface Goal { /** Null: cards that are in the phase itself. */ node: Node | null; cards: PlanCard[]; done: number }
+export interface Phase { node: Node; /** "Phase 1", when its title says so. */ label: string; title: string; goals: Goal[]; cards: PlanCard[]; done: number }
+export interface Roadmap { phases: Phase[]; /** The tree has parts that are called phases. Otherwise the parts at the top stand in for them. */ named: boolean; loose: PlanCard[]; done: number; total: number }
+
+/** What is being worked on first, then what waits, then what is completed. */
+const RANK: Record<Lane, number> = { progress: 0, testing: 1, planned: 2, done: 4 };
+const rank = (c: PlanCard) => c.lane ? RANK[c.lane] : 3;
+const inside = (n: Node): PlanCard[] => [...n.cards, ...n.inner.flatMap(inside)];
+const goal = (node: Node | null, cards: PlanCard[]): Goal => ({ node, cards: [...cards].sort((a, b) => rank(a) - rank(b) || b.updated_at - a.updated_at), done: cards.filter(c => c.lane === "done").length });
+
+export function roadmapOf(plan: Pick<Plan, "parts" | "cards" | "docs">): Roadmap {
+  const tree = treeOf(plan), number = (n: Node) => PHASE.exec(n.part.title);
+  // The outermost ones. A phase inside a phase is one of its goals.
+  const find = (list: Node[]): Node[] => list.flatMap(n => number(n) ? [n] : find(n.inner));
+  const called = find(tree).sort((a, b) => +number(a)![2] - +number(b)![2]);
+  const phases = (called.length ? called : tree).map(node => {
+    const m = number(node), cards = inside(node);
+    return { node, label: m ? `${m[1][0].toUpperCase()}${m[1].slice(1).toLowerCase()} ${m[2]}` : "", title: (m && node.part.title.slice(m[0].length)) || node.part.title,
+      goals: [...node.inner.map(n => goal(n, inside(n))), ...(node.cards.length ? [goal(null, node.cards)] : [])], cards, done: cards.filter(c => c.lane === "done").length };
+  });
+  const placed = new Set(phases.flatMap(p => p.cards.map(c => c.id)));
+  return { phases, named: called.length > 0, loose: plan.cards.filter(c => !placed.has(c.id)), done: phases.reduce((n, p) => n + p.done, 0), total: placed.size };
+}
+
+// ---- recent work. The shapes are the ones in src-tauri/src/design/plan/recent.rs.
+export interface RecentItem {
+  /** The card on the board. Null for work that has none, which then names its worker. */
+  card: string | null; thread: string | null; number: number | null; title: string;
+  worked: { at: number; workers: number[]; said: string } | null;
+  completed: { at: number; why: string } | null;
+  /** `merged`: the pull request that was merged, if one was. */
+  pushed: { at: number; times: number; merged: number | null } | null;
+  at: number;
+}
+export interface Recent { since: number; until: number; items: RecentItem[]; problem: string | null }
+export const MOST_MINUTES = 1440;
+/** "45 minutes", "2 hours", "hour". It follows "in the last". */
+export function span(minutes: number): string {
+  const [n, unit] = minutes % 60 ? [minutes, "minute"] : [minutes / 60, "hour"];
+  return n === 1 ? unit : `${n} ${unit}s`;
+}

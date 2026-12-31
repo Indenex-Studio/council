@@ -86,6 +86,21 @@ class Trail {
     this.steps = last && closed(from, now) && same(last, now) ? this.steps.slice(0, -1) : [...this.steps.slice(1 - MAX), from];
   }
 
+  /** The Plan was read. Steps to something in it that is gone now are dropped, so that none leads nowhere. */
+  keep(projectId: string, has: (kind: "card" | "part" | "doc", id: string) => boolean) {
+    const left = (p: PlanSpot): PlanSpot => ({ view: p.view, card: p.card && has("card", p.card) ? p.card : null,
+      part: p.part && has("part", p.part) ? p.part : null, doc: p.doc && has("doc", p.doc) ? p.doc : null });
+    const dead = (s: Spot | null) => !!s?.plan && s.view.kind === "project" && s.view.id === projectId && planOf(left(s.plan)) !== planOf(s.plan);
+    const wasDead = dead(this.here);
+    // The page that is open stays, without what is gone.
+    if (wasDead) this.here = { ...this.here!, plan: left(this.here!.plan!) };
+    if (this.toPlan?.projectId === projectId) this.toPlan = { projectId, spot: left(this.toPlan.spot) };
+    if (!wasDead && !this.steps.some(dead)) return;
+    const steps = this.steps.filter(s => !dead(s));
+    // Two steps in a row that are the same now count once, and the page that is open is no step.
+    this.steps = steps.filter((s, i) => { const next = steps[i + 1] ?? this.here; return !next || !same(s, next); });
+  }
+
   /** A project, worker or chat that was deleted or moved meanwhile is passed over. */
   private exists({ view, chat }: Spot): boolean {
     if (chat?.id && (this.goneChats.has(chat.id) || (this.linked.has(chat.id) && this.linked.get(chat.id) !== chat.project))) return false;

@@ -4,10 +4,10 @@ T226 continues T208 at `c81fa71ebee4474e4825c4aab193451416acbbfe`. Both module f
 
 | Module | Pinned commit | Git blob |
 | --- | --- | --- |
-| T276 `optimization/work_queue.rs` | `4c6ec08226af3b9e7d822e11e4215110e14e2329` | `be1b6b2cb9a261ea24a7581199d17aef80bc0141` |
+| T276 `optimization/work_queue.rs` | `910991e6e0893223eee91ba737983fa012241627` | `04293b9fed2d5ce27e691f9c6b682c3e94aa609c` |
 | T224 `optimization/handoff.rs` | `242a0ddf38694bd2a9c68400a8a1ec33345ffa1c` | `129f8903577322b4540e5409c5c76438a35e8543` |
 
-The T276 queue module supersedes the T222 pin `696d83983cdf0ff23148abe962c760c20783c79a`. It adds the [removal and repair](#removed-workers) operations and makes `enqueue` refuse removed work. The T222 claim, send and completion operations named below are unchanged. Cloud overflow (`4c6ec08`) adds only `reassign_in`, which moves never-claimed queued work to another owner and provider; T276 was first pinned at `8fdde6e190ca473212d2bdad7d5bc819dd0d1adf` (blob `7ea465408bc376ed79a6ea8a46d01363fab4fda9`).
+The T276 queue module supersedes the T222 pin `696d83983cdf0ff23148abe962c760c20783c79a`. It adds the [removal and repair](#removed-workers) operations and makes `enqueue` refuse removed work. The T222 claim, send and completion operations named below are unchanged. Cloud overflow (`4c6ec08`) adds only `reassign_in`, which moves never-claimed queued work to another owner and provider; T276 was first pinned at `8fdde6e190ca473212d2bdad7d5bc819dd0d1adf` (blob `7ea465408bc376ed79a6ea8a46d01363fab4fda9`). `910991e` adds only `Host::reserves`, by which the host leaves rows that reserve nothing out of the 256-entry limit (see [Read limits](#read-limits)); before it, T276 was pinned at `4c6ec08226af3b9e7d822e11e4215110e14e2329` (blob `be1b6b2cb9a261ea24a7581199d17aef80bc0141`).
 
 ## Why ready work stopped
 
@@ -48,7 +48,7 @@ An empty, untruncated result covers enrolled prerequisites only. Admission also 
 
 ## Read limits
 
-Orphan repair reads at most 256 reservations per pass. Each enabled pass reads at most 32 records from each of the recovery, queued and legacy queries. The two candidate sources share one 32-position processing budget. Keyed admission counts the candidate once, all direct prerequisites and all other outstanding reservations across projects. Exactly 256 entries fit. An overflow probe detects a 257th entry and holds the job with a diagnostic. Neither claim nor send uses the full-inventory `entries` or `inspect` operations.
+Orphan repair reads at most 256 reservations per pass. Each enabled pass reads at most 32 records from each of the recovery, queued and legacy queries. The two candidate sources share one 32-position processing budget. Keyed admission counts the candidate once, all direct prerequisites and every other row that still reserves something, across projects: one whose worker was removed, or whose worker is still queued with an unconfirmed send. Exactly 256 entries fit. A 257th holds the job with a diagnostic. An open row of any other listed worker reserves nothing here, since the planner reads what that worker holds from its thread. Such rows are common: a finished worker whose result could not be verified keeps its row, so that its dependents stay held. Every finished cloud review does, because it has no branch on GitHub to verify. They are read, but neither count nor get in the way. Neither claim nor send uses the full-inventory `entries` or `inspect` operations.
 
 New submissions still validate the entire changed project graph in `enqueue`. The existing planner and local capacity checks still read the thread inventory. Dependency expansion can traverse the whole prerequisite graph. The existing heartbeat enumerates projects and can read workers and their timeline items. SQL limits cap rows returned, while filtering and sorting may examine more rows. No fixed byte or elapsed-time bound follows from the page size.
 

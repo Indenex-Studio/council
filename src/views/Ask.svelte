@@ -114,7 +114,7 @@
       {/if}
     </div>
 
-    <div class="scroll" bind:this={scroller}>
+    <div class="scroll" data-pictures bind:this={scroller}>
     {#if v?.has_older}
       {#key v.chat.id}<OlderMessages {scroller} loading={chat.loading} error={chat.error} load={() => void chat.older(scroller)} />{/key}
     {/if}

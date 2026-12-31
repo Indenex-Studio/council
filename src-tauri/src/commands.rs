@@ -1933,6 +1933,12 @@ pub async fn design_plan(st: State<'_, Shared>, project_id: String, refresh: boo
     crate::design::plan::get(&st, &project_id, refresh).await.map_err(err)
 }
 
+/// Which cards were worked on, completed and pushed in the last minutes.
+#[tauri::command]
+pub async fn design_plan_recent(st: State<'_, Shared>, project_id: String, minutes: i64) -> R<crate::design::plan::recent::Recent> {
+    crate::design::plan::recent::get(&st, &project_id, minutes).await.map_err(err)
+}
+
 /// Let Council keep the board up to date by itself, or stop it.
 #[tauri::command]
 pub async fn design_plan_set(st: State<'_, Shared>, project_id: String, auto: bool, lanes: crate::design::plan::lanes::Columns) -> R<crate::design::plan::Plan> {

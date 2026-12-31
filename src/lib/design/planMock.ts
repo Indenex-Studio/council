@@ -1,5 +1,5 @@
 // The Plan board for `npm run dev`: an invented game whose cards move by themselves, so the board can be tried. Never part of the app.
-import type { Lane, NewCard, Part, PartChange, Plan, PlanCard } from "./plan";
+import type { Lane, NewCard, Part, PartChange, Plan, PlanCard, Recent } from "./plan";
 
 const now = Date.now(), min = 60_000, repo = "https://github.com/example/sample-game/";
 const PART: Record<number, string> = { 41: "economy", 40: "marsh", 38: "ferryman", 39: "fishing", 36: "heron", 35: "bees", 33: "economy", 31: "crafting", 29: "marsh" };
@@ -29,15 +29,15 @@ let plan: Plan = {
     { id: "a7", title: "The marsh", version: 1, author: "T8 Marsh concept", updated_at: now - 1500 * min, cards: [29], behind: null, part: "marsh" },
   ],
   parts: [
-    part("world", null, "World", "The reed country", "Where the game takes place: slow water, small islands and few roads."),
+    part("world", null, "World", "Phase 1: The reed country", "Where the game takes place: slow water, small islands and few roads."),
     part("marsh", "world", "World", "The marsh", "The first hour of the game. Wet, quiet and easy to get lost in."),
     part("heron", "marsh", "Character", "Herons", "They stand still until the player comes close, and show where fish are."),
-    part("systems", null, "System", "Living off the land", "What the player does all day to eat, build and trade."),
+    part("systems", null, "System", "Phase 2: Living off the land", "What the player does all day to eat, build and trade."),
     part("fishing", "systems", "System", "Fishing", "The first food that takes skill."),
     part("bees", "systems", "System", "Bees and honey", "A slow farm that needs flowers nearby."),
     part("crafting", "systems", "System", "Crafting", "Reed, bone and wood become tools and bags."),
     part("economy", "systems", "System", "Markets and prices", "Prices follow what players bring, not a fixed list."),
-    part("story", null, "Chapter", "Chapter 1: The ferry", "The player earns a place on the ferry, and learns who runs the river."),
+    part("story", null, "Chapter", "Phase 3: The ferry", "The player earns a place on the ferry, and learns who runs the river."),
     part("ferryman", "story", "Character", "The ferryman", "Speaks little. Knows everyone."),
   ],
   log: [
@@ -100,9 +100,23 @@ function play(id: string, title: string, changed: () => void) {
   at(18, () => step(id, "testing", `T${n}'s work is being reviewed`, w("in_review", true)));
   at(27, () => step(id, "done", `Pull request ${pr} was merged`, { ...w("done", true), open: false }));
 }
+/** The cards that changed in that time, as if each worker had pushed once. */
+function recent(minutes: number): Recent {
+  const until = Date.now(), since = until - minutes * min;
+  const items = plan.cards.filter(c => c.updated_at >= since && c.workers.length).map(c => {
+    const pr = c.workers.find(w => w.pr_url)?.pr_url;
+    return { card: c.id, thread: null, number: c.number, title: c.title, at: c.updated_at,
+      worked: { at: c.updated_at, workers: c.workers.map(w => w.number), said: SAID[c.number ?? 0] ?? "" },
+      completed: c.lane === "done" ? { at: c.updated_at, why: c.reason } : null,
+      pushed: pr ? { at: c.updated_at, times: 1 + (c.number ?? 0) % 3, merged: c.lane === "done" ? Number(pr.split("/").at(-1)) : null } : null };
+  }).sort((a, b) => b.at - a.at);
+  return { since, until, items, problem: null };
+}
+const SAID: Record<number, string> = { 39: "The float dips now, and the line breaks when you pull too early.", 36: "Should herons fly off when the player runs, or only when they come close?", 35: "Bees leave at first light and are back before the rain.", 33: "Prices are saved with the day they belong to, so loading no longer rolls them again.", 31: "Reed baskets hold ten items, and old saves keep what is in them." };
 export async function mockPlan(cmd: string, a: Record<string, unknown>, changed: () => void): Promise<unknown> {
   switch (cmd) {
     case "design_plan": return plan;
+    case "design_plan_recent": return recent(Number(a.minutes));
     case "design_plan_set": plan = { ...plan, auto: !!a.auto, lanes: a.lanes as Plan["lanes"] ?? plan.lanes }; return plan;
     case "design_plan_add": {
       const c = a.card as NewCard, number = next++, id = "PVTI_" + number;

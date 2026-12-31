@@ -27,7 +27,7 @@
     <div class="small muted">Commit <code style="overflow-wrap:anywhere">{d.signoff_sha}</code></div>
   {/if}
   {#if d.images?.length}
-    <div class="imgs">{#each d.images as v (v)}<SharedMedia id={v} size={d.images.length > 2 ? 140 : 220} />{/each}</div>
+    <div class="imgs" data-pictures>{#each d.images as v (v)}<SharedMedia id={v} size={d.images.length > 2 ? 140 : 220} />{/each}</div>
   {/if}
   {#if d.answer}
     <div class="small">You answered: <b>{d.answer}</b></div>

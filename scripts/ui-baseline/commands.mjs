@@ -23,7 +23,7 @@ export const READ = words(`
 export const PROBE = words(`
   setup_status github_issues github_issue board_get github_boards thread_pr_state mcp_import_candidates
   knowledge_overview runners_overview device_check remote_status backup_list update_check
-  design_preview design_evidence design_plan
+  design_preview design_evidence design_plan design_plan_recent
 `);
 
 /** Starts or stops a model, a worker or a turn. */

@@ -494,7 +494,7 @@
     </div>
   {/if}
 
-  <div class="scroll" role="region" aria-label="Conversation" bind:this={scroller}>
+  <div class="scroll" role="region" aria-label="Conversation" data-pictures bind:this={scroller}>
     {#if timeline.canAct && !setupDone && project.coordinator_account_id && (c?.items.length ?? 0) > 0}
       <div class="setup-tip row small">
         <span class="grow">New project? The coordinator can check your accounts, GitHub, tools and project switches and walk you through them (you approve every change).</span>

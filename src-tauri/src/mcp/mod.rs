@@ -8,6 +8,7 @@
 
 pub mod helper;
 pub mod tools;
+pub(crate) mod worker_list;
 pub mod setup;
 
 use crate::backends::McpLaunch;

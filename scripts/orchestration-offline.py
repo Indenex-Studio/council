@@ -11,8 +11,9 @@ root = Path(__file__).resolve().parents[1] / "src-tauri"
 QUEUE_CONTRACTS = {
     # T276 adds tombstones and orphan repair to T222 696d8398.
     # Cloud overflow (#23, 4c6ec08) adds `reassign_in` for never-claimed work; the rest is T276.
-    "work_queue.rs": ("T276", "4c6ec08226af3b9e7d822e11e4215110e14e2329",
-                      "be1b6b2cb9a261ea24a7581199d17aef80bc0141"),
+    # 910991e adds `Host::reserves`: rows that reserve nothing no longer fill the 256-entry limit.
+    "work_queue.rs": ("T276", "910991e6e0893223eee91ba737983fa012241627",
+                      "04293b9fed2d5ce27e691f9c6b682c3e94aa609c"),
     "handoff.rs": ("T224", "242a0ddf38694bd2a9c68400a8a1ec33345ffa1c",
                    "129f8903577322b4540e5409c5c76438a35e8543"),
 }

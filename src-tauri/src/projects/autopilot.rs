@@ -1839,31 +1839,64 @@ fn settled_by(verdicts: &[Verdict], head: &str, passed: usize, need: usize) -> b
     failed || passed >= need
 }
 
+/// The worker and commit this review was started for. Reviews from before rounds were recorded, and
+/// ones of work without a deliverable, have none: the step that started them names both. That step
+/// gets the reviewer's id only once its launch returns, so until then the brief says it.
+fn asked_to_review(st: &AppState, r: &Thread) -> Result<Option<(String, String)>> {
+    if let Some(round) = delivery::round(&st.store, &r.id)? {
+        return Ok(Some((round.target, round.sha)));
+    }
+    if r.created_by != ORIGIN {
+        return Ok(None);
+    }
+    let step = {
+        let c = st.store.conn();
+        init(&c)?;
+        c.query_row("SELECT thread_id,sha FROM autopilot_actions WHERE detail=?1 AND action LIKE 'review:%' LIMIT 1",
+            [&r.id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?
+    };
+    Ok(step.or_else(|| in_brief(&r.task)))
+}
+
+/// The worker and commit named in the first line of a review's brief (see `start_reviewer`).
+fn in_brief(task: &str) -> Option<(String, String)> {
+    let line = task.lines().next()?.strip_prefix("Independently review worker ")?;
+    // The worker's title comes before it and may say anything.
+    let (id, rest) = line.rsplit_once("\" (id ")?.1.split_once(") at commit ")?;
+    let sha = rest.split(' ').next()?;
+    (uuid::Uuid::parse_str(id).is_ok() && sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| (id.to_string(), sha.to_string()))
+}
+
 /// Why this queued review has nothing left to review, if so. From saved evidence only, so the queue
 /// can ask about every waiting review.
 pub(crate) fn stale_review(st: &AppState, r: &Thread) -> Result<Option<&'static str>> {
     if r.status != "queued" {
         return Ok(None);
     }
-    let Some(round) = delivery::round(&st.store, &r.id)? else { return Ok(None) };
-    let t = st.store.thread(&round.target)?;
+    let Some((target, sha)) = asked_to_review(st, r)? else { return Ok(None) };
+    if !st.store.thread_exists(&target)? {
+        return Ok(Some("the work it was to review was removed"));
+    }
+    let t = st.store.thread(&target)?;
     let given = verdicts(&st.store.items(&t.id, None)?);
     // Critical work gets every verdict it needs, also after the first one failed it: its owner then has
     // all the findings at once, and both accounts have read all of it.
-    let answered: std::collections::HashSet<&str> = given.iter().filter(|v| v.sha == round.sha).map(|v| v.by_account.as_deref().unwrap_or(&v.by_thread)).collect();
+    let answered: std::collections::HashSet<&str> = given.iter().filter(|v| v.sha == sha).map(|v| v.by_account.as_deref().unwrap_or(&v.by_thread)).collect();
     // In two steps it matters who answered, not how many.
-    if split_review::passed(st, &t.id, &round.sha, &given).unwrap_or(answered.len()) >= required(st, &t, &round.sha) {
+    if split_review::passed(st, &t.id, &sha, &given).unwrap_or(answered.len()) >= required(st, &t, &sha) {
         return Ok(Some("the commit it was to review already has its verdict"));
     }
-    if t.status == "done" && r.created_by == ORIGIN {
+    // Council's replacement for a lost review that the coordinator asked for is still owed.
+    if t.status == "done" && r.created_by == ORIGIN && over(st, &t, &sha)? {
         return Ok(Some("the work it was to review is finished"));
     }
     if !t.cloud && t.worktree_path.as_deref().is_some_and(|w| Path::new(w).exists()) {
         let wt = t.worktree_path.as_deref().unwrap_or_default();
-        if git::git(Path::new(wt), &["rev-parse", "HEAD"])?.trim() != round.sha {
+        if git::git(Path::new(wt), &["rev-parse", "HEAD"])?.trim() != sha {
             return Ok(Some("its author has moved on to another commit"));
         }
-    } else if super::claude_cloud::applies(&t) && head_read(&st.store, &t.id)?.is_some_and(|h| h != round.sha) {
+    } else if super::claude_cloud::applies(&t) && head_read(&st.store, &t.id)?.is_some_and(|h| h != sha) {
         return Ok(Some("its author has moved on to another commit"));
     }
     Ok(None)

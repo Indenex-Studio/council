@@ -128,6 +128,47 @@ it("steps through the Design Studio, also after leaving it", async () => {
   expect(app.view).toEqual(page("chat"));
   expect(button().disabled).toBe(true);
 });
+it("never leads to a part that was removed", async () => {
+  await go(page("design"));
+  await vi.waitFor(async () => { await settle(); expect(named("Plan", ".studio nav button")).toBeTruthy(); }, 10_000);
+  await press("Plan", ".studio nav button");
+  await vi.waitFor(async () => { await settle(); expect(pressed()).toBe("Board"); });
+  await press("Design tree");
+  const part = () => trail.plan?.spot.part ?? null;
+  const open = async (i: number) => { document.querySelectorAll<HTMLButtonElement>(".node .face")[i].click(); await settle(); return part(); };
+  const first = await open(0), second = await open(1);
+  await open(0);
+  await open(1);
+  await press("Remove this part", "aside button");
+  await press("Remove it", "aside button");
+  await vi.waitFor(async () => { await settle(); expect(document.querySelector('aside[aria-label="Part"]')).toBeNull(); });
+  expect((await api.designPlan("p1", false)).parts.some(p => p.id === second)).toBe(false);
+  await back();
+  expect(part()).toBe(first);
+  await back();
+  expect([part(), pressed()]).toEqual([null, "Design tree"]);
+  await back();
+  expect(pressed()).toBe("Board");
+});
+it("leaves a card open that was clicked while the plan was still being read", async () => {
+  await go(page("design"));
+  await vi.waitFor(async () => { await settle(); expect(named("Plan", ".studio nav button")).toBeTruthy(); }, 10_000);
+  await press("Plan", ".studio nav button");
+  await vi.waitFor(async () => { await settle(); expect(pressed()).toBe("Board"); });
+  await go(page("files"));
+  const plan = await api.designPlan("p1", false);
+  // The feature list may read the plan too meanwhile.
+  const reads: (() => void)[] = [];
+  vi.spyOn(api, "designPlan").mockImplementation(() => new Promise(done => { reads.push(() => done(plan)); }));
+  await back();
+  const card = document.querySelector<HTMLButtonElement>("[data-card]")!;
+  card.click();
+  await settle();
+  expect(trail.toPlan).toBeNull();
+  reads.forEach(answer => answer());
+  await settle();
+  expect(trail.plan?.spot.card).toBe(card.dataset.card);
+});
 it("closing a card by hand is no step, and a link into the plan is one", async () => {
   const card = (await api.designPlan("p1", false)).cards[0].id;
   openPlan("p1", { card });
