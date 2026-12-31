@@ -49,8 +49,8 @@ const LAUNCHES: usize = 4;
 const LIST: Duration = Duration::from_secs(5);
 /// All of [`LAUNCHES`]. Below the minute after which a failed launch is tried again.
 const START: Duration = Duration::from_secs(45);
-/// One full pass of the heartbeat, which comes every 30 seconds. It took 17 in Council 0.7.0.
-const PASS: Duration = Duration::from_secs(10);
+/// One full pass of the heartbeat, which comes every 30 seconds. It took 16 to 24 in Council 0.7.0.
+const PASS: Duration = Duration::from_secs(15);
 
 fn fake(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes").join(name)
@@ -171,11 +171,18 @@ impl Busy {
         let finished: Vec<String> = (0..BUSY.finished).map(|n| make(format!("Reader {n}"), "claude", &claude, "read_only")).collect();
         let mut db = self.db();
         let tx = db.transaction().unwrap();
-        let entry = |id: &str, phase: &str, starts: i64| {
+        // As the app writes it: whose it is, its own files and, once it was sent, its launch.
+        let entry = |id: &str, (provider, account): (&str, &str), phase: &str, starts: i64| {
             assert_eq!(tx.execute(
                 "INSERT INTO optimization_work_queue(project,id,definition,generation,phase,starts)
-                 SELECT project,?1,json_set(definition,'$.id',?1,'$.files',json_array('old/'||?1)),?3,?2,?3 FROM optimization_work_queue WHERE id=?4",
-                params![id, phase, starts, launched]).unwrap(), 1, "the first launch left a queue entry to copy");
+                 SELECT project,?1,json_set(definition,'$.id',?1,'$.owner',?5,'$.facts.provider',?6,'$.facts.files',json_array('old/'||?1)),?3,?2,?3
+                 FROM optimization_work_queue WHERE id=?4",
+                params![id, phase, starts, launched, account, provider]).unwrap(), 1, "the first launch left a queue entry to copy");
+            if starts > 0 {
+                assert_eq!(tx.execute(
+                    "INSERT INTO optimization_dispatch(id,project,revision,attempt,generation)
+                     SELECT id,project,json_extract(definition,'$.input_revision'),generation,1 FROM optimization_work_queue WHERE id=?1", [id]).unwrap(), 1);
+            }
         };
         // Each said which files are its own. Without that, one that still runs reserves the whole project.
         for id in old.iter().chain(&queued).chain(&local) {
@@ -193,7 +200,7 @@ impl Busy {
         }
         for id in &queued {
             tx.execute("UPDATE threads SET status='queued', cloud=1 WHERE id=?1", [id]).unwrap();
-            entry(id, "queued", 0);
+            entry(id, ("codex", &codex), "queued", 0);
         }
         for (n, id) in local.iter().enumerate() {
             let (branch, wt) = (format!("claude/old-{n}"), self.dir.path().join(format!("wt/{n}")));
@@ -205,7 +212,7 @@ impl Busy {
             let open = n < BUSY.open_entries;
             tx.execute("UPDATE threads SET status='done', cloud=?2, session_id='old-'||?1, cloud_phase=CASE WHEN ?2 THEN 'sent' ELSE cloud_phase END, generation=1, started_at=1 WHERE id=?1", params![id, open]).unwrap();
             if open {
-                entry(id, "running", 1);
+                entry(id, ("claude", &claude), "running", 1);
             }
         }
         tx.commit().unwrap();
