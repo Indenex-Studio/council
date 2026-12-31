@@ -524,6 +524,50 @@ async fn codex_cloud_stop_and_errors_end_a_stubborn_process_group() {
     }
 }
 
+/// The result and Stop are both waiting when Council next looks, which is up to chance in real use.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn codex_cloud_stop_reads_a_waiting_result_first() {
+    for (prompt, delivery, end) in [
+        ("stopped-with-result", "cloud_sent", "completed"),
+        // A second task ID in what is waiting still rules the result out.
+        ("stopped-with-conflict", "cloud_uncertain", "failed"),
+        // Endless output holds no result, and doesn't hold off Stop.
+        ("stopped-while-writing", "cloud_uncertain", "stopped"),
+    ] {
+        let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+        fake_launcher(dir.path());
+        let launch = worker::CloudLaunch {
+            program: fake("fake_codex_cloud.sh").into(),
+            account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+            cwd: dir.path().to_owned(), env: None, model: None,
+        };
+        worker::spawn_cloud(st.clone(), sink, t.id.clone(), t.generation,
+            launch, Some(prompt.into()), false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dir.path().join("started").exists() { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.unwrap();
+        {
+            // This test has one thread. Until the next await, the worker's loop can't run.
+            let workers = st.workers.lock().await;
+            fs::write(dir.path().join("go"), "").unwrap();
+            let waited = std::time::Instant::now();
+            while !dir.path().join("written").exists() {
+                assert!(waited.elapsed() < Duration::from_secs(5), "{prompt}: nothing was written");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            workers[&t.id].send(worker::Cmd::Stop).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while is_running(&st, &t.id).await { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap_or_else(|_| panic!("{prompt}: Stop was held off"));
+        wait_for_delivery(&st, &t.id, prompt, delivery).await;
+        let ended: Option<String> = st.store.conn().query_row("SELECT end FROM codex_turns", [], |r| r.get(0)).unwrap();
+        assert_eq!(ended.as_deref(), Some(end), "{prompt}");
+        assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap().lines().count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn codex_recovery_conflicting_archive_blocks_saved_monitor_and_claim() {
     let (_dir, st, _, t) = delivered_cloud_fixture(BackendKind::Codex).await;

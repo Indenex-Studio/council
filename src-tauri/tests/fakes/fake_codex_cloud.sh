@@ -106,6 +106,19 @@ case "$msg" in
     printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.completed"}'
     echo $! > descendant
     exit 0;;
+  stopped-with-result|stopped-with-conflict|stopped-while-writing)
+    # What follows the start is written only once the test holds Council still.
+    echo '{"type":"thread.started","thread_id":"cloud-thread-1"}'
+    echo $$ > started
+    while [ ! -e go ]; do sleep 0.01; done
+    case "$msg" in
+      *-result) echo '{"type":"turn.completed"}';;
+      *-conflict) printf '%s\n' '{"type":"turn.completed"}' '{"type":"turn.completed","thread_id":"wrong-task"}';;
+      *) while :; do echo '{"type":"turn.started"}'; echo > written; done;;
+    esac
+    echo > written
+    # Alive when it is stopped, as a launcher that is still tidying up.
+    exec sleep 30;;
   t228-unbound)
     printf '%s\n' '{"type":"turn.started"}' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Unbound answer"}}' '{"type":"turn.completed"}'
     echo "Error: remote thread already has an active turn" >&2
