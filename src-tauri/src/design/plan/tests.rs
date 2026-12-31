@@ -667,6 +667,13 @@ async fn recent_work_counts_a_review_for_what_it_reviews_and_does_without_github
     let r = recent::get(&f.st, &f.p, 60).await.unwrap();
     let worked = r.items[0].worked.as_ref().unwrap();
     assert_eq!((worked.said.as_str(), worked.workers.as_slice()), ("Fixed both", &[1, 2][..]));
+    // A review on this computer: its task names no worker, only its round does.
+    let local = f.worker("Review Fishing again", None, "read_only");
+    f.st.store.conn().execute("INSERT INTO orchestration_tasks(id,body) VALUES(?1,'{}')", [&local]).unwrap();
+    f.st.store.conn().execute("INSERT INTO review_rounds VALUES(?1,?2,'abc','full',NULL,1)", params![local, w]).unwrap();
+    f.said(&local, "assistant", "Both are fixed", 1);
+    let r = recent::get(&f.st, &f.p, 60).await.unwrap();
+    assert_eq!((r.items.len(), r.items[0].worked.as_ref().unwrap().workers.as_slice()), (1, &[1, 2, 3][..]));
 }
 
 #[tokio::test]
