@@ -85,7 +85,8 @@ again with its form. Saving and Cancel end it, and so does closing or reloading 
 - **Summarize** has a model write a few plain sentences about the chosen time: what needs you, what is finished and what is still
   being worked on (`src-tauri/src/design/plan/summary.rs`). It runs only when you press it, because it uses your account. It uses
   the coordinator's account first, with Claude's small model or ChatGPT's low effort, and another account when that one is at its
-  limit. It reads up to four of the last messages of each worker on a card, 60,000 characters in all, and runs without tools.
+  limit. It reads every open question and approval of the project, also older ones, and up to four of the last messages of each
+  worker on a card: 60,000 characters at most, besides its instructions. Of an approval it reads only which tool is asked for. It runs without tools.
   The text stays until you write a new one or close Council. A model can get things wrong, so the cards stay below it.
 - A merge completes a card only while **Council keeps this board up to date** is on, or when it closes the card's issue. Otherwise merged work can still be in Planned.
 - Work without a card can be merged, but never completed. It is listed as **Not on the board**, and opens its worker.
