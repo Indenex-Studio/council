@@ -863,7 +863,11 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     let mut moves = Moves::default();
     if let Err(e) = swap(paths, &pending, &keep, &mut moves) {
         moves.undo();
-        // Also what an earlier start had moved.
+        // Also what an earlier start had moved. The backup's database goes first: the log of the one that
+        // was here must not end up beside it.
+        if keep.join("council.db").exists() {
+            let _ = Moves::default().go(&paths.db(), &pending.join("council.db"));
+        }
         for (here, kept) in replaced(paths, &keep, &keep.join("projects")) {
             let _ = Moves::default().go(&kept, &here);
         }
@@ -875,6 +879,10 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
         }
         let _ = fs::remove_file(keep.join(ONLY_COPY));
         remove_empty(&keep);
+        // Never bring a sync pull in later, over work done here since. The next start looks again.
+        if pending.join(".sync").exists() {
+            let _ = fs::remove_dir_all(&pending);
+        }
         return Err(e);
     }
     Ok(Some(keep))
@@ -959,6 +967,8 @@ fn swap(paths: &Paths, pending: &Path, keep: &Path, moves: &mut Moves) -> Result
     s.dirty = false;
     s.conflict = None;
     save_state(paths, &s);
+    // First what says a swap is under way: without its folder's name the next start would begin another one.
+    let _ = fs::remove_file(pending.join(MOVED));
     let _ = fs::remove_dir_all(pending);
     Ok(())
 }
@@ -1098,6 +1108,10 @@ pub fn sync_on_start(paths: &Paths, settings: &Settings) -> Result<()> {
     }
     let gh = if settings.gh_path.trim().is_empty() { crate::paths::which("gh") } else { Some(PathBuf::from(settings.gh_path.trim())) };
     let helper = gh.map(|g| format!("credential.helper=!{} auth git-credential", g.display()));
+    // Another repository was chosen since: the next backup starts its clone.
+    if git_blocking(&d, None, &["config", "remote.origin.url"], 5)?.trim() != url(settings.backup_repo.trim()) {
+        return Ok(());
+    }
     clear_locks(&d.join(".git"));
     byte_for_byte(&d)?;
     git_blocking(&d, helper.as_deref(), &["fetch", "-q", "--filter=blob:none", "origin", "main"], 8)?;
@@ -1832,6 +1846,59 @@ mod tests {
         assert_eq!((fs::read(one.join("council.db")).unwrap(), fs::read(two.join("council.db")).unwrap()), (b"OLD DB".to_vec(), b"NEW DB".to_vec()));
     }
 
+    /// Council goes on with the data here after a pull that failed: it never comes in later, over new work.
+    #[test]
+    fn a_failed_pull_is_dropped() {
+        for cut_off in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let p = Paths::under(t.path());
+            p.ensure().unwrap();
+            let wal = p.data.join("council.db-wal");
+            put(&p.db(), "OLD DB");
+            put(&wal, "OLD LOG");
+            pull(&p, "NEW DB");
+            let pend = pending_dir(&p);
+            put(&pend.join("data/projects/b/files/f"), "new");
+            put(&p.projects().join("b"), "in the way");
+            if cut_off {
+                let keep = p.data.join("before-sync-2026-01-01-00-00-UTC");
+                fs::create_dir_all(&keep).unwrap();
+                put(&pend.join(KEEP), "before-sync-2026-01-01-00-00-UTC");
+                fs::rename(p.db(), keep.join("council.db")).unwrap();
+                fs::rename(&wal, keep.join("council.db-wal")).unwrap();
+                put(&pend.join(MOVED), "");
+                fs::rename(pend.join("council.db"), p.db()).unwrap();
+            }
+            assert!(apply_pending(&p).is_err());
+            assert_eq!((fs::read(p.db()).unwrap(), fs::read(&wal).unwrap()), (b"OLD DB".to_vec(), b"OLD LOG".to_vec()), "{cut_off}");
+            fs::remove_file(p.projects().join("b")).unwrap();
+            put(&p.db(), "NEW WORK");
+            assert!(apply_pending(&p).unwrap().is_none());
+            assert_eq!(fs::read(p.db()).unwrap(), b"NEW WORK");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_never_pulls_from_the_repository_before() {
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let desk = computer(t.path(), "desktop", &bare, true, 2);
+        assert_eq!(backup_now(&desk).await.last_error, None);
+        let lap = computer(t.path(), "laptop", &bare, false, 4);
+        let _ = backup_now(&lap).await;
+        assert!(resolve(&lap, true).await.is_ok());
+        assert_eq!(backup_now(&lap).await.last_error, None);
+        let (p, mut set) = (desk.paths.clone(), desk.settings());
+        drop(desk);
+        set.backup_repo = "me/other".into();
+        sync_on_start(&p, &set).unwrap();
+        assert!(load_state(&p).pulled.is_none() && load_state(&p).conflict.is_none());
+        set.backup_repo = "me/council-backup".into();
+        sync_on_start(&p, &set).unwrap();
+        assert!(load_state(&p).pulled.is_some());
+    }
+
     /// The first upload to an empty repository is refused: no try counts until the backup is there.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_upload_is_never_a_backup() {
@@ -2043,7 +2110,8 @@ mod tests {
         let d = repo_dir(&p);
         std::fs::create_dir_all(&d).unwrap();
         sh(&d, &["init", "-q", "-b", "main"]);
-        sh(&d, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        sh(&d, &["config", &format!("url.{}.insteadOf", bare.display()), "https://github.com/me/council-backup.git"]);
+        sh(&d, &["remote", "add", "origin", "https://github.com/me/council-backup.git"]);
         save_state(&p, &BackupState { base: Some(first.clone()), ..Default::default() });
 
         // Nothing new: nothing happens.
