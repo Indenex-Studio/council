@@ -825,7 +825,7 @@ pub fn startup_settings(paths: &Paths) -> Settings {
         eprintln!("council: settings unreadable ({e}); using defaults");
         Settings::default()
     });
-    match apply_pending(paths) {
+    match drop_left_pull(paths).and_then(|_| apply_pending(paths)) {
         Ok(Some(kept)) => eprintln!("council: restored a backup; the previous data is in {}", kept.display()),
         Ok(None) => {
             // Bring in newer data from the other computer, if syncing.
@@ -850,11 +850,6 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     let named = fs::read_to_string(pending.join(KEEP)).ok().filter(|n| n.starts_with("before-") && !n.contains('/') && paths.data.join(n).is_dir());
     let name = match named {
         Some(n) => n,
-        // A pull that Council 0.11 couldn't swap in, and work here since: `sync_on_start` asks instead.
-        None if pending.join(".sync").exists() && load_state(paths).dirty => {
-            fs::remove_dir_all(&pending)?;
-            return Ok(None);
-        }
         None => {
             let kind = if pending.join(".sync").exists() { "before-sync" } else { "before-restore" };
             let now = chrono_like(crate::store::now_ms()).replace([' ', ':'], "-");
@@ -886,11 +881,33 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
         remove_empty(&keep);
         // Never bring a sync pull in later, over work done here since. The next start looks again.
         if pending.join(".sync").exists() {
-            let _ = fs::remove_dir_all(&pending);
+            let _ = drop_pull(&pending);
         }
         return Err(e);
     }
     Ok(Some(keep))
+}
+
+/// A sync pull is swapped in right after it is fetched. One that waits at start-up, with its swap not begun,
+/// is what Council 0.11 couldn't swap in: work done here since may be newer, backed up or not. Drop it;
+/// `sync_on_start` looks again. Without a database here, 0.11 stopped halfway, and the pull still has to
+/// come in.
+fn drop_left_pull(paths: &Paths) -> Result<()> {
+    let pending = pending_dir(paths);
+    let has = |f: &str| pending.join(f).exists();
+    if has(".sync") && !has(KEEP) && !has(MOVED) && paths.db().exists() {
+        drop_pull(&pending)?;
+    }
+    Ok(())
+}
+
+/// The database goes first: cut off, what is left must not pass for a restore the user chose.
+fn drop_pull(pending: &Path) -> Result<()> {
+    if pending.join("council.db").exists() {
+        fs::remove_file(pending.join("council.db"))?;
+    }
+    fs::remove_dir_all(pending)?;
+    Ok(())
 }
 
 /// In a pending restore: the folder the current data goes to, and that all of it is there.
@@ -1488,6 +1505,8 @@ mod tests {
         for m in [".msg", ".sync"] {
             fs::write(pend.join(m), "").unwrap();
         }
+        // As `sync_on_start` does once it has fetched one.
+        apply_pending(&p).unwrap().unwrap();
         let synced = startup_settings(&p);
         everything(&synced, "sync from a newer Council");
         assert_eq!((synced.user_name.as_str(), synced.max_workers), ("From laptop", 6), "the readable values come along");
@@ -1886,22 +1905,51 @@ mod tests {
     /// Council 0.11 left a pull it couldn't swap in, and the user worked on before updating.
     #[test]
     fn a_pull_left_by_an_older_council_never_replaces_newer_work() {
-        for (dirty, sync) in [(true, true), (false, true), (true, false)] {
+        for (dirty, sync, here) in [(true, true, true), (false, true, true), (true, false, true), (false, false, true), (false, true, false)] {
             let t = tempfile::tempdir().unwrap();
             let p = Paths::under(t.path());
             p.ensure().unwrap();
-            put(&p.db(), "HERE");
+            if here {
+                put(&p.db(), "HERE");
+            }
             pull(&p, "LEFT");
             if !sync {
                 // A restore the user chose comes in whatever changed since.
                 fs::remove_file(pending_dir(&p).join(".sync")).unwrap();
             }
             save_state(&p, &BackupState { base: Some("aaaaaaaa".into()), dirty, ..Default::default() });
-            let kept = apply_pending(&p).unwrap();
+            startup_settings(&p);
             assert!(!pending_dir(&p).exists());
-            let stays = dirty && sync;
-            assert_eq!((kept.is_none(), fs::read(p.db()).unwrap()), (stays, if stays { b"HERE" } else { b"LEFT" }.to_vec()), "{dirty} {sync}");
-            assert_eq!(load_state(&p).dirty, stays);
+            let stays = sync && here;
+            assert_eq!(fs::read(p.db()).unwrap(), if stays { b"HERE" } else { b"LEFT" }, "{dirty} {sync} {here}");
+            assert_eq!(load_state(&p).dirty, stays && dirty);
+        }
+    }
+
+    /// The newer work was backed up before that start, with and without sync.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_pull_never_replaces_work_backed_up_since() {
+        let _turn = TURN.lock().await;
+        for sync in [true, false] {
+            let t = tempfile::tempdir().unwrap();
+            let bare = github(t.path());
+            let lap = computer(t.path(), "laptop", &bare, false, 9);
+            let theirs = backup_now(&lap).await.last_commit.unwrap();
+            let desk = computer(t.path(), "desktop", &bare, sync, 12);
+            let p = desk.paths.clone();
+            pull(&p, "LEFT");
+            put(&pending_dir(&p).join(".from"), &theirs);
+            save_state(&p, &BackupState { base: Some("aaaaaaaaaa".into()), dirty: true, ..Default::default() });
+            if backup_now(&desk).await.conflict.is_some() {
+                resolve(&desk, true).await.unwrap();
+            }
+            let s = load_state(&p);
+            assert!(!s.dirty && s.last_error.is_none() && pending_dir(&p).exists(), "{:?}", s.last_error);
+            let had = Contents::of(&desk.store.conn()).unwrap();
+            drop(desk);
+            startup_settings(&p);
+            assert_eq!(Contents::of_file(&p.db()).unwrap(), had, "{sync}");
+            assert!(!pending_dir(&p).exists() && load_state(&p).pulled.is_none());
         }
     }
 
