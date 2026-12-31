@@ -330,7 +330,19 @@ pub(super) async fn try_clear(st: &AppState, t: &Thread, repo: &str, url: &str, 
     check()?;
     super::player_reports::ensure_may_merge(st, t)?;
     github::mark_ready(st, repo, url).await?;
-    github::clearance::add(st, repo, url, branch, base, sha, check).await
+    github::clearance::add(st, repo, url, branch, base, sha, waited(st, t, sha), check).await
+}
+
+/// Whether Council has already waited until the repository's robot accepts this commit.
+fn waited(st: &AppState, t: &Thread, sha: &str) -> bool {
+    super::autopilot::clear_wait(st, &t.id, sha).is_some_and(|w| w.until <= crate::store::now_ms())
+}
+
+/// The reviewed commit is too new for the repository's robot: `clear_sweep` clears it in time.
+pub(super) fn clear_later(st: &AppState, t: &Thread, url: &str, sha: &str, until: i64, minutes: i64) -> Result<String> {
+    super::autopilot::wait_to_clear(st, &t.id, sha, until, super::clear_sweep::allowed(st))?;
+    let left = ((until - crate::store::now_ms()).max(0) + 59_999) / 60_000;
+    Ok(format!("{url} passed at {sha}. The repository's merge robot refuses `cleared` on a commit pushed less than {minutes} minutes ago, so Council adds it by itself in about {left} minutes. It needs no new review, commit or open_pr."))
 }
 
 /// Mark a verified pull request ready and, where the repository merges by the `cleared` label, add
@@ -384,8 +396,12 @@ async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sh
                 return text;
             }
         }
-        match github::clearance::add(st, repo, url, branch, base, sha, check).await {
+        match github::clearance::add(st, repo, url, branch, base, sha, waited(st, t, sha), check).await {
             Ok(Clearance::Unused) => return "It's ready for review.".into(),
+            Ok(Clearance::Waits { until, minutes }) => match clear_later(st, t, url, sha, until, minutes) {
+                Ok(text) => text,
+                Err(e) => format!("{url} is too new for the repository's merge robot, and Council couldn't note to clear it later ({e:#}). Call open_pr again in {minutes} minutes."),
+            },
             Ok(Clearance::Kept) => {
                 super::autopilot::settle(st, &t.id, sha);
                 return format!("It has the `cleared` label at {sha}, so GitHub can merge it once its checks pass.");

@@ -6,6 +6,9 @@
 //! has, and its worker was asked for nothing since. For the others the coordinator is told once what is missing, and starts the reviews. Once
 //! they pass, the next look clears the pull request.
 //!
+//! It also clears the commits that had to wait because the repository's robot refuses the label on one
+//! that was pushed minutes ago (`autopilot::ClearWait`).
+//!
 //! A commit is settled once. If somebody takes the label off again, it stays off.
 use super::{autopilot, auto_publish, coordinator, git, instructions, note, player_reports, publication, status, web_watch, AppState, Sink};
 use crate::github::{self, clearance, publication::Destination};
@@ -20,6 +23,9 @@ const AGAIN_MS: i64 = 30 * 60_000;
 /// When a fix that waits for the user's yes is looked at again.
 const HELD_MS: i64 = 2 * 60_000;
 
+/// The same for a commit whose wait for the repository's robot is over.
+const WAITED_MS: i64 = 2 * 60_000;
+
 /// The worker's latest evidence, and the commit of its latest review.
 pub(super) fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
     let items = st.store.items(&t.id, None)?;
@@ -33,11 +39,16 @@ pub(super) fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
 /// A worker that was asked for more after its latest review is about to replace that commit, or has
 /// just done so. Its older pass no longer says that this commit is what the user wants merged.
 pub(super) fn asked_for_more(st: &AppState, t: &Thread) -> Result<()> {
+    asked_since(st, t, None)
+}
+
+/// `decided`: when it was settled that this commit should merge, if that was later than its review.
+fn asked_since(st: &AppState, t: &Thread, decided: Option<i64>) -> Result<()> {
     ensure!(!super::reopen::under_way(st, &t.id)?, "its worker is being opened again for more work.");
     let items = st.store.items(&t.id, None)?;
     let review = items.iter().rposition(|i| i.kind == "review").context("No review yet")?;
-    let sent = items[review..].iter().any(|i| i.kind == "user" && i.status.as_deref() != Some("failed"))
-        || autopilot::last_message(&st.store, &t.id)?.is_some_and(|at| at > items[review].created_at)
+    let sent = items[review..].iter().any(|i| i.kind == "user" && i.status.as_deref() != Some("failed") && decided.is_none_or(|at| i.created_at >= at))
+        || autopilot::last_message(&st.store, &t.id)?.is_some_and(|at| at > decided.unwrap_or(items[review].created_at))
         || instructions::waiting(&st.store, &t.id)?;
     ensure!(!sent, "its worker was sent a message after its latest review, so that review may not cover what was asked for.");
     Ok(())
@@ -112,12 +123,22 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
                 return;
             }
         }
-        if !may_clear || at_work(st, &t) || auto_publish::held(st, &t.id).is_some() || super::pause::is(st, &t.project_id)
-            || !due(st, format!("clear:{}:{evidence}{}", t.id, player_reports::ok_key(st, &t)))
-        {
+        let waited = autopilot::clear_wait(st, &t.id, &sha);
+        if waited.is_some_and(|w| now_ms() < w.until) {
             continue;
         }
-        match look(st, sink, &t).await {
+        if !(may_clear || waited.is_some_and(|w| !w.unattended)) || at_work(st, &t) || auto_publish::held(st, &t.id).is_some() || super::pause::is(st, &t.project_id) {
+            continue;
+        }
+        let due = match waited {
+            // Something else may keep it from being cleared for long.
+            Some(w) => due_every(st, format!("clear-wait:{}:{sha}", t.id), if now_ms() - w.until < AGAIN_MS { WAITED_MS } else { AGAIN_MS }),
+            None => due(st, format!("clear:{}:{evidence}{}", t.id, player_reports::ok_key(st, &t))),
+        };
+        if !due {
+            continue;
+        }
+        match look(st, sink, &t, waited.map(|w| w.at)).await {
             Ok(true) => autopilot::close(st, &t.id, &sha),
             Ok(false) => {}
             Err(e) => eprintln!("council: couldn't check the pull request of thread {} for `cleared`: {e:#}", t.number),
@@ -129,8 +150,9 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     }
 }
 
-/// Look at one worker's pull request. True when it was merged or closed.
-async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
+/// Look at one worker's pull request. True when it was merged or closed. `decided`: when it was settled
+/// that its reviewed commit should merge, if that only had to wait for the repository's robot.
+async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread, decided: Option<i64>) -> Result<bool> {
     let mut t = t.clone();
     github::reservation::verify(st, &mut t).await?;
     let repo = st.store.project(&t.project_id)?.github_repo.context("The project isn't on GitHub")?;
@@ -189,10 +211,10 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
         Err(e) => return lacks("not-cleared", e),
     };
     // Handoffs don't review an unchanged commit again, so this is told about for their workers too.
-    if let Err(e) = asked_for_more(st, &t) {
+    if let Err(e) = asked_since(st, &t, decided) {
         return if pr.labelled { Ok(false) } else { lacks("not-cleared:asked", e) };
     }
-    if let Some(next) = web_watch::successor(&st.store, &t)?.filter(|_| !pr.labelled) {
+    if let Some(next) = web_watch::successor(&st.store, &t)?.filter(|_| !pr.labelled && decided.is_none()) {
         let text = format!(
             "Pull request {url} of thread {} \"{}\" passed review at {head}, but thread {} \"{}\" replaces or continues it, so Council doesn't clear it for merging by itself. Decide that yourself, without asking the user: call open_pr if it should still merge on its own, or hold_pr if the newer thread covers it.",
             t.number, t.title, next.number, next.title,
@@ -215,7 +237,7 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
         ensure!(!autopilot::turned_down(st, &t.id, head), "it was turned down meanwhile");
         auto_publish::not_held(st, &t.id)?;
         super::pause::going(st, &t.project_id)?;
-        asked_for_more(st, &t)?;
+        asked_since(st, &t, decided)?;
         checkout_at(&t, head)?;
         approved.recheck(st, &t)
     };
@@ -224,7 +246,10 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
             let text = format!("Added `cleared` to {url}: its earlier review still covers its latest commit {head}. GitHub can merge it once its checks pass.");
             autopilot::settle(st, &t.id, head);
             note(st, sink, &t.id, &text);
-            coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {}: {text}", t.number)).await;
+            // The coordinator already knows that a commit which only had to wait is cleared in time.
+            if decided.is_none() {
+                coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {}: {text}", t.number)).await;
+            }
             Ok(false)
         }
         Ok(clearance::Clearance::Kept) => {
@@ -232,6 +257,13 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
             Ok(false)
         }
         Ok(clearance::Clearance::Unused) => Ok(false),
+        Ok(clearance::Clearance::Waits { until, minutes }) => {
+            let text = publication::clear_later(st, &t, &url, head, until, minutes)?;
+            if decided.is_none() {
+                note(st, sink, &t.id, &text);
+            }
+            Ok(false)
+        }
         Err(e) if autopilot::may_pass(&e) || super::pause::caused(&e) => Err(e),
         Err(e) => {
             autopilot::report_once(st, sink, &t, head, "clear-failed", &format!("Couldn't clear {url} for merging: {e:#}."))?;

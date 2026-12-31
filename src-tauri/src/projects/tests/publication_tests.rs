@@ -1491,6 +1491,135 @@ async fn requested_visual_changes_take_the_label_off() {
     assert!(!cleared(d.path()));
 }
 
+/// GitHub's own form of a time so many minutes ago.
+fn minutes_ago(minutes: i64) -> String {
+    let out = std::process::Command::new("date").args(["-u", "-d", &format!("-{minutes} minutes"), "+%Y-%m-%dT%H:%M:%SZ"]).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// A repository whose robot refuses `cleared` on a commit pushed less than 10 minutes ago.
+fn strict_robot(root: &Path, pushed: i64) {
+    fs::write(root.join("robot"), "#!/bin/bash\n# CLEAR_WINDOW=99 is a comment\nCLEAR_WINDOW=${CLEAR_WINDOW:-10}   # minutes\n").unwrap();
+    fs::write(root.join("pushed"), minutes_ago(pushed)).unwrap();
+}
+
+/// So many minutes go by.
+async fn later(root: &Path, st: &Arc<AppState>, sink: &Sink, sha: &str, minutes: i64) {
+    st.store.conn().execute(
+        "UPDATE autopilot_actions SET detail=json_set(detail,'$.until',json_extract(detail,'$.until')-?2) WHERE sha=?1 AND action='clear-wait'",
+        rusqlite::params![sha, minutes * 60_000],
+    ).unwrap();
+    if root.join("pushed").exists() {
+        fs::write(root.join("pushed"), minutes_ago(minutes)).unwrap();
+    }
+    st.claude_polls.lock().unwrap().clear();
+    clear_sweep::run(st, sink).await;
+}
+
+#[tokio::test]
+async fn a_commit_too_new_for_the_robot_is_cleared_when_its_time_has_come() {
+    // Also where Council may not write by itself: publishing this commit was somebody's decision.
+    for asks_first in [false, true] {
+        let (d, st, sink, t, sha) = clearing_fixture();
+        let root = d.path();
+        strict_robot(root, 0);
+        {
+            let mut s = st.settings.write().unwrap();
+            s.github_confirm_writes = asks_first;
+            s.autonomous_handoffs = !asks_first;
+        }
+        publish(&st, &sink, &t).await.unwrap();
+        assert!(!cleared(root) && label_writes(root).is_empty() && root.join("readied").exists());
+        assert!(said(&st, &t, "less than 10 minutes ago, so Council adds it by itself in about 11 minutes"));
+        st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+        let now = st.store.thread(&t.id).unwrap();
+        let facts = publication_facts(&st, &now).await;
+        assert!(facts["github_now"].as_str().unwrap().contains("Council adds the label by itself"), "{facts}");
+        // Too early, by Council's own reckoning and by GitHub's.
+        later(root, &st, &sink, &sha, 9).await;
+        assert!(label_writes(root).is_empty());
+        later(root, &st, &sink, &sha, 12).await;
+        assert_eq!(label_writes(root), [format!("POST {sha}")], "{:?}", st.store.items(&t.id, None).unwrap());
+        // Settled like any other: nothing is left to wait for, and the review still stands.
+        assert!(autopilot::clear_wait(&st, &t.id, &sha).is_none() && autopilot::cleared(&st, &t.id, &sha));
+        assert!(!said(&st, &t, "is open without `cleared`"));
+    }
+}
+
+#[tokio::test]
+async fn a_commit_old_enough_for_the_robot_is_cleared_at_once() {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    strict_robot(d.path(), 12);
+    publish(&st, &sink, &t).await.unwrap();
+    assert_eq!(label_writes(d.path()), [format!("POST {sha}")]);
+}
+
+/// GitHub's log can lag behind a push. That counts as a push just now, but only once.
+#[tokio::test]
+async fn a_push_that_github_never_logs_waits_only_once() {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    let root = d.path();
+    strict_robot(root, 0);
+    fs::remove_file(root.join("pushed")).unwrap();
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    publish(&st, &sink, &t).await.unwrap();
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+    later(root, &st, &sink, &sha, 5).await;
+    assert!(!cleared(root));
+    later(root, &st, &sink, &sha, 12).await;
+    assert!(cleared(root));
+}
+
+#[tokio::test]
+async fn what_happens_during_the_wait_still_counts() {
+    for case in ["message", "failed review", "hold", "ask first", "taken over"] {
+        let (d, st, sink, t, sha) = clearing_fixture();
+        let root = d.path();
+        strict_robot(root, 0);
+        {
+            let mut s = st.settings.write().unwrap();
+            s.github_confirm_writes = false;
+            s.autonomous_handoffs = true;
+        }
+        publish(&st, &sink, &t).await.unwrap();
+        st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        match case {
+            "message" => { st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap(); }
+            "failed review" => {
+                verdict(&st, &t, &sha, false);
+                publication::withdraw_clearance(&st, &sink, &t, &sha, publication::Withdrawn::FailedReview).await;
+                assert!(autopilot::clear_wait(&st, &t.id, &sha).is_none());
+            }
+            "hold" => auto_publish::set_aside(&st, &t.id, "wait for the user").unwrap(),
+            "ask first" => st.settings.write().unwrap().github_confirm_writes = true,
+            _ => fs::write(root.join("head"), "b".repeat(40)).unwrap(),
+        }
+        later(root, &st, &sink, &sha, 12).await;
+        assert!(!cleared(root) && label_writes(root).is_empty(), "{case}");
+    }
+}
+
+/// The pass itself, on a commit that the worker has just pushed.
+#[tokio::test]
+async fn a_pass_on_a_new_push_says_that_nothing_more_is_needed() {
+    let (d, st, sink, t, _) = clearing_fixture();
+    let root = d.path();
+    publish(&st, &sink, &t).await.unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    fs::remove_file(root.join("labels")).unwrap();
+    reviewed_commit(&d, &st, &t);
+    st.settings.write().unwrap().github_confirm_writes = false;
+    strict_robot(root, 4);
+    let text = publication::clear_reviewed(&st, &sink, &t).await.unwrap();
+    assert!(text.contains("in about 7 minutes") && text.contains("needs no new review"), "{text}");
+    assert!(!cleared(root));
+    // Whether there is such a rule can't be read: it isn't cleared blindly.
+    fs::write(root.join("fail-robot"), "").unwrap();
+    assert!(publication::clear_reviewed(&st, &sink, &t).await.unwrap().contains("Couldn't clear"));
+    assert!(!cleared(root));
+}
+
 /// A worker's own later push: once that commit passes review, Council clears it without open_pr.
 #[tokio::test]
 async fn a_pull_request_already_at_the_reviewed_commit_is_cleared_after_the_pass() {
@@ -1654,7 +1783,7 @@ async fn a_label_already_on_comes_off_when_verification_fails() {
     fs::write(root.join("created"), "codex/task").unwrap();
     fs::write(root.join("labels"), "cleared").unwrap();
     fs::write(root.join("head"), "b".repeat(40)).unwrap();
-    let e = crate::github::clearance::add(&st, "org/demo", URL, t.branch.as_deref().unwrap(), "main", &sha, &|| Ok(())).await;
+    let e = crate::github::clearance::add(&st, "org/demo", URL, t.branch.as_deref().unwrap(), "main", &sha, false, &|| Ok(())).await;
     println!("{e:?}; cleared: {}", cleared(root));
     assert!(e.is_err() && !cleared(root), "the caller now says GitHub won't merge it by itself");
 }

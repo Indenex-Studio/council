@@ -150,12 +150,86 @@ pub(crate) async fn default_branch(st: &AppState, repo: &str) -> Result<String> 
 
 /// The ID of the repository's active merge workflow.
 pub(crate) async fn find(st: &AppState, repo: &str) -> Result<Option<i64>> {
+    Ok(workflow(st, repo).await?.map(|(id, _)| id))
+}
+
+/// The ID and the file of the repository's active merge workflow.
+async fn workflow(st: &AppState, repo: &str) -> Result<Option<(i64, String)>> {
     enabled(st)?;
     check_repo(repo)?;
     let v: Value = serde_json::from_str(&gh(st, &a(&["api", &format!("repos/{repo}/actions/workflows?per_page=100"), "--method", "GET"])).await?)?;
     Ok(v["workflows"].as_array().context("Unexpected workflows")?.iter()
         .find(|w| w["state"] == "active" && w["path"].as_str().and_then(|p| p.rsplit('/').next()).is_some_and(|f| FILES.contains(&f)))
-        .and_then(|w| w["id"].as_i64()))
+        .and_then(|w| Some((w["id"].as_i64()?, w["path"].as_str()?.to_owned()))))
+}
+
+/// How many minutes a commit has to be on GitHub before `cleared` may go on it. A robot that refuses
+/// a label put on sooner sets `CLEAR_WINDOW` in its workflow, or in a script that the workflow runs.
+/// None when there is no robot or no such rule. Read afresh each time, so a changed rule counts at once.
+pub(crate) async fn clear_window(st: &AppState, repo: &str) -> Result<Option<i64>> {
+    let Some((_, path)) = workflow(st, repo).await? else { return Ok(None) };
+    let Some(text) = file(st, repo, &path).await? else { return Ok(None) };
+    if let Some(minutes) = window(&text) {
+        return Ok(Some(minutes));
+    }
+    for script in scripts(&text) {
+        if let Some(minutes) = file(st, repo, &script).await?.as_deref().and_then(window) {
+            return Ok(Some(minutes));
+        }
+    }
+    Ok(None)
+}
+
+/// A file on the default branch, which is where the robot runs from. None when it isn't there.
+async fn file(st: &AppState, repo: &str, path: &str) -> Result<Option<String>> {
+    match gh(st, &a(&["api", &format!("repos/{repo}/contents/{path}"), "--method", "GET", "-H", "Accept: application/vnd.github.raw+json"])).await {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if format!("{e:#}").contains("HTTP 404") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn code(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|l| !l.trim_start().starts_with('#')).map(|l| l.split(" #").next().unwrap_or(l))
+}
+
+/// The scripts of the repository that a workflow names outside its comments, at most five.
+fn scripts(workflow: &str) -> Vec<String> {
+    let mut found: Vec<String> = vec![];
+    for word in code(workflow).flat_map(|l| l.split(|c: char| !(c.is_ascii_alphanumeric() || "-_./".contains(c)))) {
+        let path = word.strip_prefix("./").unwrap_or(word);
+        if [".sh", ".py", ".js", ".mjs", ".ts"].iter().any(|e| path.ends_with(e)) && !path.starts_with('/') && !path.contains("..") && !found.iter().any(|f| f == path) {
+            found.push(path.to_owned());
+        }
+    }
+    found.truncate(5);
+    found
+}
+
+/// The first number that `CLEAR_WINDOW` is set to, as in `CLEAR_WINDOW=${CLEAR_WINDOW:-10}`. More than
+/// a day can't be meant in minutes.
+fn window(text: &str) -> Option<i64> {
+    const NAME: &str = "CLEAR_WINDOW";
+    code(text).find_map(|line| {
+        let at = line.find(NAME)?;
+        let rest = line[at + NAME.len()..].trim_start();
+        if line[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') || !rest.starts_with(['=', ':']) {
+            return None;
+        }
+        let digits: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
+        digits.parse().ok().filter(|m| (1..=24 * 60).contains(m))
+    })
+}
+
+/// When `sha` last became the head of the branch, by GitHub's own log of pushes. A commit's own date
+/// says nothing about that. None when the log doesn't show it, as in the first moments after a push.
+pub(crate) async fn pushed_at(st: &AppState, repo: &str, branch: &str, sha: &str) -> Result<Option<i64>> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let args = a(&["api", &format!("repos/{repo}/activity"), "--method", "GET", "-f", &format!("ref=refs/heads/{branch}"), "-F", "per_page=100", "-f", "direction=desc"]);
+    let v: Value = serde_json::from_str(&gh(st, &args).await?)?;
+    v.as_array().context("Unexpected log of pushes")?.iter().find(|p| p["after"] == sha)
+        .map(|p| p["timestamp"].as_str().and_then(time).context("Missing push time")).transpose()
 }
 
 pub(crate) struct Run {
@@ -239,6 +313,23 @@ mod tests {
         assert_eq!(checks(&status("SUCCESS")), Checks::Green(Some(at(5))));
         assert_eq!(checks(&status("PENDING")), Checks::Running);
         assert_eq!(checks(&status("ERROR")), Checks::Red(vec!["ci".into()], at(5)));
+    }
+
+    #[test]
+    fn a_robots_waiting_time_is_read_from_what_it_runs() {
+        for (text, minutes) in [
+            ("CLEAR_WINDOW=${CLEAR_WINDOW:-10}   # minutes. Of 58 PRs, 5 were", Some(10)),
+            ("# CLEAR_WINDOW=99\n  env:\n    CLEAR_WINDOW: \"15\"", Some(15)),
+            ("CLEAR_WINDOW: ${{ vars.CLEAR_WINDOW || 20 }}", Some(20)),
+            ("from=$(date -u -d \"$at -$CLEAR_WINDOW minutes 30\")", None),
+            ("OLD_CLEAR_WINDOW=5\nCLEAR_WINDOW=0", None),
+            ("CLEAR_WINDOW=$(minutes)", None),
+            ("timeout-minutes: 20", None),
+        ] {
+            assert_eq!(window(text), minutes, "{text}");
+        }
+        let workflow = "# rules: docs/x.md and tools/test_merge.py\n  sparse-checkout: |\n    tools/ci\n  run: bash ./tools/ci/auto-merge.sh && python3 tools/a.py # old.sh\n  run: bash tools/ci/auto-merge.sh ../up.sh /etc/x.sh";
+        assert_eq!(scripts(workflow), ["tools/ci/auto-merge.sh", "tools/a.py"]);
     }
 
     #[test]
