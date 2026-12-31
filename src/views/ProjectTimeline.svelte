@@ -12,6 +12,7 @@
   import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
   import { projectBlocks } from "../lib/workerUpdates";
+  import OutOfUsage from "./chat/OutOfUsage.svelte";
   import WorkerUpdates from "./chat/WorkerUpdates.svelte";
   import ReplyQuote from "./chat/ReplyQuote.svelte";
   import CopyButton from "../lib/CopyButton.svelte";
@@ -22,6 +23,7 @@
   import MicButton from "../lib/MicButton.svelte";
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
+  import { chat } from "../lib/chat.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
   import { api, type Item, type Project, type ProjectInput, type SentFile } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
@@ -44,10 +46,11 @@
   const draft = projectDraft(timeline.id);
   const onDictation = draft.capture(joinText);
   onMount(() => timeline.start());
-  // Changes once a day, so a chat left open past midnight adds the date to yesterday's replies.
-  let today = $state(new Date().toDateString());
+  // Keeps the time of day current: past midnight, yesterday's replies get their date.
+  let now = $state(Date.now());
+  const today = $derived(new Date(now).toDateString());
   onMount(() => {
-    const timer = setInterval(() => (today = new Date().toDateString()), 30_000);
+    const timer = setInterval(() => (now = Date.now()), 30_000);
     return () => clearInterval(timer);
   });
   let showIndex = $state(false);
@@ -185,6 +188,16 @@
   const c = $derived(timeline.view);
   let changingSeat = $state(false);
   const coordinator = $derived(!changingSeat && project.coordinator_account_id && c?.coordinator?.account_id === project.coordinator_account_id ? c.coordinator : null);
+  const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
+  const outOfUsage = $derived(coordinator && !busy(coordinator.status) && c?.out_of_usage && (c.out_of_usage.until ?? Infinity) > now ? c.out_of_usage : null);
+  // Any account that runs out or has usage again can change that.
+  const limited = $derived(Object.values(chat.limits).filter(l => l.limited || (l.used_pct ?? 0) >= 100).map(l => l.account_id + l.resets_at).sort().join());
+  let seenLimits = untrack(() => limited);
+  $effect(() => {
+    if (limited === seenLimits) return;
+    seenLimits = limited;
+    untrack(() => void timeline.refresh());
+  });
   const reviewer = $derived(!changingSeat && project.reviewer_account_id && c?.reviewer?.account_id === project.reviewer_account_id ? c.reviewer : null);
   const currentSeat = (id: string) => coordinator?.id === id || reviewer?.id === id;
   // Read pending scroll input before removing a live seat can shorten the
@@ -259,7 +272,6 @@
       delete answering[item.id];
     }
   }
-  const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
 
   // Built from a fresh copy of the project, so a stale one in memory never undoes other changes.
   function input(p: Project, over: Partial<ProjectInput>): ProjectInput {
@@ -448,7 +460,7 @@
       <b>Second seat</b>
       <select disabled={!timeline.canAct || changingSeat} value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account">
         <option value="">none</option>
-        {#each app.accounts.filter((a) => a.id !== project.coordinator_account_id) as a (a.id)}<option value={a.id}>{a.name}{#if a.name.toLowerCase() !== a.kind} ({a.kind === "claude" ? "Claude" : "Codex"}){/if}</option>{/each}
+        {#each app.accounts.filter((a) => a.id !== project.coordinator_account_id || a.id === project.reviewer_account_id) as a (a.id)}<option value={a.id}>{a.name}{#if a.name.toLowerCase() !== a.kind} ({a.kind === "claude" ? "Claude" : "Codex"}){/if}</option>{/each}
       </select>
       {#if project.reviewer_account_id}
         {#if reviewer}<span class="status row"><span class="dot {statusInfo[reviewer.status]?.dot}"></span>{statusInfo[reviewer.status]?.label ?? reviewer.status}</span>{/if}
@@ -600,6 +612,7 @@
     {#if c}<JumpNav {scroller} {visit} rows={items} history={() => historyOf(timeline.loading, timeline.verified, hasOlder)} reveal={() => void timeline.older(true)} />{/if}
   </div>
 
+  {#if outOfUsage}<OutOfUsage projectId={project.id} until={outOfUsage.until} {now} />{/if}
   {#if openDecisions.length}
     <ChatDecisions decisions={openDecisions} canAnswer={() => timeline.canAct} />
   {/if}

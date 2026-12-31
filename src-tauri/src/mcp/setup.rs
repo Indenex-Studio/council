@@ -18,13 +18,12 @@ fn names(st: &AppState, ids: &[String]) -> Vec<String> {
 /// What's configured, and what looks missing, for the coordinator to walk the user through.
 pub fn overview(st: &AppState, p: &Project) -> Value {
     let s = st.settings();
-    let limits = crate::chats::limits(st);
     let accounts: Vec<Value> = st
         .store
         .accounts()
         .unwrap_or_default()
         .iter()
-        .map(|a| json!({"name": a.name, "backend": a.kind.as_str(), "at_usage_limit": limits.iter().any(|l| l.account_id == a.id && l.limited)}))
+        .map(|a| json!({"name": a.name, "backend": a.kind.as_str(), "at_usage_limit": crate::chats::exhausted(st, &a.id)}))
         .collect();
     let repo_files: Vec<&str> = p.repo_path.as_deref().map(|r| ["AGENTS.md", "CLAUDE.md", "COORDINATION.md", ".claude/skills", ".claude/settings.json"].into_iter().filter(|f| Path::new(r).join(f).exists()).collect()).unwrap_or_default();
     let mut todo: Vec<String> = vec![];

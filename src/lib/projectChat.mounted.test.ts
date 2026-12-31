@@ -592,3 +592,23 @@ it("gives a before and after their room before their details arrive, so an opene
   expect(parts()).toEqual(waiting);
   expect(parts().every((e, i) => e === waiting[i])).toBe(true);
 });
+
+it("says that the coordinator is out of usage, when it is back and what goes on meanwhile", async () => {
+  const until = Date.now() + 90 * 60_000;
+  const view = snapshot();
+  view.coordinator!.status = "usage_limit";
+  view.items = [question];
+  view.out_of_usage = { until };
+  vi.spyOn(api, "projectChat").mockResolvedValue(view);
+  const worker = (id: string, status: string) => ({ id, project_id: project.id, kind: "worker", status }) as Thread;
+  projects.threads = { [project.id]: [worker("a", "working"), worker("b", "cloud_pending"), worker("c", "queued"), worker("d", "done")] };
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const out = () => target.querySelector(".out")?.textContent ?? "";
+  expect(out()).toContain("The coordinator is out of usage");
+  expect(out()).toContain(`around ${new Date(until).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`);
+  expect(out()).toContain("Workers: 2 running, 1 queued. They go on without it.");
+  // It goes away at that time, also when nothing else happens.
+  await vi.advanceTimersByTimeAsync(91 * 60_000);
+  expect(out()).toBe("");
+});
