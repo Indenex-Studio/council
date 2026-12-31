@@ -168,7 +168,8 @@ struct Row {
     updated_at: i64,
     /// The card it still has to be put into on GitHub. Once it is, GitHub knows.
     under: Option<i64>,
-    /// Its issue on GitHub: 0 to be closed with the card, 1 closed by Council. None: Council leaves it alone.
+    /// Its issue on GitHub: 0 to be closed with the card, 1 closed by Council, 2 closed by a person, who meant it.
+    /// None: nothing to do.
     closed: Option<i64>,
     /// It is a pull request, not an issue.
     pull: bool,
@@ -353,16 +354,26 @@ fn parent_of(row: Option<&Row>, card: Option<&Card>) -> Option<i64> {
     row.and_then(|r| r.under).or(card.and_then(|c| c.parent))
 }
 
-/// The lanes of the cards in each card. One whose issue was closed without being completed doesn't count.
-fn inside(b: &Board, rows: &[Row], repo: &str, columns: &Columns) -> HashMap<i64, Vec<Option<&'static str>>> {
+/// The cards that somebody is still at, and the lane that their work speaks for.
+type Open = HashMap<i64, Option<&'static str>>;
+
+/// The lanes of the cards in each card. One whose issue was closed without being completed doesn't count, unless
+/// somebody is still at it: a merge closes an issue too, and GitHub can move a closed one to its last column by itself.
+fn inside(b: &Board, rows: &[Row], repo: &str, columns: &Columns, open: &Open) -> HashMap<i64, Vec<Option<&'static str>>> {
     let mut out: HashMap<i64, Vec<Option<&'static str>>> = HashMap::new();
     let mut seen = HashSet::new();
     for c in b.cards.iter().filter(|c| c.kind == "issue" && in_repo(c, repo)) {
         let row = rows.iter().find(|r| r.number == c.number);
         seen.extend(c.number);
         let Some(up) = parent_of(row, Some(c)) else { continue };
-        let lane = stands(row, c, columns).0;
-        if lane == Some(lanes::DONE) || c.state != "CLOSED" {
+        let mut lane = stands(row, c, columns).0;
+        // A person who completed it here knows better.
+        let by_hand = row.is_some_and(|r| r.lane.as_deref() == Some(lanes::DONE) && r.reason.is_empty()) && lane == Some(lanes::DONE);
+        let going = c.number.and_then(|n| open.get(&n)).filter(|_| !by_hand);
+        if let Some(says) = going.filter(|_| lane == Some(lanes::DONE)) {
+            lane = says.filter(|l| *l != lanes::DONE);
+        }
+        if lane == Some(lanes::DONE) || going.is_some() || c.state != "CLOSED" {
             out.entry(up).or_default().push(lane);
         }
     }
@@ -379,7 +390,7 @@ pub(crate) fn holds_open(st: &AppState, project: &str, number: i64) -> Result<bo
     let Ok(p) = place(st, project) else { return Ok(false) };
     let Some(b) = known(st, &p)? else { return Ok(false) };
     let columns = lanes::columns(&kept(st, project)?.lanes, &names(&b));
-    Ok(inside(&b, &rows(st, &p)?, &p.repo, &columns).get(&number).is_some_and(|l| l.iter().any(|l| *l != Some(lanes::DONE))))
+    Ok(inside(&b, &rows(st, &p)?, &p.repo, &columns, &Open::new()).get(&number).is_some_and(|l| l.iter().any(|l| *l != Some(lanes::DONE))))
 }
 
 /// A pull request that no worker made, and the card it names.

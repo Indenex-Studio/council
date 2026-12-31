@@ -87,7 +87,10 @@ async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
     let on_board = |n: i64| b.iter().flat_map(|b| &b.cards).find(|c| c.number == Some(n) && in_repo(c, &p.repo));
     let recent: HashSet<&str> = threads.iter().filter(|t| t.updated_at.or(t.started_at).unwrap_or(0) >= keep.since).map(|t| t.id.as_str()).collect();
     // Cards whose work ended before the switch was turned on stay as they are.
-    let work: Vec<(i64, Vec<Worker>)> = workers(st, project, &rows)?.into_iter().filter(|(_, w)| w.iter().any(|w| recent.contains(w.id.as_str()))).collect();
+    let everyone = workers(st, project, &rows)?;
+    // Who is at work still holds a card, whenever it began.
+    let mut open: Open = everyone.iter().filter(|(_, w)| w.iter().any(|w| lanes::going(&w.stage))).map(|(n, _)| (*n, None)).collect();
+    let work: Vec<(i64, Vec<Worker>)> = everyone.into_iter().filter(|(_, w)| w.iter().any(|w| recent.contains(w.id.as_str()))).collect();
     let pulls = pulls(st, &work, &rows).await?;
 
     // What each card's own workers and pull requests say. None: not known yet, so it isn't moved on a guess.
@@ -98,7 +101,11 @@ async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
         // By its labels, the kind says whether a card can be completed without code.
         let labels = on_board(number).map(|c| &c.labels).or(rows.iter().find(|r| r.number == Some(number)).map(|r| &r.labels));
         let kind = labels.and_then(|l| sorted_labels(l).0);
-        said.insert(number, lanes::place(&list, &pulls, matches!(kind, Some("Design" | "Writing"))));
+        let own = lanes::place(&list, &pulls, matches!(kind, Some("Design" | "Writing")));
+        if list.iter().any(|w| lanes::unfinished(w, &pulls)) {
+            open.insert(number, own.as_ref().map(|o| o.0));
+        }
+        said.insert(number, own);
         due.push(Due { number, title: workers[0].title.clone(), pull: false });
     }
     let mut from: HashMap<i64, (Option<Outsider>, Vec<lanes::Outside>)> = HashMap::new();
@@ -118,14 +125,33 @@ async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
             let title = own_card.as_ref().map(|o| o.title.clone()).or(on_board(number).map(|c| c.title.clone())).or(rows.iter().find(|r| r.number == Some(number)).map(|r| r.title.clone())).unwrap_or_default();
             due.push(Due { number, title, pull: own_card.is_some() });
         }
-        said.insert(number, lanes::with_outside(workers.flatten(), &prs));
+        let all = lanes::with_outside(workers.flatten(), &prs);
+        if open.contains_key(&number) || prs.iter().any(|p| matches!(p.state.as_str(), "OPEN" | "DRAFT")) {
+            open.insert(number, all.as_ref().map(|o| o.0));
+        }
+        said.insert(number, all);
     }
 
-    // What people do on GitHub itself with the cards in a card counts too, even while nobody looks at the board.
-    let families = b.iter().flat_map(|b| &b.cards).any(|c| c.parent.is_some()) || rows.iter().any(|r| r.under.is_some());
-    let mut board: Option<Board> = if families { Some(board_of(st, &p, 10 * MINUTE).await?) } else { None };
-    let cards_in = |b: &Board, rows: &[Row]| inside(b, rows, &p.repo, &lanes::columns(&keep.lanes, &names(b)));
-    let wholes: HashSet<i64> = board.as_ref().map(|b| cards_in(b, &rows).into_keys().collect()).unwrap_or_default();
+    let cards_in = |b: &Board, rows: &[Row]| inside(b, rows, &p.repo, &lanes::columns(&keep.lanes, &names(b)), &open);
+    let unfinished_in = |all: &HashMap<i64, Vec<Option<&'static str>>>, n: i64| all.get(&n).is_some_and(|c| c.iter().any(|l| *l != Some(lanes::DONE)));
+    // What people do on GitHub itself counts too, even while nobody looks at the board. A card is moved on what the
+    // board said within the last minute, and completed only on what it says now: it may have got a card in it.
+    let before = b.as_ref().map(|b| cards_in(b, &rows)).unwrap_or_default();
+    let to_move = |n: i64, lane: &str| !rows.iter().any(|r| r.number == Some(n) && (r.seen.as_deref() == Some(lane) || r.retry_at > now_ms()));
+    let mut age = 10 * MINUTE;
+    for d in &due {
+        if let Some(Some((lane, _))) = said.get(&d.number).filter(|_| !unfinished_in(&before, d.number)) {
+            if to_move(d.number, lane) {
+                age = age.min(if *lane == lanes::DONE { 0 } else { MINUTE });
+            }
+        }
+    }
+    let mut board = board_of(st, &p, age).await?;
+    let cards = cards_in(&board, &rows);
+    moved |= undo_closing(st, &p, &mut board, &rows, &open, &cards).await?;
+
+    let rows = super::rows(st, &p)?;
+    let wholes: HashSet<i64> = cards_in(&board, &rows).into_keys().collect();
     due.sort_by_key(|d| d.number);
     for d in due.iter().filter(|d| !wholes.contains(&d.number)) {
         if let Some(Some((lane, reason))) = said.get(&d.number) {
@@ -133,33 +159,96 @@ async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
         }
     }
     // After the cards in them, which may just have moved.
-    if families {
-        let rows = super::rows(st, &p)?;
-        let ready: Vec<(Due, &'static str, String)> = {
-            let b = board.as_ref().context("No board")?;
-            let mut all: Vec<_> = cards_in(b, &rows).into_iter().collect();
-            all.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
-            all.into_iter().filter_map(|(number, cards)| {
-                let card = |n: Option<i64>| b.cards.iter().find(|c| c.number == n && in_repo(c, &p.repo));
-                // Cards that Council never had anything to do with stay as they are.
-                let ours = rows.iter().any(|r| r.seen.is_some() && (r.number == Some(number) || parent_of(Some(r), card(r.number)) == Some(number)));
-                let title = card(Some(number)).filter(|_| ours)?.title.clone();
-                let own = said.get(&number);
-                let (lane, reason) = lanes::whole(own.cloned().flatten(), &cards);
-                // Its own work may not be finished: that isn't known yet.
-                (lane != lanes::DONE || own != Some(&None)).then_some((Due { number, title, pull: false }, lane, reason))
-            }).collect()
-        };
-        for (d, lane, reason) in ready {
-            moved |= settle(st, &p, &mut board, &d, lane, &reason).await?;
-        }
+    let rows = super::rows(st, &p)?;
+    let ready = |board: &Board| -> Vec<(Due, &'static str, String)> {
+        let mut all: Vec<_> = cards_in(board, &rows).into_iter().collect();
+        all.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+        all.into_iter().filter_map(|(number, cards)| {
+            let card = |n: Option<i64>| board.cards.iter().find(|c| c.number == n && in_repo(c, &p.repo));
+            // Cards that Council never had anything to do with stay as they are.
+            let ours = rows.iter().any(|r| r.seen.is_some() && (r.number == Some(number) || parent_of(Some(r), card(r.number)) == Some(number)));
+            let title = card(Some(number)).filter(|_| ours)?.title.clone();
+            let own = said.get(&number);
+            // Somebody who only looked into it holds nothing up.
+            let speaks = own.cloned().flatten().filter(|o| o.0 != lanes::PLANNED || open.contains_key(&number));
+            let (lane, reason) = lanes::whole(speaks, &cards);
+            // Its own work goes on, or isn't known yet.
+            (lane != lanes::DONE || !(open.contains_key(&number) || own == Some(&None))).then_some((Due { number, title, pull: false }, lane, reason))
+        }).collect()
+    };
+    let mut wanted = ready(&board);
+    let new = |r: &Row, n: i64| r.number == Some(n) && (r.seen.as_deref() == Some(lanes::DONE) || r.retry_at > now_ms());
+    if age > 0 && wanted.iter().any(|(d, lane, _)| *lane == lanes::DONE && !rows.iter().any(|r| new(r, d.number))) {
+        board = board_of(st, &p, 0).await?;
+        wanted = ready(&board);
     }
-    moved |= issues(st, &p, &wholes).await?;
+    for (d, lane, reason) in wanted {
+        moved |= settle(st, &p, &mut board, &d, lane, &reason).await?;
+    }
+    let now = cards_in(&board, &super::rows(st, &p)?);
+    moved |= issues(st, &p, &now).await?;
     Ok(moved)
 }
 
+/// A pull request that says "Closes #n" closes the issue at its merge, also while others are still at that card or
+/// at cards in it. Such an issue is opened again, and its card goes back to where the work stands. One that a person
+/// closed stays closed.
+async fn undo_closing(st: &AppState, p: &Place, board: &mut Board, rows: &[Row], open: &Open, cards: &HashMap<i64, Vec<Option<&'static str>>>) -> Result<bool> {
+    let columns = lanes::columns(&kept(st, &p.project.id)?.lanes, &names(board));
+    let mut any = false;
+    for i in 0..board.cards.len() {
+        let c = board.cards[i].clone();
+        let Some(r) = rows.iter().find(|r| r.number.is_some() && r.number == c.number).filter(|_| c.kind == "issue" && in_repo(&c, &p.repo)) else { continue };
+        let number = r.number.context("No issue")?;
+        if c.state != "CLOSED" {
+            if r.closed == Some(2) {
+                st.store.conn().execute("UPDATE plan_cards SET closed=NULL WHERE id=?1", [&r.id])?;
+            }
+            continue;
+        }
+        let goes_on = open.contains_key(&number) || cards.get(&number).is_some_and(|c| c.iter().any(|l| *l != Some(lanes::DONE)));
+        // Council never moved it, or it was completed here, by Council or by hand: `issues` looks after those.
+        if !goes_on || r.seen.is_none() || r.closed.is_some() || r.lane.as_deref() == Some(lanes::DONE) || r.retry_at > now_ms() || !ours(r, &c, cards) {
+            continue;
+        }
+        let done = async {
+            if !github::closed_by_code(st, &p.repo, number).await? {
+                st.store.conn().execute("UPDATE plan_cards SET closed=2 WHERE id=?1", [&r.id])?;
+                return anyhow::Ok(false);
+            }
+            p.going(st)?;
+            github::reopen_issue(st, &p.repo, number).await?;
+            Ok(true)
+        };
+        match done.await {
+            Ok(false) => {}
+            Ok(true) => {
+                board.cards[i].state = "OPEN".into();
+                remember(st, &p.project.id, board, &board.cards[i])?;
+                // GitHub may have moved it to its last column too. Then it isn't where Council saw it last.
+                if stands(Some(r), &c, &columns).0 == Some(lanes::DONE) {
+                    st.store.conn().execute("UPDATE plan_cards SET seen=NULL WHERE id=?1", [&r.id])?;
+                }
+                log(st, &p.project.id, Some(number), &c.title, "Issue opened again", "A merge closed it, and there is more to do", "Council")?;
+                any = true;
+            }
+            Err(e) if stops_all(&e) || crate::projects::pause::caused(&e) => return Err(e),
+            Err(e) => {
+                st.store.conn().execute("UPDATE plan_cards SET tries=tries+1 WHERE id=?1", [&r.id])?;
+                failed(st, &r.id, &e);
+            }
+        }
+    }
+    Ok(any)
+}
+
+/// Whether Council may close and open its issue: one that it made, a card with cards in it, or one of those.
+fn ours(r: &Row, card: &Card, cards: &HashMap<i64, Vec<Option<&'static str>>>) -> bool {
+    !r.by.is_empty() || r.number.is_some_and(|n| cards.contains_key(&n)) || parent_of(Some(r), Some(card)).is_some()
+}
+
 /// Move one card to where its evidence says, unless that says nothing new.
-async fn settle(st: &AppState, p: &Place, board: &mut Option<Board>, d: &Due, lane: &'static str, reason: &str) -> Result<bool> {
+async fn settle(st: &AppState, p: &Place, b: &mut Board, d: &Due, lane: &'static str, reason: &str) -> Result<bool> {
     let project = &p.project.id;
     let row = rows(st, p)?.into_iter().find(|r| r.number == Some(d.number));
     if let Some(r) = &row {
@@ -176,10 +265,6 @@ async fn settle(st: &AppState, p: &Place, board: &mut Option<Board>, d: &Due, la
             return Ok(newer);
         }
     }
-    if board.is_none() {
-        *board = Some(board_of(st, p, MINUTE).await?);
-    }
-    let b = board.as_mut().context("No board")?;
     let row = match row {
         Some(r) => r,
         None => {
@@ -208,11 +293,11 @@ async fn settle(st: &AppState, p: &Place, board: &mut Option<Board>, d: &Due, la
     Ok(true)
 }
 
-/// Close the issues of cards that Council completed, and open them again when the card goes on. Only for issues
-/// that Council made, and for a card with cards in it and those cards. An issue that somebody else wrote stays theirs.
-async fn issues(st: &AppState, p: &Place, wholes: &HashSet<i64>) -> Result<bool> {
+/// Close the issues of cards that Council completed, and open them again when the card goes on. An issue that somebody
+/// else wrote stays theirs, unless it is in a card or has cards in it.
+async fn issues(st: &AppState, p: &Place, cards: &HashMap<i64, Vec<Option<&'static str>>>) -> Result<bool> {
     let mut any = false;
-    for r in rows(st, p)?.into_iter().filter(|r| r.closed.is_some() && r.retry_at <= now_ms()) {
+    for r in rows(st, p)?.into_iter().filter(|r| matches!(r.closed, Some(0 | 1)) && r.retry_at <= now_ms()) {
         let Some(number) = r.number else { continue };
         let done = r.lane.as_deref() == Some(lanes::DONE);
         let set = |closed: Option<i64>| st.store.conn().execute("UPDATE plan_cards SET closed=?2, error=NULL, retry_at=0, tries=0 WHERE id=?1", params![r.id, closed]);
@@ -220,7 +305,11 @@ async fn issues(st: &AppState, p: &Place, wholes: &HashSet<i64>) -> Result<bool>
             continue;
         }
         let card = known(st, p)?.and_then(|b| b.cards.into_iter().find(|c| c.number == Some(number) && in_repo(c, &p.repo)));
-        let ours = !r.by.is_empty() || wholes.contains(&number) || parent_of(Some(&r), card.as_ref()).is_some();
+        let ours = !r.by.is_empty() || card.as_ref().is_some_and(|c| ours(&r, c, cards));
+        // A card came into it after it was completed: the next pass moves it.
+        if r.closed == Some(0) && done && cards.get(&number).is_some_and(|c| c.iter().any(|l| *l != Some(lanes::DONE))) {
+            continue;
+        }
         if r.closed == Some(0) && (!done || !ours) {
             set(None)?;
             continue;

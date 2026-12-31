@@ -388,6 +388,17 @@ pub(crate) async fn reopen_issue(st: &AppState, repo: &str, number: i64) -> Resu
     Ok(())
 }
 
+/// Whether an issue was last closed by a merge or a commit that names it, and not by somebody who meant to.
+pub(crate) async fn closed_by_code(st: &AppState, repo: &str, number: i64) -> Result<bool> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let (owner, name) = repo.split_once('/').context("Repository must look like owner/name")?;
+    let query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent { closer { __typename } } } } } } }";
+    let v: Value = serde_json::from_str(&gh(st, &a(&["api", "graphql", "-f", &format!("query={query}"), "-f", &format!("owner={owner}"), "-f", &format!("name={name}"), "-F", &format!("number={number}")])).await?)?;
+    let nodes = &v["data"]["repository"]["issue"]["timelineItems"]["nodes"];
+    Ok(matches!(nodes[0]["closer"]["__typename"].as_str(), Some("PullRequest" | "Commit")))
+}
+
 /// One pull request of a list, with what tells whose it is.
 #[derive(Debug, Clone)]
 pub(crate) struct Pull {
