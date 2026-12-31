@@ -859,11 +859,12 @@ async fn an_issue_that_somebody_else_wrote_isnt_closed() {
 async fn pull_requests_from_outside_come_onto_the_board() {
     let f = fix(&FOUR);
     let pr = |number: i64, state: &str, more: Value| { let mut v = json!({"number": number, "state": state}); v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); v };
-    let now = recent::iso(now_ms() + 1000);
     let before = recent::iso(now_ms() - 3_600_000);
     // Merged before Council looked for the first time.
     f.change(|v| v["prs"] = json!([pr(60, "MERGED", json!({"mergedAt": before}))]));
     f.on().await;
+    // GitHub's times are whole seconds. Taken after the switch, a second on is later than it at any moment.
+    let now = recent::iso(now_ms() + 1000);
     let n = f.feature().await;
     let w = f.worker("Nets", Some(n), "edit_in_worktree");
     f.st.store.conn().execute("UPDATE threads SET branch='mine' WHERE id=?1", [&w]).unwrap();

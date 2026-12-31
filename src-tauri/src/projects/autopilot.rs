@@ -1349,13 +1349,19 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     if super::reopen::waits(st, sink, &t).await {
         return;
     }
-    // Read before the message below. Another pass may save its message at any moment, which hides the
-    // drop: read the other way round, neither would show, and the drop would pass for a crash.
-    let failed_at = if continues_after_drop(st, &t) { super::net::cut_off(st, &t) } else { None };
+    // Read once, for both questions: a drop or a message, never neither (see `net::last`).
+    let last = match super::net::last(st, &t) {
+        Ok(last) => last,
+        Err(e) => {
+            eprintln!("council: couldn't read how thread {} ended: {e:#}", t.number);
+            return;
+        }
+    };
     // On its way again: its status follows once the message has reached it.
-    if !t.cloud && super::net::message_under_way(st, &t) {
+    if !t.cloud && last == super::net::Last::Message {
         return;
     }
+    let failed_at = if continues_after_drop(st, &t) { super::net::due_since(st, &t, last) } else { None };
     if let Some(failed_at) = failed_at {
         match Box::pin(reconnect(st, sink, &t, failed_at)).await {
             Ok(true) => return,
