@@ -1237,3 +1237,81 @@ async fn a_summary_keeps_to_its_size() {
     assert!(size <= 60_100 && size > 50_000, "{size}");
     assert!(read.contains(" more\n") && s.cards + s.left_out == 160 && s.left_out > 0, "{} {}", s.cards, s.left_out);
 }
+
+#[tokio::test]
+async fn the_pull_request_of_an_archived_worker_still_counts() {
+    for on_whole in [false, true] {
+        for end in ["MERGED", "CLOSED"] {
+            let f = fix(&FOUR);
+            f.on().await;
+            let whole = f.feature().await;
+            let (a, b) = (f.piece("Nets", whole).await, f.piece("Boats", whole).await);
+            f.built(a, 51, "MERGED").await;
+            let on = if on_whole { f.built(b, 53, "MERGED").await; whole } else { b };
+            let w = f.built(on, 52, "OPEN").await;
+            crate::orchestration::archive::archive(&f.st.store.conn(), &f.p, &[w.clone()], "tidy", 1).unwrap();
+            for _ in 0..2 { f.pass().await; }
+            let (c, o) = (f.card(whole).await, f.card(on).await);
+            assert!(c.lane != Some("done") && c.open && f.gh()["issues"][whole.to_string()]["state"] != "CLOSED");
+            assert_eq!((o.lane, o.reason.as_str()), (Some("testing"), "Pull request 52 isn't merged yet"));
+            assert!(o.workers.iter().all(|x| x.id != w), "it is put away");
+            f.change(|v| v["pulls"]["52"] = json!(end));
+            for _ in 0..2 { f.pass().await; }
+            // Given up, it no longer holds its card. A piece that nothing else was made for isn't completed by that.
+            let done = on_whole || end == "MERGED";
+            assert_eq!(f.card(whole).await.lane == Some("done"), done, "{on_whole} {end}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_mark_of_a_reopening_lasts_one_pass() {
+    for gone in [false, true] {
+        let f = fix(&FOUR);
+        f.on().await;
+        let n = f.feature().await;
+        f.built(n, 51, "OPEN").await;
+        f.built(n, 52, "OPEN").await;
+        f.pass().await;
+        f.change(|v| v["pulls"]["51"] = json!("MERGED"));
+        shut(&f, n, json!("PullRequest"), Some("Done"));
+        f.pass().await;
+        let mark = || f.st.store.conn().query_row("SELECT closed FROM plan_cards WHERE number=?1", [n], |r| r.get::<_, Option<i64>>(0)).unwrap();
+        assert_eq!((mark(), f.calls("issue-reopen")), (Some(3), 1));
+        if gone {
+            f.change(|v| { v["board"].as_object_mut().unwrap().remove(&n.to_string()); });
+        } else {
+            f.change(|v| v["pulls"]["52"] = json!("MERGED"));
+            shut(&f, n, json!("PullRequest"), Some("Done"));
+        }
+        for _ in 0..2 { f.pass().await; }
+        assert_ne!(mark(), Some(3));
+        let before = f.calls("api-graphql");
+        for _ in 0..5 { sync::keep(&f.st, &f.p).await.unwrap(); }
+        assert_eq!(f.calls("api-graphql"), before, "the board isn't read again in every pass");
+        if !gone {
+            assert_eq!((f.card(n).await.lane, mark(), f.calls("issue-reopen")), (Some("done"), Some(1), 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_old_error_goes_when_the_retry_works() {
+    for call in ["fail-project-item-edit", "fail-issue-reopen"] {
+        let f = fix(&FOUR);
+        f.on().await;
+        let whole = f.feature().await;
+        f.piece("Nets", whole).await;
+        f.built(whole, 51, "OPEN").await;
+        f.pass().await;
+        f.change(|v| v["pulls"]["51"] = json!("MERGED"));
+        shut(&f, whole, json!("PullRequest"), Some("Done"));
+        std::fs::write(f.path().join(call), "").unwrap();
+        for _ in 0..2 { f.pass().await; }
+        assert!(f.card(whole).await.waiting.is_some(), "{call}");
+        std::fs::remove_file(f.path().join(call)).unwrap();
+        for _ in 0..2 { f.pass().await; }
+        let c = f.card(whole).await;
+        assert!(c.lane != Some("done") && c.open && c.waiting.is_none(), "{call}: {:?}", c.waiting);
+    }
+}
