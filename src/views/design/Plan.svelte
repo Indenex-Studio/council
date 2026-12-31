@@ -2,7 +2,7 @@
   // The plan: the project's GitHub board as four lanes. Council moves the cards on what it saw happen, and people can always move them too.
   import { onMount, tick, untrack } from "svelte";
   import { api, onEvent, visualUrl, type Project } from "../../lib/api.svelte";
-  import { CATEGORIES, ago, lanesOf, rowsOf, stageOf, tagCounts, tagsOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
+  import { CATEGORIES, ago, inCard, lanesOf, rowsOf, stageOf, tagCounts, tagsOf, wholeOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
   import { docDrafts } from "../../lib/design/drafts.svelte";
   import { trail } from "../../lib/back.svelte";
   import { planLink } from "../../lib/design/openPlan.svelte";
@@ -308,7 +308,7 @@
         {/if}
       </div>
       {#if beside}
-        {#key beside.id}<PlanDetails card={beside} {plan} {project} {busy} {now} {change} {move} {begin} onclose={close} ondoc={readDoc} onnewdoc={() => { doc = "new:" + beside.number; view = "docs"; }} onboard={view !== "board" && plan.board ? () => showOnBoard(beside) : undefined} />{/key}
+        {#key beside.id}<PlanDetails card={beside} {plan} {project} {busy} {now} {change} {move} {begin} onclose={close} oncard={c => { open = c.id; }} ondoc={readDoc} onnewdoc={() => { doc = "new:" + beside.number; view = "docs"; }} onboard={view !== "board" && plan.board ? () => showOnBoard(beside) : undefined} />{/key}
       {/if}
     </div>
   {:else if !plan && loading}<p class="muted">Opening the plan…</p>{/if}
@@ -316,16 +316,21 @@
 
 {#snippet item(c: PlanCard)}
   {@const docs = plan!.docs.filter(d => c.number !== null && d.cards.includes(c.number))}
+  {@const inner = inCard(cards, c)}
+  {@const done = inner.filter(x => x.lane === "done").length}
+  {@const whole = wholeOf(cards, c)}
   <button class="card" class:selected={open === c.id} class:dragged={dragged === c.id} data-card={c.id} data-kind={c.category} draggable={c.kind !== "waiting"}
     ondragstart={e => { dragged = c.id; e.dataTransfer?.setData("text/plain", c.title); }} ondragend={() => (dragged = over = null)} onclick={e => show(c, e.currentTarget)}>
     <span class="top"><span class="kind">{c.category ?? (c.kind === "pull_request" ? "Pull request" : "No kind yet")}</span><span class="muted">{c.number ? "#" + c.number : ""}</span></span>
     <strong>{c.title}</strong>
+    {#if whole}<span class="reason">In #{whole.number} {whole.title}</span>{/if}
+    {#if inner.length}<span class="inner"><span class="track"><i style:width="{100 * done / inner.length}%"></i></span>{done} of {inner.length} {inner.length === 1 ? "card" : "cards"} completed</span>{/if}
     {#if partOf(c) && !rows}<span class="reason">{partOf(c)}</span>{/if}
     {#if pictureOf(c)}<img src={visualUrl(pictureOf(c)!.id)} alt="" loading="lazy" />{/if}
     {#if c.tags.length}<span class="tags">{#each c.tags.slice(0, 4) as t}<span>{t}</span>{/each}{#if c.tags.length > 4}<span>+{c.tags.length - 4}</span>{/if}</span>{/if}
     {#if c.waiting}<span class="reason bad">{c.waiting}</span>
     {:else if c.reason && busyOf(c)}<span class="worker {stageOf(busyOf(c)!.stage)[1]}"><i></i>{c.reason}</span>
-    {:else if c.reason}<span class="reason">{c.reason}</span>
+    {:else if c.reason && !inner.length}<span class="reason">{c.reason}</span>
     {:else if busyOf(c)}<span class="worker {stageOf(busyOf(c)!.stage)[1]}"><i></i>T{busyOf(c)!.number} · {stageOf(busyOf(c)!.stage)[0]}</span>{/if}
     {#if docs.length}<span class="reason" class:warn={docs.some(d => d.behind !== null)}>{docs.length === 1 ? "1 design doc" : docs.length + " design docs"}{docs.some(d => d.behind !== null) ? ", to be checked" : ""}</span>{/if}
   </button>
@@ -407,6 +412,9 @@
   @keyframes pulse { 50% { opacity: 0.35; } }
   @media (prefers-reduced-motion: reduce) { .worker.busy i { animation: none; } }
   .reason { font-size: 13.5px; color: var(--muted); overflow-wrap: anywhere; }
+  .inner { display: grid; gap: 4px; font-size: 13.5px; color: var(--muted); }
+  .track { height: 5px; border-radius: 999px; background: var(--code-bg); overflow: hidden; }
+  .track i { display: block; height: 100%; background: var(--ok); }
   .reason.warn { color: var(--warn); }
   .reason.bad { color: var(--bad); }
 

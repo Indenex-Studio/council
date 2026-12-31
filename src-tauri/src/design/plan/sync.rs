@@ -12,7 +12,7 @@ pub(crate) async fn run(st: &Arc<AppState>) {
     let on: Vec<String> = {
         let c = st.store.conn();
         let list = c.prepare("SELECT project_id FROM plan_projects WHERE auto=1
-            UNION SELECT project_id FROM plan_cards WHERE by_name<>'' AND thread_id IS NULL AND (number IS NULL OR labelled=0 OR lane IS NULL)").and_then(|mut q| q.query_map([], |r| r.get(0))?.collect());
+            UNION SELECT project_id FROM plan_cards WHERE (by_name<>'' AND thread_id IS NULL AND (number IS NULL OR labelled=0 OR lane IS NULL)) OR (under IS NOT NULL AND number IS NOT NULL)").and_then(|mut q| q.query_map([], |r| r.get(0))?.collect());
         list.unwrap_or_default()
     };
     for project in on.into_iter().filter(|p| !crate::projects::pause::is(st, p)) {
@@ -39,7 +39,7 @@ pub(super) async fn keep(st: &AppState, project: &str) -> Result<()> {
     if !keep.auto {
         // What a person or the coordinator asked for still gets its issue. Nothing else is done.
         let Ok(p) = place(st, project).map(|p| Place { own: true, ..p }) else { return Ok(()) };
-        if unfinished(st, &p, |r| r.thread_id.is_none() && !elsewhere(r)).await? {
+        if unfinished(st, &p, |r| (r.thread_id.is_none() || (r.under.is_some() && r.number.is_some())) && !elsewhere(r)).await? {
             changed(st, project);
         }
         return Ok(());
@@ -69,65 +69,262 @@ pub(super) async fn keep(st: &AppState, project: &str) -> Result<()> {
     Ok(())
 }
 
+/// What is known about one card in this pass.
+struct Due {
+    number: i64,
+    title: String,
+    pull: bool,
+}
+
 async fn pass(st: &AppState, project: &str, keep: &Kept) -> Result<bool> {
     let p = Place { own: true, ..place(st, project)? };
     let threads = st.store.threads(Some(project))?;
     let mut moved = adopt(st, &p, keep, &threads)?;
     moved |= unfinished(st, &p, |_| true).await?;
-    let rows = rows(st, &p)?;
-    // By its labels, the kind says whether a card can be completed without code.
-    let labels: HashMap<i64, Vec<String>> = known(st, &p)?.into_iter().flat_map(|b| b.cards).filter(|c| in_repo(c, &p.repo)).filter_map(|c| Some((c.number?, c.labels))).collect();
+    moved |= outside(st, &p, keep, &threads).await?;
+    let rows = super::rows(st, &p)?;
+    let b = known(st, &p)?;
+    let on_board = |n: i64| b.iter().flat_map(|b| &b.cards).find(|c| c.number == Some(n) && in_repo(c, &p.repo));
     let recent: HashSet<&str> = threads.iter().filter(|t| t.updated_at.or(t.started_at).unwrap_or(0) >= keep.since).map(|t| t.id.as_str()).collect();
     // Cards whose work ended before the switch was turned on stay as they are.
     let work: Vec<(i64, Vec<Worker>)> = workers(st, project, &rows)?.into_iter().filter(|(_, w)| w.iter().any(|w| recent.contains(w.id.as_str()))).collect();
     let pulls = pulls(st, &work, &rows).await?;
-    let mut board: Option<Board> = None;
+
+    // What each card's own workers and pull requests say. None: not known yet, so it isn't moved on a guess.
+    let mut said: HashMap<i64, Option<(&'static str, String)>> = HashMap::new();
+    let mut due: Vec<Due> = vec![];
     for (number, workers) in work {
         let list: Vec<lanes::Work> = workers.iter().map(|w| lanes::Work { number: w.number, stage: w.stage.clone(), pr_url: w.pr_url.clone(), read_only: w.read_only }).collect();
-        let row = rows.iter().find(|r| r.number == Some(number));
-        let kind = labels.get(&number).or(row.map(|r| &r.labels)).and_then(|l| sorted_labels(l).0);
-        let Some((lane, reason)) = lanes::place(&list, &pulls, matches!(kind, Some("Design" | "Writing"))) else { continue };
-        // Its own card isn't on the board yet: it goes there first.
-        if row.is_some_and(|r| !r.by.is_empty() && r.lane.is_none()) {
-            continue;
-        }
-        // It failed before, and waits for its next try.
-        if row.is_some_and(|r| r.retry_at > now_ms()) {
-            continue;
-        }
-        if row.is_some_and(|r| r.seen.as_deref() == Some(lane)) {
-            // Still there, for a newer reason. A person's move has none.
-            let r = row.unwrap();
-            if r.lane.as_deref() == Some(lane) && !r.reason.is_empty() && r.reason != reason {
-                st.store.conn().execute("UPDATE plan_cards SET reason=?2, updated_at=?3 WHERE id=?1", params![r.id, reason, now_ms()])?;
-                moved = true;
-            }
-            continue;
-        }
-        if board.is_none() {
-            board = Some(board_of(st, &p, MINUTE).await?);
-        }
-        let title = &workers[0].title;
-        let row = match row { Some(r) => r.clone(), None => row_of(st, &p, number, title)? };
-        moved = true;
-        if let Err(e) = put(st, &p, board.as_mut().unwrap(), &row, lane, &reason, "Council").await {
-            // Something that stops every card is said for the whole board. Otherwise the others go on.
-            if stops_all(&e) || crate::projects::pause::caused(&e) {
-                return Err(e);
-            }
-            st.store.conn().execute("UPDATE plan_cards SET tries=tries+1 WHERE id=?1", [&row.id])?;
-            failed(st, &row.id, &e);
-            let why = explain(&e);
-            if row.error.as_ref() != Some(&why) {
-                log(st, project, Some(number), &row.title, &format!("Couldn't be moved to {}", lanes::name(lane)), &why, "Council")?;
-            }
-            continue;
-        }
-        if lane == lanes::DONE {
-            docs::completed(st, project, number)?;
+        // By its labels, the kind says whether a card can be completed without code.
+        let labels = on_board(number).map(|c| &c.labels).or(rows.iter().find(|r| r.number == Some(number)).map(|r| &r.labels));
+        let kind = labels.and_then(|l| sorted_labels(l).0);
+        said.insert(number, lanes::place(&list, &pulls, matches!(kind, Some("Design" | "Writing"))));
+        due.push(Due { number, title: workers[0].title.clone(), pull: false });
+    }
+    let mut from: HashMap<i64, (Option<Outsider>, Vec<lanes::Outside>)> = HashMap::new();
+    for o in outsiders(st, &p)? {
+        let e = from.entry(o.card.unwrap_or(o.pr.number)).or_default();
+        e.1.push(o.pr.clone());
+        if o.card.is_none() {
+            e.0 = Some(o);
         }
     }
+    for (number, (own_card, prs)) in from {
+        let workers = said.get(&number).cloned();
+        if workers == Some(None) {
+            continue;
+        }
+        if workers.is_none() {
+            let title = own_card.as_ref().map(|o| o.title.clone()).or(on_board(number).map(|c| c.title.clone())).or(rows.iter().find(|r| r.number == Some(number)).map(|r| r.title.clone())).unwrap_or_default();
+            due.push(Due { number, title, pull: own_card.is_some() });
+        }
+        said.insert(number, lanes::with_outside(workers.flatten(), &prs));
+    }
+
+    // What people do on GitHub itself with the cards in a card counts too, even while nobody looks at the board.
+    let families = b.iter().flat_map(|b| &b.cards).any(|c| c.parent.is_some()) || rows.iter().any(|r| r.under.is_some());
+    let mut board: Option<Board> = if families { Some(board_of(st, &p, 10 * MINUTE).await?) } else { None };
+    let cards_in = |b: &Board, rows: &[Row]| inside(b, rows, &p.repo, &lanes::columns(&keep.lanes, &names(b)));
+    let wholes: HashSet<i64> = board.as_ref().map(|b| cards_in(b, &rows).into_keys().collect()).unwrap_or_default();
+    due.sort_by_key(|d| d.number);
+    for d in due.iter().filter(|d| !wholes.contains(&d.number)) {
+        if let Some(Some((lane, reason))) = said.get(&d.number) {
+            moved |= settle(st, &p, &mut board, d, lane, reason).await?;
+        }
+    }
+    // After the cards in them, which may just have moved.
+    if families {
+        let rows = super::rows(st, &p)?;
+        let ready: Vec<(Due, &'static str, String)> = {
+            let b = board.as_ref().context("No board")?;
+            let mut all: Vec<_> = cards_in(b, &rows).into_iter().collect();
+            all.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            all.into_iter().filter_map(|(number, cards)| {
+                let card = |n: Option<i64>| b.cards.iter().find(|c| c.number == n && in_repo(c, &p.repo));
+                // Cards that Council never had anything to do with stay as they are.
+                let ours = rows.iter().any(|r| r.seen.is_some() && (r.number == Some(number) || parent_of(Some(r), card(r.number)) == Some(number)));
+                let title = card(Some(number)).filter(|_| ours)?.title.clone();
+                let own = said.get(&number);
+                let (lane, reason) = lanes::whole(own.cloned().flatten(), &cards);
+                // Its own work may not be finished: that isn't known yet.
+                (lane != lanes::DONE || own != Some(&None)).then_some((Due { number, title, pull: false }, lane, reason))
+            }).collect()
+        };
+        for (d, lane, reason) in ready {
+            moved |= settle(st, &p, &mut board, &d, lane, &reason).await?;
+        }
+    }
+    moved |= issues(st, &p, &wholes).await?;
     Ok(moved)
+}
+
+/// Move one card to where its evidence says, unless that says nothing new.
+async fn settle(st: &AppState, p: &Place, board: &mut Option<Board>, d: &Due, lane: &'static str, reason: &str) -> Result<bool> {
+    let project = &p.project.id;
+    let row = rows(st, p)?.into_iter().find(|r| r.number == Some(d.number));
+    if let Some(r) = &row {
+        // Its own card isn't on the board yet: it goes there first. Or it failed before, and waits for its next try.
+        if (!r.by.is_empty() && r.lane.is_none()) || r.retry_at > now_ms() {
+            return Ok(false);
+        }
+        if r.seen.as_deref() == Some(lane) {
+            // Still there, for a newer reason. A person's move has none.
+            let newer = r.lane.as_deref() == Some(lane) && !r.reason.is_empty() && r.reason != reason;
+            if newer {
+                st.store.conn().execute("UPDATE plan_cards SET reason=?2, updated_at=?3 WHERE id=?1", params![r.id, reason, now_ms()])?;
+            }
+            return Ok(newer);
+        }
+    }
+    if board.is_none() {
+        *board = Some(board_of(st, p, MINUTE).await?);
+    }
+    let b = board.as_mut().context("No board")?;
+    let row = match row {
+        Some(r) => r,
+        None => {
+            let r = row_of(st, p, d.number, &d.title)?;
+            st.store.conn().execute("UPDATE plan_cards SET pull=?2 WHERE id=?1", params![r.id, d.pull])?;
+            Row { pull: d.pull, ..r }
+        }
+    };
+    if let Err(e) = put(st, p, b, &row, lane, reason, "Council").await {
+        // Something that stops every card is said for the whole board. Otherwise the others go on.
+        if stops_all(&e) || crate::projects::pause::caused(&e) {
+            return Err(e);
+        }
+        st.store.conn().execute("UPDATE plan_cards SET tries=tries+1 WHERE id=?1", [&row.id])?;
+        failed(st, &row.id, &e);
+        let why = explain(&e);
+        if row.error.as_ref() != Some(&why) {
+            log(st, project, Some(d.number), &row.title, &format!("Couldn't be moved to {}", lanes::name(lane)), &why, "Council")?;
+        }
+        return Ok(true);
+    }
+    if lane == lanes::DONE {
+        st.store.conn().execute("UPDATE plan_cards SET closed=0 WHERE id=?1 AND pull=0 AND closed IS NULL", [&row.id])?;
+        docs::completed(st, project, d.number)?;
+    }
+    Ok(true)
+}
+
+/// Close the issues of cards that Council completed, and open them again when the card goes on. Only for issues
+/// that Council made, and for a card with cards in it and those cards. An issue that somebody else wrote stays theirs.
+async fn issues(st: &AppState, p: &Place, wholes: &HashSet<i64>) -> Result<bool> {
+    let mut any = false;
+    for r in rows(st, p)?.into_iter().filter(|r| r.closed.is_some() && r.retry_at <= now_ms()) {
+        let Some(number) = r.number else { continue };
+        let done = r.lane.as_deref() == Some(lanes::DONE);
+        let set = |closed: Option<i64>| st.store.conn().execute("UPDATE plan_cards SET closed=?2, error=NULL, retry_at=0, tries=0 WHERE id=?1", params![r.id, closed]);
+        if r.closed == Some(1) && done {
+            continue;
+        }
+        let card = known(st, p)?.and_then(|b| b.cards.into_iter().find(|c| c.number == Some(number) && in_repo(c, &p.repo)));
+        let ours = !r.by.is_empty() || wholes.contains(&number) || parent_of(Some(&r), card.as_ref()).is_some();
+        if r.closed == Some(0) && (!done || !ours) {
+            set(None)?;
+            continue;
+        }
+        p.going(st)?;
+        let result = if done {
+            github::update_issue(st, &p.repo, number, &github::IssueChange { close: true, ..Default::default() }).await
+        } else {
+            github::reopen_issue(st, &p.repo, number).await
+        };
+        match result {
+            Ok(()) => {
+                set(if done { Some(1) } else { None })?;
+                if let (Some(b), Some(mut c)) = (known(st, p)?, card) {
+                    c.state = if done { "CLOSED" } else { "OPEN" }.into();
+                    remember(st, &p.project.id, &b, &c)?;
+                }
+            }
+            Err(e) if stops_all(&e) => return Err(e),
+            Err(e) => {
+                st.store.conn().execute("UPDATE plan_cards SET tries=tries+1 WHERE id=?1", [&r.id])?;
+                failed(st, &r.id, &e);
+            }
+        }
+        any = true;
+    }
+    Ok(any)
+}
+
+/// The card that a pull request's text names, and whether it says that it closes it.
+fn names_card(body: &str, known: impl Fn(i64) -> bool) -> Option<(i64, bool)> {
+    let words: Vec<String> = body.split_whitespace().map(|w| w.to_lowercase()).collect();
+    let mut part = None;
+    for (i, w) in words.iter().enumerate().skip(1) {
+        let Some(n) = w.strip_prefix('#').map(|n| n.chars().take_while(char::is_ascii_digit).collect::<String>()).and_then(|n| n.parse::<i64>().ok()).filter(|n| known(*n)) else { continue };
+        let before = words[i - 1].trim_matches(|c: char| !c.is_alphabetic());
+        if ["close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved"].contains(&before) {
+            return Some((n, true));
+        }
+        if before == "of" && i > 1 && words[i - 2].ends_with("part") {
+            part = part.or(Some((n, false)));
+        }
+    }
+    part
+}
+
+/// Read the pull requests that nobody here made. Open ones, and those merged since the last look, so that what was
+/// merged before Council kept this board stays out of it.
+async fn outside(st: &AppState, p: &Place, keep: &Kept, threads: &[Thread]) -> Result<bool> {
+    let now = now_ms();
+    if now - keep.outside_at < 2 * MINUTE - 5_000 {
+        return Ok(false);
+    }
+    let (project, repo) = (&p.project.id, &p.repo);
+    let read = async {
+        let mut all = github::pulls(st, repo, "open", 200).await?;
+        all.extend(github::pulls(st, repo, "merged", 50).await?);
+        anyhow::Ok(all)
+    };
+    let all = match read.await {
+        Ok(all) => all,
+        Err(e) if stops_all(&e) => return Err(e),
+        Err(e) => {
+            eprintln!("council: couldn't read the pull requests for the plan board: {e:#}");
+            return Ok(false);
+        }
+    };
+    let mut before: HashMap<i64, (String, String)> = {
+        let c = st.store.conn();
+        let mut q = c.prepare("SELECT number, state, url FROM plan_outside WHERE project_id=?1 AND repo=?2")?;
+        let v = q.query_map(params![project, repo], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect::<rusqlite::Result<_>>()?;
+        v
+    };
+    let rows = rows(st, p)?;
+    let board = known(st, p)?;
+    let is_card = |n: i64| rows.iter().any(|r| r.number == Some(n) && !r.pull) || board.iter().flat_map(|b| &b.cards).any(|c| c.kind == "issue" && c.number == Some(n) && in_repo(c, repo));
+    // A few minutes over, because GitHub's clock isn't this one's.
+    let from = keep.since.max(keep.outside_at - 10 * MINUTE);
+    let mut any = false;
+    for pr in all {
+        let old = before.remove(&pr.number);
+        let workers = threads.iter().any(|t| t.pr_url.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&pr.url)) || t.branch.as_deref() == Some(pr.branch.as_str()));
+        if pr.foreign || workers || (old.is_none() && pr.state == "MERGED" && (keep.outside_at == 0 || millis(&pr.merged_at) < from)) {
+            continue;
+        }
+        let card = names_card(&pr.body, is_card);
+        any |= st.store.conn().execute("INSERT INTO plan_outside(project_id,repo,number,url,title,state,card,whole) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+            ON CONFLICT(project_id,repo,number) DO UPDATE SET title=excluded.title, state=excluded.state, card=excluded.card, whole=excluded.whole
+            WHERE title<>excluded.title OR state<>excluded.state OR card IS NOT excluded.card OR whole<>excluded.whole",
+            params![project, repo, pr.number, pr.url, pr.title, pr.state, card.map(|c| c.0), card.is_some_and(|c| c.1)])? > 0;
+    }
+    // No longer open, and not among the newest merged ones.
+    let mut rest: Vec<_> = before.into_iter().filter(|(_, (state, _))| matches!(state.as_str(), "OPEN" | "DRAFT")).collect();
+    rest.sort();
+    for (number, (_, url)) in rest.into_iter().take(PULLS) {
+        match github::pr_state(st, &url).await {
+            Ok(s) if matches!(s.state.as_str(), "MERGED" | "CLOSED") => any |= st.store.conn().execute("UPDATE plan_outside SET state=?4 WHERE project_id=?1 AND repo=?2 AND number=?3", params![project, repo, number, s.state])? > 0,
+            Ok(_) => {}
+            Err(e) if stops_all(&e) => return Err(e),
+            Err(e) => eprintln!("council: couldn't read {url} for the plan board: {e:#}"),
+        }
+    }
+    st.store.conn().execute("UPDATE plan_projects SET outside_at=?2 WHERE project_id=?1", params![project, now])?;
+    Ok(any)
 }
 
 /// On a board that the project used before. What was completed there stays there.
@@ -146,7 +343,8 @@ async fn unfinished(st: &AppState, p: &Place, which: impl Fn(&Row) -> bool) -> R
     let mut any = false;
     for r in rows(st, p)? {
         let new = !r.by.is_empty() && (r.number.is_none() || !r.labelled || r.lane.is_none());
-        if (new || elsewhere(&r)) && r.retry_at <= now_ms() && which(&r) {
+        let nests = r.under.is_some() && r.number.is_some();
+        if (new || nests || elsewhere(&r)) && r.retry_at <= now_ms() && which(&r) {
             p.going(st)?;
             make(st, p, &r.id).await;
             any = true;
@@ -205,8 +403,8 @@ fn merge(st: &AppState, r: &Row, into: &str) -> Result<()> {
     let mut c = st.store.conn();
     let tx = c.transaction()?;
     tx.execute("DELETE FROM plan_cards WHERE id=?1", [&r.id])?;
-    tx.execute("UPDATE plan_cards SET body=?2, labels=?3, labelled=?4, by_name=?5, why=?6, thread_id=coalesce(thread_id,?7), part_id=coalesce(part_id,?8) WHERE id=?1",
-        params![into, r.body, serde_json::to_string(&r.labels)?, r.labelled, r.by, r.why, r.thread_id, r.part])?;
+    tx.execute("UPDATE plan_cards SET body=?2, labels=?3, labelled=?4, by_name=?5, why=?6, thread_id=coalesce(thread_id,?7), part_id=coalesce(part_id,?8), under=coalesce(?9,under) WHERE id=?1",
+        params![into, r.body, serde_json::to_string(&r.labels)?, r.labelled, r.by, r.why, r.thread_id, r.part, r.under])?;
     tx.commit()?;
     Ok(())
 }
@@ -242,7 +440,7 @@ async fn steps(st: &AppState, p: &Place, id: &str) -> Result<()> {
     let r = read()?;
     let number = r.number.context("No issue")?;
     let mut b = board_of(st, p, 2 * MINUTE).await?;
-    if r.lane.is_none() {
+    if r.lane.is_none() && !r.by.is_empty() {
         put(st, p, &mut b, &r, lanes::PLANNED, &r.why, &r.by).await?;
     } else if elsewhere(&r) {
         // The project uses another board now. It goes there as it stood, a person's move included.
@@ -264,6 +462,16 @@ async fn steps(st: &AppState, p: &Place, id: &str) -> Result<()> {
         }
         st.store.conn().execute("UPDATE plan_cards SET labelled=1 WHERE id=?1", [id])?;
     }
+    if let Some(under) = r.under {
+        p.going(st)?;
+        github::add_sub_issue(st, &p.repo, under, number, r.tries > 1).await?;
+        if let Some(c) = b.cards.iter_mut().find(|c| c.number == Some(number) && in_repo(c, &p.repo)) {
+            c.parent = Some(under);
+            let c = c.clone();
+            remember(st, project, &b, &c)?;
+        }
+        st.store.conn().execute("UPDATE plan_cards SET under=NULL WHERE id=?1", [id])?;
+    }
     st.store.conn().execute("UPDATE plan_cards SET error=NULL, retry_at=0, tries=0 WHERE id=?1", [id])?;
     Ok(())
 }
@@ -273,14 +481,14 @@ async fn put(st: &AppState, p: &Place, b: &mut Board, r: &Row, lane: &'static st
     let project = &p.project.id;
     let number = r.number.context("No issue")?;
     let columns = lanes::columns(&kept(st, project)?.lanes, &names(b));
-    let at = match b.cards.iter().position(|c| c.kind == "issue" && c.number == Some(number) && in_repo(c, &p.repo)) {
+    let at = match b.cards.iter().position(|c| c.number == Some(number) && in_repo(c, &p.repo)) {
         Some(i) => i,
         None => {
-            let url = format!("https://github.com/{}/issues/{number}", p.repo);
+            let url = format!("https://github.com/{}/{}/{number}", p.repo, if r.pull { "pull" } else { "issues" });
             p.going(st)?;
             let id = board::add(st, b, &url).await?;
-            ensure!(!id.is_empty(), "GitHub didn't put the issue on the board");
-            b.cards.push(Card { id, kind: "issue".into(), number: Some(number), title: r.title.clone(), state: "OPEN".into(), url: Some(url), repo: Some(p.repo.clone()), assignees: vec![], labels: vec![], status: None, updated_at: String::new() });
+            ensure!(!id.is_empty(), "GitHub didn't put it on the board");
+            b.cards.push(Card { id, kind: if r.pull { "pull_request" } else { "issue" }.into(), number: Some(number), title: r.title.clone(), state: "OPEN".into(), url: Some(url), repo: Some(p.repo.clone()), assignees: vec![], labels: vec![], status: None, parent: None, updated_at: String::new() });
             remember(st, project, b, b.cards.last().unwrap())?;
             b.cards.len() - 1
         }
@@ -305,7 +513,7 @@ async fn put(st: &AppState, p: &Place, b: &mut Board, r: &Row, lane: &'static st
         }
     };
     st.store.conn().execute("UPDATE plan_cards SET seen=?2, lane=?2, board=?6, board_column=?3, reason=?4, updated_at=?5, error=NULL, retry_at=0 WHERE id=?1", params![r.id, lane, column, reason, now_ms(), p.key()])?;
-    if r.lane.is_none() && !r.by.is_empty() {
+    if r.lane.is_none() && (!r.by.is_empty() || (r.pull && from.is_none())) {
         let tags = if r.labels.is_empty() { String::new() } else { format!(", tagged {}", r.labels.join(", ")) };
         log(st, project, Some(number), &title, &format!("Added to {}{tags}", lanes::name(lane)), reason, by)?;
     } else if from != Some(lane) && !(r.column.is_none() && r.lane.as_deref() == Some(lane)) {

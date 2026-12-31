@@ -660,6 +660,8 @@ pub(crate) async fn publish_reviewed(
                 .map(|i| i.text)
                 .unwrap_or_default();
             let closes = closes || super::player_reports::fixes_report(st, t)?;
+            // Its card has others in it that aren't completed: Council closes that issue after the last one.
+            let closes = closes && !t.issue.is_some_and(|n| crate::design::plan::holds_open(st, &t.project_id, n).unwrap_or(false));
             let body = github::pr_body(&t.backend, t.issue, closes, &summary);
             let title = if title.trim().is_empty() {
                 &t.title

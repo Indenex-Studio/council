@@ -15,8 +15,12 @@ let plan: Plan = {
   cards: [
     card(41, "planned", "Night market with travelling traders", "Design", ["economy", "world"], "Added when you asked for it", 6),
     card(40, "planned", "Rain sounds under trees and roofs", "Audio", ["weather"], "T3 waits for other work", 25, { workers: [worker(3, "Record rain layers", "blocked")] }),
+    card(42, "progress", "A river the player can live from", "Design", ["fishing", "economy"], "1 of 4 cards in it is completed", 2),
+    card(43, "done", "Fish that move with the seasons", "Programming", ["fishing"], "Pull request 55 was merged", 90, { under: 42, workers: [worker(9, "Seasonal fish", "done", 55)] }),
+    card(44, "testing", "Smoke and salt the catch", "Programming", ["crafting"], "T10's work is being reviewed", 20, { under: 42, workers: [worker(10, "Smoking racks", "in_review", 56)] }),
+    card(45, "planned", "Sell fish at the stalls", "Programming", ["economy"], "Planned by the coordinator", 95, { under: 42 }),
     card(38, "planned", "Rewrite the ferryman's greeting", "Writing", ["quest"], "", 300),
-    card(39, "progress", "Fishing with a hand line", "Programming", ["fishing", "gathering"], "T1 is working on it", 3, { workers: [worker(1, "Hand line fishing", "running")] }),
+    card(39, "progress", "Fishing with a hand line", "Programming", ["fishing", "gathering"], "T1 is working on it", 3, { under: 42, workers: [worker(1, "Hand line fishing", "running")] }),
     card(36, "progress", "Heron animations", "Art", ["animals"], "T4 needs your answer", 42, { workers: [worker(4, "Heron walk and flight", "needs_you")] }),
     card(35, "testing", "Bees leave the hive at dawn", "Programming", ["animals", "farming"], "T5's work is being reviewed", 12, { workers: [worker(5, "Hive schedule", "in_review", 52)] }),
     card(33, "testing", "Stall prices jump after loading", "Bug", ["economy"], "The review passed. Pull request 51 isn't merged yet", 55, { workers: [worker(6, "Fix stall prices", "verified", 51)] }),
@@ -82,7 +86,7 @@ function step(id: string, lane: Lane, reason: string, part: Partial<PlanCard> = 
   say(c.number, c.title, `${names[c.lane ?? "planned"]} → ${names[lane]}`, reason, "Council");
   put(id, { lane, column: columns[lane], reason, ...part });
 }
-let next = 42, nextWorker = 9;
+let next = 60, nextWorker = 11;
 /** What a request goes through, at a pace that can be watched. */
 function play(id: string, title: string, changed: () => void) {
   const n = nextWorker++, pr = 40 + n, w = (stage: string, has = false) => ({ workers: [worker(n, title, stage, has ? pr : null)] });
@@ -120,7 +124,7 @@ export async function mockPlan(cmd: string, a: Record<string, unknown>, changed:
     case "design_plan_set": plan = { ...plan, auto: !!a.auto, lanes: a.lanes as Plan["lanes"] ?? plan.lanes }; return plan;
     case "design_plan_add": {
       const c = a.card as NewCard, number = next++, id = "PVTI_" + number;
-      plan = { ...plan, cards: [...plan.cards, card(number, "planned", c.title, c.category, c.tags, "Added when you asked for it", 0, { updated_at: Date.now() })] };
+      plan = { ...plan, cards: [...plan.cards, card(number, "planned", c.title, c.category, c.tags, "Added when you asked for it", 0, { updated_at: Date.now(), under: c.under ?? null })] };
       say(number, c.title, "Added to Planned", "You asked for it", "You");
       return { number, plan };
     }

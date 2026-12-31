@@ -447,6 +447,24 @@ const MIGRATIONS: &[&str] = &[
     r#"
     CREATE INDEX IF NOT EXISTS timeline_review ON thread_items(thread_id) WHERE kind = 'review';
     "#,
+    // Cards in a card, issues that Council closes with their card, and pull requests that no worker made.
+    r#"
+    ALTER TABLE plan_cards ADD COLUMN under INTEGER;
+    ALTER TABLE plan_cards ADD COLUMN closed INTEGER;
+    ALTER TABLE plan_cards ADD COLUMN pull INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE plan_projects ADD COLUMN outside_at INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE IF NOT EXISTS plan_outside(
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        repo TEXT NOT NULL COLLATE NOCASE,
+        number INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        state TEXT NOT NULL,
+        card INTEGER,
+        whole INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(project_id, repo, number)
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

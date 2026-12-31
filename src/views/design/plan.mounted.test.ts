@@ -581,3 +581,24 @@ it("keeps the newest answer when an older one comes late, and opens a worker tha
   target.querySelector<HTMLElement>("ol button")!.click(); await settle();
   expect(app.view).toEqual({ kind: "thread", id: "t9", projectId: "p" });
 });
+it("shows the cards in a card, goes between them, and adds one", async () => {
+  const river = card(5, "progress", "River life", null), inner = [{ ...card(6, "done", "Fish", null), under: 5 }, { ...card(7, "planned", "Boats", null), under: 5, pulls: ["https://github.com/example/sample/pull/9"] }];
+  const p = plan({ cards: [river, ...inner] });
+  await show(p);
+  vi.spyOn(api, "designEvidence").mockResolvedValue([]);
+  const onBoard = (n: number) => target.querySelector<HTMLElement>(`[data-card=c${n}]`)!;
+  expect(onBoard(5).textContent).toContain("1 of 2 cards completed");
+  expect(onBoard(7).textContent).toContain("In #5 River life");
+  onBoard(5).click();
+  await settle();
+  const add = vi.spyOn(api, "designPlanAdd").mockResolvedValue({ number: 8, plan: p });
+  type(target.querySelector("[aria-label='A card to put in it']")!, " Nets ");
+  target.querySelector<HTMLFormElement>("aside form.split")!.requestSubmit();
+  await settle();
+  expect(add).toHaveBeenCalledWith("p", { title: "Nets", body: "", category: null, tags: [], under: 5 });
+  await press("#7 Boats");
+  expect(target.querySelector("aside h2")!.textContent).toBe("Boats");
+  expect(target.querySelector("aside")!.textContent).toContain("#9");
+  await press("#5 River life");
+  expect(target.querySelector("aside h2")!.textContent).toBe("River life");
+});

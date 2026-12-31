@@ -355,6 +355,67 @@ pub(crate) async fn find_marked(st: &AppState, repo: &str, mark: &str) -> Result
     Ok(v.as_array().context("Unexpected list of issues")?.iter().find(|i| i["body"].as_str().is_some_and(|b| b.contains(mark))).and_then(|i| i["number"].as_i64()))
 }
 
+/// Put an issue into another one, as its sub-issue. It leaves the one it was in. `again`: an earlier try may have worked.
+pub(crate) async fn add_sub_issue(st: &AppState, repo: &str, parent: i64, child: i64, again: bool) -> Result<()> {
+    enabled(st)?;
+    check_repo(repo)?;
+    if again && gh(st, &a(&["api", &format!("repos/{repo}/issues/{child}/parent"), "--jq", ".number"])).await.is_ok_and(|n| n.trim() == parent.to_string()) {
+        return Ok(());
+    }
+    let id = issue_id(st, repo, child).await?;
+    gh(st, &a(&["api", &format!("repos/{repo}/issues/{parent}/sub_issues"), "--method", "POST", "-F", &format!("sub_issue_id={id}"), "-F", "replace_parent=true"])).await?;
+    Ok(())
+}
+
+pub(crate) async fn remove_sub_issue(st: &AppState, repo: &str, parent: i64, child: i64) -> Result<()> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let id = issue_id(st, repo, child).await?;
+    gh(st, &a(&["api", &format!("repos/{repo}/issues/{parent}/sub_issue"), "--method", "DELETE", "-F", &format!("sub_issue_id={id}")])).await?;
+    Ok(())
+}
+
+/// GitHub's own ID of an issue, which isn't its number.
+async fn issue_id(st: &AppState, repo: &str, number: i64) -> Result<i64> {
+    let out = gh(st, &a(&["api", &format!("repos/{repo}/issues/{number}"), "--jq", ".id"])).await?;
+    out.trim().parse().with_context(|| format!("GitHub gave no ID for #{number}"))
+}
+
+pub(crate) async fn reopen_issue(st: &AppState, repo: &str, number: i64) -> Result<()> {
+    enabled(st)?;
+    check_repo(repo)?;
+    gh(st, &a(&["issue", "reopen", &number.to_string(), "--repo", repo])).await?;
+    Ok(())
+}
+
+/// One pull request of a list, with what tells whose it is.
+#[derive(Debug, Clone)]
+pub(crate) struct Pull {
+    pub number: i64,
+    pub title: String,
+    pub url: String,
+    /// OPEN | DRAFT | MERGED | CLOSED
+    pub state: String,
+    pub branch: String,
+    pub body: String,
+    pub merged_at: String,
+    /// Made by an app such as Dependabot, or from a copy of the repository.
+    pub foreign: bool,
+}
+
+/// The newest pull requests in `state` (open or merged).
+pub(crate) async fn pulls(st: &AppState, repo: &str, state: &str, limit: usize) -> Result<Vec<Pull>> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "list", "--repo", repo, "--state", state, "--limit", &limit.to_string(), "--json", "number,title,url,state,isDraft,headRefName,body,mergedAt,author,isCrossRepository"])).await?)?;
+    let text = |p: &Value, k: &str| p[k].as_str().unwrap_or("").to_string();
+    Ok(v.as_array().context("Unexpected list of pull requests")?.iter().filter_map(|p| Some(Pull {
+        number: p["number"].as_i64()?, title: text(p, "title"), url: text(p, "url"), branch: text(p, "headRefName"), body: text(p, "body"), merged_at: text(p, "mergedAt"),
+        state: if p["state"] == "OPEN" && p["isDraft"] == true { "DRAFT".into() } else { text(p, "state") },
+        foreign: p["author"]["is_bot"] == true || p["isCrossRepository"] == true,
+    })).collect())
+}
+
 /// The claim protocol: labels `claimed` + `lane: <backend>`, assignee @me, and a CLAIM comment.
 pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     let ch = IssueChange {
