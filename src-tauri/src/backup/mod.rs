@@ -850,6 +850,11 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     let named = fs::read_to_string(pending.join(KEEP)).ok().filter(|n| n.starts_with("before-") && !n.contains('/') && paths.data.join(n).is_dir());
     let name = match named {
         Some(n) => n,
+        // A pull that Council 0.11 couldn't swap in, and work here since: `sync_on_start` asks instead.
+        None if pending.join(".sync").exists() && load_state(paths).dirty => {
+            fs::remove_dir_all(&pending)?;
+            return Ok(None);
+        }
         None => {
             let kind = if pending.join(".sync").exists() { "before-sync" } else { "before-restore" };
             let now = chrono_like(crate::store::now_ms()).replace([' ', ':'], "-");
@@ -1875,6 +1880,28 @@ mod tests {
             put(&p.db(), "NEW WORK");
             assert!(apply_pending(&p).unwrap().is_none());
             assert_eq!(fs::read(p.db()).unwrap(), b"NEW WORK");
+        }
+    }
+
+    /// Council 0.11 left a pull it couldn't swap in, and the user worked on before updating.
+    #[test]
+    fn a_pull_left_by_an_older_council_never_replaces_newer_work() {
+        for (dirty, sync) in [(true, true), (false, true), (true, false)] {
+            let t = tempfile::tempdir().unwrap();
+            let p = Paths::under(t.path());
+            p.ensure().unwrap();
+            put(&p.db(), "HERE");
+            pull(&p, "LEFT");
+            if !sync {
+                // A restore the user chose comes in whatever changed since.
+                fs::remove_file(pending_dir(&p).join(".sync")).unwrap();
+            }
+            save_state(&p, &BackupState { base: Some("aaaaaaaa".into()), dirty, ..Default::default() });
+            let kept = apply_pending(&p).unwrap();
+            assert!(!pending_dir(&p).exists());
+            let stays = dirty && sync;
+            assert_eq!((kept.is_none(), fs::read(p.db()).unwrap()), (stays, if stays { b"HERE" } else { b"LEFT" }.to_vec()), "{dirty} {sync}");
+            assert_eq!(load_state(&p).dirty, stays);
         }
     }
 
