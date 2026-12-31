@@ -28,6 +28,8 @@ const RECENT: usize = 25;
 pub struct Out {
     /// When the first account it could use has usage again (unix ms), if that is known.
     pub until: Option<i64>,
+    /// The project is paused, so the coordinator also waits for the user to resume it.
+    pub paused: bool,
 }
 
 pub(super) fn is_summary(text: &str) -> bool {
@@ -69,7 +71,7 @@ pub(super) fn out(st: &AppState, c: &Thread) -> Option<Out> {
     }
     let own = c.account_id.as_deref().and_then(|a| crate::chats::usage_back(st, a, 0.));
     let until = others.iter().filter_map(|a| crate::chats::usage_back(st, &a.id, crate::orchestration::NEARLY_OUT_PCT)).chain(own).min();
-    Some(Out { until })
+    Some(Out { until, paused: super::pause::is(st, &c.project_id) })
 }
 
 /// Give the coordinator an account with usage left. False when there is none, or when somebody else
@@ -94,6 +96,8 @@ pub(super) async fn go(st: &Arc<AppState>, sink: &Sink, c: &Thread) -> Result<bo
         if now.generation != c.generation || now.account_id != c.account_id || !spent(st, &now) {
             return Ok(false);
         }
+        // If Council closes before the move is done, this says at the next start that it has to go on.
+        coordinator::hold_limit_over(st, &now);
         if let Some(entry) = workers.get(&c.id) {
             let _ = entry.send_for_generation(c.generation, super::worker::Cmd::Stop);
         }
@@ -110,7 +114,7 @@ pub(super) async fn go(st: &Arc<AppState>, sink: &Sink, c: &Thread) -> Result<bo
         if workers.contains_key(&c.id) {
             return Ok(false);
         }
-        let Some(seq) = st.store.move_coordinator(c, &to, model_on(c, &to), &text)? else { return Ok(false) };
+        let Some(seq) = st.store.move_coordinator(c, &to, model_on(c, &to), &text, coordinator::LIMIT_OVER)? else { return Ok(false) };
         coordinator::moved(st, &c.project_id, seq, text);
     }
     let said = format!("{old} is out of usage, so Council moved the coordinator to {}. It goes on there with a summary of this chat. Workers aren't stopped by this.", to.name);
