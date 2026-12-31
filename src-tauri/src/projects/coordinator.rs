@@ -863,7 +863,7 @@ pub(super) fn hold_limit_over(st: &AppState, c: &Thread) {
 }
 
 /// The user stopped the coordinator, so its limit is no longer what keeps it from going on.
-pub(crate) fn drop_limit_over(st: &AppState, project_id: &str) {
+pub(super) fn drop_limit_over(st: &AppState, project_id: &str) {
     let dropped: Vec<i64> = {
         let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
         let Some(held) = pending.get_mut(project_id) else { return };

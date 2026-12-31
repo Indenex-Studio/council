@@ -985,15 +985,8 @@ pub fn decisions_open(st: State<'_, Shared>) -> R<Vec<crate::store::Decision>> {
     st.store.open_decisions().map_err(err)
 }
 
-pub(crate) async fn control_seat(st: &AppState, project: &str, kind: &str, id: &str, account: &str, generation: i64, cmd: projects::worker::Cmd) -> R<()> {
-    let workers = st.workers.lock().await;
-    let stopping = matches!(&cmd, projects::worker::Cmd::Stop);
-    st.store.check_seat(project, kind, id, account, generation, stopping).map_err(err)?;
-    workers.get(id).ok_or("This seat is no longer running")?.send_for_generation(generation, cmd).map_err(err)?;
-    if stopping && kind == "coordinator" {
-        projects::coordinator::drop_limit_over(st, project);
-    }
-    Ok(())
+async fn control_seat(st: &AppState, project: &str, kind: &str, id: &str, account: &str, generation: i64, cmd: projects::worker::Cmd) -> R<()> {
+    projects::control_seat(st, project, kind, id, account, generation, cmd).await.map_err(err)
 }
 
 #[tauri::command]

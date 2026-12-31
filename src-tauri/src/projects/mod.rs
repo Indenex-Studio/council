@@ -1409,6 +1409,18 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
     }
 }
 
+/// Stop or interrupt a seat from the chat, only the one that the user sees there.
+pub(crate) async fn control_seat(st: &AppState, project: &str, kind: &str, id: &str, account: &str, generation: i64, cmd: Cmd) -> Result<()> {
+    let workers = st.workers.lock().await;
+    let stopping = matches!(&cmd, Cmd::Stop);
+    st.store.check_seat(project, kind, id, account, generation, stopping)?;
+    workers.get(id).context("This seat is no longer running")?.send_for_generation(generation, cmd)?;
+    if stopping && kind == "coordinator" {
+        coordinator::drop_limit_over(st, project);
+    }
+    Ok(())
+}
+
 // The caller holds the worker registry lock. An idle worker must reserve
 // its planner slot again at handoff, including for image-only messages.
 fn send_local_registered(st: &AppState, target: &Thread, entry: &worker::Registration,
@@ -3454,7 +3466,7 @@ done
             if news { coordinator::hold_plain(&st, &proj.id, "[Council] Thread 8 finished".into()); }
             let mut rx = capture(&st, &c).await;
             if button {
-                crate::commands::control_seat(&st, &proj.id, "coordinator", &c.id, c.account_id.as_deref().unwrap(), c.generation, Cmd::Stop).await.unwrap();
+                control_seat(&st, &proj.id, "coordinator", &c.id, c.account_id.as_deref().unwrap(), c.generation, Cmd::Stop).await.unwrap();
             } else {
                 stop(&st, &c.id).await.unwrap();
             }
