@@ -232,7 +232,16 @@ pub async fn quick(st: &std::sync::Arc<AppState>, project_id: Option<&str>, prom
 /// then any other account, skipping accounts known to be at their usage limit. An account that hits
 /// its limit here is marked limited (as in Ask) and the next one is tried. Returns (text, account name).
 pub async fn quick_any(st: &std::sync::Arc<AppState>, preferred: Option<&str>, prompt: &str, timeout: std::time::Duration) -> Result<(String, String)> {
-    use crate::backends::turn::TurnStatus;
+    quick_on(st, preferred, prompt, timeout, false).await
+}
+
+/// `quick_any` with the account's small model, for text that needs no hard thinking.
+pub async fn quick_light(st: &std::sync::Arc<AppState>, preferred: Option<&str>, prompt: &str, timeout: std::time::Duration) -> Result<(String, String)> {
+    quick_on(st, preferred, prompt, timeout, true).await
+}
+
+async fn quick_on(st: &std::sync::Arc<AppState>, preferred: Option<&str>, prompt: &str, timeout: std::time::Duration, light: bool) -> Result<(String, String)> {
+    use crate::backends::{turn::TurnStatus, BackendKind};
     let accounts = st.store.accounts()?;
     anyhow::ensure!(!accounts.is_empty(), "Add an account first");
     let now = crate::store::now_ms();
@@ -253,6 +262,13 @@ pub async fn quick_any(st: &std::sync::Arc<AppState>, preferred: Option<&str>, p
             }
         };
         spec.ephemeral = true;
+        if light {
+            match account.kind {
+                BackendKind::Claude => (spec.model, spec.effort) = (Some("haiku".into()), None),
+                // Which small models a ChatGPT account has differs, so it keeps its own and thinks less.
+                BackendKind::Codex => spec.effort = Some("low".into()),
+            }
+        }
         let out = match crate::backends::turn::run(&spec, prompt, tokio_util::sync::CancellationToken::new(), timeout, |_, _| {}).await {
             Ok(o) => o,
             Err(e) => {
