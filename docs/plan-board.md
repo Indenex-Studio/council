@@ -57,7 +57,7 @@ worker opens one, it hangs on that card.
 - The whole is **Planned** until something in it starts, **Testing** when all that is left is in testing, and **Completed**
   when every card in it is completed. Its own pull request, if it has one, has to be merged too. One merged piece never completes it.
 - A card added later takes the whole back to In progress. A card whose issue was closed on GitHub without being completed no longer counts.
-- Families of issues that Council never had anything to do with stay as they are.
+- A sub-issue that isn't on the board isn't counted. Families of issues that Council never had anything to do with stay as they are.
 
 ## Pull requests from elsewhere
 

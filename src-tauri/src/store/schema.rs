@@ -447,24 +447,6 @@ const MIGRATIONS: &[&str] = &[
     r#"
     CREATE INDEX IF NOT EXISTS timeline_review ON thread_items(thread_id) WHERE kind = 'review';
     "#,
-    // Cards in a card, issues that Council closes with their card, and pull requests that no worker made.
-    r#"
-    ALTER TABLE plan_cards ADD COLUMN under INTEGER;
-    ALTER TABLE plan_cards ADD COLUMN closed INTEGER;
-    ALTER TABLE plan_cards ADD COLUMN pull INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE plan_projects ADD COLUMN outside_at INTEGER NOT NULL DEFAULT 0;
-    CREATE TABLE IF NOT EXISTS plan_outside(
-        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        repo TEXT NOT NULL COLLATE NOCASE,
-        number INTEGER NOT NULL,
-        url TEXT NOT NULL,
-        title TEXT NOT NULL,
-        state TEXT NOT NULL,
-        card INTEGER,
-        whole INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY(project_id, repo, number)
-    );
-    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -526,7 +508,8 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
         device TEXT NOT NULL, host TEXT NOT NULL, repo TEXT NOT NULL
     );")?;
-    ensure_image_schema(conn)
+    ensure_image_schema(conn)?;
+    ensure_plan_schema(conn)
 }
 
 // The unreleased image builds used 20/21 on top of release 19.
@@ -567,6 +550,31 @@ fn ensure_image_schema(conn: &Connection) -> Result<()> {
             WHERE kind='user' AND ref IS NOT NULL;
         CREATE INDEX IF NOT EXISTS ask_exchange ON messages(chat_id, exchange);
     ")?;
+    tx.commit()?;
+    Ok(())
+}
+
+// Cards in a card, issues that Council closes with their card, and pull requests that no worker made. Columns can't
+// be added twice, and the recovery paths above run the numbered migrations again.
+fn ensure_plan_schema(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for (table, column, kind) in [("plan_cards", "under", "INTEGER"), ("plan_cards", "closed", "INTEGER"),
+        ("plan_cards", "pull", "INTEGER NOT NULL DEFAULT 0"), ("plan_projects", "outside_at", "INTEGER NOT NULL DEFAULT 0")] {
+        if !has_column(&tx, table, column)? {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+        }
+    }
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS plan_outside(
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        repo TEXT NOT NULL COLLATE NOCASE,
+        number INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        state TEXT NOT NULL,
+        card INTEGER,
+        whole INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(project_id, repo, number)
+    );")?;
     tx.commit()?;
     Ok(())
 }
