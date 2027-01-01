@@ -96,8 +96,13 @@ fn checks(rollup: &Value) -> Checks {
     if red.is_empty() { Checks::Green(ended) } else { Checks::Red(red, ended.unwrap_or(0)) }
 }
 
+/// A label that keeps a pull request from merging.
+pub(crate) fn holds(label: &str) -> bool {
+    HOLDS.iter().any(|h| label.trim().eq_ignore_ascii_case(h))
+}
+
 fn held(title: &str, labels: &[String]) -> bool {
-    labels.iter().any(|l| HOLDS.iter().any(|h| l.eq_ignore_ascii_case(h)))
+    labels.iter().any(|l| holds(l))
         || title.to_lowercase().contains("do not merge")
         || title.split(|c: char| !c.is_ascii_alphabetic()).any(|w| w == "HOLD")
 }

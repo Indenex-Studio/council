@@ -241,6 +241,25 @@ pub(crate) async fn answer(st: &Arc<AppState>, g: &Grant, args: &Value) -> Resul
     Ok("Answered. The assistant tells the user.".into())
 }
 
+/// The coordinator's tool for issues also takes pull requests and the labels that hold or release work. Those manage
+/// the project, so they are not the assistant's.
+pub(crate) async fn may_change(st: &AppState, repo: &str, number: i64, ch: &crate::github::IssueChange) -> Result<()> {
+    for label in ch.add_labels.iter().chain(&ch.remove_labels) {
+        // Refuses a comma too, behind which another label could hide.
+        crate::github::check_label(label)?;
+        if crate::design::plan::steers(label) || crate::github::robot::holds(label) {
+            bail!("The label {label:?} steers the work, so only the coordinator changes it. Ask it with message_coordinator");
+        }
+    }
+    crate::github::only_issue(st, repo, number).await
+}
+
+/// Whether this session plans and leaves changes to others, whatever the settings say: Council answers its own requests
+/// to run or edit something with no. If in doubt, it is one.
+pub(crate) fn only_delegates(st: &AppState, t: &Thread) -> bool {
+    is(&t.project_id) || projects::leads::is_lead(&st.store, &t.id).unwrap_or(true)
+}
+
 /// Whether the session that holds this grant is the assistant, also where it acts in a project.
 pub(crate) fn acts(st: &AppState, g: &Grant) -> bool {
     is(&g.project_id) || st.store.thread(&g.thread_id).is_ok_and(|t| is(&t.project_id))

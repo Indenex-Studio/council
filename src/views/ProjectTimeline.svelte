@@ -554,7 +554,7 @@
         {#if assistant}
           {#if !project.coordinator_account_id}Pick the assistant's account in Seats, then ask it about any of your projects.
           {:else}Ask about any project, also while its coordinator is busy: what is going on, what is waiting for you, or why something has no answer yet.
-            <div class="small">It can pass a request on to a project's coordinator, remind you of things, and remember how you like to work. It doesn't change projects itself.</div>{/if}
+            <div class="small">It builds cards, design docs, parked ideas and Knowledge for you, asks a project's coordinator for anything in code, reminds you of things, and remembers how you like to work.</div>{/if}
         {:else if !project.coordinator_account_id}Pick the coordinator's account in Seats, then tell it what you want done.{:else}Tell the coordinator what you want done. It will split the work into threads and start workers.
           <div><button disabled={!timeline.canAct} class="primary setup" onclick={setupWalkthrough}>Set up with the coordinator</button></div>
           <div class="small">New here? The coordinator checks your accounts, GitHub, tools and project switches, and walks you through them. You approve every change.</div>{/if}

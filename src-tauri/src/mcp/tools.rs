@@ -1531,6 +1531,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let repo = repo_of(st, g)?;
             let n = args["number"].as_i64().context("`number` is required")?;
             let ch: crate::github::IssueChange = serde_json::from_value(args.clone())?;
+            if crate::assistant::acts(st, g) {
+                crate::assistant::may_change(st, &repo, n, &ch).await?;
+            }
             board_rests(st, g)?;
             if !confirm(st, g, &ch.describe(n)).await? {
                 return Ok("The user declined this change; nothing was changed on GitHub.".into());
@@ -1646,6 +1649,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             board_rests(st, g)?;
             let b = board_of(st, g, false).await?;
             let card = b.cards.iter().find(|c| c.number == Some(n)).with_context(|| format!("Issue #{n} isn't on the board"))?;
+            anyhow::ensure!(card.kind == "issue" || !crate::assistant::acts(st, g), "#{n} is a pull request, which only the coordinator moves. Ask it with message_coordinator");
             if !confirm(st, g, &format!("Move #{n} “{}” to {status} on the board", card.title)).await? {
                 return Ok("The user declined; the card wasn't moved.".into());
             }

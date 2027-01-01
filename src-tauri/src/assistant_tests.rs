@@ -318,3 +318,47 @@ async fn it_knows_the_page_a_message_was_written_beside() {
     let Ok(Cmd::Send(p)) = rx.try_recv() else { panic!("nothing was sent") };
     assert!(!p.text.contains("beside this page"), "{}", p.text);
 }
+
+/// GitHub numbers pull requests like issues, and `gh issue` changes them too.
+#[tokio::test]
+async fn it_changes_issues_but_no_pull_request_and_no_label_that_steers() {
+    let _one = crate::github::fake_gh_tests::FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+    let f = fixture();
+    let game = f.st.store.project(&f.id("Game")).unwrap();
+    f.st.store.update_project(&game.id, &ProjectInput { github_repo: Some("X/H".into()), ..projects::project_input(&game) }).unwrap();
+    let log = f._tmp.path().join("gh.log");
+    std::env::set_var("FAKE_GH_LOG", &log);
+    {
+        let mut s = f.st.settings.write().unwrap();
+        s.github_enabled = true;
+        s.gh_path = format!("{}/tests/fakes/fake_gh.sh", env!("CARGO_MANIFEST_DIR"));
+    }
+    let change = |n: i64, mut args: Value| {
+        args["project"] = json!("Game");
+        args["number"] = json!(n);
+        f.call("github_issue_update", args)
+    };
+    // 78 is one that GitHub gives no clear answer about.
+    for n in [77, 78] {
+        for what in [json!({"close": true}), json!({"comment": "The hold is over"}), json!({"add_labels": ["ui"]})] {
+            assert!(change(n, what.clone()).await.is_err(), "#{n} {what}");
+        }
+    }
+    for label in ["hold", "Hold ", "cleared", "claimed", "lane:b", "do-not-merge", "wipe", "merge", "ui,hold"] {
+        for key in ["add_labels", "remove_labels"] {
+            assert!(change(5671, json!({key: [label]})).await.is_err(), "{key} {label}");
+        }
+    }
+    let sent = std::fs::read_to_string(&log).unwrap();
+    assert!(!sent.contains("issue|edit") && !sent.contains("issue|close") && !sent.contains("issue|comment"), "{sent}");
+    change(5671, json!({"comment": "Also for the bow"})).await.unwrap();
+    assert!(std::fs::read_to_string(&log).unwrap().contains("issue|comment"));
+}
+
+#[test]
+fn it_only_delegates_whatever_the_settings_say() {
+    let f = fixture();
+    f.st.settings.write().unwrap().coordinator_delegates = false;
+    assert!(only_delegates(&f.st, &f.st.store.thread(&f.grant.thread_id).unwrap()));
+    assert!(!only_delegates(&f.st, &f.coordinator("Game", "idle")));
+}

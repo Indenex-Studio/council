@@ -221,7 +221,7 @@ fn lock(project: &str) -> Arc<tokio::sync::Mutex<()>> {
 // ---- labels ------------------------------------------------------------------------------------------
 
 /// Labels that steer Council or the repository's own merging. Never shown as tags, never set from here.
-fn steers(label: &str) -> bool {
+pub(crate) fn steers(label: &str) -> bool {
     let l = label.trim().to_lowercase();
     ["claimed", "cleared", "hold"].contains(&l.as_str()) || l.starts_with("lane:")
 }

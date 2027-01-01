@@ -17,6 +17,8 @@ case "$1 $2" in
   "api repos/X/H/branches/not/pushed") echo 'Branch not found' >&2; exit 1 ;;
   "api repos/X/H/compare/"*) cat "$log.compare" ;;
   "api repos/X/H/contents/src/a%20b.rs?ref="*) cat "$log.file" ;;
+  "api repos/X/H/issues/5671") echo '{"number":5671}' ;;
+  "api repos/X/H/issues/77") echo '{"number":77,"pull_request":{"url":"u"}}' ;;
   "api graphql") echo '{"data":{"repositoryOwner":{"projectV2":{"id":"PVT_1","title":"Board","url":"https://github.com/orgs/X/projects/1","field":{"id":"F1","options":[{"id":"o1","name":"Todo"},{"id":"o2","name":"In Progress"}]},"items":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"PVTI_a","type":"ISSUE","updatedAt":"","status":{"name":"Todo","optionId":"o1"},"content":{"__typename":"Issue","number":5671,"title":"Weapon grip","state":"OPEN","url":"https://github.com/X/H/issues/5671","repository":{"nameWithOwner":"X/H"},"assignees":{"nodes":[]},"labels":{"nodes":[]}}}]}}}}}' ;;
   *) : ;;
 esac
