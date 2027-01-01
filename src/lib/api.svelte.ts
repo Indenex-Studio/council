@@ -552,6 +552,17 @@ export interface Visual {
   before_id?: string | null;
 }
 
+/** The largest video that the window plays from memory. WebKitGTK breaks off larger ones, from about 2 MB, with a
+ *  decode error although the file is fine. */
+export const VIDEO_IN_MEMORY = 1024 * 1024;
+
+/** An address that a <video> plays. `path` is the video's path in council-visual://localhost. Whoever asked calls
+ *  URL.revokeObjectURL when done, which does nothing to an address on this computer. A video from memory lets the
+ *  page copy its frames; WebKitGTK refuses that for the other kind, so those videos have no still pictures. */
+export function playerUrl(video: Blob, path: string): Promise<string> {
+  return inTauri && video.size > VIDEO_IN_MEMORY ? tauriInvoke<string>("video_address", { path }) : Promise.resolve(URL.createObjectURL(video));
+}
+
 /** Where the window loads a shared image from (a placeholder drawing in the browser dev mock). */
 export function visualUrl(id: string): string {
   if (import.meta.env.DEV && !inTauri) {

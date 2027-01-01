@@ -12,7 +12,7 @@ export const READ = words(`
   orchestration_throughput orchestration_dashboard orchestration_stale project_delivery
   artifacts_list artifact_get artifact_read artifact_diff artifact_preview_url
   projects_list project_get files_list file_read threads_list thread_get thread_changes thread_running thread_instructions
-  workers_list project_chat decisions_open project_group_chats visuals_list visual_get
+  workers_list project_chat decisions_open project_group_chats visuals_list visual_get video_address
   knowledge_list knowledge_search knowledge_get index_list parked_list
   voice_status runners_rule backup_status update_status selftest_mode repo_check
   design_get design_files design_texts design_media design_plan_doc

@@ -1,6 +1,6 @@
 <script lang="ts">
   // A shared image, video or 3D model: a thumbnail that opens full size (models open in the viewer).
-  import { api, visualUrl } from "./api.svelte";
+  import { api, playerUrl, visualUrl } from "./api.svelte";
   import { videoProblem } from "./videoProblem";
   import ImageViewer from "./ImageViewer.svelte";
   import ModelViewer from "./ModelViewer.svelte";
@@ -20,7 +20,7 @@
   });
   const kind = $derived(type?.startsWith("video/") ? "video" : type?.startsWith("model/") ? "model" : "image");
   const shown = $derived({ src: visualUrl(id), alt: caption || "Shared image", caption });
-  // WebKitGTK won't play media straight from a custom scheme, so videos play from a blob in memory.
+  // WebKitGTK won't play media straight from a custom scheme: playerUrl gives an address that it plays.
   let player = $state<HTMLVideoElement>();
   let videoUrl = $state<string | null>(null);
   let videoErr = $state<string | null>(null);
@@ -35,10 +35,10 @@
     }, { signal: controller.signal });
     fetch(visualUrl(id), { signal: controller.signal })
       .then((r) => { if (!r.ok) throw Error("Video unavailable"); return r.blob(); })
-      .then((b) => {
-        if (cancelled) return;
-        url = URL.createObjectURL(b);
-        videoUrl = url;
+      .then((b) => playerUrl(b, "/" + id))
+      .then((u) => {
+        if (cancelled) return URL.revokeObjectURL(u);
+        url = videoUrl = u;
       })
       .catch((e) => { if (!cancelled) videoErr = String(e); });
     return () => {
@@ -73,7 +73,7 @@
     {#if kind === "video"}
       {#if videoUrl}
         <!-- svelte-ignore a11y_media_has_caption -->
-        <video bind:this={player} src={videoUrl} controls playsinline onerror={() => (videoErr = videoProblem(type))}></video>
+        <video bind:this={player} src={videoUrl} controls playsinline onerror={(e) => (videoErr = videoProblem(type, (e.currentTarget as HTMLVideoElement).error))}></video>
       {:else if !videoErr}<div class="cap">Loading video…</div>{/if}
       {#if videoErr}<div class="cap">{videoErr}</div>{/if}
     {:else}

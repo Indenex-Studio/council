@@ -115,27 +115,46 @@ pub(super) enum Last {
 
 /// One read answers both, at one moment. A message is saved, refused or too old at any time, and between
 /// two reads it can hide the drop from the first and be gone for the second: a drop that passes for a crash.
+///
+/// A process can also end by itself after the drop, just as a message is handed to it. Its end then writes
+/// the status later than the message, and may leave an error of its own. While the turn said nothing in
+/// between, the drop is still what cut the thread off.
 pub(super) fn last(st: &AppState, t: &Thread) -> rusqlite::Result<Last> {
     if t.status != "failed" {
         return Ok(Last::Other);
     }
     let (failed_at, sent_after) = (t.updated_at.unwrap_or(i64::MAX), now_ms() - UNDER_WAY_MS);
     let c = st.store.conn();
-    let mut q = c.prepare("SELECT id,kind,text,created_at,coalesce(label,'')='Council' FROM thread_items
+    let mut q = c.prepare("SELECT id,kind,text,created_at,coalesce(label,'')='Council',coalesce(status,'') FROM thread_items
         WHERE thread_id=?1 AND kind<>'system' AND coalesce(status,'')<>'failed' ORDER BY rowid DESC")?;
     let mut rows = q.query([&t.id])?;
+    // The process ended after what is read next. A message was saved before the status was.
+    let (mut ended, mut handed_over) = (false, false);
     while let Some(r) = rows.next()? {
         let (kind, at, council): (String, i64, bool) = (r.get(1)?, r.get(3)?, r.get(4)?);
-        if kind == "user" && at >= failed_at {
-            if at >= sent_after {
+        if kind == "user" {
+            // One that was handed over before the process ended went down with it.
+            let under_way = at >= sent_after && !(ended && r.get::<_, String>(5)? == "sent");
+            if under_way && at >= failed_at {
                 return Ok(Last::Message);
             }
-            if council {
-                continue;
+            if !under_way && !council {
+                return Ok(Last::Other);
             }
+            handed_over |= under_way;
+            continue;
         }
-        let lost = kind == "error" && crate::backends::connection_lost(&r.get::<_, String>(2)?);
-        return Ok(if lost { Last::Lost(r.get(0)?, at) } else { Last::Other });
+        if kind != "error" {
+            return Ok(Last::Other);
+        }
+        if crate::backends::connection_lost(&r.get::<_, String>(2)?) {
+            return Ok(if handed_over { Last::Message } else { Last::Lost(r.get(0)?, at) });
+        }
+        // What the turn itself failed on has the worker's name.
+        if !council {
+            return Ok(Last::Other);
+        }
+        ended = true;
     }
     Ok(Last::Other)
 }
