@@ -209,12 +209,17 @@ pub(crate) fn urlencoding_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A picture or video of an imported design revision, by `<project>/<revision>/<path>`.
+pub(crate) fn design_media(st: &AppState, rest: &str) -> Option<(&'static str, Vec<u8>)> {
+    let mut parts = rest.splitn(3, '/').map(urlencoding_decode);
+    let (project, revision, path) = (parts.next()?, parts.next()?, parts.next()?);
+    crate::design::store::media_bytes(st, &project, &revision, &path).ok()
+}
+
 /// A picture of an imported design revision: `council-visual://localhost/design/<project>/<revision>/<path>`, each
 /// part percent-encoded. As a file it loads beside the page; as text it would hold the page up while it is read.
 fn design_picture(st: &AppState, rest: &str) -> Option<tauri::http::Response<Vec<u8>>> {
-    let mut parts = rest.splitn(3, '/').map(urlencoding_decode);
-    let (project, revision, path) = (parts.next()?, parts.next()?, parts.next()?);
-    let (mime, bytes) = crate::design::store::media_bytes(st, &project, &revision, &path).ok()?;
+    let (mime, bytes) = design_media(st, rest)?;
     if !mime.starts_with("image/") {
         return None;
     }
