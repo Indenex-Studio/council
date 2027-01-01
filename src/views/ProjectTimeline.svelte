@@ -150,8 +150,13 @@
     } };
   }
 
+  /** The assistant can be open beside another page or chat. Each gets its shortcuts while the focus is on its side. */
+  function hasKeys(): boolean {
+    const side = (el: Element | null | undefined) => el?.closest(".pane .chat") ?? null;
+    return side(document.activeElement) === side(scroller);
+  }
   function onWinKey(e: KeyboardEvent) {
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f" && !covered(scroller)) {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f" && !covered(scroller) && hasKeys()) {
       e.preventDefault();
       openIndex();
     }

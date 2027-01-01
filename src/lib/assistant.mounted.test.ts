@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import Assistant from "../views/Assistant.svelte";
+import ProjectTimeline from "../views/ProjectTimeline.svelte";
 import Sidebar from "./Sidebar.svelte";
 import { assistant } from "./assistant.svelte";
 import { api, type Item, type Project, type ProjectChat, type Thread } from "./api.svelte";
@@ -147,4 +148,27 @@ it("shows on the rail that it waits for an answer", async () => {
   projects.openDecisions = [{ id: "d", project_id: "00000000-0000-4000-8000-00000a551574", question: "In Game: …", answer: null } as never];
   await settle();
   expect(target.querySelector(".assistant .dot")).not.toBeNull();
+});
+
+it("leaves Find to the page beside it until the focus is in its chat", async () => {
+  vi.spyOn(api, "assistantProject").mockResolvedValue(own);
+  vi.spyOn(api, "projectChat").mockResolvedValue(view());
+  const main = document.createElement("div");
+  target.before(main);
+  app.view = { kind: "project", id: "g", section: "chat" };
+  const other = mount(ProjectTimeline, { target: main, props: { project: { ...own, id: "g", name: "Game" } } });
+  assistant.show();
+  shown = mount(RightPane, { target });
+  await settle();
+  const open = (at: HTMLElement) => at.querySelector('button[aria-label="Index"]')!.getAttribute("aria-expanded");
+  const find = async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, cancelable: true })); await settle(); };
+  await find();
+  expect([open(main), open(target)]).toEqual(["true", "false"]);
+  main.querySelector<HTMLButtonElement>('button[aria-label="Index"]')!.click();
+  await settle();
+  target.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!.focus();
+  await find();
+  expect([open(main), open(target)]).toEqual(["false", "true"]);
+  await unmount(other);
+  main.remove();
 });
