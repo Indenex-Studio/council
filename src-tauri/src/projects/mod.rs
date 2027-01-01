@@ -3127,7 +3127,7 @@ done
 
         send("use the blue one").await.unwrap();
         let Ok(Cmd::Send(p)) = queue.try_recv() else { panic!() };
-        assert!(p.text.starts_with("use the blue one\n\n[Council] The user interrupted you"), "{}", p.text);
+        assert!(p.text.starts_with("use the blue one\n\n[Council] The user interrupted you since their last message"), "{}", p.text);
         let shown = st.store.items(&c.id, None).unwrap().into_iter().filter(|i| i.kind == "user").last().unwrap();
         assert_eq!(shown.text, "use the blue one", "the chat shows only the user's words");
         st.store.set_thread_status(&c.id, "idle", None).unwrap();

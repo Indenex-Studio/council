@@ -20,8 +20,12 @@ CREATE TABLE IF NOT EXISTS seat_interrupts(
     thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
     at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS answer_reminders(
-    item_id TEXT PRIMARY KEY REFERENCES thread_items(id) ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS awaiting_answers(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    text TEXT NOT NULL,
+    item INTEGER NOT NULL,
+    decision INTEGER NOT NULL
 );
 ";
 
@@ -118,23 +122,34 @@ impl Store {
         Ok(())
     }
 
-    /// What the user wrote to this seat since it last said anything, oldest first. Each message is given out
-    /// once, so its seat is reminded of it once.
+    /// Where the seat's history and its question cards are now: what it says to the user from here on comes after.
+    pub(crate) fn said_so_far(&self, thread: &str) -> Result<(i64, i64)> {
+        Ok(self.conn().query_row("SELECT (SELECT coalesce(max(rowid), 0) FROM thread_items WHERE thread_id = ?1),
+            (SELECT coalesce(max(rowid), 0) FROM decisions WHERE thread_id = ?1)", [thread], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+
+    /// The seat took this message from the user, at that point of its history. A retried message has an older row
+    /// there, so its place says nothing about when it arrived.
+    pub(crate) fn expect_answer(&self, thread: &str, text: &str, said: (i64, i64)) -> Result<()> {
+        self.conn().execute("INSERT INTO awaiting_answers(thread_id, text, item, decision) VALUES (?1, ?2, ?3, ?4)", params![thread, text, said.0, said.1])?;
+        Ok(())
+    }
+
+    /// The messages after which this seat showed the user nothing: no text, image or question card. Each is given
+    /// out once, so its seat is reminded of it once.
     pub(crate) fn take_unanswered(&self, thread: &str) -> Result<Vec<String>> {
         let c = self.conn();
         let tx = c.unchecked_transaction()?;
         let found = {
-            let mut q = tx.prepare("SELECT id, text FROM thread_items WHERE thread_id = ?1 AND kind = 'user' AND status = 'sent'
-                AND rowid > (SELECT coalesce(max(rowid), 0) FROM thread_items WHERE thread_id = ?1 AND kind = 'assistant')
-                AND id NOT IN (SELECT item_id FROM answer_reminders) ORDER BY rowid")?;
-            let rows = q.query_map([thread], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+            let mut q = tx.prepare("SELECT text FROM awaiting_answers a WHERE thread_id = ?1
+                AND NOT EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id = ?1 AND i.kind IN ('assistant', 'image') AND i.rowid > a.item)
+                AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.thread_id = ?1 AND d.rowid > a.decision) ORDER BY seq")?;
+            let rows = q.query_map([thread], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<String>>>()?
         };
-        for (id, _) in &found {
-            tx.execute("INSERT INTO answer_reminders(item_id) VALUES (?1)", [id])?;
-        }
+        tx.execute("DELETE FROM awaiting_answers WHERE thread_id = ?1", [thread])?;
         tx.commit()?;
-        Ok(found.into_iter().map(|(_, text)| text).collect())
+        Ok(found)
     }
 
     /// Is this follow-up still waiting to be delivered (not fired, not cancelled)?
