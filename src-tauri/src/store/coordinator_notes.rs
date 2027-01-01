@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS seat_interrupts(
     thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
     at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS answer_reminders(
+    item_id TEXT PRIMARY KEY REFERENCES thread_items(id) ON DELETE CASCADE
+);
 ";
 
 pub(super) fn init(c: &Connection) -> Result<()> {
@@ -113,6 +116,25 @@ impl Store {
     pub(crate) fn seat_told_of_interrupt(&self, thread: &str, at: i64) -> Result<()> {
         self.conn().execute("DELETE FROM seat_interrupts WHERE thread_id = ?1 AND at = ?2", params![thread, at])?;
         Ok(())
+    }
+
+    /// What the user wrote to this seat since it last said anything, oldest first. Each message is given out
+    /// once, so its seat is reminded of it once.
+    pub(crate) fn take_unanswered(&self, thread: &str) -> Result<Vec<String>> {
+        let c = self.conn();
+        let tx = c.unchecked_transaction()?;
+        let found = {
+            let mut q = tx.prepare("SELECT id, text FROM thread_items WHERE thread_id = ?1 AND kind = 'user' AND status = 'sent'
+                AND rowid > (SELECT coalesce(max(rowid), 0) FROM thread_items WHERE thread_id = ?1 AND kind = 'assistant')
+                AND id NOT IN (SELECT item_id FROM answer_reminders) ORDER BY rowid")?;
+            let rows = q.query_map([thread], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (id, _) in &found {
+            tx.execute("INSERT INTO answer_reminders(item_id) VALUES (?1)", [id])?;
+        }
+        tx.commit()?;
+        Ok(found.into_iter().map(|(_, text)| text).collect())
     }
 
     /// Is this follow-up still waiting to be delivered (not fired, not cancelled)?

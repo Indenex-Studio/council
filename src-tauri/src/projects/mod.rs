@@ -3101,11 +3101,11 @@ done
         assert!(matches!(queue.try_recv(), Ok(Cmd::Interrupt)));
         assert_eq!(st.store.seat_interrupt(&c.id).unwrap(), None);
 
-        // A message during a turn goes straight in, without a word about an interrupt.
+        // A message during a turn goes straight in, and asks for an answer before the work goes on.
         st.store.set_thread_status(&c.id, "working", None).unwrap();
         send("while you work").await.unwrap();
         let Ok(Cmd::Send(p)) = queue.try_recv() else { panic!() };
-        assert_eq!(p.text, "while you work");
+        assert!(p.text.starts_with("while you work\n\n[Council] The user sent this while you were working. Answer any question"), "{}", p.text);
 
         interrupt().await.unwrap();
         assert!(matches!(queue.try_recv(), Ok(Cmd::Interrupt)));
@@ -3121,6 +3121,7 @@ done
         assert!(p.text.starts_with("use the blue one\n\n[Council] The user interrupted you"), "{}", p.text);
         let shown = st.store.items(&c.id, None).unwrap().into_iter().filter(|i| i.kind == "user").last().unwrap();
         assert_eq!(shown.text, "use the blue one", "the chat shows only the user's words");
+        st.store.set_thread_status(&c.id, "idle", None).unwrap();
         send("and bigger").await.unwrap();
         let Ok(Cmd::Send(p)) = queue.try_recv() else { panic!() };
         assert_eq!(p.text, "and bigger");

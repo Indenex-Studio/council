@@ -91,6 +91,8 @@ Decide routine implementation, coordination and review questions yourself within
 
 Treat [Council] notes as status updates. Respect holds and denials. Decide only open routine command requests explicitly delegated by Council. Leave user-only approvals to the existing controls. Never use ask_user to grant permission. Explain an essential blocker once in project chat. Don't repeat approval requests or duplicate pending cards. Never relay or schedule duplicate reminders for an unchanged blocker.
 
+Answer every question the user asks, in a chat message, also when it comes in the middle of other work.
+
 Bring consequential visual or architecture decisions to the user in project chat with trade-offs and a recommendation. Start independent work before asking. Use ask_user only for a decision the user needs to make, never in message text. Ask one question per card with 2 to 4 short options and one recommended, or omit options for free text. Wait for the answer on dependent work only.
 
 When you mention a worker to the user, in a message or on a question card, name it and give its number from list_workers as T and the number, like "the save fix (T12)". Council turns T12 and "thread 12" into a link that opens that worker's thread. Write every number that way, never a bare "12". When the user has to step in, say what to do there, such as answering a request or pressing Mark done."#);
@@ -300,6 +302,33 @@ pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &s
 const INTERRUPTED: &str = "[Council] The user interrupted you before sending this message, so your last turn may have stopped partway. \
 Check what you already started before you redo or continue any of it.";
 
+/// Goes after a message that reaches a seat in the middle of a turn. Without it the message is one more line among
+/// tool results, and the work goes on as if nobody had asked anything.
+const WHILE_WORKING: &str = "[Council] The user sent this while you were working. Answer any question in it now, in a chat message, before your next step. \
+Then go on with what you were doing, unless the message changes it.";
+
+/// How long a seat that went idle has for the turn that a message sent just before may still start.
+const ANSWER_SETTLES: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The coordinator's turn ended. If it wrote nothing since the user's last message, it is told so, once.
+async fn remind_unanswered(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
+    let now = st.store.thread(&c.id);
+    // After an interrupt the user has the word.
+    if !now.is_ok_and(|t| t.status == "idle" && t.generation == c.generation) || !matches!(st.store.seat_interrupt(&c.id), Ok(None)) {
+        return;
+    }
+    let asked = match st.store.take_unanswered(&c.id) {
+        Ok(asked) if !asked.is_empty() => asked,
+        Ok(_) => return,
+        Err(e) => return eprintln!("council: couldn't look for unanswered messages: {e:#}"),
+    };
+    let quoted: Vec<String> = asked.iter().map(|text| match text.trim() {
+        "" => "> (attachments only)".into(),
+        text => text.chars().take(2000).collect::<String>().lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"),
+    }).collect();
+    note(st, sink, &c.project_id, format!("[Council] Your turn ended without a word to the user since they wrote:\n{}\nAnswer them now in a chat message.", quoted.join("\n\n"))).await;
+}
+
 /// A text file the user attached to a message in the project chat.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct ChatFile {
@@ -398,8 +427,9 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
         attempt.deliver(&st.store, &sink, &t.id, &me, text, Some(&chat), async {
             let mut sent = prompt.clone();
             let interrupt = st.store.seat_interrupt(&t.id)?;
-            if interrupt.is_some() {
-                sent.text = format!("{}\n\n{INTERRUPTED}", sent.text).trim_start().into();
+            let working = status::RUNNING.contains(&st.store.thread(&t.id)?.status.as_str());
+            if let Some(hint) = interrupt.map(|_| INTERRUPTED).or(working.then_some(WHILE_WORKING)) {
+                sent.text = format!("{}\n\n{hint}", sent.text).trim_start().into();
             }
             if let Some((i, from)) = &reply { sent.text = format!("{}\n{}", reply_quote(i, from, t), sent.text); }
             if t.kind == "coordinator" {
@@ -1341,7 +1371,14 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                     (d.cut_offs, d.cut_tried, d.cut_since, d.cut_told) = (0, None, None, false);
                 }
             }
-            flush_notes(st, sink, &t, false).await
+            flush_notes(st, sink, &t, false).await;
+            if was_running {
+                let (st, sink) = (st.clone(), sink.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(ANSWER_SETTLES).await;
+                    remind_unanswered(&st, &sink, &t).await;
+                });
+            }
         }
         _ => {}
     }
@@ -1755,6 +1792,36 @@ mod tests {
         let worker = f.st.grants.issue(crate::mcp::Grant { owner: crate::mcp::Owner::Worker, project_id: f.project.clone(), thread_id: f.worker.id.clone() });
         let _ = crate::mcp::handle_line(&f.st, &call(&worker)).await;
         assert!(has_notes(&f.st, &f.project));
+    }
+
+    #[tokio::test]
+    async fn a_message_without_any_answer_is_brought_up_once() {
+        let mut f = fixture().await;
+        let say = |kind: &str, text: &str, status: Option<&str>| { f.st.store.add_item(&f.coordinator, kind, "x", text, None, status, None).unwrap(); };
+        say("user", "old question", Some("sent"));
+        say("assistant", "old answer", None);
+        say("user", "Which one is faster?", Some("sent"));
+        say("user", "never arrived", Some("failed"));
+        say("tool", "list_workers", Some("ok"));
+        let c = f.st.store.thread(&f.coordinator).unwrap();
+
+        // Another turn is under way, which may still answer. After an interrupt the user has the word.
+        f.coordinator_is("working");
+        remind_unanswered(&f.st, &f.sink, &c).await;
+        f.coordinator_is("idle");
+        f.st.store.seat_interrupted(&c.id).unwrap();
+        remind_unanswered(&f.st, &f.sink, &c).await;
+        let at = f.st.store.seat_interrupt(&c.id).unwrap().unwrap();
+        f.st.store.seat_told_of_interrupt(&c.id, at).unwrap();
+        assert!(f.delivered().is_empty());
+
+        remind_unanswered(&f.st, &f.sink, &c).await;
+        // Neither the question it answered nor the message that never arrived.
+        assert_eq!(f.delivered(), ["[Council] Your turn ended without a word to the user since they wrote:", "> Which one is faster?",
+            "Answer them now in a chat message."]);
+        f.coordinator_is("idle");
+        remind_unanswered(&f.st, &f.sink, &c).await;
+        assert!(f.delivered().is_empty(), "once");
     }
 
     #[tokio::test]
