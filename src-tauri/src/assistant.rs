@@ -241,13 +241,13 @@ pub(crate) async fn answer(st: &Arc<AppState>, g: &Grant, args: &Value) -> Resul
     Ok("Answered. The assistant tells the user.".into())
 }
 
-/// The coordinator's tool for issues also takes pull requests and the labels that hold or release work. Those manage
+/// The coordinator's tools for issues and cards also take pull requests and the labels that hold or release work. Those manage
 /// the project, so they are not the assistant's.
-pub(crate) async fn may_change(st: &AppState, repo: &str, number: i64, ch: &crate::github::IssueChange) -> Result<()> {
-    for label in ch.add_labels.iter().chain(&ch.remove_labels) {
+pub(crate) async fn may_change(st: &AppState, repo: &str, number: i64, labels: &[String]) -> Result<()> {
+    for label in labels {
         // Refuses a comma too, behind which another label could hide.
         crate::github::check_label(label)?;
-        if crate::design::plan::steers(label) || crate::github::robot::holds(label) {
+        if crate::design::plan::steers(label) {
             bail!("The label {label:?} steers the work, so only the coordinator changes it. Ask it with message_coordinator");
         }
     }

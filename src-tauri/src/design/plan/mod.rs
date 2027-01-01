@@ -223,7 +223,7 @@ fn lock(project: &str) -> Arc<tokio::sync::Mutex<()>> {
 /// Labels that steer Council or the repository's own merging. Never shown as tags, never set from here.
 pub(crate) fn steers(label: &str) -> bool {
     let l = label.trim().to_lowercase();
-    ["claimed", "cleared", "hold"].contains(&l.as_str()) || l.starts_with("lane:")
+    ["claimed", "cleared", "hold"].contains(&l.as_str()) || l.starts_with("lane:") || crate::github::robot::holds(&l)
 }
 
 fn category_of(label: &str) -> Option<&'static str> {

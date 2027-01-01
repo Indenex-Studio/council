@@ -1532,7 +1532,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let n = args["number"].as_i64().context("`number` is required")?;
             let ch: crate::github::IssueChange = serde_json::from_value(args.clone())?;
             if crate::assistant::acts(st, g) {
-                crate::assistant::may_change(st, &repo, n, &ch).await?;
+                crate::assistant::may_change(st, &repo, n, &[&ch.add_labels[..], &ch.remove_labels].concat()).await?;
             }
             board_rests(st, g)?;
             if !confirm(st, g, &ch.describe(n)).await? {
@@ -1601,6 +1601,10 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             own_card(st, g, n)?;
             board_rests(st, g)?;
             let tags = texts(&args["tags"]);
+            let only_files = tags.is_empty() && ["kind", "remove", "under"].iter().all(|k| args[k].is_null());
+            if crate::assistant::acts(st, g) && !only_files {
+                crate::assistant::may_change(st, &repo_of(st, g)?, n, &[&tags[..], &texts(&args["remove"])].concat()).await?;
+            }
             if let Some(part) = args["part"].as_str() {
                 crate::design::plan::parts::file_card(st, &g.project_id, n, part)?;
             }

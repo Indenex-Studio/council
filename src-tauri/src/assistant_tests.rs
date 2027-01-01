@@ -343,10 +343,21 @@ async fn it_changes_issues_but_no_pull_request_and_no_label_that_steers() {
         for what in [json!({"close": true}), json!({"comment": "The hold is over"}), json!({"add_labels": ["ui"]})] {
             assert!(change(n, what.clone()).await.is_err(), "#{n} {what}");
         }
+        for what in [json!({"kind": "Art"}), json!({"tags": ["ui"]}), json!({"remove": ["ui"]}), json!({"under": 5671})] {
+            let mut args = what.clone();
+            args["project"] = json!("Game");
+            args["number"] = json!(n);
+            let e = f.call("tag_card", args).await.unwrap_err().to_string();
+            assert!(e.contains(&format!("#{n}")) && e.contains(if n == 77 { "pull request" } else { "whether" }), "{what}: {e}");
+        }
     }
     for label in ["hold", "Hold ", "cleared", "claimed", "lane:b", "do-not-merge", "wipe", "merge", "ui,hold"] {
         for key in ["add_labels", "remove_labels"] {
             assert!(change(5671, json!({key: [label]})).await.is_err(), "{key} {label}");
+        }
+        for key in ["tags", "remove"] {
+            let e = f.call("tag_card", json!({"project": "Game", "number": 5671, key: [label]})).await.unwrap_err().to_string();
+            assert!(e.contains("label"), "{key} {label}: {e}");
         }
     }
     let sent = std::fs::read_to_string(&log).unwrap();
