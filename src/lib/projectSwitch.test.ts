@@ -114,7 +114,8 @@ it("switches the shell before history arrives and ignores superseded responses",
   type("draft B");
   click(a);
   expect(composer().value).toBe("draft A");
-  expect(document.querySelector<HTMLButtonElement>(".composer button.primary")?.disabled).toBe(true);
+  // A message to the coordinator doesn't wait for the history.
+  expect(document.querySelector<HTMLButtonElement>(".composer button.primary")?.disabled).toBe(false);
   requests.at(-1)!(history("199"));
   await tick();
   await tick();

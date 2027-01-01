@@ -270,7 +270,7 @@ it("blocks worker mutations through failed verification and retries without losi
   } finally { await unmount(component); }
 });
 
-it("gates reply choices, menu actions, seat changes and Enter while project history is cached", async () => {
+it("gates reply choices, menu actions and seat changes, but not the composer, while project history is cached", async () => {
   const project = { id: "P", coordinator_account_id: "c", reviewer_account_id: "r" } as Project;
   const view = {
     coordinator: { id: "c", account_id: "c", generation: 1, project_id: "P", status: "working" }, coordinator_running: true,
@@ -287,17 +287,18 @@ it("gates reply choices, menu actions, seat changes and Enter while project hist
     enterDraft("draft");
     target.querySelector<HTMLButtonElement>(".more")!.click();
     await tick();
-    for (const label of ["First", "Set up with the coordinator", "Stop", "Group chat", "Save to Knowledge", "Park", "Send"]) {
+    for (const label of ["First", "Set up with the coordinator", "Stop", "Group chat", "Save to Knowledge", "Park"]) {
       expect(action(label).disabled).toBe(true);
       action(label).click();
     }
     expect(target.querySelector("select")!.disabled).toBe(true);
-    expect(send).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledExactlyOnceWith("P", "draft", [], ["c", "r", false], expect.any(String), undefined);
+    send.mockClear();
     pending.resolve({ ...view, unchanged: true, items: [] });
     await vi.waitFor(() => expect(action("First").disabled).toBe(false));
     action("First").click();
     expect(send).toHaveBeenCalledExactlyOnceWith("P", "First");
-    expect(target.querySelector("textarea")!.value).toBe("draft");
+    expect(target.querySelector("textarea")!.value).toBe("");
   } finally { await unmount(component); }
 });
 
@@ -890,7 +891,7 @@ it.each(["coordinator", "worker", "ask", "group", "project group"])("pastes, rem
   const preview = () => target.querySelector('img[alt="To send"]');
   try {
     await vi.waitFor(() => expect(target.querySelector<HTMLButtonElement>(".attach")?.disabled).toBe(false));
-    expect(target.querySelector('img[alt="Pasted"]')).toBeTruthy();
+    await vi.waitFor(() => expect(target.querySelector('img[alt="Pasted"]')).toBeTruthy());
     const field = target.querySelector("textarea")!;
     field.focus();
     expect(pasteFixture("text", "hello")).toBe(false);

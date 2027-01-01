@@ -624,3 +624,37 @@ it("says that the coordinator is out of usage, when it is back and what goes on 
   await vi.advanceTimersByTimeAsync(91 * 60_000);
   expect(out()).toBe("");
 });
+
+it("takes messages and images while a working coordinator keeps the history from being verified", async () => {
+  // The read that follows each permission request never returns here, as on a slow, busy project.
+  vi.spyOn(api, "projectChat").mockResolvedValueOnce(snapshot()).mockReturnValue(new Promise(() => {}));
+  vi.spyOn(api, "chatImageAdd").mockResolvedValue("shot");
+  const send = vi.spyOn(api, "projectChatSend").mockRejectedValueOnce(new Error("offline")).mockResolvedValue(undefined);
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  expect(button("Approve")).toBeTruthy();
+  threadEvent({ payload: { kind: "item", thread_id: "coord", item: { ...request, id: "next", created_at: 3 } } });
+  await vi.advanceTimersByTimeAsync(200);
+  expect(button("Approve")).toBeUndefined(); // an answer still waits for a fresh read
+  expect(target.querySelector<HTMLButtonElement>(".attach")!.disabled).toBe(false);
+
+  const draft = projectDraft(project.id);
+  const paste = Object.assign(new Event("paste", { bubbles: true, cancelable: true }), {
+    clipboardData: { items: [], files: [new File(["x"], "shot.png", { type: "image/png" })], types: ["Files"], getData: () => "" },
+  });
+  vi.useRealTimers(); // FileReader needs them
+  field().dispatchEvent(paste);
+  await vi.waitFor(() => expect(draft.pending).toHaveLength(1));
+  field().value = "Use this cover";
+  field().dispatchEvent(new Event("input", { bubbles: true }));
+  await tick();
+  expect(toggle("Send").disabled).toBe(false);
+  toggle("Send").click();
+  await vi.waitFor(() => expect(target.textContent).toContain("offline"));
+  expect([draft.text, draft.pending.length]).toEqual(["Use this cover", 1]); // a refused message stays
+  await tick();
+  field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await vi.waitFor(() => expect(draft.text).toBe(""));
+  expect(draft.pending).toHaveLength(0);
+  expect(send).toHaveBeenLastCalledWith("garden", "Use this cover", ["shot"], ["lead", null, false], expect.any(String), undefined);
+});
