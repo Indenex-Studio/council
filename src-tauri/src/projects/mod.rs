@@ -1428,7 +1428,11 @@ pub(crate) async fn control_seat(st: &AppState, project: &str, kind: &str, id: &
     let workers = st.workers.lock().await;
     let stopping = matches!(&cmd, Cmd::Stop);
     st.store.check_seat(project, kind, id, account, generation, stopping)?;
+    let cut = matches!(&cmd, Cmd::Interrupt) && status::RUNNING.contains(&st.store.thread(id)?.status.as_str());
     workers.get(id).context("This seat is no longer running")?.send_for_generation(generation, cmd)?;
+    if cut {
+        st.store.seat_interrupted(id)?;
+    }
     if stopping && kind == "coordinator" {
         coordinator::drop_limit_over(st, project);
     }
@@ -3089,6 +3093,51 @@ done
         let view = coordinator::chat_view(&st, &project.id, Some(40), None).await.unwrap();
         assert_eq!(view.items.len(), 1);
         assert_eq!(view.items[0].data.as_ref().unwrap()["delivery"], json!({"coordinator":"sent","reviewer":"sent"}));
+    }
+
+    #[tokio::test]
+    async fn the_next_message_after_an_interrupt_tells_the_coordinator_of_it_once() {
+        let (_dir, st, sink, _, project) = setup(false);
+        let account = st.store.accounts().unwrap()[0].id.clone();
+        let mut input = project_input(&project);
+        input.coordinator_account_id = Some(account.clone());
+        let project = update_project(&st, &project.id, input).unwrap();
+        let c = coordinator::seat(&st, &project, "coordinator").unwrap();
+        let (tx, mut queue) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(c.id.clone(), worker::Registration::fixture(c.generation, tx));
+        let interrupt = || control_seat(&st, &project.id, "coordinator", &c.id, &account, c.generation, Cmd::Interrupt);
+        let send = |text: &'static str| coordinator::chat_send(st.clone(), sink.clone(), &project.id, text);
+
+        // Nothing was under way, so nothing was cut off.
+        st.store.set_thread_status(&c.id, "idle", None).unwrap();
+        interrupt().await.unwrap();
+        assert!(matches!(queue.try_recv(), Ok(Cmd::Interrupt)));
+        assert_eq!(st.store.seat_interrupt(&c.id).unwrap(), None);
+
+        // A message during a turn goes straight in, and asks for an answer before the work goes on.
+        st.store.set_thread_status(&c.id, "working", None).unwrap();
+        send("while you work").await.unwrap();
+        let Ok(Cmd::Send(p)) = queue.try_recv() else { panic!() };
+        assert!(p.text.starts_with("while you work\n\n[Council] The user sent this while you were working. Answer any question"), "{}", p.text);
+
+        interrupt().await.unwrap();
+        assert!(matches!(queue.try_recv(), Ok(Cmd::Interrupt)));
+        // A message that never arrived leaves the note for the next one.
+        let (gone, closed) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed);
+        let live = st.workers.lock().await.insert(c.id.clone(), worker::Registration::fixture(c.generation, gone)).unwrap();
+        assert!(send("lost").await.is_err());
+        st.workers.lock().await.insert(c.id.clone(), live);
+
+        send("use the blue one").await.unwrap();
+        let Ok(Cmd::Send(p)) = queue.try_recv() else { panic!() };
+        assert!(p.text.starts_with("use the blue one\n\n[Council] The user interrupted you since their last message"), "{}", p.text);
+        let shown = st.store.items(&c.id, None).unwrap().into_iter().filter(|i| i.kind == "user").last().unwrap();
+        assert_eq!(shown.text, "use the blue one", "the chat shows only the user's words");
+        st.store.set_thread_status(&c.id, "idle", None).unwrap();
+        send("and bigger").await.unwrap();
+        let Ok(Cmd::Send(p)) = queue.try_recv() else { panic!() };
+        assert_eq!(p.text, "and bigger");
     }
 
     #[tokio::test]
