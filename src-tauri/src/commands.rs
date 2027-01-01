@@ -482,7 +482,13 @@ use crate::store::{Project, ProjectInput, Thread};
 
 #[tauri::command]
 pub fn projects_list(st: State<'_, Shared>) -> R<Vec<Project>> {
-    st.store.projects().map_err(err)
+    crate::assistant::others(&st).map_err(err)
+}
+
+/// The Council assistant's own project, which `projects_list` leaves out.
+#[tauri::command]
+pub fn assistant_project(st: State<'_, Shared>) -> R<Project> {
+    crate::assistant::project(&st).map_err(err)
 }
 
 #[tauri::command]
@@ -938,9 +944,9 @@ pub async fn project_chat(st: State<'_, Shared>, project_id: String, limit: Opti
 }
 
 #[tauri::command]
-pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>, reply_to: Option<String>, files: Option<Vec<projects::coordinator::ChatFile>>) -> R<()> {
+pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>, reply_to: Option<String>, files: Option<Vec<projects::coordinator::ChatFile>>, page: Option<String>) -> R<()> {
     let sink = st.sink();
-    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref(), reply_to.as_deref(), &files.unwrap_or_default()).await.map_err(err)
+    projects::coordinator::chat_send_beside(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref(), reply_to.as_deref(), &files.unwrap_or_default(), page.as_deref()).await.map_err(err)
 }
 
 /// Desktop only. Requested by a focused composer on explicit paste when WebKit
@@ -1643,7 +1649,7 @@ pub fn index_list(st: State<'_, Shared>, filter: crate::store::TopicFilter) -> R
         }
     }
     for t in st.store.threads(None).map_err(err)? {
-        if (t.kind == "coordinator" || t.kind == "worker") && st.store.park_scan(&t.id).ok().flatten().is_none() {
+        if (t.kind == "coordinator" || t.kind == "worker") && !crate::assistant::is(&t.project_id) && st.store.park_scan(&t.id).ok().flatten().is_none() {
             unindexed += 1;
         }
     }
@@ -2015,10 +2021,13 @@ pub async fn design_plan_file(st: State<'_, Shared>, project_id: String, number:
     crate::design::plan::get(&st, &project_id, false).await.map_err(err)
 }
 
-/// Ask the coordinator to make or tidy the design model.
+/// Ask the assistant to make or tidy the design model.
 #[tauri::command]
 pub async fn design_plan_arrange(st: State<'_, Shared>, project_id: String) -> R<()> {
-    projects::coordinator::chat_send(st.inner().clone(), st.sink(), &project_id, crate::design::plan::ARRANGE).await.map_err(err)
+    let p = st.store.project(&project_id).map_err(err)?;
+    let assistant = crate::assistant::project(&st).map_err(err)?;
+    let text = format!("In {}: {}", p.name, crate::design::plan::ARRANGE);
+    projects::coordinator::chat_send_beside(st.inner().clone(), st.sink(), &assistant.id, &text, &[], None, None, None, &[], Some(&format!("Design, project {} (id {})", p.name, p.id))).await.map_err(err)
 }
 
 #[tauri::command]

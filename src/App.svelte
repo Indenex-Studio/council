@@ -7,6 +7,7 @@
   import RightPane from "./lib/RightPane.svelte";
   import QuickSwitcher from "./lib/QuickSwitcher.svelte";
   import Ask from "./views/Ask.svelte";
+  import Assistant from "./views/Assistant.svelte";
   import Settings from "./views/Settings.svelte";
   import Artifacts from "./views/Artifacts.svelte";
   import ArtifactPreview from "./lib/ArtifactPreview.svelte";
@@ -63,7 +64,7 @@
   $effect(() => {
     const v = app.view;
     layout.navOpen = false;
-    if (untrack(() => layout.narrow && app.rightTab === "workers")) app.rightOpen = false;
+    if (untrack(() => layout.narrow && (app.rightTab === "workers" || app.rightTab === "assistant"))) app.rightOpen = false;
     if (v !== untrack(() => focusView)) {
       previous = null;
       focusView = null;
@@ -209,6 +210,8 @@
     <div class="content">
       {#if app.view.kind === "ask"}
         <Ask />
+      {:else if app.view.kind === "assistant"}
+        <Assistant />
       {:else if app.view.kind === "settings"}
         <Settings />
       {:else if app.view.kind === "artifacts"}

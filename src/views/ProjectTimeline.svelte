@@ -25,6 +25,7 @@
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
+  import { assistant as council } from "../lib/assistant.svelte";
   import { api, onEvent, type Item, type Project, type ProjectInput, type SentFile } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -38,7 +39,10 @@
   import { parkMessage, saveMessage } from "../lib/knowledge";
   import { replyTime } from "../lib/replyTime";
 
-  let { project }: { project: Project } = $props();
+  // `assistant`: the chat with the Council assistant, which has no workers, second seat or project pages.
+  // `page`: what is open beside that chat.
+  let { project, assistant = false, page }: { project: Project; assistant?: boolean; page?: string } = $props();
+  const seatName = $derived(assistant ? "Assistant" : "Coordinator");
   // The parent keys this component by conversation, including all asynchronous actions.
   const timeline = new Timeline<import("../lib/api.svelte").ProjectChat>(untrack(() => project.id), false, () => scroller,
     untrack(() => JSON.stringify([project.coordinator_account_id, project.reviewer_account_id])));
@@ -57,9 +61,9 @@
   let showSeats = $state(untrack(() => !project.coordinator_account_id));
   let indexButton: HTMLButtonElement;
   let seatsButton: HTMLButtonElement;
-  let moreButton: HTMLButtonElement;
+  let moreButton = $state<HTMLButtonElement>();
   let search = $state<HTMLDivElement>();
-  let menu: HTMLDivElement;
+  let menu = $state<HTMLDivElement>();
 
   function closeIndex() {
     showIndex = false;
@@ -71,7 +75,7 @@
     search?.querySelector("input")?.focus();
   }
   function dismissMenu(e: Event) {
-    if (menuOpen && e.target instanceof Node && !menu.contains(e.target)) menuOpen = false;
+    if (menuOpen && e.target instanceof Node && !menu?.contains(e.target)) menuOpen = false;
   }
   const items = $derived(timeline.view?.items ?? []);
   // The latest reply, if nothing of yours came after it: its plain-text choices become buttons.
@@ -294,7 +298,7 @@
         const fresh = await api.projectGet(project.id);
         if (!timeline.canAct) return;
         await api.projectUpdate(project.id, input(fresh, over));
-        await projects.load();
+        await (assistant ? council.load() : projects.load());
         await timeline.refresh();
       } finally { changingSeat = false; }
     });
@@ -302,7 +306,8 @@
   async function send() {
     if (!project.coordinator_account_id) return;
     const sent = await timeline.mutate(() => draft.send((text, images, sendId, replyTo, ...files) =>
-      api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply], sendId, replyTo, ...files)));
+      page ? api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply], sendId, replyTo, files[0], page)
+        : api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply], sendId, replyTo, ...files)));
     if (sent) {
       if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
       await timeline.refresh();
@@ -338,7 +343,7 @@
     const isRev = c?.reviewer?.id === i.thread_id;
     const acct = app.accounts.find(a => a.id === (isRev ? c?.reviewer : c?.coordinator)?.account_id);
     const th = isRev ? c?.reviewer : c?.coordinator;
-    return { name: isRev ? "Reviewer" : "Coordinator", account: acct?.name, kind: (th?.backend ?? acct?.kind ?? "claude") as "claude" | "codex" };
+    return { name: isRev ? "Reviewer" : seatName, account: acct?.name, kind: (th?.backend ?? acct?.kind ?? "claude") as "claude" | "codex" };
   }
   const SETUP = "Please walk me through setting up Council for this project: check what's configured, explain what's missing or worth changing, and propose the changes one topic at a time.";
   // The setup prompt is offered until it's been used once or dismissed (remembered per project).
@@ -399,6 +404,7 @@
     <div class="actions row">
       {@render replyButton(item)}
       <CopyButton text={item?.text ?? ""} />
+      {#if !assistant}
       <button class="ghost" onclick={() => item && saveItem(item)} disabled={!timeline.canAct || !item || savedItems[item.id]} title="Save this reply to Knowledge">
         <ChatIcon name={item && savedItems[item.id] ? "check" : "save"} size={17} />
         <span class="sr">{item && savedItems[item.id] ? "Saved" : "Save to Knowledge"}</span>
@@ -407,6 +413,7 @@
         <ChatIcon name={item && parkedItems[item.id] ? "check" : "park"} size={17} />
         <span class="sr">{item && parkedItems[item.id] ? "Parked" : "Park"}</span>
       </button>
+      {/if}
     </div>
   </div>
 {/snippet}
@@ -415,7 +422,8 @@
   <header class="row">
     <div class="grow head">
       <h1 title={project.name}>{project.name}</h1>
-      <span class="small muted sub" title="The coordinator plans the work and runs workers.">Project chat</span>
+      {#if assistant}<span class="small muted sub" title="It reads every project, builds in their pages, and asks their coordinators.">All projects</span>
+      {:else}<span class="small muted sub" title="The coordinator plans the work and runs workers.">Project chat</span>{/if}
     </div>
     <button class="ghost index" bind:this={indexButton} aria-label="Index" aria-expanded={showIndex} title="Search this chat (Ctrl+F)"
       onclick={() => showIndex ? closeIndex() : openIndex()}>
@@ -425,6 +433,7 @@
       title="Accounts, models and seat controls" onclick={() => { showIndex = picking = false; showSeats = !showSeats; }}>
       <ChatIcon name="seats" /><span>Seats</span><span class="chevron"><ChatIcon name={showSeats ? "up" : "down"} size={14} /></span>
     </button>
+    {#if !assistant}
     <button class="new" onclick={() => (app.view = { kind: "project", id: project.id, section: "new_thread" })}>
       <ChatIcon name="plus" />New thread
     </button>
@@ -433,7 +442,7 @@
         <ChatIcon name="more" size={20} />
       </button>
       {#if menuOpen}
-        <button class="ghost scrim" tabindex="-1" aria-label="Close menu" onclick={() => { menuOpen = false; moreButton.focus(); }}></button>
+        <button class="ghost scrim" tabindex="-1" aria-label="Close menu" onclick={() => { menuOpen = false; moreButton?.focus(); }}></button>
         <div class="menu card">
           <strong>{project.name}</strong>
           <button class="ghost narrow-new" onclick={() => (app.view = { kind: "project", id: project.id, section: "new_thread" })}>New thread</button>
@@ -448,12 +457,13 @@
         </div>
       {/if}
     </div>
+    {/if}
   </header>
 
   <div class="seats card" hidden={!showSeats}>
     <span class="seat row">
-      <b>Coordinator</b>
-      <select disabled={!timeline.canAct || changingSeat} value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="Coordinator account">
+      <b>{seatName}</b>
+      <select disabled={!timeline.canAct || changingSeat} value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="{seatName} account">
         <option value="">pick an account…</option>
         {#each app.accounts as a (a.id)}<option value={a.id}>{a.name}{#if a.name.toLowerCase() !== a.kind} ({a.kind === "claude" ? "Claude" : "Codex"}){/if}</option>{/each}
       </select>
@@ -461,6 +471,7 @@
       {#if coordinator}<button class="interrupt" disabled={!timeline.canAct || !busy(coordinator.status)} onclick={() => timeline.mutate(() => api.seatInterrupt(project.id, "coordinator", coordinator!))}>Interrupt</button>{/if}
       {#if coordinator}<button disabled={!timeline.canAct || !c?.coordinator_running} onclick={() => timeline.mutate(() => api.seatStop(project.id, "coordinator", coordinator!))}>Stop</button>{/if}
     </span>
+    {#if !assistant}
     <span class="seat row">
       <b>Second seat</b>
       <select disabled={!timeline.canAct || changingSeat} value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account">
@@ -472,6 +483,7 @@
         {#if reviewer}<button disabled={!timeline.canAct || !c?.reviewer_running} onclick={() => timeline.mutate(() => api.seatStop(project.id, "reviewer", reviewer!))}>Stop</button>{/if}
       {/if}
     </span>
+    {/if}
     <div class="seat-options row">
       {#if project.reviewer_account_id}
         <label class="row"><input disabled={!timeline.canAct || changingSeat} type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> Both reply</label>
@@ -512,7 +524,7 @@
   {/if}
 
   <div class="scroll" role="region" aria-label="Conversation" data-pictures bind:this={scroller}>
-    {#if timeline.canAct && !setupDone && project.coordinator_account_id && (c?.items.length ?? 0) > 0}
+    {#if !assistant && timeline.canAct && !setupDone && project.coordinator_account_id && (c?.items.length ?? 0) > 0}
       <div class="setup-tip row small">
         <span class="grow">New project? The coordinator can check your accounts, GitHub, tools and project switches and walk you through them (you approve every change).</span>
         <button onclick={setupWalkthrough}>Set up</button>
@@ -532,7 +544,11 @@
       {#if !timeline.error}<div class="muted">Loading…</div>{/if}
     {:else if c.items.length === 0}
       <div class="empty muted">
-        {#if !project.coordinator_account_id}Pick the coordinator's account in Seats, then tell it what you want done.{:else}Tell the coordinator what you want done. It will split the work into threads and start workers.
+        {#if assistant}
+          {#if !project.coordinator_account_id}Pick the assistant's account in Seats, then ask it about any of your projects.
+          {:else}Ask about any project, also while its coordinator is busy: what is going on, what is waiting for you, or why something has no answer yet.
+            <div class="small">It can pass a request on to a project's coordinator, remind you of things, and remember how you like to work. It doesn't change projects itself.</div>{/if}
+        {:else if !project.coordinator_account_id}Pick the coordinator's account in Seats, then tell it what you want done.{:else}Tell the coordinator what you want done. It will split the work into threads and start workers.
           <div><button disabled={!timeline.canAct} class="primary setup" onclick={setupWalkthrough}>Set up with the coordinator</button></div>
           <div class="small">New here? The coordinator checks your accounts, GitHub, tools and project switches, and walks you through them. You approve every change.</div>{/if}
         {#if project.reviewer_account_id}<br /><span class="small">Mention <code>@reviewer</code> to ask the second seat{project.both_reply ? " (both reply to every message now)" : ""}.</span>{/if}
@@ -588,7 +604,7 @@
       {:else if i.kind === "approval" && timeline.canAct}
         <div class="card appr" data-item={i.id}>
           <strong class="row"><ChatIcon name="shield" />{i.status === "open" ? "Permission required" : "Permission request"}</strong>
-          <div>The {c?.reviewer?.id === i.thread_id ? "reviewer" : "coordinator"} requested an action outside its permissions.</div>
+          <div>The {c?.reviewer?.id === i.thread_id ? "reviewer" : seatName.toLowerCase()} requested an action outside its permissions.</div>
           <pre>{i.text}</pre>
           {#if timeline.canApprove(i) && currentSeat(i.thread_id)}
             <div class="row">
@@ -611,13 +627,13 @@
           <Markdown streaming text={timeline.live[th.id]} projectId={project.id} />
         </div>
       {:else if th && th.status === "working"}
-        <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
+        <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : seatName}: {th.last_activity ?? "thinking…"}</div>
       {/if}
     {/each}
     {#if c}<JumpNav {scroller} {visit} rows={items} history={() => historyOf(timeline.loading, timeline.verified, hasOlder)} reveal={() => void timeline.older(true)} />{/if}
   </div>
 
-  {#if outOfUsage}<OutOfUsage projectId={project.id} until={outOfUsage.until} paused={!!outOfUsage.paused} {now} />{/if}
+  {#if outOfUsage}<OutOfUsage {assistant} projectId={project.id} until={outOfUsage.until} paused={!!outOfUsage.paused} {now} />{/if}
   {#if openDecisions.length}
     <ChatDecisions decisions={openDecisions} canAnswer={() => timeline.canAct} />
   {/if}
@@ -627,7 +643,7 @@
     {#if draft.reply}<ReplyQuote reply={draft.reply} onOpen={jumpTo} onCancel={cancelReply} />{/if}
     <Attachments {draft} />
     <textarea rows="2" bind:this={composer} use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey}
-      placeholder={project.coordinator_account_id ? "What should get done? (drop images or text files too)" : "Pick a coordinator in Seats first"}
+      placeholder={assistant ? (project.coordinator_account_id ? "Ask about any project…" : "Pick an account in Seats first") : project.coordinator_account_id ? "What should get done? (drop images or text files too)" : "Pick a coordinator in Seats first"}
       aria-label="Message" data-keep-focus="composer" disabled={!project.coordinator_account_id}></textarea>
     <div class="controls row">
       <AttachButton {draft} disabled={!canAttach} />

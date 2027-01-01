@@ -2,7 +2,7 @@
 <script lang="ts">
   import { projects } from "../../lib/projects.svelte";
 
-  let { projectId, until, paused, now }: { projectId: string; until: number | null; paused: boolean; now: number } = $props();
+  let { projectId, until, paused, now, assistant = false }: { projectId: string; assistant?: boolean; until: number | null; paused: boolean; now: number } = $props();
 
   const workers = $derived(projects.listed(projectId).filter(t => t.kind === "worker"));
   const count = (...status: string[]) => workers.filter(t => status.includes(t.status)).length;
@@ -21,13 +21,13 @@
 </script>
 
 <div class="out" role="status">
-  <strong>The coordinator is out of usage</strong>
+  <strong>The {assistant ? "assistant" : "coordinator"} is out of usage</strong>
   {#if paused}
     <span>This project is paused. The coordinator comes back once you resume it and an account has usage again{until ? `, ${back}` : ""}.</span>
   {:else}
     <span>It comes back by itself {back}. No other account can take over right now.</span>
   {/if}
-  <span class="muted">{counts ? `Workers: ${counts}.${paused ? "" : " They go on without it."}` : "No worker is running."}</span>
+  {#if !assistant}<span class="muted">{counts ? `Workers: ${counts}.${paused ? "" : " They go on without it."}` : "No worker is running."}</span>{/if}
 </div>
 
 <style>

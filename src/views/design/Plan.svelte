@@ -4,7 +4,7 @@
   import { api, onEvent, visualUrl, type Project } from "../../lib/api.svelte";
   import { CATEGORIES, ago, inCard, lanesOf, rowsOf, stageOf, tagCounts, tagsOf, wholeOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
   import { docDrafts } from "../../lib/design/drafts.svelte";
-  import { trail } from "../../lib/back.svelte";
+  import { trail, type PlanSpot } from "../../lib/back.svelte";
   import { planLink } from "../../lib/design/openPlan.svelte";
   import type { Studio } from "../../lib/design/studio.svelte";
   import { features } from "../../lib/features.svelte";
@@ -198,7 +198,11 @@
   $effect(() => {
     if (!read) return;
     // A doc that is being started has no page to come back to yet. Its text is kept with the unsaved ones.
-    const mine = { projectId: project.id, spot: { view, card: view !== "docs" && has("card", open) ? open : null, part: view === "model" && has("part", partOpen) ? partOpen : null, doc: view === "docs" && has("doc", doc) ? doc : null } };
+    const mine: { projectId: string; spot: PlanSpot } = { projectId: project.id, spot: { view, card: view !== "docs" && has("card", open) ? open : null, part: view === "model" && has("part", partOpen) ? partOpen : null, doc: view === "docs" && has("doc", doc) ? doc : null } };
+    const s = mine.spot, d = s.doc && plan?.docs.find(x => x.id === s.doc);
+    if (opened && s.card) s.name = `card ${opened.number ? `#${opened.number} ` : ""}“${opened.title}”`;
+    else if (s.part) s.name = `part “${plan?.parts.find(p => p.id === s.part)?.title}”`;
+    else if (d) s.name = `doc “${d.title}”`;
     trail.plan = mine;
     return () => { if (trail.plan === mine) trail.plan = null; };
   });

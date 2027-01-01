@@ -724,8 +724,8 @@ pub fn start_message(st: &AppState, project: &str, number: i64) -> Result<String
     Ok(format!("Please start on card #{number} of the plan board: {title}{body}\n\n{how}"))
 }
 
-/// The words that ask the coordinator to make or tidy the design model.
-pub const ARRANGE: &str = "Please go through the design model of this project: the tree of the game's parts. Read plan_board first. Build the tree from the design docs, the repository's own design files and the cards, or tidy it where it no longer fits, with design_part. Then file every card (tag_card) and every design doc (write_design_doc with its id, unchanged=true and part) under the part it belongs to. Don't start workers for this and don't change what the docs say. Tell me in a few lines what you changed.";
+/// The words that ask the assistant to make or tidy the design model.
+pub const ARRANGE: &str = "please go through the design model of this project: the tree of the game's parts. Read plan_board first. Build the tree from the design docs, the repository's own design files and the cards, or tidy it where it no longer fits, with design_part. Then file every card (tag_card) and every design doc (write_design_doc with its id, unchanged=true and part) under the part it belongs to. Don't start workers for this and don't change what the docs say. Tell me in a few lines what you changed.";
 
 /// The board in short, for the coordinator.
 pub async fn view(st: &AppState, project: &str) -> Result<String> {

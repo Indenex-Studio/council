@@ -64,6 +64,9 @@ fn repo_rules(project: &Project) -> String {
 }
 
 pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
+    if crate::assistant::is(&project.id) {
+        return crate::assistant::prompt(st, project);
+    }
     let template = match kind {
         "reviewer" => REVIEWER_PROMPT,
         _ if !project.coordinator_prompt.trim().is_empty() => project.coordinator_prompt.as_str(),
@@ -100,6 +103,9 @@ When you mention a worker to the user, in a message or on a question card, name 
         if super::leads::can_start(st, project).is_ok() {
             out.push_str(super::leads::COORDINATOR);
         }
+    }
+    if kind == "coordinator" {
+        out.push_str("\n\nThe user also has an assistant beside all projects. It builds cards, design parts, docs, parked ideas and Knowledge here when they ask it to, signed \"Assistant\", so look at what is there before you add your own, and keep changing these pages yourself when your work needs it. It can pass the user's requests on to you. Never write to it by yourself: only answer a question that Council shows you from it, with reply_to_assistant.");
     }
     if kind == "coordinator" && st.settings().web_research {
         out.push_str("\n\nWeb research: you can search the web and read pages yourself with your web search tool (docs, release notes, error messages, libraries, prices, how others solved something). Use it whenever an answer depends on facts outside the repo or may have changed recently, and cite the pages you used. For a bigger research question, start a read_only worker to dig in; read_only workers can search the web too.");
@@ -335,6 +341,13 @@ pub(crate) fn sent_files(item: &Item) -> Vec<String> {
 /// `reply_to` is the timeline item it answers. Answering the second seat goes to the second seat, as `@reviewer` does.
 #[allow(clippy::too_many_arguments)]
 pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<&str>, reply_to: Option<&str>, files: &[ChatFile]) -> Result<()> {
+    chat_send_beside(st, sink, project_id, text, images, expected_seats, send_id, reply_to, files, None).await
+}
+
+/// The same from a chat beside another page, which only the assistant has. It reads which page that is.
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_send_beside(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<&str>, reply_to: Option<&str>, files: &[ChatFile], page: Option<&str>) -> Result<()> {
+    let page = page.filter(|_| crate::assistant::is(project_id)).and_then(crate::assistant::beside);
     let prompt = crate::visuals::chat_prompt(&st.paths.data, &with_files(text, files)?, images)?;
     let mut project = st.store.project(project_id)?;
     if let Some((lead, second, both)) = expected_seats {
@@ -378,7 +391,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     if !images.is_empty() { chat["images"] = json!(images); }
     if !files.is_empty() { chat["files"] = files.iter().map(|f| json!({"name": file_name(f), "chars": f.text.chars().count()})).collect(); }
     if let Some((i, t)) = &reply {
-        let from = match (i.kind.as_str(), t.kind.as_str()) { ("user", _) => i.label.as_str(), (_, "reviewer") => "Reviewer", _ => "Coordinator" };
+        let from = match (i.kind.as_str(), t.kind.as_str()) { ("user", _) => i.label.as_str(), (_, "reviewer") => "Reviewer", _ if crate::assistant::is(project_id) => "Assistant", _ => "Coordinator" };
         chat["reply_to"] = json!({"id": i.id, "from": from, "text": (if i.text.trim().is_empty() { sent_files(i).join(", ") } else { i.text.trim().to_string() }).chars().take(REPLY_SHOWN).collect::<String>()});
     }
     for t in &seats { chat["delivery"][&t.kind] = json!("not_attempted"); }
@@ -394,6 +407,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
         attempt.deliver(&st.store, &sink, &t.id, &me, text, Some(&chat), async {
             let mut sent = prompt.clone();
             if let Some((i, from)) = &reply { sent.text = format!("{}\n{}", reply_quote(i, from, t), sent.text); }
+            if let Some(page) = &page { sent.text = format!("{page}\n\n{}", sent.text); }
             if t.kind == "coordinator" {
                 let mut notes = PendingNotes { st: &st, project: project_id, lines: take_notes(&st, project_id) };
                 if !notes.lines.is_empty() { sent.text = format!("{}\n\n{}", joined(&notes.lines, summary.as_ref()), sent.text); }
@@ -554,6 +568,10 @@ const IDLE_CHAIN_FOLLOWUPS: i64 = 6;
 /// A word for a coordinator that keeps renewing follow-ups while no worker of its project runs or
 /// has started: watching instead of working. None while work is going on.
 pub(crate) fn idle_chain(st: &AppState, project_id: &str, now: i64) -> Option<String> {
+    // The assistant never has workers. Its follow-ups are the user's reminders.
+    if crate::assistant::is(project_id) {
+        return None;
+    }
     let since = now - IDLE_CHAIN_MS;
     // The one being delivered isn't marked fired yet.
     let fired = st.store.followups_fired_since(project_id, since).ok()? + 1;
@@ -842,6 +860,34 @@ async fn hold_note(st: &Arc<AppState>, sink: &Sink, project_id: &str, note: Pend
     if c.status == "idle" && super::is_running(st, &c.id).await {
         flush_notes(st, sink, &c, false).await;
     }
+}
+
+/// Give a project's coordinator a request that the assistant passes on, and say when it gets it.
+/// It waits like any note, so it survives a restart. Refused when nobody has used that chat yet,
+/// because Council doesn't start such a coordinator by itself (see [wake]).
+pub(crate) async fn pass_on(st: &Arc<AppState>, sink: &Sink, project: &Project, text: String) -> Result<String> {
+    let name = &project.name;
+    let c = st.store.seat_thread(&project.id, "coordinator")?
+        .filter(|c| c.session_id.as_deref().is_some_and(|s| !s.is_empty()))
+        .with_context(|| format!("Nothing was passed on: {name}'s coordinator hasn't been used yet. The user has to write its first message in the project chat"))?;
+    let (running, busy) = (super::is_running(st, &c.id).await, status::RUNNING.contains(&c.status.as_str()));
+    hold_note(st, sink, &project.id, PendingNote::plain(text)).await;
+    if super::pause::is(st, &project.id) {
+        return Ok(format!("Kept for {name}'s coordinator. The project is paused, so it gets this once the user resumes it."));
+    }
+    if busy {
+        return Ok(format!("Passed on. {name}'s coordinator is in a turn now: it gets this with its next Council tool call, or when the turn ends."));
+    }
+    if !running && st.settings().heartbeat_minutes == 0 {
+        return Ok(format!("Kept for {name}'s coordinator. It isn't running and the heartbeat is off, so it gets this when the user next writes in that chat."));
+    }
+    if has_notes(st, &project.id) {
+        // Off this call: a start can take a while.
+        let (st, sink) = (st.clone(), sink.clone());
+        tokio::spawn(async move { super::heartbeat::wake(&st, &sink, c).await });
+        return Ok(format!("Kept for {name}'s coordinator, which Council is starting for it. If it can't start now, Council keeps trying."));
+    }
+    Ok(format!("{name}'s coordinator has it now."))
 }
 
 /// For a coordinator that a usage limit cut off, once that is over. One that moves to another account
@@ -1324,6 +1370,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
         }
         "coordinator" if ch.new == "idle" => {
             if was_running {
+                crate::assistant::answered(st, &t);
                 // A turn ended normally: a later failure gets its restarts again.
                 if let Some(d) = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&t.project_id) {
                     d.failed_restarts = 0;

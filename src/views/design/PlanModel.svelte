@@ -8,6 +8,7 @@
   import { api, type Project } from "../../lib/api.svelte";
   import { Drafts } from "../../lib/design/drafts.svelte";
   import { PART_KINDS, fits, flat, found, laneName, treeOf, type Node, type PartChange, type PartKind, type Plan, type PlanCard } from "../../lib/design/plan";
+  import { assistant } from "../../lib/assistant.svelte";
   import type { Studio } from "../../lib/design/studio.svelte";
 
   let { plan, studio, project, busy, change, card, oncard, onpart, ondoc, onrows, start = null, open = $bindable(null) }: {
@@ -106,7 +107,7 @@
   async function arrange() {
     asked = "now";
     failed = "";
-    try { await api.designPlanArrange(project.id); asked = "done"; } catch (e) { asked = ""; failed = String(e); }
+    try { await api.designPlanArrange(project.id); asked = "done"; assistant.show(); } catch (e) { asked = ""; failed = String(e); }
   }
   let map = $state<HTMLElement>();
   const size = (by: number) => { zoom = Math.round(Math.min(1.5, Math.max(0.5, zoom + by)) * 10) / 10; };
@@ -125,10 +126,10 @@
     {#if as === "map"}<span class="zoom"><button class="ghost" aria-label="Smaller" disabled={zoom <= 0.5} onclick={() => size(-0.1)}>−</button><button class="ghost" onclick={fit} title="Fit to the page">{Math.round(zoom * 100)}%</button><button class="ghost" aria-label="Larger" disabled={zoom >= 1.5} onclick={() => size(0.1)}>+</button></span>{/if}
   {/if}
   <span class="grow"></span>
-  {#if asked === "done"}<span class="ok" role="status">The coordinator is on it. Its answer comes in the project chat.</span>{:else}<button disabled={!!asked} onclick={arrange}>{nodes.length ? "Ask Council to tidy it" : "Ask Council to build it"}</button>{/if}
+  {#if asked === "done"}<span class="ok" role="status">The assistant is on it. Its answer comes in its chat.</span>{:else}<button disabled={!!asked} onclick={arrange}>{nodes.length ? "Ask the assistant to tidy it" : "Ask the assistant to build it"}</button>{/if}
   <button onclick={() => add(null)}>{drafts.changed(keyOf("new")) && writing !== "new" ? "Go on with the new part" : "Add a part"}</button>
 </div>
-{#if failed}<p class="bad" role="alert">The coordinator couldn't be asked: {failed}</p>{/if}
+{#if failed}<p class="bad" role="alert">The assistant couldn't be asked: {failed}</p>{/if}
 
 <div class="split" class:with={aside}>
   <div class="main">

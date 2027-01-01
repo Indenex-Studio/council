@@ -257,6 +257,9 @@ pub struct ProjectDeletion {
 /// any worktree still exists, so no uncommitted work is ever thrown away here; the repo and branches
 /// are never touched.
 pub async fn delete_project(st: &AppState, id: &str) -> Result<ProjectDeletion> {
+    if crate::assistant::is(id) {
+        bail!("The Council assistant can't be deleted");
+    }
     delete_project_with_cleanup(st, id, cleanup_project_folder).await
 }
 
@@ -637,6 +640,7 @@ async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
 // Issue process-specific tools only after the launch identity has been claimed.
 fn attach_worker_tools(st: &AppState, thread: &Thread, spec: &mut LaunchSpec) {
     let owner = match thread.kind.as_str() {
+        "coordinator" if crate::assistant::is(&thread.project_id) => crate::mcp::Owner::Assistant,
         "coordinator" => crate::mcp::Owner::Coordinator,
         "reviewer" => crate::mcp::Owner::Reviewer,
         // Unreadable gives the lesser rights: a lead's tools do nothing for a thread that isn't one.

@@ -912,11 +912,15 @@ impl Store {
     // ---- projects ----
 
     pub fn create_project(&self, p: &ProjectInput) -> Result<Project> {
+        self.create_project_as(&uuid::Uuid::new_v4().to_string(), p)
+    }
+
+    /// A project with an ID of Council's own. One that is there already stays as it is.
+    pub(crate) fn create_project_as(&self, id: &str, p: &ProjectInput) -> Result<Project> {
         validate_project(p)?;
-        let id = uuid::Uuid::new_v4().to_string();
         let t = now_ms();
         self.conn().execute(
-            &format!("INSERT INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
+            &format!("INSERT OR IGNORE INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
             params![
                 id,
                 p.name.trim(),
@@ -937,7 +941,7 @@ impl Store {
                 p.coordinator_rules.trim()
             ],
         )?;
-        self.project(&id)
+        self.project(id)
     }
 
     pub fn update_project(&self, id: &str, p: &ProjectInput) -> Result<Project> {
@@ -996,6 +1000,8 @@ impl Store {
             bail!("Project missing or Claude cloud launch still in progress");
         }
         crate::orchestration::review_outbox::retire_in(&tx, id)?;
+        // The assistant's questions to this project's coordinator.
+        tx.execute("DELETE FROM meta WHERE key LIKE 'question:' || ?1 || ':%'", params![id])?;
         tx.commit()?;
         Ok(())
     }
@@ -2364,6 +2370,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The latest messages of the user and of the seat itself in a chat, oldest first.
+    pub fn chat_lines(&self, thread_id: &str, limit: u32) -> Result<Vec<Item>> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items INDEXED BY timeline_time
+            WHERE thread_id = ?1 AND created_at >= 0 AND kind IN ('user', 'assistant') ORDER BY created_at DESC, rowid DESC LIMIT ?2"))?;
+        let mut items = st.query_map(params![thread_id, limit], item_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        items.reverse();
+        Ok(items)
+    }
+
     /// Latest items plus any earlier unanswered approvals. Worker timelines use insertion
     /// order. Seats use time, then insertion order, with coordinator copies taking precedence.
     pub fn timeline(&self, id: &str, limit: u32, seat: bool, coordinator: Option<&str>) -> Result<(Vec<Item>, bool)> {
@@ -2575,6 +2591,17 @@ impl Store {
         let mut st = c.prepare(&format!("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE project_id = ?1 {filter} ORDER BY ts"))?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A question from the assistant to a project's coordinator. It stays until it is answered.
+    pub fn add_question(&self, id: &str, project_id: &str, text: &str) -> Result<()> {
+        self.conn().execute("INSERT INTO meta(key, value) VALUES ('question:' || ?1 || ':' || ?2, ?3)", params![project_id, id, text])?;
+        Ok(())
+    }
+
+    /// Takes an open question of this project, so that it has one answer. None: there is none with this id.
+    pub fn take_question(&self, id: &str, project_id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("DELETE FROM meta WHERE key = 'question:' || ?1 || ':' || ?2 RETURNING value", params![project_id, id], |r| r.get(0)).optional()?)
     }
 
     /// Every open question across projects (for the sidebar badge and thread views).

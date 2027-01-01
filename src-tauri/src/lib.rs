@@ -12,6 +12,7 @@ macro_rules! eprintln {
 }
 
 pub mod artifacts;
+pub mod assistant;
 pub mod backends;
 pub mod orchestration;
 pub mod optimization;
@@ -202,6 +203,7 @@ pub fn run() {
             commands::selftest_report,
             commands::projects_list,
             commands::project_get,
+            commands::assistant_project,
             commands::project_create,
             commands::project_update,
             commands::project_delete,
