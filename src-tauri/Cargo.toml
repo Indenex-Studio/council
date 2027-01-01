@@ -1,6 +1,6 @@
 [package]
 name = "council"
-version = "0.12.1"
+version = "0.12.2"
 description = "Claude and ChatGPT side by side, through their own signed-in CLIs"
 edition = "2021"
 rust-version = "1.80"
@@ -46,3 +46,6 @@ tempfile = "3"
 lto = true
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

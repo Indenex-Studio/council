@@ -300,8 +300,8 @@
     });
   }
   async function send() {
-    if (!project.coordinator_account_id) return;
-    const sent = await timeline.mutate(() => draft.send((text, images, sendId, replyTo, ...files) =>
+    if (!timeline.active || !canCompose) return;
+    const sent = await projects.run(() => draft.send((text, images, sendId, replyTo, ...files) =>
       api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply], sendId, replyTo, ...files)));
     if (sent) {
       if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
@@ -375,7 +375,9 @@
     void projects.loadGroupChats(project.id);
     app.view = { kind: "project", id: project.id, section: "group", chat: id };
   }
-  const canAttach = $derived(timeline.canAct && !!project.coordinator_account_id);
+  // Not `timeline.canAct`: that is off while the history is read again, which a working coordinator causes with
+  // every permission request. A message needs no history. Council checks its recipients, and a refused one stays here.
+  const canCompose = $derived(!!project.coordinator_account_id && !changingSeat);
   const scope = $derived(JSON.stringify([project.coordinator_account_id, project.reviewer_account_id, project.both_reply]));
 </script>
 
@@ -411,7 +413,7 @@
   </div>
 {/snippet}
 
-<div class="chat" use:fitKeyboard use:imageInput={{ draft, enabled: canAttach, scope }}>
+<div class="chat" use:fitKeyboard use:imageInput={{ draft, enabled: canCompose, scope }}>
   <header class="row">
     <div class="grow head">
       <h1 title={project.name}>{project.name}</h1>
@@ -630,11 +632,11 @@
       placeholder={project.coordinator_account_id ? "What should get done? (drop images or text files too)" : "Pick a coordinator in Seats first"}
       aria-label="Message" data-keep-focus="composer" disabled={!project.coordinator_account_id}></textarea>
     <div class="controls row">
-      <AttachButton {draft} disabled={!canAttach} />
+      <AttachButton {draft} disabled={!canCompose} />
       <MicButton onText={onDictation} disabled={!project.coordinator_account_id} />
       {#if project.reviewer_account_id}<span class="mention muted" title="Mention @reviewer to ask the second seat">@reviewer</span>{/if}
       <span class="grow small muted hint">Enter to send · Shift+Enter for a new line</span>
-      <button class="primary" aria-label="Send" onclick={send} disabled={!timeline.canAct || (!draft.text.trim() && !draft.attached) || draft.sending || draft.blocked || !project.coordinator_account_id}><span>Send</span> <ChatIcon name="send" /></button>
+      <button class="primary" aria-label="Send" onclick={send} disabled={!canCompose || (!draft.text.trim() && !draft.attached) || draft.sending || draft.blocked}><span>Send</span> <ChatIcon name="send" /></button>
     </div>
   </div>
 </div>
