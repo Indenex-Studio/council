@@ -100,7 +100,7 @@ fn verified(t: &Thread, original: String, current: String, response: &str) -> Re
 pub(crate) async fn verify(st: &AppState, t: &mut Thread) -> Result<()> {
     verify_with(&st.store, t, |args| async move {
         enabled(st)?;
-        gh(st, &args).await.map_err(|_| anyhow::anyhow!("Cannot verify the original GitHub repository"))
+        gh(st, &args).await.map_err(|e| e.context("Cannot verify the original GitHub repository"))
     }).await
 }
 

@@ -542,7 +542,7 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         }
         return Err(e);
     }
-    let data = json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch});
+    let mut data = json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch});
     let mut open = vec![];
     let it = if delivery::enrolled(&st.store, &t.id)? {
         let (id, left) = delivery::record(&st.store, t, reviewer, by, passed, summary, data, report)?;
@@ -550,7 +550,8 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         crate::parking::changed(st, &t.project_id);
         st.store.item(&id)?
     } else {
-        st.store.add_item(&t.id, "review", by, summary, Some(&data), Some(if passed { "passed" } else { "failed" }), None)?
+        if let Some(answer) = &report.answer { data["answer"] = json!(answer.item); }
+        st.store.add_review(t, by, summary, &data, passed, report.answer.as_ref())?
     };
     emit(&sink, &t.id, "item", json!({"item": it}));
     if !passed {

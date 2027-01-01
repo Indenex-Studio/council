@@ -76,8 +76,11 @@ pub(crate) fn fail(store: &Store, thread: &str, turn: i64) -> Result<()> {
 
 /// The newest number given to this session, and the newest one that may have reached it.
 pub(crate) fn latest(store: &Store, thread: &str) -> Result<(i64, i64)> {
-    let c = store.conn();
-    init(&c)?;
+    latest_in(&store.conn(), thread)
+}
+
+pub(crate) fn latest_in(c: &rusqlite::Connection, thread: &str) -> Result<(i64, i64)> {
+    init(c)?;
     Ok(c.query_row(
         "SELECT coalesce(max(turn),0), coalesce(max(CASE WHEN failed=0 THEN turn END),0) FROM web_turns WHERE thread_id=?",
         [thread],

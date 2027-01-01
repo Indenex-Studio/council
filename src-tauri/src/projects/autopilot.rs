@@ -1175,7 +1175,7 @@ fn asked_live(st: &AppState, thread: &str, head: &str, verdicts: &[Verdict], own
     Ok(delivery::reviewers_at(&st.store, thread, head)?.into_iter()
         .filter(|id| !own.iter().any(|c| c.detail.as_deref() == Some(id)) && !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
         .filter_map(|id| st.store.thread(&id).ok())
-        .filter(|r| r.created_by != ORIGIN && under_way(r, now) && !is_blocked(st, thread, &r.id))
+        .filter(|r| r.created_by != ORIGIN && (under_way(r, now) || awaits_recording(st, r).unwrap_or(true)) && !is_blocked(st, thread, &r.id))
         .count())
 }
 
@@ -1603,11 +1603,18 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
                         Err(e) => format!("Council couldn't check its pull request ({e:#}): call open_pr."),
                     }
                 };
-                match super::mark_done_if(st, sink, t).await {
+                match super::mark_passed_if(st, sink, t, &head).await {
                     Ok(true) => {}
                     // Given more work during the gate: its next commit is reviewed in turn.
                     Ok(false) => {
                         release(st, &t.id, &head, "done");
+                        return Ok(());
+                    }
+                    // A failure came in meanwhile, and the label may have gone on after it was taken off.
+                    Err(e) if e.is::<super::publication::Failed>() => {
+                        release(st, &t.id, &head, "done");
+                        super::withdraw_clearance(st, sink, t, &head, super::Withdrawn::FailedReview).await;
+                        spawn_advance(st.clone(), sink.clone(), t.id.clone());
                         return Ok(());
                     }
                     Err(e) => {
@@ -2117,6 +2124,9 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
     if r.status == "done" || !(outcome_unknown(r) || over_now) || crate::orchestration::archive::is_archived(&st.store.conn(), &r.id) {
         return Ok(());
     }
+    if awaits_recording(st, r)? {
+        return Ok(());
+    }
     let Some(target) = cloud_reviewer_target(st, r) else { return Ok(()) };
     let Some(pinned) = history(st, &r.id)?.into_iter().find(|c| c.action == "review-head") else { return Ok(()) };
     if !(over_now && st.store.cloud_open(&r.id)?.is_empty() || given_up(st, r, pinned.created_at, now)?) {
@@ -2128,7 +2138,7 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
         return Ok(());
     }
     // The coordinator may have started another one itself.
-    if asked_reviews(st, &t, &head)?.iter().any(|o| o.id != r.id && under_way(o, now)) {
+    if asked_reviews(st, &t, &head)?.iter().any(|o| o.id != r.id && (under_way(o, now) || awaits_recording(st, o).unwrap_or(true))) {
         return Ok(());
     }
     let done: Vec<_> = history(st, &t.id)?.into_iter().filter(|c| c.sha == head).collect();
@@ -2514,7 +2524,7 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
             continue;
         }
         // Hidden from the board by the user: Council leaves it exactly as it is.
-        if crate::orchestration::archive::is_archived(&st.store.conn(), &r.id) {
+        if crate::orchestration::archive::is_archived(&st.store.conn(), &r.id) || awaits_recording(st, &r)? {
             continue;
         }
         // A restored monitor has a new generation but follows the same lost turn: that was already
@@ -2793,7 +2803,7 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
     }
     // Reading the branch and the verdict takes GitHub requests. If someone gave the reviewer another
     // turn meanwhile, nothing below is about that one: the end of that turn comes back here.
-    if !super::same_turn(st, r).unwrap_or(false) {
+    if !super::same_turn(st, r).unwrap_or(false) || awaits_recording(st, r).unwrap_or(true) {
         return;
     }
     let Ok(items) = st.store.items(target, None) else { return };
@@ -3462,30 +3472,31 @@ fn cloud_reviewer_target(st: &AppState, t: &Thread) -> Option<String> {
 /// names the commit it inspected; `record_verdict` checks that it is still the worker's head
 /// (on GitHub for a cloud worker), so a push after the review makes it count for nothing.
 async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<()> {
-    if super::claude_cloud::applies(r) {
-        if !read_web_report(st, r).await? {
-            return Ok(());
-        }
-    } else if !(r.cloud && r.status == "idle" && cloud_turn_completed(r)) {
+    let turn = if super::claude_cloud::applies(r) {
+        let Some(turn) = read_web_report(st, r).await? else { return Ok(()) };
+        Some(turn)
+    } else if r.cloud && r.status == "idle" && cloud_turn_completed(r) {
+        None
+    } else {
         return Ok(());
-    }
+    };
     // The reviewer's newest message. An older verdict read again is harmless: each verdict for a
     // commit is recorded once.
-    let Some(last) = st.store.items(&r.id, None)?.into_iter().rev().find(|i| i.kind == "assistant") else { return Ok(()) };
-    let Some((outcome, sha)) = super::cloud::parse_verdict(&last.text) else { return Ok(()) };
-    let items = st.store.items(target, None)?;
-    if verdicts(&items).iter().any(|v| v.by_thread == r.id && v.sha == sha) {
-        return Ok(());
-    }
+    let Some((last, outcome, sha)) = final_answer(st, r)? else { return Ok(()) };
+    let earlier = own_verdict(st, target, &r.id, &sha)?;
+    let Some(step) = answer_step(outcome, earlier, &last.id) else { return Ok(()) };
     // This very answer was incomplete: it waits for the reviewer's next one.
     let incomplete = format!("incomplete:{}", last.id);
     if completed_at(st, &r.id, &sha, &incomplete).is_some() {
         return Ok(());
     }
-    // Each answer is handled once, whatever its outcome. A reviewer that was blocked may still give
-    // its verdict on the same commit later, so that is a step of its own.
-    let step = if outcome == Outcome::Blocked { "cloud-blocked" } else { "cloud-verdict" };
-    if !claim(st, &r.id, &sha, step, None)? {
+    heal_dropped(st, r, &sha, &step)?;
+    // GitHub couldn't be read for a while: not on every pass any more.
+    let waits: Vec<i64> = history(st, &r.id)?.into_iter().filter(|c| c.sha == sha && c.action.starts_with(VERDICT_WAIT)).map(|c| c.created_at).collect();
+    if waits.len() >= VERDICT_RETRIES && now_ms() - waits.iter().max().copied().unwrap_or(0) < verdict_wait_ms(waits.len()) {
+        return Ok(());
+    }
+    if !claim(st, &r.id, &sha, &step, None)? {
         return Ok(());
     }
     // A cloud reviewer was started for one exact commit, and can push: its verdict counts only for
@@ -3496,30 +3507,46 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
         history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha)
     };
     if started.as_deref() != Some(sha.as_str()) {
-        complete(st, &r.id, &sha, step);
+        complete(st, &r.id, &sha, &step);
         let why = "its verdict names another commit than the one it was started on";
         refused(st, r, target, why).await;
         anyhow::bail!("{why}");
     }
     let mut t = st.store.thread(target)?;
     let summary: String = last.text.chars().take(4000).collect();
+    let answer = Answer { reviewer: r.id.clone(), item: last.id.clone(), turn, failed: outcome == Outcome::Fail };
     if outcome == Outcome::Blocked {
+        // It says nothing for a message that came after it.
+        if !answer.latest(&st.store.conn())? {
+            release(st, &r.id, &sha, &step);
+            return Ok(());
+        }
         return blocked(st, r, &t, &sha, &last.text).await;
     }
     let by = format!("Thread {}: {}", r.number, r.title);
-    let report = delivery::Report::from_text(&last.text);
+    let report = delivery::Report { answer: Some(answer), ..delivery::Report::from_text(&last.text) };
     match crate::mcp::tools::record_verdict(st, r, &mut t, outcome == Outcome::Pass, &summary, &sha, &r.backend, &by, &report).await {
         Ok(_) => {
-            complete(st, &r.id, &sha, "cloud-verdict");
+            complete(st, &r.id, &sha, &step);
             // Autopilot's reviewers are finished by `reviewer_finished`; the coordinator's here.
             if r.created_by != ORIGIN {
                 let _ = super::mark_done_if(st, &st.sink(), r).await;
             }
             Ok(())
         }
+        // Another pass recorded this answer meanwhile.
+        Err(e) if matches!(e.downcast_ref(), Some(NotRecorded::Already)) => {
+            complete(st, &r.id, &sha, &step);
+            Ok(())
+        }
+        // Someone wrote to the reviewer after this pass: its answer to that decides.
+        Err(e) if matches!(e.downcast_ref(), Some(NotRecorded::Outdated)) => {
+            release(st, &r.id, &sha, &step);
+            Ok(())
+        }
         // Nothing was recorded, so nothing passes. The reviewer is asked for what is missing.
         Err(e) if e.is::<delivery::Incomplete>() => {
-            release(st, &r.id, &sha, step);
+            release(st, &r.id, &sha, &step);
             if claim(st, &r.id, &sha, &incomplete, Some(&format!("{e:#}")))? {
                 complete(st, &r.id, &sha, &incomplete);
             }
@@ -3531,23 +3558,144 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
             }
             Ok(())
         }
-        Err(e) => {
-            // A network failure may pass later: retried on the next passes, a few times. Anything
-            // else (a moved head, independence, GitHub off) is a refusal and final.
-            let transient = may_pass(&e);
-            let retries = history(st, &r.id)?.into_iter().filter(|c| c.sha == sha && c.action.starts_with("cloud-verdict-retry:")).count();
-            if transient && retries < VERDICT_RETRIES {
-                let n = format!("cloud-verdict-retry:{}", retries + 1);
-                if claim(st, &r.id, &sha, &n, None)? {
-                    complete(st, &r.id, &sha, &n);
-                }
-                release(st, &r.id, &sha, "cloud-verdict");
-            } else {
-                complete(st, &r.id, &sha, "cloud-verdict");
-                refused(st, r, target, &format!("{e:#}")).await;
+        // GitHub can't be read: the answer is saved and waits, however long that takes, also across a
+        // restart. Nobody is asked again and nothing takes its place (`awaits_recording`).
+        Err(e) if may_pass(&e) || super::pause::caused(&e) => {
+            let n = format!("{VERDICT_WAIT}{}", waits.len() + 1);
+            if claim(st, &r.id, &sha, &n, None)? {
+                complete(st, &r.id, &sha, &n);
+            }
+            release(st, &r.id, &sha, &step);
+            if waits.len() + 1 >= VERDICT_RETRIES {
+                let text = format!("The review of thread {} \"{}\" at {} by thread {} has ended, but its verdict can't be checked and recorded while GitHub can't be read. Council keeps it and tries again by itself. No action needed.",
+                    t.number, t.title, &sha[..8.min(sha.len())], r.number);
+                report_once(st, &st.sink(), &t, &sha, &format!("unchecked-verdict:{}", r.id), &text)?;
             }
             Err(e)
         }
+        // Anything else (a moved head, independence, GitHub off) is a refusal and final.
+        Err(e) => {
+            complete(st, &r.id, &sha, &step);
+            refused(st, r, target, &format!("{e:#}")).await;
+            Err(e)
+        }
+    }
+}
+
+/// The verdict at the end of a cloud reviewer's newest message, and that message.
+fn final_answer(st: &AppState, r: &Thread) -> Result<Option<(Item, Outcome, String)>> {
+    let Some(last) = st.store.items(&r.id, None)?.into_iter().rev().find(|i| i.kind == "assistant") else { return Ok(None) };
+    Ok(super::cloud::parse_verdict(&last.text).map(|(outcome, sha)| (last, outcome, sha)))
+}
+
+/// What this reviewer said last about this commit, as far as it is recorded.
+fn own_verdict(st: &AppState, target: &str, reviewer: &str, sha: &str) -> Result<Option<bool>> {
+    Ok(verdicts(&st.store.items(target, None)?).iter().rev().find(|v| v.by_thread == reviewer && v.sha == sha).map(|v| v.passed))
+}
+
+/// The step that handles a cloud reviewer's answer, once. None when it adds nothing to the verdict
+/// that reviewer already gave on this commit. An opposite one counts like a second `record_review` of
+/// a local reviewer: its failure undoes its pass, and only its own pass settles its failure. A reviewer
+/// that was blocked may still give its verdict on the same commit later, so that is a step of its own.
+fn answer_step(outcome: Outcome, earlier: Option<bool>, answer: &str) -> Option<String> {
+    match (outcome, earlier) {
+        (Outcome::Blocked, None) => Some("cloud-blocked".into()),
+        (_, None) => Some("cloud-verdict".into()),
+        (Outcome::Pass, Some(false)) | (Outcome::Fail, Some(true)) => Some(format!("cloud-verdict-reversed:{answer}")),
+        _ => None,
+    }
+}
+
+/// Attempts to record a verdict that GitHub's absence ended, numbered.
+const VERDICT_WAIT: &str = "cloud-verdict-wait:";
+
+/// From here on the wait between two attempts grows from 5 minutes to half an hour.
+fn verdict_wait_ms(attempts: usize) -> i64 {
+    (attempts + 1).saturating_sub(VERDICT_RETRIES).clamp(1, 6) as i64 * 5 * 60_000
+}
+
+/// Older versions gave up on a verdict after three attempts without GitHub and marked it handled. That
+/// is taken back, once.
+fn heal_dropped(st: &AppState, r: &Thread, sha: &str, step: &str) -> Result<()> {
+    let done = history(st, &r.id)?;
+    let dropped = step == "cloud-verdict" && done.iter().any(|c| c.sha == sha && c.action == step && c.completed)
+        && done.iter().filter(|c| c.sha == sha && c.action.starts_with("cloud-verdict-retry:")).count() >= VERDICT_RETRIES;
+    if dropped && claim(st, &r.id, sha, "cloud-verdict-healed", None)? {
+        complete(st, &r.id, sha, "cloud-verdict-healed");
+        release(st, &r.id, sha, step);
+    }
+    Ok(())
+}
+
+/// This cloud reviewer has given its final answer, and only GitHub's absence keeps it from being
+/// recorded. So it isn't asked again, given up on or replaced.
+fn awaits_recording(st: &AppState, r: &Thread) -> Result<bool> {
+    if !is_cloud_reviewer(r) || r.status == "done" {
+        return Ok(false);
+    }
+    let Some((last, _, sha)) = final_answer(st, r)? else { return Ok(false) };
+    let done = history(st, &r.id)?;
+    let handled = |action: &str| action == "cloud-verdict" || action == "cloud-blocked" || action == format!("cloud-verdict-reversed:{}", last.id);
+    Ok(done.iter().any(|c| c.sha == sha && c.action.starts_with(VERDICT_WAIT) && c.created_at >= last.created_at)
+        && completed_at(st, &r.id, &sha, &format!("incomplete:{}", last.id)).is_none()
+        && !done.iter().any(|c| c.sha == sha && c.completed && handled(&c.action) && c.created_at >= last.created_at))
+}
+
+/// The message a cloud verdict was read from. Checked in the transaction that stores the verdict.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Answer {
+    pub reviewer: String,
+    pub item: String,
+    /// The number of the message that a web session's report answers.
+    pub turn: Option<i64>,
+    pub failed: bool,
+}
+
+/// Why a cloud verdict wasn't stored.
+#[derive(Debug)]
+pub(crate) enum NotRecorded {
+    Already,
+    Outdated,
+}
+
+impl std::fmt::Display for NotRecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Already => "this answer is already recorded",
+            Self::Outdated => "the reviewer got another message after this answer",
+        })
+    }
+}
+
+impl std::error::Error for NotRecorded {}
+
+impl Answer {
+    /// Whether nobody may have written to the reviewer since.
+    fn latest(&self, c: &rusqlite::Connection) -> Result<bool> {
+        if let Some(turn) = self.turn {
+            return Ok(turn >= super::web_turns::latest_in(c, &self.reviewer)?.1);
+        }
+        // Council itself only ever asks for the verdict.
+        Ok(!c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='user' AND label<>'Council'
+                 AND coalesce(status,'') NOT IN ('failed','cloud_rejected','cloud_acknowledged')
+                 AND rowid>(SELECT rowid FROM thread_items WHERE id=?2))",
+            params![self.reviewer, self.item], |r| r.get::<_, bool>(0))?)
+    }
+
+    /// Each answer is stored once, and a pass only while it answers the newest message. A failure counts
+    /// either way: what came after it can't have fixed anything.
+    pub(crate) fn check(&self, c: &rusqlite::Connection, target: &str) -> Result<()> {
+        let stored: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='review' AND json_extract(data,'$.answer')=?2)",
+            params![target, self.item], |r| r.get(0))?;
+        if stored {
+            return Err(NotRecorded::Already.into());
+        }
+        if !self.failed && !self.latest(c)? {
+            return Err(NotRecorded::Outdated.into());
+        }
+        Ok(())
     }
 }
 
@@ -3564,18 +3712,18 @@ fn ask_verdict_again(st: &AppState, r: &Thread) -> String {
 /// Bring a Claude web reviewer's report into its thread. A web session reports no end of turn, so it
 /// delivers the report as the message of a commit on its own branch, signed with its finish trailer.
 /// Only its own brief has that line, so nobody else's commit there can pass for its verdict.
-/// False while there is none.
-async fn read_web_report(st: &AppState, r: &Thread) -> Result<bool> {
+/// The number of the message it answers, or None while there is none.
+async fn read_web_report(st: &AppState, r: &Thread) -> Result<Option<i64>> {
     let project = st.store.project(&r.project_id)?;
-    let Some(head) = super::claude_cloud::delivery(st, &project, r).await? else { return Ok(false) };
+    let Some(head) = super::claude_cloud::delivery(st, &project, r).await? else { return Ok(None) };
     let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
-    let Some((turn, text)) = super::claude_cloud::report(st, repo, &head, r).await? else { return Ok(false) };
+    let Some((turn, text)) = super::claude_cloud::report(st, repo, &head, r).await? else { return Ok(None) };
     if claim(st, &r.id, &head, "marked", Some(&turn.to_string()))? {
         let item = st.store.add_item(&r.id, "assistant", "Claude", &text, None, None, None)?;
         super::emit_item(&st.sink(), &item);
         complete(st, &r.id, &head, "marked");
     }
-    Ok(true)
+    Ok(Some(turn))
 }
 
 /// A Claude web reviewer, checked at the same pace as other web sessions. Its verdict is recorded
@@ -3592,10 +3740,14 @@ async fn web_reviewer(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str)
 
 async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str) -> Result<()> {
     // A verdict that can't be read or recorded doesn't end the pass: a silent session still ends.
+    // Without GitHub its silence means nothing, though: its report may be there already.
     if let Err(e) = cloud_verdict(st, r, target).await {
         eprintln!("council: cloud review by thread {} not recorded: {e:#}", r.number);
+        if may_pass(&e) {
+            return Ok(());
+        }
     }
-    if !super::same_turn(st, r)? {
+    if !super::same_turn(st, r)? || awaits_recording(st, r)? {
         return Ok(());
     }
     let answered = verdicts(&st.store.items(target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id);
@@ -3682,13 +3834,13 @@ pub(super) fn may_pass(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}").to_lowercase();
     // "gh took too long" is Council's own time limit on `gh` (see `github::gh`).
     // A status code only as a word of its own: paths and commits in an error are full of digits.
-    text.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "502" | "503" | "504"))
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "500" | "502" | "503" | "504"))
         || ["timed out", "timeout", "took too long", "connection", "temporarily", "rate limit",
             "could not resolve", "error connecting", "unreachable", "early eof"].iter().any(|w| text.contains(w))
         || text.contains(&super::claude_cloud::BASE_MOVED.to_lowercase())
 }
 
-/// Network failures a cloud verdict is retried through before it counts as refused.
+/// Attempts to record a cloud verdict on consecutive passes, before they get rarer and the wait is reported.
 const VERDICT_RETRIES: usize = 3;
 
 /// Tell the coordinator once that a cloud reviewer's verdict wasn't recorded, so it doesn't read the

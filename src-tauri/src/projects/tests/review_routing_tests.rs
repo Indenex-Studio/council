@@ -1203,3 +1203,44 @@ async fn a_reminded_reviewer_that_answered_is_not_retired_after_half_an_hour() {
     after(2).await;
     assert_eq!(status(), "cloud_pending", "retired 31 minutes after a check-in");
 }
+
+/// A web reviewer pushed its report before a message, and Council reads it afterwards. Only a report
+/// signed with that message's number passes the work; a failure counts either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_pass_from_before_the_newest_message_does_not_count() {
+    for (word, turn, counts) in [("PASS", 0, 0), ("PASS", 1, 1), ("FAIL", 0, 1)] {
+        let (d, st, t, head) = pushed().await;
+        web(&d, &st, &head);
+        weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+        let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+        commit(&d, r.branch.as_deref().unwrap(), &"3".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: {word} {head}", claude_cloud::done_line(&r, turn)));
+        crate::projects::send(st.clone(), st.sink(), &r.id, "Look at the migration too before you decide", "Coordinator").await.unwrap();
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        assert_eq!(verdicts(&st, &t).len(), counts, "{word} {turn}");
+        assert_eq!(st.store.thread(&r.id).unwrap().status, if counts == 0 { "cloud_pending" } else { "done" }, "{word} {turn}");
+    }
+}
+
+/// Without GitHub a web reviewer's silence says nothing: its report may be there already.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_reviewer_is_not_given_up_while_github_is_away() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    autopilot::advance(&st, &st.sink(), &r.id).await;
+    let (real, down) = (st.settings().gh_path.clone(), d.path().join("away"));
+    fs::write(&down, "#!/bin/sh\necho 'error connecting to api.github.com' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&down, fs::Permissions::from_mode(0o700)).unwrap();
+    st.settings.write().unwrap().gh_path = down.display().to_string();
+    commit(&d, r.branch.as_deref().unwrap(), &"3".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: FAIL {head}", claude_cloud::done_line(&r, 0)));
+    for _ in 0..4 {
+        super::cloud_autopilot_tests::minutes_pass(&st, &r, 600);
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+    }
+    assert_eq!(st.store.thread(&r.id).unwrap().status, "cloud_pending");
+    st.settings.write().unwrap().gh_path = real;
+    for _ in 0..2 { autopilot::advance(&st, &st.sink(), &r.id).await; }
+    assert_eq!(verdicts(&st, &t), [("failed".to_string(), r.id.clone())]);
+}

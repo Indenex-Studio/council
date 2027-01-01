@@ -615,6 +615,8 @@ pub(crate) struct Report {
     /// From a tool call: the reviewer is still there and can be told what is missing. A cloud
     /// reviewer's failure is kept whatever its form, and never lost over it.
     pub strict: bool,
+    /// The cloud reviewer's message it was read from.
+    pub answer: Option<super::autopilot::Answer>,
 }
 
 /// The reviewer has to complete its answer. Nothing was recorded.
@@ -650,6 +652,7 @@ impl Report {
             unrelated: args["unrelated"].as_array().into_iter().flatten()
                 .filter_map(|v| Some((v["title"].as_str()?.to_string(), v["detail"].as_str().unwrap_or_default().to_string()))).collect(),
             strict: true,
+            answer: None,
         }
     }
 
@@ -665,6 +668,7 @@ impl Report {
             unrelated: line(text, "COUNCIL_UNRELATED:").filter_map(object)
                 .filter_map(|v| Some((v["title"].as_str()?.to_string(), v["detail"].as_str().unwrap_or_default().to_string()))).collect(),
             strict: false,
+            answer: None,
         }
     }
 }
@@ -758,6 +762,10 @@ pub(crate) fn record(store: &Store, t: &Thread, reviewer: &Thread, by: &str, pas
     let open = {
         let mut c = store.conn();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(answer) = &r.answer {
+            answer.check(&tx, &t.id)?;
+            data["answer"] = json!(answer.item);
+        }
         let known = findings_in(&tx, &t.id)?;
         let change = judge(&known, focused, &reviewer.id, &sha, passed, summary, r)?;
         let mut next = known.iter().map(|f| f.number).max().unwrap_or(0);
