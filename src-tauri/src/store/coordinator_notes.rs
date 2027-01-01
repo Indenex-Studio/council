@@ -16,6 +16,10 @@ CREATE TABLE IF NOT EXISTS coordinator_notes(
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS coordinator_notes_project ON coordinator_notes(project_id, seq);
+CREATE TABLE IF NOT EXISTS seat_interrupts(
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL
+);
 ";
 
 pub(super) fn init(c: &Connection) -> Result<()> {
@@ -90,6 +94,24 @@ impl Store {
             tx.execute("DELETE FROM coordinator_notes WHERE seq = ?1", [seq])?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// The user interrupted this seat's turn. Kept until the seat hears of it with their next message.
+    pub(crate) fn seat_interrupted(&self, thread: &str) -> Result<()> {
+        self.conn().execute("INSERT INTO seat_interrupts(thread_id, at) VALUES (?1, ?2)
+            ON CONFLICT(thread_id) DO UPDATE SET at = max(excluded.at, at + 1)", params![thread, now_ms()])?;
+        Ok(())
+    }
+
+    /// The interrupt this seat hasn't heard of yet.
+    pub(crate) fn seat_interrupt(&self, thread: &str) -> Result<Option<i64>> {
+        Ok(self.conn().query_row("SELECT at FROM seat_interrupts WHERE thread_id = ?1", [thread], |r| r.get(0)).optional()?)
+    }
+
+    /// The seat was told of this interrupt. A later one stays.
+    pub(crate) fn seat_told_of_interrupt(&self, thread: &str, at: i64) -> Result<()> {
+        self.conn().execute("DELETE FROM seat_interrupts WHERE thread_id = ?1 AND at = ?2", params![thread, at])?;
         Ok(())
     }
 

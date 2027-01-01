@@ -296,6 +296,10 @@ pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &s
     chat_send_with(st, sink, project_id, text, &[], None, None, None, &[]).await
 }
 
+/// Goes after the user's first message since they interrupted the seat, which doesn't know how far it got.
+const INTERRUPTED: &str = "[Council] The user interrupted you before sending this message, so your last turn may have stopped partway. \
+Check what you already started before you redo or continue any of it.";
+
 /// A text file the user attached to a message in the project chat.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct ChatFile {
@@ -393,6 +397,10 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
         let summary = (t.kind == "coordinator" && has_summary(&st, project_id)).then(|| super::seat_move::Handover::read(&st, t)).transpose()?;
         attempt.deliver(&st.store, &sink, &t.id, &me, text, Some(&chat), async {
             let mut sent = prompt.clone();
+            let interrupt = st.store.seat_interrupt(&t.id)?;
+            if interrupt.is_some() {
+                sent.text = format!("{}\n\n{INTERRUPTED}", sent.text).trim_start().into();
+            }
             if let Some((i, from)) = &reply { sent.text = format!("{}\n{}", reply_quote(i, from, t), sent.text); }
             if t.kind == "coordinator" {
                 let mut notes = PendingNotes { st: &st, project: project_id, lines: take_notes(&st, project_id) };
@@ -416,6 +424,9 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
                 }
                 sent.text = format!("{context}[{me}]: {}", sent.text);
                 enqueue(&st, &sink, t, sent).await?;
+            }
+            if let Some(at) = interrupt {
+                let _ = st.store.seat_told_of_interrupt(&t.id, at); // the message is delivered either way
             }
             Ok(())
         }).await?;
