@@ -829,8 +829,8 @@ impl Ctx {
             }
             BackendEvent::Denied { tool, input } => {
                 // Skip denials the user made themselves in an approval card.
-                let mine = self.st.store.items(&self.thread_id, None).unwrap_or_default().iter().any(|i| {
-                    i.kind == "approval" && i.status.as_deref() == Some("denied") && i.data.as_ref().map(|d| d["input"] == input).unwrap_or(false)
+                let mine = self.st.store.items_of(&self.thread_id, "approval").unwrap_or_default().iter().any(|i| {
+                    i.status.as_deref() == Some("denied") && i.data.as_ref().map(|d| d["input"] == input).unwrap_or(false)
                 });
                 if !mine {
                     let what = input["command"].as_str().map(String::from).unwrap_or_else(|| tool.clone());

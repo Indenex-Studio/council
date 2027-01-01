@@ -498,7 +498,7 @@ pub struct Item {
 
 // The timeline row is also the durable outbox entry. Never reconstruct the
 // queue from user text, timestamps, or messages from before this feature.
-const CLOUD_OPEN: &str = "kind='user' AND status IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain')";
+pub(super) const CLOUD_OPEN: &str = "kind='user' AND status IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain')";
 
 // Shared by the v24 reconciliation and the atomic launch claim. T191's
 // native reservations have no started_at yet. A legacy start stamp is
@@ -860,6 +860,11 @@ fn item_row(r: &Row) -> rusqlite::Result<Item> {
     })
 }
 const ITEM_COLS: &str = "id, thread_id, kind, label, text, data, status, ref, created_at";
+
+/// The kind is written out: SQLite uses an index `WHERE kind='review'` only when it can read that here.
+fn of_kind(kind: &'static str, rest: &str) -> String {
+    format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND kind='{kind}' {rest}")
+}
 
 pub fn validate_short(s: &str) -> Result<()> {
     if s.is_empty() || s.len() > 12 || !s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
@@ -2287,7 +2292,7 @@ impl Store {
     /// Every approval request still waiting for an answer: (thread id, item id).
     pub fn open_approvals(&self) -> Result<Vec<(String, String)>> {
         let c = self.conn();
-        let mut q = c.prepare("SELECT thread_id, id FROM thread_items WHERE kind = 'approval' AND status = 'open' ORDER BY rowid")?;
+        let mut q = c.prepare("SELECT thread_id, id FROM thread_items INDEXED BY timeline_open WHERE kind = 'approval' AND status = 'open' ORDER BY rowid")?;
         let v = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(v)
     }
@@ -2357,11 +2362,33 @@ impl Store {
         self.item(id)
     }
 
+    /// The whole timeline, or what came at `since` or later. For one kind of entry there are `items_of` and `newest_of`.
     pub fn items(&self, thread_id: &str, since: Option<i64>) -> Result<Vec<Item>> {
+        #[cfg(test)]
+        self.whole.fetch_add(since.is_none() as usize, std::sync::atomic::Ordering::Relaxed);
         let c = self.conn();
         let mut st = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id = ?1 AND created_at >= ?2 ORDER BY rowid"))?;
         let rows = st.query_map(params![thread_id, since.unwrap_or(0)], item_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Its entries of one kind, oldest first. A timeline can have tens of thousands of entries, so whoever
+    /// needs one kind must not read them all: reviews and sign-offs have an index of their own.
+    pub fn items_of(&self, thread_id: &str, kind: &'static str) -> Result<Vec<Item>> {
+        let c = self.conn();
+        let mut st = c.prepare(&of_kind(kind, "ORDER BY rowid"))?;
+        let rows = st.query_map([thread_id], item_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The newest entry of one kind.
+    pub fn newest_of(&self, thread_id: &str, kind: &'static str) -> Result<Option<Item>> {
+        Ok(self.conn().query_row(&of_kind(kind, "ORDER BY rowid DESC LIMIT 1"), [thread_id], item_row).optional()?)
+    }
+
+    /// When the newest entry came.
+    pub fn last_item_at(&self, thread_id: &str) -> Option<i64> {
+        self.conn().query_row("SELECT created_at FROM thread_items WHERE thread_id=?1 ORDER BY rowid DESC LIMIT 1", [thread_id], |r| r.get(0)).ok()
     }
 
     /// Latest items plus any earlier unanswered approvals. Worker timelines use insertion
@@ -2384,15 +2411,16 @@ impl Store {
         items.truncate(limit as usize);
         items.reverse();
         if more {
-            let mut pending = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items
-                WHERE thread_id = ?1 AND ((kind = 'approval' AND status = 'open') OR ({CLOUD_OPEN})) ORDER BY rowid"))?;
-            let mut earlier = Vec::new();
-            for row in pending.query_map(params![id], item_row)? {
-                let approval = row?;
-                if !items.iter().any(|i| i.id == approval.id) {
-                    earlier.push(approval);
+            // Two queries, each with its own index. As one, it reads the whole timeline each time.
+            let mut found: Vec<(i64, Item)> = Vec::new();
+            for open in ["kind = 'approval' AND status = 'open'", CLOUD_OPEN] {
+                let mut pending = c.prepare(&format!("SELECT {ITEM_COLS}, rowid FROM thread_items WHERE thread_id = ?1 AND {open}"))?;
+                for row in pending.query_map(params![id], |r| Ok((r.get(9)?, item_row(r)?)))? {
+                    found.push(row?);
                 }
             }
+            found.sort_by_key(|f| f.0);
+            let mut earlier: Vec<Item> = found.into_iter().map(|f| f.1).filter(|f| !items.iter().any(|i| i.id == f.id)).collect();
             earlier.append(&mut items);
             items = earlier;
         }

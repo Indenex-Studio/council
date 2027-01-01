@@ -196,7 +196,7 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
                     if !matches!(t.status.as_str(), "working" | "starting") || t.cloud {
                         return (t, 0);
                     }
-                    let last_item = st.store.items(&t.id, None).ok().and_then(|i| i.last().map(|i| i.created_at)).unwrap_or(0);
+                    let last_item = st.store.last_item_at(&t.id).unwrap_or(0);
                     let last = last_item.max(t.updated_at.unwrap_or(0));
                     (t, last)
                 })

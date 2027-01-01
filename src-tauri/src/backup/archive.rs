@@ -9,16 +9,20 @@
 //! * `db/items/<block>.<part>`: `thread_items`, one JSON row a line, `BLOCK` row numbers to a file. Old blocks
 //!   hardly ever change, so git keeps the file it has.
 //!
+//! Council keeps notes of what those files hold (`Items`), and each block in the database has a stamp that changes
+//! with its rows (`store::blocks`). So a backup reads only blocks that changed, and holds the database only briefly.
+//!
 //! `assemble` turns that back into `council.db` and checks it. Backups made before this have `council.db`
 //! itself; those still restore.
 
+use crate::store::{blocks::BLOCK, Store};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use rusqlite::{params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,8 +30,6 @@ use std::path::{Path, PathBuf};
 const FORMAT: u32 = 2;
 const LOG: &str = "events";
 const ITEMS: &str = "thread_items";
-/// Row numbers of `thread_items` in one block.
-const BLOCK: i64 = 2000;
 /// Largest file written. Well under GitHub's limit, and small enough for git to store as a difference.
 const PART: usize = 40 * 1024 * 1024;
 /// Raw lines longer than this never carry anything Council reads back whole.
@@ -94,7 +96,7 @@ struct Manifest {
     format: u32,
     device: String,
     contents: Contents,
-    /// Raw lines of worker output that stayed on the computer.
+    /// Raw lines of worker output that stayed on the computer, with those of workers deleted since.
     log_lines_left_out: i64,
     core_sha256: String,
     items_sha256: String,
@@ -189,33 +191,57 @@ fn copy(from: &Connection, to: &Connection, table: &str, rest: &str, args: &[i64
     Ok(n)
 }
 
-/// The raw lines Council reads back: those `scan` found, and the last of every worker and seat (how a
-/// turn ended, and where the numbering goes on). A long last line keeps what is read of it.
-fn copy_log(from: &Connection, to: &Connection, scan: &LogScan) -> Result<i64> {
+/// One raw line as a backup keeps it: its columns in `events`.
+type LogRow = [Value; 6];
+
+/// The raw lines Council reads back, as far as they were read already. A line never changes, and goes only
+/// with its worker or seat, so most of them are read before the copy, a few at a time.
+#[derive(Default)]
+struct LogRows(HashMap<i64, LogRow>);
+
+impl LogRows {
+    fn get(&mut self, c: &Connection, id: i64) -> Result<Option<&LogRow>> {
+        if !self.0.contains_key(&id) {
+            let mut read = c.prepare_cached(&format!(
+                "SELECT id, owner_kind, owner_id, seq, ts, CASE WHEN length(raw)<{LONG_LINE} THEN raw WHEN NOT json_valid(raw) THEN '' ELSE
+                   json_object('type', json_extract(raw,'$.type'), 'thread_id', json_extract(raw,'$.thread_id'),
+                     'message', substr(coalesce(json_extract(raw,'$.error.message'), json_extract(raw,'$.message'), ''), 1, 4000)) END
+                 FROM events WHERE id=?1"
+            ))?;
+            let row = read.query_row([id], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?])).optional()?;
+            if let Some(row) = row {
+                self.0.insert(id, row);
+            }
+        }
+        Ok(self.0.get(&id))
+    }
+}
+
+/// Those `scan` found, and the last of every worker and seat (how a turn ended, and where the numbering
+/// goes on). A long last line keeps what is read of it.
+fn log_ids(c: &Connection, scan: &LogScan) -> Result<BTreeSet<i64>> {
     let mut ids = scan.keep.clone();
-    let mut owners = from.prepare("SELECT 'thread', id FROM threads UNION ALL SELECT 'seat', id FROM seats")?;
-    let mut last = from.prepare("SELECT id FROM events WHERE owner_kind=?1 AND owner_id=?2 ORDER BY seq DESC, id DESC LIMIT 1")?;
+    let mut owners = c.prepare("SELECT 'thread', id FROM threads UNION ALL SELECT 'seat', id FROM seats")?;
+    let mut last = c.prepare("SELECT id FROM events WHERE owner_kind=?1 AND owner_id=?2 ORDER BY seq DESC, id DESC LIMIT 1")?;
     let mut rows = owners.query([])?;
     while let Some(r) = rows.next()? {
         let (kind, id): (String, String) = (r.get(0)?, r.get(1)?);
         ids.extend(last.query_row([kind, id], |r| r.get::<_, i64>(0)).optional()?);
     }
-    let mut read = from.prepare(&format!(
-        "SELECT id, owner_kind, owner_id, seq, ts, CASE WHEN length(raw)<{LONG_LINE} THEN raw WHEN NOT json_valid(raw) THEN '' ELSE
-           json_object('type', json_extract(raw,'$.type'), 'thread_id', json_extract(raw,'$.thread_id'),
-             'message', substr(coalesce(json_extract(raw,'$.error.message'), json_extract(raw,'$.message'), ''), 1, 4000)) END
-         FROM events WHERE id=?1"
-    ))?;
+    Ok(ids)
+}
+
+fn copy_log(from: &Connection, to: &Connection, scan: &LogScan, log: &mut LogRows) -> Result<i64> {
+    let mut there = from.prepare("SELECT EXISTS(SELECT 1 FROM events WHERE id=?1)")?;
     let mut write = to.prepare("INSERT INTO events(id, owner_kind, owner_id, seq, ts, raw) VALUES (?,?,?,?,?,?)")?;
     let mut n = 0;
-    for id in ids {
-        let mut rows = read.query([id])?;
+    for id in log_ids(from, scan)? {
         // Gone with a worker that was deleted since.
-        let Some(r) = rows.next()? else { continue };
-        for i in 0..6 {
-            write.raw_bind_parameter(i + 1, ToSqlOutput::Borrowed(r.get_ref(i)?))?;
+        if !there.query_row([id], |r| r.get::<_, bool>(0))? {
+            continue;
         }
-        write.raw_execute()?;
+        let row = log.get(from, id)?.context("a raw line is gone")?;
+        write.execute(params_from_iter(row))?;
         n += 1;
     }
     Ok(n)
@@ -243,7 +269,10 @@ impl Parts<'_> {
         let same = fs::metadata(&to).is_ok_and(|m| m.len() == data.len() as u64) && fs::read(&to).is_ok_and(|b| b == data);
         if !same {
             fs::create_dir_all(to.parent().context("no folder")?)?;
-            fs::write(&to, data)?;
+            // Safely on the disk before anything says that it is there (`Items::save`).
+            let mut f = fs::File::create(&to)?;
+            f.write_all(data)?;
+            f.sync_all()?;
         }
         self.kept.insert(rel.into());
         self.bytes += data.len() as u64;
@@ -283,42 +312,174 @@ fn from_json(v: Json) -> Result<Value> {
     })
 }
 
-fn write_items(c: &Connection, out: &mut Parts<'_>) -> Result<(i64, String)> {
-    let cols = columns(c, ITEMS)?;
-    ensure!(cols[0] == "rowid", "thread_items has no row numbers");
-    let mut st = c.prepare(&format!("SELECT {} FROM {ITEMS} ORDER BY rowid", cols.join(",")))?;
-    let mut rows = st.query([])?;
-    let (mut n, mut sum) = (0, Sha256::new());
-    let (mut block, mut part, mut buf) = (0, 0, Vec::new());
-    let mut flush = |block: i64, part: i64, data: &[u8]| -> Result<()> {
-        sum.update(data);
-        out.write(format!("db/items/{block:07}.{part:03}"), data)
-    };
-    while let Some(r) = rows.next()? {
-        let b = r.get::<_, i64>(0)?.div_euclid(BLOCK);
-        if b != block {
-            if !buf.is_empty() {
-                flush(block, part, &buf)?;
-            }
-            (block, part) = (b, 0);
-            buf.clear();
+/// SHA-256 whose state can be saved, so that the sum over all conversations goes on from the last block
+/// that is still the same instead of reading everything again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Sum {
+    state: [u32; 8],
+    len: u64,
+    rest: Vec<u8>,
+}
+
+impl Default for Sum {
+    fn default() -> Self {
+        Self { state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], len: 0, rest: vec![] }
+    }
+}
+
+impl Sum {
+    fn blocks(&mut self, data: &[u8]) {
+        for b in data.chunks_exact(64) {
+            sha2::compress256(&mut self.state, std::slice::from_ref(sha2::digest::generic_array::GenericArray::from_slice(b)));
         }
+    }
+    fn update(&mut self, mut data: &[u8]) {
+        self.len += data.len() as u64;
+        if !self.rest.is_empty() {
+            let n = data.len().min(64 - self.rest.len());
+            self.rest.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if self.rest.len() < 64 {
+                return;
+            }
+            let full = std::mem::take(&mut self.rest);
+            self.blocks(&full);
+        }
+        let whole = data.len() / 64 * 64;
+        self.blocks(&data[..whole]);
+        self.rest = data[whole..].to_vec();
+    }
+    fn hex(mut self) -> String {
+        let bits = self.len * 8;
+        let mut end = std::mem::take(&mut self.rest);
+        end.push(0x80);
+        end.resize((end.len() + 8).div_ceil(64) * 64 - 8, 0);
+        end.extend(bits.to_be_bytes());
+        self.blocks(&end);
+        self.state.iter().map(|w| format!("{w:08x}")).collect()
+    }
+}
+
+/// A file as it was written. One that was changed since, or that a power cut damaged, is another.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Written {
+    len: u64,
+    at: (i64, i64),
+}
+
+impl Written {
+    fn of(p: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(p).ok().filter(|m| m.is_file()).map(|m| Self { len: m.len(), at: (m.mtime(), m.mtime_nsec()) })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Block {
+    stamp: i64,
+    rows: i64,
+    /// Its parts, in order. None for a block whose rows are all gone.
+    files: Vec<Written>,
+    /// The sum of everything up to and with this block, as far as that is worked out.
+    sum: Option<Sum>,
+}
+
+fn item_file(block: i64, part: usize) -> String {
+    format!("db/items/{block:07}.{part:03}")
+}
+
+/// What the files of `db/items` in the clone hold, so that the next backup reads only the blocks of
+/// `thread_items` that changed since (see `store::blocks`). It belongs to this database and this clone.
+/// Without it, or when a file isn't as it was written, the blocks are read again.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Items(BTreeMap<i64, Block>);
+
+impl Items {
+    pub fn load(p: &Path) -> Self {
+        fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Call it once the files are safely on the disk (`Done`).
+    pub fn save(&self, p: &Path) -> Result<()> {
+        let tmp = p.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec(self)?)?;
+        Ok(fs::rename(tmp, p)?)
+    }
+
+    /// Blocks whose files don't hold what the database does, with the stamp each has now. Forgets those that are gone.
+    fn changed(&mut self, c: &Connection) -> Result<Vec<(i64, i64)>> {
+        let mut st = c.prepare_cached("SELECT block, stamp FROM item_blocks ORDER BY block")?;
+        let now: BTreeMap<i64, i64> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let had = self.0.len();
+        self.0.retain(|b, _| now.contains_key(b));
+        if self.0.len() < had {
+            self.0.values_mut().for_each(|k| k.sum = None);
+        }
+        Ok(now.into_iter().filter(|(b, stamp)| self.0.get(b).is_none_or(|k| k.stamp != *stamp)).collect())
+    }
+
+    /// Forget blocks whose files in the clone `d` aren't as they were written. They are read again, and the sum from there on.
+    fn check(&mut self, d: &Path) {
+        self.0.retain(|b, k| k.files.iter().enumerate().all(|(i, f)| Written::of(&d.join(item_file(*b, i))).as_ref() == Some(f)));
+    }
+
+    fn put(&mut self, out: &mut Parts<'_>, block: i64, stamp: i64, (rows, data): (i64, Vec<u8>)) -> Result<()> {
+        // First: cut off or failing halfway, nothing may say that this block's files are right.
+        self.0.remove(&block);
+        let mut files = vec![];
+        // One conversation entry can be longer than a file may be, so cut anywhere.
+        for (i, part) in data.chunks(out.part).enumerate() {
+            let rel = item_file(block, i);
+            out.write(rel.clone(), part)?;
+            files.push(Written::of(&out.root.join(rel)).context("a file is gone")?);
+        }
+        self.0.insert(block, Block { stamp, rows, files, sum: None });
+        Ok(())
+    }
+
+    /// The checksum of all files one after another. Reads only from the first one that changed.
+    fn sum(&mut self, d: &Path) -> Result<String> {
+        let mut sum = Sum::default();
+        let mut same = true;
+        for (b, k) in &mut self.0 {
+            same &= k.sum.is_some();
+            if let Some(s) = k.sum.as_ref().filter(|_| same) {
+                sum = s.clone();
+                continue;
+            }
+            for (i, f) in k.files.iter().enumerate() {
+                let data = fs::read(d.join(item_file(*b, i)))?;
+                ensure!(data.len() as u64 == f.len, "{} changed during the backup", item_file(*b, i));
+                sum.update(&data);
+            }
+            k.sum = Some(sum.clone());
+        }
+        Ok(sum.hex())
+    }
+
+    fn rows(&self) -> i64 {
+        self.0.values().map(|k| k.rows).sum()
+    }
+}
+
+/// The rows of one block, one JSON row a line.
+fn read_block(c: &Connection, cols: &[String], block: i64) -> Result<(i64, Vec<u8>)> {
+    let mut st = c.prepare_cached(&format!("SELECT {} FROM {ITEMS} WHERE rowid>=?1 AND rowid<?2 ORDER BY rowid", cols.join(",")))?;
+    let mut rows = st.query([block * BLOCK, (block + 1) * BLOCK])?;
+    let (mut n, mut buf) = (0, Vec::new());
+    while let Some(r) = rows.next()? {
         let row: Vec<Json> = (0..cols.len()).map(|i| r.get_ref(i).map(to_json)).collect::<rusqlite::Result<_>>()?;
         serde_json::to_writer(&mut buf, &row)?;
         buf.push(b'\n');
-        // One conversation entry can be longer than a file may be, so cut anywhere.
-        while buf.len() >= PART {
-            flush(block, part, &buf[..PART])?;
-            buf.drain(..PART);
-            part += 1;
-        }
         n += 1;
     }
-    if !buf.is_empty() {
-        flush(block, part, &buf)?;
-    }
-    drop(flush);
-    Ok((n, format!("{:x}", sum.finalize())))
+    Ok((n, buf))
+}
+
+fn item_columns(c: &Connection) -> Result<Vec<String>> {
+    let cols = columns(c, ITEMS)?;
+    ensure!(cols[0] == "rowid", "thread_items has no row numbers");
+    Ok(cols)
 }
 
 fn sha_of(p: &Path) -> Result<String> {
@@ -335,60 +496,140 @@ fn sha_of(p: &Path) -> Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 
-/// Write the database into the clone `d`. `c` is held for the whole copy, so it is one moment in time.
-/// Returns what it holds and the bytes written.
-pub fn write(c: &Connection, scan: &mut LogScan, device: &str, d: &Path, kept: &mut HashSet<PathBuf>) -> Result<(Contents, u64)> {
-    while scan.step(c, 10_000)? {}
+/// What a backup was made of.
+pub struct Done {
+    pub contents: Contents,
+    /// Size of its files.
+    pub bytes: u64,
+    /// `Store::change_count` at the moment it shows.
+    pub changes: u64,
+}
+
+/// Lets others at the database between two short reads. Without a pause this thread would mostly get it
+/// back itself.
+fn give_way() {
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
+
+/// Write the database into the clone `d`, as it is at one moment.
+///
+/// Everybody else waits while the database is held, so it is held a little at a time: first everything that
+/// is large is read in small steps, and then, in one go, the rest and whatever changed since.
+pub fn write(s: &Store, scan: &mut LogScan, items: &mut Items, device: &str, d: &Path, kept: &mut HashSet<PathBuf>) -> Result<Done> {
+    let mut out = Parts { root: d, part: PART, kept, bytes: 0 };
+    while scan.step(&s.conn(), 500)? {
+        give_way();
+    }
+    let mut log = LogRows::default();
+    let ids: Vec<i64> = log_ids(&s.conn(), scan)?.into_iter().collect();
+    for ids in ids.chunks(50) {
+        let c = s.conn();
+        for id in ids {
+            log.get(&c, *id)?;
+        }
+        drop(c);
+        give_way();
+    }
+    items.check(d);
+    let cols = item_columns(&s.conn())?;
+    let changed = items.changed(&s.conn())?;
+    for (block, _) in changed {
+        let (stamp, data) = {
+            let c = s.conn();
+            let Some(stamp) = c.query_row("SELECT stamp FROM item_blocks WHERE block=?1", [block], |r| r.get(0)).optional()? else { continue };
+            (stamp, read_block(&c, &cols, block)?)
+        };
+        items.put(&mut out, block, stamp, data)?;
+        give_way();
+    }
+
     let tmp = d.join("core.tmp");
     let _cleanup = Remove(&tmp);
     let to = scratch_db(&tmp)?;
     to.execute_batch("BEGIN")?;
 
-    let mut st = c.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid")?;
-    let all: Vec<(String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-    let (searches, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, _, sql)| sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL"));
-    let mut after = vec![];
-    for (_, name, sql) in &searches {
-        // Made again from the table it searches. Another kind would need its own rows copied.
-        ensure!(sql.contains("fts5") && sql.contains("content='"), "{name} can't be backed up: Council doesn't know how to make it again");
-        after.push(sql.clone());
-        after.push(format!("INSERT INTO {0}({0}) VALUES ('rebuild')", quoted(name)));
-    }
-    let own = |t: &str| searches.iter().any(|(_, s, _)| t.strip_prefix(s.as_str()).is_some_and(|r| r.starts_with('_')));
-    let mut rows = BTreeMap::new();
-    for (kind, name, sql) in &others {
-        if kind != "table" {
-            continue;
+    let (changes, late, mut rows, after, versions, contents, item_rows, lines) = {
+        // Until the end of this block nothing changes.
+        let held = s.conn();
+        let c: &Connection = &held;
+        let changes = c.total_changes();
+        while scan.step(c, 10_000)? {}
+        let cols = item_columns(c)?;
+        let mut late = vec![];
+        for (block, stamp) in items.changed(c)? {
+            late.push((block, stamp, read_block(c, &cols, block)?));
         }
-        if own(name) {
-            continue;
+
+        let mut st = c.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid")?;
+        let all: Vec<(String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let (searches, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, _, sql)| sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL"));
+        let mut after = vec![];
+        for (_, name, sql) in &searches {
+            // Made again from the table it searches. Another kind would need its own rows copied.
+            ensure!(sql.contains("fts5") && sql.contains("content='"), "{name} can't be backed up: Council doesn't know how to make it again");
+            after.push(sql.clone());
+            after.push(format!("INSERT INTO {0}({0}) VALUES ('rebuild')", quoted(name)));
         }
-        to.execute_batch(sql).with_context(|| format!("copying {name}"))?;
-        let n = match name.as_str() {
-            ITEMS => 0,
-            LOG => copy_log(c, &to, scan)?,
-            _ => copy(c, &to, name, "", &[]).with_context(|| format!("copying {name}"))?,
-        };
-        rows.insert(name.clone(), n);
-    }
-    for want in ["index", "trigger", "view"] {
-        after.extend(others.iter().filter(|(kind, ..)| kind == want).map(|(.., sql)| sql.clone()));
-    }
-    // Numbers that were given out before are not given out again.
-    to.execute("DELETE FROM sqlite_sequence", [])?;
-    let mut st = c.prepare("SELECT name, seq FROM sqlite_sequence")?;
-    let mut seqs = st.query([])?;
-    while let Some(r) = seqs.next()? {
-        to.execute("INSERT INTO sqlite_sequence(name, seq) VALUES (?1, ?2)", (r.get::<_, String>(0)?, r.get::<_, i64>(1)?))?;
+        let own = |t: &str| searches.iter().any(|(_, s, _)| t.strip_prefix(s.as_str()).is_some_and(|r| r.starts_with('_')));
+        let mut rows = BTreeMap::new();
+        for (kind, name, sql) in &others {
+            if kind != "table" {
+                continue;
+            }
+            if own(name) {
+                continue;
+            }
+            to.execute_batch(sql).with_context(|| format!("copying {name}"))?;
+            let n = match name.as_str() {
+                ITEMS => 0,
+                LOG => copy_log(c, &to, scan, &mut log)?,
+                _ => copy(c, &to, name, "", &[]).with_context(|| format!("copying {name}"))?,
+            };
+            rows.insert(name.clone(), n);
+        }
+        for want in ["index", "trigger", "view"] {
+            after.extend(others.iter().filter(|(kind, ..)| kind == want).map(|(.., sql)| sql.clone()));
+        }
+        // Numbers that were given out before are not given out again.
+        to.execute("DELETE FROM sqlite_sequence", [])?;
+        let mut st = c.prepare("SELECT name, seq FROM sqlite_sequence")?;
+        let mut seqs = st.query([])?;
+        while let Some(r) = seqs.next()? {
+            to.execute("INSERT INTO sqlite_sequence(name, seq) VALUES (?1, ?2)", (r.get::<_, String>(0)?, r.get::<_, i64>(1)?))?;
+        }
+        let versions = ["user_version", "application_id"].map(|p| c.pragma_query_value(None, p, |r| r.get::<_, i64>(0)).map(|v| (p, v)));
+        let contents = Contents::of(c)?;
+        let item_rows: i64 = c.query_row(&format!("SELECT count(*) FROM {ITEMS}"), [], |r| r.get(0))?;
+        // Counting the lines themselves goes through an index of hundreds of MB. Numbers aren't given out twice.
+        let lines: i64 = c.query_row("SELECT coalesce(max(id),0) FROM events", [], |r| r.get(0))?;
+        let had: i64 = late.iter().filter_map(|(b, ..)| items.0.get(b)).map(|k| k.rows).sum();
+        if items.rows() - had + late.iter().map(|(.., (n, _))| n).sum::<i64>() != item_rows {
+            // A stamp didn't tell of a change. That should never be, and then none of them can be trusted.
+            eprintln!("council: the backup reads all conversations again: {item_rows} entries don't match what it has");
+            items.0.clear();
+            late.clear();
+            let stamps: BTreeMap<i64, i64> = items.changed(c)?.into_iter().collect();
+            let mut st = c.prepare(&format!("SELECT DISTINCT rowid/{BLOCK} FROM {ITEMS} ORDER BY 1"))?;
+            let blocks: Vec<i64> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for b in blocks {
+                // Written at once: all of them together can be more than fits in memory.
+                items.put(&mut out, b, stamps.get(&b).copied().unwrap_or_default(), read_block(c, &cols, b)?)?;
+            }
+            ensure!(items.rows() == item_rows, "the conversations don't add up");
+        }
+        (changes, late, rows, after, versions, contents, item_rows, lines)
+    };
+
+    for (block, stamp, data) in late {
+        items.put(&mut out, block, stamp, data)?;
     }
     to.execute_batch("COMMIT")?;
-    for p in ["user_version", "application_id"] {
-        let v: i64 = c.pragma_query_value(None, p, |r| r.get(0))?;
+    for v in versions {
+        let (p, v) = v?;
         to.pragma_update(None, p, v)?;
     }
     to.close().map_err(|(_, e)| e)?;
 
-    let mut out = Parts { root: d, part: PART, kept, bytes: 0 };
     let mut f = fs::File::open(&tmp)?;
     let mut buf = vec![];
     for i in 0.. {
@@ -399,14 +640,20 @@ pub fn write(c: &Connection, scan: &mut LogScan, device: &str, d: &Path, kept: &
         }
         out.write(format!("db/core/{i:03}"), &buf)?;
     }
-    let (items, items_sha256) = write_items(c, &mut out)?;
-    rows.insert(ITEMS.into(), items);
+    for (b, k) in &items.0 {
+        for (i, f) in k.files.iter().enumerate() {
+            let rel = item_file(*b, i);
+            if out.kept.insert(rel.into()) {
+                out.bytes += f.len;
+            }
+        }
+    }
+    let items_sha256 = items.sum(d)?;
+    rows.insert(ITEMS.into(), item_rows);
 
-    let contents = Contents::of(c)?;
-    let lines: i64 = c.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
     let m = Manifest { format: FORMAT, device: device.into(), contents: contents.clone(), log_lines_left_out: lines - rows[LOG], core_sha256: sha_of(&tmp)?, items_sha256, rows, after };
     out.write("db/manifest.json".into(), &serde_json::to_vec_pretty(&m)?)?;
-    Ok((contents, out.bytes))
+    Ok(Done { contents, bytes: out.bytes, changes })
 }
 
 struct Remove<'a>(&'a Path);
