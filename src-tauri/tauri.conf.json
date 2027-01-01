@@ -33,7 +33,7 @@
         "object-src": "'none'",
         "base-uri": "'none'",
         "form-action": "'none'",
-        "media-src": "council-visual: blob:"
+        "media-src": "blob: http://127.0.0.1:*"
       },
       "freezePrototype": true
     }
