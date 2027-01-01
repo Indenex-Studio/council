@@ -50,6 +50,10 @@ fn a_recheck_fails_only_for_what_belongs_to_it() {
     };
     assert!(fail("review", "").is_err() && fail("", "").is_err() && fail("gate", "").is_err());
     assert_eq!(fail("regression", "").unwrap().add.len(), 1);
+    // A defect that the earlier review missed is no regression, and needs the same as any finding.
+    assert_eq!(fail("missed", "").unwrap().add[0].kind, "missed");
+    let bare = New { problem: "p".into(), kind: "missed".into(), ..Default::default() };
+    assert!(judge(&known, true, "me", "now", false, "no", &Report { findings: vec![bare], resolved: vec![1], ..Default::default() }).is_err());
     assert_eq!(fail("gate", "Anybody can read the token").unwrap().add[0].evidence, "Anybody can read the token");
 }
 
@@ -193,6 +197,39 @@ fn prose_in_a_failed_recheck_reaches_the_owner() {
     let c = reviewer(&store, &t, 3);
     let e = say(&store, &t, &c, &"3".repeat(40), false, Report { strict: true, ..Default::default() }).unwrap_err();
     assert!(e.is::<Incomplete>() && format!("{e}").contains("still_open"), "{e:#}");
+}
+
+/// One rule for a defect that the earlier review missed, whoever reports it and however.
+#[test]
+fn a_missed_defect_fails_a_recheck_in_every_form() {
+    let whole = r#"{"problem":"It crashes on start","steps":"Start it","acceptance":"It starts"}"#;
+    let with_kind = whole.replace('}', r#","kind":"missed"}"#);
+    let forms = [
+        ("a local report", None, false),
+        ("a cloud finding with its kind", Some(format!("COUNCIL_FINDING: {with_kind}\nCOUNCIL_RESOLVED: F1")), false),
+        ("a cloud finding without its kind", Some(format!("COUNCIL_FINDING: {whole}\nCOUNCIL_RESOLVED: F1")), true),
+        ("a cloud finding without steps", Some("COUNCIL_FINDING: {\"problem\":\"It crashes on start\"}\nCOUNCIL_RESOLVED: F1".to_string()), true),
+        ("prose", Some("F1 is fixed, but It crashes on start.\nCOUNCIL_VERDICT: FAIL".to_string()), true),
+    ];
+    for (form, text, asked_first) in forms {
+        let (_d, _db, store, t) = worker();
+        let (s1, s2) = ("1".repeat(40), "2".repeat(40));
+        let (a, b) = (reviewer(&store, &t, 1), reviewer(&store, &t, 2));
+        let f = |p: &str, kind: &str| New { problem: p.into(), steps: "s".into(), acceptance: "a".into(), kind: kind.into(), ..Default::default() };
+        say(&store, &t, &a, &s1, false, Report { findings: vec![f("Rounds down", "")], strict: true, ..Default::default() }).unwrap();
+        enrol(&store, &b, &json!({"review": {"target": t.id, "sha": s2, "mode": "focused", "since": s1}})).unwrap();
+        let report = match &text {
+            None => Report { findings: vec![f("It crashes on start", "missed")], resolved: vec![1], strict: true, ..Default::default() },
+            Some(text) => Report::from_text(text),
+        };
+        let fail = |r: &Report| record(&store, &t, &b, "R", false, text.as_deref().unwrap_or("no"), json!({"passed": false, "commit": s2, "by_thread": b.id, "by_account": b.id}), r);
+        if asked_first {
+            assert!(fail(&report).unwrap_err().is::<Incomplete>(), "{form} is asked about once");
+        }
+        fail(&Report { asked: asked_first, ..report }).unwrap();
+        let found: Vec<_> = findings(&store, &t.id).unwrap().into_iter().filter(|f| f.open() && f.problem.contains("crashes")).map(|f| f.origin).collect();
+        assert_eq!(found, ["missed"], "{form}");
+    }
 }
 
 #[test]

@@ -1,16 +1,16 @@
 //! What a worker was told about failed reviews, and what it still has to be told.
 //!
 //! One correction goes out per commit (`correct` in `autopilot_actions`) and names in its detail what
-//! it carried. A finding that is recorded afterwards gets a step of its own, `correct:<finding>` at the
+//! it was for ([`Cause`]) and what it carried. A finding that is recorded afterwards gets a step of its own, `correct:<finding>` at the
 //! commit it was found at, so it reaches the owner exactly once and is no correction of its own. A
 //! failure that arrives when the work is already done opens nothing: the coordinator and the user
 //! hear of it once.
-use super::{autopilot::{self, Claimed}, coordinator, delivery, Sink};
+use super::{autopilot::{self, Claimed}, coordinator, delivery, git, Sink};
 use crate::{state::AppState, store::{now_ms, Thread}};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::json;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 const LATE: &str = "correct:";
 const AFTER_DONE: &str = "failed-after-done:";
@@ -22,6 +22,100 @@ pub(super) struct Found {
     pub sha: String,
     pub text: String,
     at: i64,
+    /// Found in a recheck, though no correction caused it.
+    missed: bool,
+}
+
+/// Why a correction goes out. Only a round that corrects reported findings uses up the limit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Cause {
+    /// Reported findings, or what a correction broke.
+    Finding,
+    /// Only defects that the earlier reviews didn't see.
+    Missed,
+    /// The commit differs from the one corrected last only by taking in the base branch.
+    Base,
+}
+
+impl Cause {
+    pub fn word(self) -> &'static str {
+        match self { Cause::Finding => "finding", Cause::Missed => "missed", Cause::Base => "base" }
+    }
+
+    /// What this correction was for. One that an older version sent says nothing and counts.
+    pub fn of(step: &Claimed) -> Self {
+        match step.detail.as_deref().and_then(|d| d.split_once(": ")).map(|(word, _)| word) {
+            Some("missed") => Cause::Missed,
+            Some("base") => Cause::Base,
+            _ => Cause::Finding,
+        }
+    }
+}
+
+/// What the next correction of this commit is for.
+pub(super) async fn cause(st: &AppState, t: &Thread, head: &str) -> Result<Cause> {
+    let done = autopilot::history(st, &t.id)?;
+    let since = super::reopen::since(&done).unwrap_or(0);
+    let Some(last) = done.iter().filter(|c| c.action == "correct" && c.completed && c.sha != head && c.created_at > since).max_by_key(|c| c.created_at) else {
+        return Ok(Cause::Finding);
+    };
+    if only_took_in_base(st, t, &last.sha, head).await {
+        return Ok(Cause::Base);
+    }
+    let found = open(st, t, head)?;
+    // Once the owner was told of it, it is a reported finding like any other.
+    let sent = |f: &Found| done.iter().any(|c| c.action == "correct" && c.sha != head && carried(c, f) || c.action.strip_prefix(LATE) == Some(f.id.as_str()));
+    Ok(if !found.is_empty() && found.iter().all(|f| f.missed && !sent(f)) { Cause::Missed } else { Cause::Finding })
+}
+
+/// Merges that are followed back from the head. More than these, and the round simply counts.
+const MERGES: usize = 5;
+
+/// Whether everything from `from` to `head` is a merge of the base branch. What can't be read counts
+/// as a correction.
+async fn only_took_in_base(st: &AppState, t: &Thread, from: &str, head: &str) -> bool {
+    let mut at = head.to_string();
+    for _ in 0..MERGES {
+        let Ok(parents) = parents(st, t, &at).await else { return false };
+        let [first, others @ ..] = parents.as_slice() else { return false };
+        if others.is_empty() {
+            return false;
+        }
+        for other in others {
+            if !in_base(st, t, other).await {
+                return false;
+            }
+        }
+        if first == from {
+            return true;
+        }
+        at = first.clone();
+    }
+    false
+}
+
+async fn parents(st: &AppState, t: &Thread, sha: &str) -> Result<Vec<String>> {
+    let text = if t.cloud {
+        let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
+        crate::github::gh(st, &["api", &format!("repos/{repo}/commits/{sha}"), "-q", "[.parents[].sha] | join(\" \")"].map(String::from)).await?
+    } else {
+        let wt = t.worktree_path.clone().context("Missing worktree")?;
+        git::git(Path::new(&wt), &["show", "-s", "--format=%P", sha])?
+    };
+    Ok(text.split_whitespace().map(String::from).collect())
+}
+
+async fn in_base(st: &AppState, t: &Thread, sha: &str) -> bool {
+    let Some(base) = t.base.as_deref() else { return false };
+    if t.cloud {
+        let Ok(Some(repo)) = st.store.project(&t.project_id).map(|p| p.github_repo) else { return false };
+        let ahead = crate::github::gh(st, &["api", &format!("repos/{repo}/compare/{base}...{sha}"), "-q", ".ahead_by"].map(String::from)).await;
+        return ahead.is_ok_and(|n| n.trim() == "0");
+    }
+    let Some(wt) = t.worktree_path.as_deref() else { return false };
+    let branch = st.store.project(&t.project_id).ok().and_then(|p| p.base_branch).unwrap_or_else(|| "main".into());
+    [base.to_string(), branch.clone(), format!("origin/{branch}")].iter()
+        .any(|b| git::git(Path::new(wt), &["merge-base", "--is-ancestor", sha, b]).is_ok())
 }
 
 impl Found {
@@ -36,7 +130,7 @@ pub(super) fn open(st: &AppState, t: &Thread, sha: &str) -> Result<Vec<Found>> {
     if delivery::enrolled(&st.store, &t.id)? {
         let at = delivery::found_at(&st.store, &t.id)?;
         let numbered: Vec<Found> = delivery::findings(&st.store, &t.id)?.into_iter().filter(|f| f.open())
-            .map(|f| Found { id: f.id(), text: f.text(), at: at.get(&f.number).copied().unwrap_or(0), sha: f.sha }).collect();
+            .map(|f| Found { id: f.id(), missed: matches!(f.origin.as_str(), "missed" | "gate"), text: f.text(), at: at.get(&f.number).copied().unwrap_or(0), sha: f.sha }).collect();
         if !numbered.is_empty() {
             return Ok(numbered);
         }
@@ -45,14 +139,14 @@ pub(super) fn open(st: &AppState, t: &Thread, sha: &str) -> Result<Vec<Found>> {
     for i in st.store.items(&t.id, None)? {
         let Some(v) = autopilot::verdict(&i).filter(|v| v.sha == sha) else { continue };
         latest.retain(|(by, ..)| *by != v.by_thread);
-        latest.push((v.by_thread, v.passed, Found { id: format!("review-{}", &i.id[..8.min(i.id.len())]), sha: v.sha, text: v.summary, at: i.created_at }));
+        latest.push((v.by_thread, v.passed, Found { id: format!("review-{}", &i.id[..8.min(i.id.len())]), sha: v.sha, text: v.summary, at: i.created_at, missed: false }));
     }
     Ok(latest.into_iter().filter(|(_, passed, _)| !passed).map(|(.., f)| f).collect())
 }
 
-/// What a correction carried, as its step's detail.
-pub(super) fn carries<'a>(found: impl Iterator<Item = &'a Found>) -> String {
-    found.map(|f| f.id.as_str()).collect::<Vec<_>>().join(", ")
+/// What a correction is for and what it carries, as its step's detail.
+pub(super) fn carries(cause: Cause, found: &[Found]) -> String {
+    format!("{}: {}", cause.word(), found.iter().map(|f| f.id.as_str()).collect::<Vec<_>>().join(", "))
 }
 
 fn carried(step: &Claimed, f: &Found) -> bool {

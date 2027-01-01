@@ -320,7 +320,7 @@
 
     <h3>Reviews and handoffs</h3>
     {@render toggle("autonomous_handoffs", "Hand off finished work by itself", "A read-only reviewer checks each finished commit, and passed work starts what was waiting on it.",
-      "Failed reviews go back to the worker to fix (up to 2 times, or the task's retry limit). Council asks the coordinator and you only when it runs out of corrections or reviewers. This covers local and Codex cloud workers (cloud work is reviewed on this computer). Approvals, publishing and visual sign-offs are unchanged.")}
+      "Failed reviews go back to the worker to fix (up to 2 times; what a reviewer missed before doesn't count). Council asks the coordinator and you only when it runs out of corrections or reviewers. This covers local and Codex cloud workers (cloud work is reviewed on this computer). Approvals, publishing and visual sign-offs are unchanged.")}
     {@render toggle("single_owner", "One owner per deliverable", "One worker takes it from the design to its pull request.",
       "It says when a commit is ready, so checkpoints start no reviews. The first review lists every blocker, and later ones check only those and what the corrections touch. Off: new workers go the older way, one per task and a review after each finished turn. Work already under way keeps the way it started.")}
     {@render toggle("local_leads", "Local leads", "The coordinator can start a lead: a session here that runs the cloud workers for one deliverable.",

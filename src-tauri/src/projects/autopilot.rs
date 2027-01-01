@@ -74,8 +74,11 @@ use std::sync::Arc;
 
 /// Who started a reviewer this module owns.
 pub const ORIGIN: &str = "autopilot";
-/// Failed reviews a worker gets back to correct when its task sets no `max_retries`.
+/// Times a worker gets reported findings back to correct. A round for something a reviewer missed
+/// before, or whose commit only took in the base branch, doesn't use this up (`corrections::Cause`).
 pub const DEFAULT_CORRECTIONS: u32 = 2;
+/// Corrections of every kind, so that nothing goes round forever.
+pub const TOTAL_CORRECTIONS: u32 = 6;
 /// A claimed step still pending after this long was cut off (Council exited mid-step): the next
 /// pass may take it over and run it again.
 const STALE_CLAIM_MS: i64 = 5 * 60_000;
@@ -482,11 +485,13 @@ pub(crate) struct Facts {
     /// Reviewers started for this head whose environment couldn't run the required checks, by what
     /// they said. Neither a verdict nor silence: another reviewer would miss the same tools.
     pub blocked_reviewers: Vec<String>,
-    /// Correction requests already sent, for any head.
+    /// Corrections of reported findings already sent, for any head, and corrections of every kind.
     pub corrections: u32,
+    pub corrections_total: u32,
+    /// What a correction of this head would be for.
+    pub cause: corrections::Cause,
     /// One of them was for this head: it may still be on its way or being answered.
     pub corrected: bool,
-    pub correction_limit: u32,
     /// Reviewers with a verdict on this head that hold none of the slots `reviewers` counts.
     pub answered_elsewhere: usize,
     /// Distinct passing accounts this worker needs (two for critical work).
@@ -558,9 +563,14 @@ pub(crate) fn decide(f: &Facts) -> Step {
         }
         // The last correction uses up the limit before its turn starts, while this head still stands.
         // `Correct` can't be claimed twice, and escalates once that turn ends without a new commit.
-        if f.corrections >= f.correction_limit && !f.corrected {
+        if f.corrections >= DEFAULT_CORRECTIONS && f.cause == corrections::Cause::Finding && !f.corrected {
             return Step::Escalate {
-                reason: format!("failed review {} times; the correction limit is {}", f.corrections + 1, f.correction_limit),
+                reason: format!("failed review {} times; the correction limit is {DEFAULT_CORRECTIONS}", f.corrections_total + 1),
+            };
+        }
+        if f.corrections_total >= TOTAL_CORRECTIONS && !f.corrected {
+            return Step::Escalate {
+                reason: format!("failed review {} times; after {TOTAL_CORRECTIONS} corrections of any kind Council doesn't go on by itself", f.corrections_total + 1),
             };
         }
         return Step::Correct { findings: failed };
@@ -1135,11 +1145,10 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         delivery::mark_ready(&st.store, t, &head, "its finish line")?;
     }
     let asked = if owned { asked_live(st, &t.id, &head, &verdicts, &reviews)? } else { 0 };
-    let facts = crate::orchestration::dispatch::facts(&st.store, &t.id).unwrap_or(Value::Null);
-    let correction_limit = facts["max_retries"].as_u64().map(|n| n as u32).unwrap_or(DEFAULT_CORRECTIONS);
     // Only finished resumes count. An attempt cut off by an exit keeps its number, so the next pass
     // waits for it (while it may still be running) and then takes over the same claim.
     let reopened = super::reopen::since(&done).unwrap_or(0);
+    let sent = || done.iter().filter(|c| c.action == "correct" && c.created_at > reopened);
     let resumes = |at_head: bool| done.iter().filter(|c| c.action.starts_with("resume:") && (!at_head || c.sha == head) && c.completed).count() as u32;
     let last_resume = done.iter().filter(|c| c.action.starts_with("resume:")).map(|c| c.created_at).max().unwrap_or(0);
     let answered: std::collections::HashSet<&str> = verdicts.iter().filter(|v| v.sha == head).map(|v| v.by_thread.as_str()).collect();
@@ -1163,9 +1172,10 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         // Only this module's own reviewers hold a slot that `reviewers` counts.
         blocked_reviewers: blocked.into_iter().filter(|(id, _)| reviews.iter().any(|c| c.detail.as_deref() == Some(id))).map(|(_, why)| why).collect(),
         // Work that was opened again gets its corrections anew.
-        corrections: done.iter().filter(|c| c.action == "correct" && c.created_at > reopened).count() as u32,
+        corrections: sent().filter(|c| corrections::Cause::of(c) == corrections::Cause::Finding).count() as u32,
+        corrections_total: sent().count() as u32,
+        cause: corrections::Cause::Finding,
         corrected: done.iter().any(|c| c.action == "correct" && c.sha == head),
-        correction_limit,
         required: required(st, t, &head),
         owned,
         ready,
@@ -1467,6 +1477,9 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
     {
         return Ok(());
     }
+    if f.idle && f.ahead && f.corrections_total > 0 && !f.corrected && f.latest().iter().any(|v| !v.passed) {
+        f.cause = corrections::cause(st, t, &head).await?;
+    }
     match decide(&f) {
         // Nothing to review, so nothing else would come of this turn.
         Step::Wait if f.idle && !f.ahead => {
@@ -1553,7 +1566,7 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
                 };
                 // Read once, so that what goes out and what is written down as sent are the same.
                 let told = corrections::open(st, t, &head)?;
-                carry(st, &t.id, &head, &corrections::carries(told.iter()))?;
+                carry(st, &t.id, &head, &corrections::carries(f.cause, &told))?;
                 let numbered: Vec<_> = told.iter().filter(|f| f.numbered()).collect();
                 if numbered.is_empty() {
                     for finding in told.iter().map(|f| &f.text).chain(findings.iter().filter(|_| told.is_empty())) {
@@ -1574,7 +1587,7 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
                 }
                 send_step(st, sink, &t.id, &text, || release(st, &t.id, &head, "correct")).await?;
                 complete(st, &t.id, &head, "correct");
-                delivery::log(&st.store, &t.id, "correction", Some(&head), json!({}));
+                delivery::log(&st.store, &t.id, "correction", Some(&head), json!({"cause": f.cause.word()}));
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" failed review at {}. Council sent the findings back for correction.", t.number, t.title, &head[..8])).await;
             } else if corrections::told_at(st, &t.id, &head).is_some_and(|at| t.updated_at.is_some_and(|u| u > at)) {
                 // A cloud task that can't push sends its fix as a patch instead.
@@ -4097,7 +4110,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], answered_elsewhere: 0, steps: None, corrections: 0, corrected: false, correction_limit: 2, required: 1, owned: false, ready: false, part: false, asked: 0 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], answered_elsewhere: 0, steps: None, corrections: 0, corrections_total: 0, cause: corrections::Cause::Finding, corrected: false, required: 1, owned: false, ready: false, part: false, asked: 0 }
     }
 
     #[test]
@@ -4137,6 +4150,14 @@ mod tests {
         assert_eq!(decide(&f), Step::Correct { findings: vec!["r1 says false".into()] });
         f.corrections = 2;
         assert!(matches!(decide(&f), Step::Escalate { .. }));
+        // What a reviewer missed before, and a commit that only took in main, don't use up the limit,
+        // but nothing goes round forever.
+        for cause in [corrections::Cause::Missed, corrections::Cause::Base] {
+            let mut f = Facts { cause, corrections_total: TOTAL_CORRECTIONS - 1, ..f.clone() };
+            assert!(matches!(decide(&f), Step::Correct { .. }));
+            f.corrections_total += 1;
+            assert!(matches!(decide(&f), Step::Escalate { reason } if reason.contains("of any kind")));
+        }
         // The second one was for this very head: it hasn't failed review again yet.
         f.corrected = true;
         assert_eq!(decide(&f), Step::Correct { findings: vec!["r1 says false".into()] });

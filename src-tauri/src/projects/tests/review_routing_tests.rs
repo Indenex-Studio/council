@@ -1245,3 +1245,31 @@ async fn a_web_reviewer_is_not_given_up_while_github_is_away() {
     for _ in 0..2 { autopilot::advance(&st, &st.sink(), &r.id).await; }
     assert_eq!(verdicts(&st, &t), [("failed".to_string(), r.id.clone())]);
 }
+
+/// Cloud work is read on GitHub: only merges whose other side is in the base branch are no correction.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_commit_that_only_takes_in_main_is_told_apart() {
+    use crate::projects::corrections::{cause, Cause};
+    let (d, st, t, _) = pushed().await;
+    let sha = |c: &str| c.repeat(40);
+    // b merges main into a, c adds a commit of its own, d merges another branch.
+    let gh = d.path().join("gh-commits");
+    fs::write(&gh, format!(r#"#!/bin/sh
+case "$2" in
+  */commits/{b}) echo "{a} {m}" ;;
+  */commits/{c}) echo "{a}" ;;
+  */commits/{dd}) echo "{a} {o}" ;;
+  */compare/*...{m}) echo 0 ;;
+  */compare/*...{o}) echo 3 ;;
+  *) echo "HTTP 404" >&2; exit 1 ;;
+esac
+"#, a = sha("a"), b = sha("b"), c = sha("c"), dd = sha("d"), m = sha("e"), o = sha("f"))).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = gh.display().to_string();
+    assert!(autopilot::claim(&st, &t.id, &sha("a"), "correct", Some("finding: F1")).unwrap());
+    autopilot::complete(&st, &t.id, &sha("a"), "correct");
+    for (head, is) in [("b", Cause::Base), ("c", Cause::Finding), ("d", Cause::Finding), ("9", Cause::Finding)] {
+        assert_eq!(cause(&st, &t, &sha(head)).await.unwrap(), is, "{head}");
+    }
+}

@@ -447,7 +447,7 @@ pub(crate) fn standing(st: &AppState, t: &Thread) -> String {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct Finding {
     pub number: i64,
-    /// review, regression or gate.
+    /// review, regression, gate or missed.
     pub origin: String,
     pub sha: String,
     pub reviewer: String,
@@ -578,7 +578,7 @@ pub(crate) fn review_contract(store: &Store, t: &Thread, round: &Value, cloud: b
     if round["mode"] == "focused" {
         s.push_str(&format!(
             "This is a recheck. The whole change was already reviewed at {since}. Check each open finding below, and what the corrections in `git diff {since}..{}` could have broken. Don't review the rest again. If {since} isn't an ancestor of that commit, compare the two trees instead.\n\
-             A recheck fails only for a finding below that is still open, for a regression that a correction caused (kind \"regression\"), or for a problem in security, permissions, data integrity or publication that must not ship (kind \"gate\", with the reason in \"why\"). Anything else you notice is separate work: report it as unrelated and don't fail for it.\n",
+             A recheck fails only for a finding below that is still open, for a regression that a correction caused (kind \"regression\"), for a problem in security, permissions, data integrity or publication that must not ship (kind \"gate\", with the reason in \"why\"), or for another defect of this change that the earlier review missed and that blocks it, such as a crash or a requirement that isn't met (kind \"missed\"). Anything else you notice is separate work: report it as unrelated and don't fail for it.\n",
             round["sha"].as_str().unwrap_or_default()));
     } else {
         s.push_str("This is the one full review of this change. Read all of it before you answer, and report every blocking problem at once: later rounds only check these findings and what their corrections touch. A pass has to say what you checked: an entry for each thing the task requires, with how you checked it and what you saw. Problems that this change neither causes nor needs are separate work: report them as unrelated and don't fail for them.\n");
@@ -593,7 +593,7 @@ pub(crate) fn review_contract(store: &Store, t: &Thread, round: &Value, cloud: b
     if cloud {
         s.push_str(&format!(
             "Above your {verdict} line, write these lines, each on a line of its own:\n\
-             - `COUNCIL_FINDING: {{\"problem\":\"…\",\"steps\":\"how to reproduce it\",\"acceptance\":\"the test that must pass\",\"evidence\":\"file:line, output\",\"kind\":\"review|regression|gate\",\"why\":\"\"}}` for every blocking problem\n\
+             - `COUNCIL_FINDING: {{\"problem\":\"…\",\"steps\":\"how to reproduce it\",\"acceptance\":\"the test that must pass\",\"evidence\":\"file:line, output\",\"kind\":\"review|regression|gate|missed\",\"why\":\"\"}}` for every blocking problem\n\
              - `COUNCIL_CHECKED: {{\"requirement\":\"…\",\"how\":\"what you read or ran\",\"evidence\":\"file:line, output\"}}` for every requirement you checked. A full review can't pass without them\n\
              - `COUNCIL_RESOLVED: F1 F2` for open findings that are fixed, and `COUNCIL_STILL_OPEN: F3` for ones that are not\n\
              - `COUNCIL_UNRELATED: {{\"title\":\"…\",\"detail\":\"…\"}}` for separate work",
@@ -751,15 +751,18 @@ fn judge(known: &[Finding], focused: bool, reviewer: &str, sha: &str, passed: bo
     let mut add = vec![];
     for f in &r.findings {
         let mut f = f.clone();
-        if !matches!(f.kind.as_str(), "regression" | "gate") {
-            f.kind = "review".into();
+        // What a recheck fails for has one of three kinds, in whatever form it was reported. Anything
+        // that still has none when it is kept wasn't on the list, so an earlier review missed it.
+        let named = matches!(f.kind.as_str(), "regression" | "gate") || focused && f.kind == "missed";
+        if !named {
+            f.kind = if focused { "missed" } else { "review" }.into();
         }
         if !keep {
             if f.problem.is_empty() || f.steps.is_empty() || f.acceptance.is_empty() {
                 return incomplete("each finding needs the problem, the steps that reproduce it and the acceptance test that shows it is fixed".into());
             }
-            if focused && f.kind == "review" {
-                return incomplete(format!("this is a recheck, so \"{:.80}\" can't fail it: if a correction caused it, set kind to regression; if it must not ship for security, permissions, data integrity or publication, set kind to gate and say why; otherwise report it as unrelated", f.problem));
+            if focused && !named {
+                return incomplete(format!("this is a recheck, so \"{:.80}\" needs its kind: regression if a correction caused it; gate, with why, if it must not ship for security, permissions, data integrity or publication; missed if it is another defect of this change that blocks it and the earlier review didn't see; otherwise report it as unrelated", f.problem));
             }
             if f.kind == "gate" && f.why.is_empty() {
                 return incomplete("a gate finding needs the reason in `why`".into());
@@ -777,7 +780,7 @@ fn judge(known: &[Finding], focused: bool, reviewer: &str, sha: &str, passed: bo
         if !keep {
             return incomplete("a failure needs at least one finding, with its problem, steps and acceptance test, or `still_open` with each open one that isn't fixed".into());
         }
-        add.push(New { problem: summary.chars().take(2000).collect(), kind: if focused { "regression" } else { "review" }.into(), ..Default::default() });
+        add.push(New { problem: summary.chars().take(2000).collect(), kind: if focused { "missed" } else { "review" }.into(), ..Default::default() });
     }
     Ok(Change { add, close, reopen: still, stands: left })
 }

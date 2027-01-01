@@ -7,6 +7,7 @@ use super::*;
 use crate::mcp::{Grant, Owner};
 use crate::store::{now_ms, Store};
 use serde_json::Value;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -491,7 +492,7 @@ async fn one_whole_review_one_correction_and_a_recheck_of_the_findings_only() {
 
     // A recheck can't turn into a second whole review, nor pass over a finding.
     let wider = answer(&r, &w[0], json!({"passed": false, "summary": "More.", "resolved": ["F1", "F2"], "findings": [finding("The menu is misaligned")]})).await.unwrap_err().to_string();
-    assert!(wider.contains("report it as unrelated"), "{wider}");
+    assert!(wider.contains("needs its kind") && wider.contains("report it as unrelated"), "{wider}");
     let silent = answer(&r, &w[0], json!({"resolved": ["F1"]})).await.unwrap_err().to_string();
     assert!(silent.contains("The file handle leaks"), "{silent}");
     assert_eq!(delivery::open_ids(&r.st().store, &id).unwrap(), ["F1", "F2"], "a refused verdict changes nothing");
@@ -1145,4 +1146,82 @@ async fn a_failure_of_finished_work_is_somebodys_to_decide() {
             assert_eq!(overview(&r, &id)["next"]["who"], "coordinator", "{}", overview(&r, &id));
         }
     }
+}
+
+// ---- what uses up the corrections ------------------------------------------------------------------
+
+/// Take the base branch in and hand that in, as an owner does that has nothing else to correct.
+async fn takes_in_main(r: &Rig, id: &str) -> String {
+    let repo = PathBuf::from(r.project.repo_path.as_deref().unwrap());
+    let who = ["-c", "user.name=F", "-c", "user.email=f@example.invalid"];
+    git::git(&repo, &[&who[..], &["commit", "--allow-empty", "-qm", "main moves"]].concat()).unwrap();
+    let wt = PathBuf::from(thread(r, id).worktree_path.unwrap());
+    git::git(&wt, &[&who[..], &["merge", "-q", "--no-ff", "--no-edit", "main"]].concat()).unwrap();
+    tool(r, "ready_for_review", json!({"id": id})).await.unwrap();
+    head(r, id)
+}
+
+/// The next review of this commit or a newer one than `old`.
+async fn review_after(r: &Rig, old: &str) -> (Thread, String, String, PathBuf) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Some(w) = waiting(r).into_iter().find(|w| w.2 != old) {
+            return w;
+        }
+        heartbeat::tick(r.st(), &r.st().sink(), now_ms(), false).await;
+        assert!(Instant::now() < deadline, "no review: {:?}", r.summary());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn causes(r: &Rig, id: &str) -> Vec<&'static str> {
+    autopilot::history(r.st(), id).unwrap().iter().filter(|c| c.action == "correct").map(|c| corrections::Cause::of(c).word()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_reported_findings_use_up_the_corrections() {
+    let r = owned(3, 1);
+    // Retries are for crashes: more of them give no more corrections.
+    let id = spawn(&r, "Export", "Do it.", &["a"], json!({"max_retries": 5})).await;
+    let missed = |p: &str| { let mut f = finding(p); f["kind"] = json!("missed"); f };
+    let mut w = review_after(&r, "").await;
+    answer(&r, &w, json!({"passed": false, "summary": "no", "findings": [finding("Empty input panics")]})).await.unwrap();
+    w = review_after(&r, &w.2).await;
+    answer(&r, &w, json!({"passed": false, "summary": "no", "resolved": ["F1"], "findings": [missed("It crashes on start")]})).await.unwrap();
+    w = review_after(&r, &w.2).await;
+    answer(&r, &w, json!({"passed": false, "summary": "no", "resolved": ["F2"], "findings": [missed("The export is empty")]})).await.unwrap();
+    w = review_after(&r, &w.2).await;
+    assert_eq!(causes(&r, &id), ["finding", "missed", "missed"]);
+    // What it was told and didn't fix is a reported finding, whatever it was at first.
+    answer(&r, &w, json!({"passed": false, "summary": "no", "still_open": ["F3"]})).await.unwrap();
+    w = review_after(&r, &w.2).await;
+    assert_eq!(causes(&r, &id), ["finding", "missed", "missed", "finding"]);
+    answer(&r, &w, json!({"passed": false, "summary": "no", "still_open": ["F3"]})).await.unwrap();
+    until("the escalation", LIMIT, || r.actions(&id).contains(&"escalate".to_string()).then_some(())).await;
+    beats(&r, 2).await;
+    assert_eq!(causes(&r, &id).len(), 4, "the limit stays two: {:?}", r.actions(&id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_that_only_takes_in_main_uses_up_no_correction() {
+    let r = owned(3, 1);
+    let id = spawn(&r, "Export", "Do it. [steady]", &["a"], json!({})).await;
+    let mut w = review_after(&r, "").await;
+    for n in 0..3 {
+        let old = w.2.clone();
+        answer(&r, &w, if n == 0 { json!({"passed": false, "summary": "no", "findings": [finding("Empty input panics")]}) } else { json!({"passed": false, "summary": "no", "still_open": ["F1"]}) }).await.unwrap();
+        // Its correction commits nothing.
+        until("the correction's turn", LIMIT, || (told(&r, &id, "An independent review of your commit").len() == n + 1 && r.status(&id) == "idle").then_some(())).await;
+        let new = takes_in_main(&r, &id).await;
+        assert!(corrections::cause(r.st(), &thread(&r, &id), &new).await.unwrap() == corrections::Cause::Base);
+        w = review_after(&r, &old).await;
+        assert_eq!(w.2, new);
+    }
+    assert_eq!(causes(&r, &id), ["finding", "base", "base"]);
+    // A commit of its own among them is a correction.
+    let wt = PathBuf::from(thread(&r, &id).worktree_path.unwrap());
+    git::git(&wt, &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "--allow-empty", "-qm", "a fix"]).unwrap();
+    let new = head(&r, &id);
+    assert_eq!(corrections::cause(r.st(), &thread(&r, &id), &new).await.unwrap(), corrections::Cause::Finding);
+    for w in waiting(&r) { std::fs::write(&w.3, "").unwrap(); }
 }
