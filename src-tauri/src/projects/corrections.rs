@@ -253,7 +253,8 @@ fn report(st: &AppState, sink: &Sink) -> Result<()> {
         rows
     };
     for (thread, sha, action) in waiting {
-        let t = st.store.thread(&thread)?;
+        // Deleted since: nobody has to decide anything about it, and it mustn't hold up the rest.
+        let Ok(t) = st.store.thread(&thread) else { continue };
         if super::pause::is(st, &t.project_id) {
             continue;
         }
