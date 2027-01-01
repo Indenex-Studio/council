@@ -2317,6 +2317,7 @@ impl Store {
             if let Some(a) = answer { a.check(&tx, &t.id)?; }
             tx.execute("INSERT INTO thread_items(id,thread_id,kind,label,text,data,status,created_at) VALUES(?1,?2,'review',?3,?4,?5,?6,?7)",
                 params![id, t.id, by, text, data.to_string(), if passed { "passed" } else { "failed" }, now_ms()])?;
+            if !passed { crate::projects::corrections::mark_after_done(&tx, &t.id, data["commit"].as_str().unwrap_or_default(), &id)?; }
             tx.commit()?;
         }
         self.item(&id)

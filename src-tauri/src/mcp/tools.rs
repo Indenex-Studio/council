@@ -541,6 +541,7 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         if !passed {
             projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
             if let Some(kept) = keep_late_findings(st, reviewer, t, summary, expected, backend, by, report).await? {
+                projects::corrections::report_after_done(st, &sink);
                 return Ok(kept);
             }
         }
@@ -564,6 +565,7 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
     crate::knowledge::review_recorded(st, t, by, passed, summary, expected);
     let next = projects::split_review::due(st, t, expected).filter(|_| passed).map(|why| format!(" {why}.")).unwrap_or_default();
     projects::coordinator::note(st, &sink, &t.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary) + &next).await;
+    projects::corrections::report_after_done(st, &sink);
     if projects::autopilot::enabled(st) {
         // The reviewer is still in its turn: hand the verdict on without waiting for it.
         projects::autopilot::spawn_advance(st.clone(), sink.clone(), t.id.clone());

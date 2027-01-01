@@ -1061,3 +1061,88 @@ async fn a_local_failure_is_never_lost_over_its_form() {
         until("the correction", LIMIT, || r.actions(&id).iter().any(|a| a == "correct").then_some(())).await;
     }
 }
+
+// ---- findings that come late ----------------------------------------------------------------------
+
+/// Another reviewer of this work, which the coordinator started by itself.
+fn second_look(r: &Rig, id: &str) -> Thread {
+    let st = r.st();
+    let account = &r.reviewers[1];
+    let t = st.store.create_thread(&r.project.id, "Second look", "x", account.kind.as_str(), &account.id, None, "read_only", "coordinator").unwrap();
+    st.store.set_thread_status(&t.id, "idle", None).unwrap();
+    save_facts(st, &t.id, &json!({"task_kind": "review", "review_of": id}));
+    st.store.thread(&t.id).unwrap()
+}
+
+async fn fails(r: &Rig, by: &Thread, id: &str, sha: &str, problem: &str) {
+    as_worker(r, &by.id, "record_review", json!({"id": id, "expected_sha": sha, "passed": false, "summary": problem, "findings": [finding(problem)]})).await.unwrap();
+}
+
+fn told(r: &Rig, id: &str, what: &str) -> Vec<String> {
+    r.st().store.items(id, None).unwrap().into_iter().filter(|i| i.kind == "user" && i.text.contains(what)).map(|i| i.text).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finding_after_the_correction_reaches_the_owner_once() {
+    for single_owner in [true, false] {
+        let r = owned(3, 2);
+        r.st().settings.write().unwrap().single_owner = single_owner;
+        let id = spawn(&r, "Export", "Do it.", &["a"], json!({})).await;
+        let w = next_review(&r, 1).await;
+        let second = second_look(&r, &id);
+        // The correction takes a while, so the other failure still meets the same commit.
+        std::fs::write(r.control().join("pace"), "1.5").unwrap();
+        answer(&r, &w[0], json!({"passed": false, "summary": "Empty input panics", "findings": [finding("Empty input panics")]})).await.unwrap();
+        until("the correction to be at work", LIMIT, || (autopilot::completed_at(r.st(), &id, &w[0].2, "correct").is_some() && r.status(&id) == "working").then_some(())).await;
+        fails(&r, &second, &id, &w[0].2, "The file handle leaks").await;
+        std::fs::remove_file(r.control().join("pace")).unwrap();
+
+        let next = next_review(&r, 1).await;
+        let sent = told(&r, &id, "The file handle leaks");
+        assert_eq!(sent.len(), 1, "one owner {single_owner}: {sent:?}");
+        assert!(sent[0].starts_with("Another independent review") && !sent[0].contains("Empty input panics"), "{}", sent[0]);
+        let steps = r.actions(&id);
+        assert_eq!((steps.iter().filter(|a| *a == "correct").count(), steps.iter().filter(|a| a.starts_with("correct:")).count()), (1, 1), "{steps:?}");
+        // Council was cut off right after the message was stored: the next start sends no second one.
+        r.st().store.conn().execute("UPDATE autopilot_actions SET completed=0,created_at=1 WHERE thread_id=?1 AND action LIKE 'correct:%'", [&id]).unwrap();
+        corrections::send_late(r.st(), &r.st().sink(), &thread(&r, &id), &next[0].2, true).await.unwrap();
+        assert_eq!(told(&r, &id, "The file handle leaks").len(), 1);
+        assert!(corrections::late(r.st(), &thread(&r, &id), &next[0].2, true).unwrap().is_empty());
+
+        answer(&r, &next[0], if single_owner { json!({"resolved": ["F1", "F2"]}) } else { json!({}) }).await.unwrap();
+        finish(&r, "the work to be done", || r.status(&id) == "done").await;
+        if single_owner {
+            let m = &overview(&r, &id)["metrics"];
+            assert_eq!((&m["correction_rounds"], &m["reviews"]), (&json!(1), &json!(2)), "{m}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_of_finished_work_is_somebodys_to_decide() {
+    for single_owner in [true, false] {
+        let r = owned(3, 2);
+        r.st().settings.write().unwrap().single_owner = single_owner;
+        let id = spawn(&r, "Export", "Do it.", &["a"], json!({})).await;
+        let w = next_review(&r, 1).await;
+        let second = second_look(&r, &id);
+        answer(&r, &w[0], json!({})).await.unwrap();
+        finish(&r, "the work to be done", || r.status(&id) == "done").await;
+        let said = || r.st().store.items(&id, None).unwrap().into_iter().filter(|i| i.text.contains("after the work was done")).count();
+        // It arrives during a pause, and nobody hears of it before the project goes on.
+        pause::pause(r.st(), &r.st().sink(), &r.project.id, None).await.unwrap();
+        fails(&r, &second, &id, &w[0].2, "The file handle leaks").await;
+        beats(&r, 2).await;
+        assert_eq!(said(), 0);
+        pause::resume(r.st(), &r.st().sink(), &r.project.id).await.unwrap();
+        beats(&r, 3).await;
+        assert_eq!(said(), 1, "one owner {single_owner}: {:?}", r.actions(&id));
+        // An exit before its step was finished repeats nothing.
+        r.st().store.conn().execute("UPDATE autopilot_actions SET completed=0 WHERE action LIKE 'failed-after-done:%'", []).unwrap();
+        beats(&r, 2).await;
+        assert_eq!((said(), r.status(&id).as_str()), (1, "done"));
+        if single_owner {
+            assert_eq!(overview(&r, &id)["next"]["who"], "coordinator", "{}", overview(&r, &id));
+        }
+    }
+}

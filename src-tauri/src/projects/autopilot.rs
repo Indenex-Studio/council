@@ -62,7 +62,7 @@
 //! or a launch never returned a task ID, Council tells the coordinator and the user once
 //! (`escalate_lost_reviews`). A verdict that arrives later counts.
 use super::cloud::Outcome;
-use super::{coordinator, delivery, git, parts, split_review, web_watch::Signs, Sink};
+use super::{coordinator, corrections, delivery, git, parts, split_review, web_watch::Signs, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
 use crate::store::{now_ms, CloudMonitor, Item, Store, Thread};
@@ -159,6 +159,12 @@ pub(super) fn claim(st: &AppState, thread: &str, sha: &str, action: &str, detail
         "UPDATE autopilot_actions SET created_at=?4 WHERE thread_id=?1 AND sha=?2 AND action=?3 AND completed=0 AND created_at<?5",
         params![thread, sha, action, now, now - STALE_CLAIM_MS],
     )? == 1)
+}
+
+/// Write down what a step is about to send.
+fn carry(st: &AppState, thread: &str, sha: &str, what: &str) -> Result<()> {
+    st.store.conn().execute("UPDATE autopilot_actions SET detail=?3 WHERE thread_id=?1 AND sha=?2 AND action='correct'", params![thread, sha, what])?;
+    Ok(())
 }
 
 pub(super) fn complete(st: &AppState, thread: &str, sha: &str, action: &str) {
@@ -414,23 +420,22 @@ pub(super) fn verdicts_of(st: &AppState, t: &Thread) -> Result<Vec<Verdict>> {
 }
 
 fn verdicts(items: &[Item]) -> Vec<Verdict> {
-    items
-        .iter()
-        .filter(|i| i.kind == "review" && i.status.as_deref() != Some("stale"))
-        .filter_map(|i| {
-            let d = i.data.as_ref()?;
-            if d["invalidated"] == true {
-                return None;
-            }
-            Some(Verdict {
-                sha: d["expected_sha"].as_str().or(d["commit"].as_str())?.to_string(),
-                passed: d["passed"].as_bool()?,
-                by_thread: d["by_thread"].as_str().unwrap_or_default().to_string(),
-                by_account: d["by_account"].as_str().map(String::from),
-                summary: i.text.clone(),
-            })
-        })
-        .collect()
+    items.iter().filter_map(verdict).collect()
+}
+
+/// The verdict in this timeline entry, if it is one that still stands.
+pub(super) fn verdict(i: &Item) -> Option<Verdict> {
+    if i.kind != "review" || i.status.as_deref() == Some("stale") {
+        return None;
+    }
+    let d = i.data.as_ref().filter(|d| d["invalidated"] != true)?;
+    Some(Verdict {
+        sha: d["expected_sha"].as_str().or(d["commit"].as_str())?.to_string(),
+        passed: d["passed"].as_bool()?,
+        by_thread: d["by_thread"].as_str().unwrap_or_default().to_string(),
+        by_account: d["by_account"].as_str().map(String::from),
+        summary: i.text.clone(),
+    })
 }
 
 /// What a worker's saved state calls for. Pure, so the rules are tested without processes.
@@ -1456,6 +1461,12 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
             f.steps = None;
         }
     }
+    // Found after the correction went out: the owner hears of it before anything else is asked of it.
+    if f.idle && f.ahead && !f.failed && !f.dirty && !f.part
+        && corrections::send_late(st, sink, t, &head, f.outstanding() == 0 && f.latest().is_empty()).await?
+    {
+        return Ok(());
+    }
     match decide(&f) {
         // Nothing to review, so nothing else would come of this turn.
         Step::Wait if f.idle && !f.ahead => {
@@ -1540,17 +1551,20 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
                         &head[..8]
                     )
                 };
-                let numbered: Vec<_> = if f.owned { delivery::findings(&st.store, &t.id)?.into_iter().filter(|f| f.open()).collect() } else { vec![] };
+                // Read once, so that what goes out and what is written down as sent are the same.
+                let told = corrections::open(st, t, &head)?;
+                carry(st, &t.id, &head, &corrections::carries(told.iter()))?;
+                let numbered: Vec<_> = told.iter().filter(|f| f.numbered()).collect();
                 if numbered.is_empty() {
-                    for finding in &findings {
+                    for finding in told.iter().map(|f| &f.text).chain(findings.iter().filter(|_| told.is_empty())) {
                         text.push_str(&format!("\n- {finding}"));
                     }
                 } else {
                     text.push_str(&format!("This is everything the review found. The next one only checks these {} finding(s) and what your corrections touch, so fix the cause of each, show its acceptance test passing, and change nothing else. Hand the corrected commit in the same way as before.\n", numbered.len()));
                     for finding in &numbered {
-                        text.push_str(&format!("\n- {}", finding.text()));
+                        text.push_str(&format!("\n- {}", finding.text));
                     }
-                    let words: Vec<_> = findings.iter().filter(|w| !numbered.iter().any(|f| f.problem.contains(w.trim()))).collect();
+                    let words: Vec<_> = findings.iter().filter(|w| !numbered.iter().any(|f| f.text.contains(w.trim()))).collect();
                     if !words.is_empty() {
                         text.push_str("\n\nThe reviewers' own words, in case they say more than the list:\n");
                         for w in words {
@@ -1562,9 +1576,9 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
                 complete(st, &t.id, &head, "correct");
                 delivery::log(&st.store, &t.id, "correction", Some(&head), json!({}));
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" failed review at {}. Council sent the findings back for correction.", t.number, t.title, &head[..8])).await;
-            } else if answered_without_change(st, t, &head, "correct") {
+            } else if corrections::told_at(st, &t.id, &head).is_some_and(|at| t.updated_at.is_some_and(|u| u > at)) {
                 // A cloud task that can't push sends its fix as a patch instead.
-                let asked = completed_at(st, &t.id, &head, "correct").unwrap_or(0);
+                let asked = corrections::told_at(st, &t.id, &head).unwrap_or(0);
                 if t.cloud && apply_cloud_patch(st, sink, t, Some(&head), asked).await? != Patch::None {
                     return Ok(());
                 }
@@ -2501,7 +2515,7 @@ fn schedule(st: &Arc<AppState>, sink: &Sink, thread_id: &str, ms: u64) {
     });
 }
 
-async fn escalate(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reason: &str) -> Result<()> {
+pub(super) async fn escalate(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reason: &str) -> Result<()> {
     if claim(st, &t.id, head, "escalate", Some(reason))? {
         let text = format!("Council stopped handing off thread {} \"{}\" at {}: {reason}. It needs a decision.", t.number, t.title, &head[..8.min(head.len())]);
         super::note(st, sink, &t.id, &text);
@@ -4041,6 +4055,7 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
         }
     }
     keep_all_refused_reports(st).await;
+    corrections::report_after_done(st, sink);
     retire_stale_reviews(st, sink, None).await;
     if !enabled(st) {
         disabled(st);
@@ -4515,7 +4530,7 @@ impl Drop for Slot {
 /// Checked and granted under the queue lock (held by a new start from its capacity check to its
 /// registration) and the worker registry lock (held by queue registration's eligibility check),
 /// so a grant and a new or queued start can't both take the last slot.
-async fn take_slot(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Slot> {
+pub(super) async fn take_slot(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Slot> {
     if t.cloud {
         // Cloud turns use no local slot; nothing to reserve.
         return Some(Slot { st: st.clone(), id: String::new() });

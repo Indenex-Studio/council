@@ -491,6 +491,14 @@ fn findings_in(c: &Connection, thread: &str) -> Result<Vec<Finding>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// When each finding was recorded, by number.
+pub(super) fn found_at(store: &Store, thread: &str) -> Result<std::collections::HashMap<i64, i64>> {
+    let c = store.conn();
+    let mut q = c.prepare("SELECT number,created_at FROM review_findings WHERE thread_id=?1")?;
+    let rows = q.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 pub(crate) fn open_ids(store: &Store, thread: &str) -> Result<Vec<String>> {
     Ok(findings(store, thread)?.iter().filter(|f| f.open()).map(Finding::id).collect())
 }
@@ -841,6 +849,9 @@ pub(crate) fn record(store: &Store, t: &Thread, reviewer: &Thread, by: &str, pas
             params![id, t.id, by, summary, data.to_string(), if passed { "passed" } else { "failed" }, now])?;
         tx.execute("INSERT INTO delivery_log(thread_id,at,kind,sha,body) VALUES(?1,?2,'verdict',?3,?4)",
             params![t.id, now, sha, json!({"passed": passed, "reviewer": reviewer.id, "mode": data["mode"], "added": added, "resolved": data["resolved"]}).to_string()])?;
+        if !passed {
+            super::corrections::mark_after_done(&tx, &t.id, &sha, &id)?;
+        }
         let open = findings_in(&tx, &t.id)?.iter().filter(|f| f.open()).map(Finding::id).collect();
         tx.commit()?;
         open
@@ -923,7 +934,7 @@ pub(crate) fn metrics(store: &Store, t: &Thread, now: i64) -> Result<Value> {
         "to_pr_ready_ms": first(&log, |e| e.kind == "accepted").map(|at| at - start),
         "waiting_for_slot_or_files_ms": queued,
         "waiting_for_review_ms": review,
-        "handoffs": count(&|e| matches!(e.kind.as_str(), "correction" | "part")),
+        "handoffs": count(&|e| matches!(e.kind.as_str(), "correction" | "supplement" | "part")),
         "sessions_started": count(&|e| e.kind == "status" && e.body["old"] == "queued" || e.kind == "restart"),
         "duplicate_launches_avoided": count(&|e| e.kind == "duplicate"),
         "full_proofs": count(&|e| evidence(e, &["proof"])),
@@ -981,13 +992,15 @@ pub(crate) fn overview_of(st: &AppState, t: &Thread, now: i64) -> Result<Value> 
     for a in asks.iter().rev().filter(|a| a.action.starts_with("no-reviewer:") && Some(a.sha.as_str()) == ready.as_deref() && review == "waiting for a reviewer").take(1) {
         blockers.push(a.detail.clone().unwrap_or_else(|| "No permitted reviewer is available".into()));
     }
-    let undelivered = !open.is_empty() && last_verdict.is_some_and(|v| v.body["passed"] != true && !log.iter().any(|e| e.kind == "correction" && e.at >= v.at));
+    let undelivered = !open.is_empty() && last_verdict.is_some_and(|v| v.body["passed"] != true && !log.iter().any(|e| matches!(e.kind.as_str(), "correction" | "supplement") && e.at >= v.at));
     if undelivered && (super::autopilot::is_held(st, &t.id) || dispatch::hold(st, t)?.is_some()) { blockers.push("The findings wait to be sent: a slot or its files are taken".into()); }
     if t.error.is_some() && run == "failed" { blockers.push(t.error.clone().unwrap_or_default()); }
     let escalated = asks.iter().rev().find(|a| a.action == "escalate" && (Some(a.sha.as_str()) == ready.as_deref() || a.sha.is_empty() || Some(&a.sha) == head.as_ref()));
     if let Some(e) = escalated.filter(|_| t.status != "done") { blockers.push(e.detail.clone().unwrap_or_default()); }
     let numbered = |id: &str| store.thread(id).map_or(0, |t| t.number);
-    let (who, action) = if t.status == "done" && review != "passed" && own_part.is_none() {
+    let (who, action) = if t.status == "done" && review != "passed" && super::corrections::failed_after_done(&asks) {
+        ("coordinator", "Decide about the review that failed after it was done".to_string())
+    } else if t.status == "done" && review != "passed" && own_part.is_none() {
         ("nobody", "Closed without an accepted review".to_string())
     } else if paused.is_some() {
         ("you", "Resume the project".into())

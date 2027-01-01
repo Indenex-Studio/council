@@ -17,6 +17,7 @@ mod clear_sweep;
 pub(crate) mod codex_health;
 mod codex_progress;
 pub mod coordinator;
+pub(crate) mod corrections;
 pub(crate) mod delivery;
 pub(crate) mod delivery_notices;
 pub mod files;
