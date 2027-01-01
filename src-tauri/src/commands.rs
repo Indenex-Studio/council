@@ -1185,6 +1185,11 @@ pub fn visual_delete(st: State<'_, Shared>, id: String) -> R<()> {
 }
 
 #[tauri::command]
+pub fn video_address(st: State<'_, Shared>, path: String) -> R<String> {
+    crate::video_player::address(&st, &path).map_err(err)
+}
+
+#[tauri::command]
 pub fn visual_get(st: State<'_, Shared>, id: String) -> R<crate::store::Visual> {
     st.store.visual(&id).map_err(err)
 }

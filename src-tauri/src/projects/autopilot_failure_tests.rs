@@ -747,6 +747,58 @@ async fn a_worker_that_is_about_to_go_on_gets_no_second_message() {
     }
 }
 
+/// The worker's process ends by itself just as a message is handed to it: the status is written after the
+/// message, and the end leaves an error of its own. The turn said nothing since, so it is still the drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_that_ends_as_it_is_told_to_go_on_is_no_crash() {
+    let mut r = rig(6, 1);
+    let sink = r.st().sink();
+    let id = cut_off_worker(&mut r, "Parser").await;
+    net::seen(r.st(), &sink, true).await;
+    net::seen(r.st(), &sink, false).await;
+    let store = &r.st().store;
+    let drop = net::lost(r.st(), &store.thread(&id).unwrap()).unwrap();
+    let last = || net::last(r.st(), &store.thread(&id).unwrap()).unwrap();
+    let status_after = |at: i64| { store.conn().execute("UPDATE threads SET updated_at=?1 WHERE id=?2", rusqlite::params![at, id]).unwrap(); };
+    let crashes = || r.actions(&id).iter().filter(|x| x.starts_with("crash:")).count();
+
+    let sent = store.add_item(&id, "user", "Council", net::GO_ON, None, Some("sending"), None).unwrap();
+    status_after(sent.created_at + 5);
+    assert_eq!(last(), net::Last::Message, "it is being handed over");
+    autopilot::advance(r.st(), &sink, &id).await;
+    let ended = store.add_item(&id, "error", "Council", "The claude process ended: The program exited unexpectedly", None, None, None).unwrap();
+    assert_eq!(last(), net::Last::Message, "a new process may be starting with it");
+    autopilot::advance(r.st(), &sink, &id).await;
+    // Handed to the process that ended: nobody has it.
+    store.record_delivery(&sent, "sent").unwrap();
+    assert_eq!(last(), net::Last::Lost(drop.0.clone(), drop.1));
+    autopilot::advance(r.st(), &sink, &id).await;
+    assert_eq!(crashes(), 0, "{:?}", r.actions(&id));
+
+    // It got to work and then ended: that is a crash.
+    store.conn().execute("DELETE FROM thread_items WHERE id=?1", [&ended.id]).unwrap();
+    store.add_item(&id, "assistant", "Claude", "Going on.", None, None, None).unwrap();
+    store.add_item(&id, "error", "Council", "The claude process ended: The program exited unexpectedly", None, None, None).unwrap();
+    assert_eq!(last(), net::Last::Other);
+}
+
+/// The same moment for a review: "go on" is on its way to the reviewer while its worker is looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reviewer_that_is_about_to_go_on_is_not_replaced() {
+    let mut r = rig(3, 2);
+    let sink = r.st().sink();
+    let a = r.spawn("Parser", "Implement the parser.", &[]).await;
+    let reviewer = until("the review", LIMIT, || r.reviewers_of(&a).into_iter().find(|t| t.status == "working")).await;
+    until("the reviewer's turn", LIMIT, || std::fs::read_dir(r.control()).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("ready.")).then_some(())).await;
+    std::fs::write(r.control().join("offline"), "").unwrap();
+    until("the drop and one more try", LIMIT, || (drops(&r, &reviewer.id) == 2 && r.status(&reviewer.id) == "failed").then_some(())).await;
+    net::seen(r.st(), &sink, true).await;
+    net::seen(r.st(), &sink, false).await;
+    r.st().store.add_item(&reviewer.id, "user", "Council", net::GO_ON, None, Some("sending"), None).unwrap();
+    autopilot::advance(r.st(), &sink, &a).await;
+    assert_eq!(r.reviewers_of(&a).len(), 1);
+}
+
 /// Another pass saves "go on" while this one looks. The pass sees the drop or the message, never neither:
 /// neither would make the drop a crash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

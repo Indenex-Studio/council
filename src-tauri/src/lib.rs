@@ -48,6 +48,7 @@ pub mod verify;
 pub mod priority;
 pub mod user_env;
 pub mod visuals;
+mod video_player;
 
 use state::{AppState, Shared};
 use tauri::Manager;
@@ -260,6 +261,7 @@ pub fn run() {
             commands::visuals_list,
             commands::visual_delete,
             commands::visual_get,
+            commands::video_address,
             commands::visual_upload,
             commands::chat_set_project,
             commands::thread_instructions,

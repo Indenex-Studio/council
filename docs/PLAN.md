@@ -426,9 +426,11 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 - **Media** (`share_media`, Visuals → Add media): videos (WebM; MP4/MOV with `gstreamer1.0-libav`) and
   3D models (GLB, binary FBX) besides images, sniffed by their first bytes. Models open in a bundled
   three.js viewer (orbit, frame, clay/wireframe, animation clips, meshopt-compressed GLB). WebKitGTK
-  won't play `<video>` from a custom scheme, so videos are fetched into a blob (≤500 MB); the scheme
-  sends `Access-Control-Allow-Origin: tauri://localhost` for those fetches and supports byte ranges.
-  CSP: `media-src council-visual: blob:`, `connect-src … council-visual:`, `script-src 'self'
+  won't play `<video>` from a custom scheme, and breaks off blobs above about 2 MB with a decode error. So
+  videos up to 1 MB play from a blob, and larger ones (≤500 MB) from a server on 127.0.0.1 behind a random
+  key (`video_player.rs`). WebKitGTK lets no page copy frames from the latter, so the studio has no still
+  pictures of them. The scheme sends `Access-Control-Allow-Origin: tauri://localhost` for those fetches and supports byte ranges.
+  CSP: `media-src blob: http://127.0.0.1:*`, `connect-src … council-visual:`, `script-src 'self'
   'wasm-unsafe-eval'` (meshopt's WebAssembly decoder; no JS eval). Verified in the real window.
 - **Guided setup:** the coordinator has `council_setup` (read), `change_settings` and `change_project`.
   Every change is an Allow/Deny card with the exact before → after (always, regardless of the GitHub
@@ -500,7 +502,7 @@ Per-project knowledge base (`knowledge`, `knowledge_files`, FTS5 `knowledge_fts`
 
 ### Backup to GitHub (v0.1.21)
 
-`backup/mod.rs`: the database in parts (`backup/archive.rs`: every table but `thread_items` as a SQLite file cut in parts, `thread_items` as JSON lines in blocks of 2000 row numbers, and of `events` only the lines Council reads back) + redacted settings + project files/visuals/artifacts, mirrored into a local clone (data/backup/repo, partial clone) and pushed as one commit per backup. The repo must be private (checked through `gh api` every time). Restore = checkout into data/restore-pending + restart; `apply_pending` swaps it in before the database opens and keeps the old data. Each swap has its own `before-restore-…` or `before-sync-…` folder; `.keep` and `.moved` in restore-pending let the next start finish one that was cut off, and a failed one is undone. `tidy_kept` thins the `before-sync` folders. A backup counts only when `origin/main` is its commit and git's index holds every file it meant to store. Configuration and restore are desktop-only.
+`backup/mod.rs`: the database in parts (`backup/archive.rs`: every table but `thread_items` as a SQLite file cut in parts, `thread_items` as JSON lines in blocks of 2000 row numbers, and of `events` only the lines Council reads back) + redacted settings + project files/visuals/artifacts, mirrored into a local clone (data/backup/repo, partial clone) and pushed as one commit per backup. The repo must be private (checked through `gh api` every time). Restore = checkout into data/restore-pending + restart; `apply_pending` swaps it in before the database opens and keeps the old data. Each swap has its own `before-restore-…` or `before-sync-…` folder; `.keep` and `.moved` in restore-pending let the next start finish one that was cut off, and a failed one is undone. A sync pull still waiting at start-up, with its swap not begun, is dropped (`drop_left_pull`), and `sync_on_start` looks again. `tidy_kept` thins the `before-sync` folders. A backup counts only when `origin/main` is its commit and git's index holds every file it meant to store. Configuration and restore are desktop-only.
 
 ### Clone from GitHub (v0.1.21)
 
