@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { visualUrl, type Visual } from "../../api.svelte";
+  import { playerUrl, visualUrl, type Visual } from "../../api.svelte";
   import { videoProblem } from "../../videoProblem";
   import { kind, title } from "./media";
   import type { Size } from "./annotations";
@@ -39,7 +39,9 @@
           failed("The file is empty or its type has changed.");
           return;
         }
-        url = objectUrl = URL.createObjectURL(blob);
+        const address = await playerUrl(blob, "/" + visual.id);
+        if (request.signal.aborted) return URL.revokeObjectURL(address);
+        url = objectUrl = address;
       } catch {
         if (!request.signal.aborted) failed("The video is missing or could not be read.");
       }
@@ -95,7 +97,7 @@
     onseeking={e => { track(e.currentTarget); }}
     onseeked={() => { if (alive) { ontime?.(); onstill?.(); } }} ontimeupdate={() => alive && ontime?.()}
     onpause={() => { if (alive) { onstop?.(); onstill?.(); } }} onended={() => alive && onstop?.()}
-    onerror={() => alive && failed(videoProblem(visual.mime))}></video>
+    onerror={(e) => alive && failed(videoProblem(visual.mime, (e.currentTarget as HTMLVideoElement).error))}></video>
 {/if}
 
 <style>

@@ -799,6 +799,66 @@ async fn a_pass_starts_no_review_beside_one_the_coordinator_just_started() {
     assert_eq!(council_reviewers(&st, &t).len(), 0, "{:?}", autopilot::history(&st, &t.id));
 }
 
+async fn handed_in() -> (tempfile::TempDir, Arc<AppState>, Thread, String) {
+    let (d, st, t, head) = two_steps().await;
+    st.store.conn().execute("INSERT INTO deliveries(thread_id,created_at) VALUES(?1,1)", [&t.id]).unwrap();
+    crate::projects::delivery::mark_ready(&st.store, &t, &head, "the test").unwrap();
+    (d, st, t, head)
+}
+
+/// Council's last look and the reviewer's record are one step. A review that got on record after a pass
+/// made its own checks still keeps that pass from starting another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_is_not_created_beside_one_that_is_already_on_record() {
+    let (_d, st, t, head) = handed_in().await;
+    let (r, _) = spawn(&st, &t, review(&t, json!({"backend":"claude"}))).await.unwrap();
+    let project = st.store.project(&t.project_id).unwrap();
+    let round = json!({"target":t.id,"sha":head,"mode":"full","since":null});
+    let e = autopilot::start_reviewer(&st, &st.sink(), &project, &t, &head, &account(&st, BackendKind::Claude), &autopilot::Place::Cloud, Some(&round)).await.unwrap_err();
+    assert!(e.is::<autopilot::NotOwed>(), "{e:#}");
+    assert_eq!(council_reviewers(&st, &t).len(), 0);
+    stop_and_wait(&st, &r.id).await;
+}
+
+/// However Council and the coordinator, or two calls of the coordinator, fall together: one review starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starts_at_the_same_moment_make_one_reviewer() {
+    for council in [true, false, true, false, true, false] {
+        let (_d, st, t, head) = handed_in().await;
+        let go = Arc::new(tokio::sync::Barrier::new(2));
+        let coordinator = || {
+            let (st, t, go) = (st.clone(), t.clone(), go.clone());
+            tokio::spawn(async move { go.wait().await; let _ = spawn(&st, &t, review(&t, json!({"backend":"claude"}))).await; })
+        };
+        let first = coordinator();
+        let second = if council {
+            let (st, t, head, go) = (st.clone(), t.clone(), head.clone(), go.clone());
+            tokio::spawn(async move { go.wait().await; autopilot::start_reviews(&st, &st.sink(), &t, &head, 1, 0, false).await.unwrap(); })
+        } else { coordinator() };
+        first.await.unwrap();
+        second.await.unwrap();
+        let on_it = crate::projects::delivery::reviewers_at(&st.store, &t.id, &head).unwrap();
+        assert_eq!(on_it.len(), 1, "council={council} {on_it:?} {:?}", autopilot::history(&st, &t.id));
+        let own = council_reviewers(&st, &t).len();
+        assert_eq!(split_review::active(&st, &t.id, &head), own == 1, "marked for two steps only with a tester");
+        for id in on_it { stop_and_wait(&st, &id).await; }
+    }
+}
+
+/// A reviewer looked dead to a pass, and works again by the time that pass would replace it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_that_came_back_meanwhile_is_not_replaced() {
+    let (_d, st, t, head) = two_steps().await;
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let r = council_reviewers(&st, &t).remove(0);
+    let set = |status: &str| st.store.conn().execute("UPDATE threads SET status=?2 WHERE id=?1", [r.id.as_str(), status]).unwrap();
+    set("done");
+    assert!(autopilot::still_owed(&st, &t, &head).unwrap(), "it ended without a verdict");
+    set("cloud_pending");
+    autopilot::start_reviews(&st, &st.sink(), &t, &head, 1, 1, true).await.unwrap();
+    assert_eq!(council_reviewers(&st, &t).len(), 1, "{:?}", autopilot::history(&st, &t.id));
+}
+
 /// A Codex that ends without a verdict gets one more try, then the first review counts alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_without_a_verdict_is_tried_twice() {
