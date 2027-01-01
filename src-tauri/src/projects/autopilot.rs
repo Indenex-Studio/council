@@ -558,7 +558,7 @@ pub(crate) fn decide(f: &Facts) -> Step {
     let outstanding = f.outstanding();
     if !failed.is_empty() {
         // The owner gets everybody's findings in one handoff, not one correction per reviewer.
-        if f.owned && outstanding > 0 && !f.corrected {
+        if outstanding > 0 && !f.corrected {
             return Step::Wait;
         }
         // The last correction uses up the limit before its turn starts, while this head still stands.
@@ -1144,7 +1144,14 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     if ready {
         delivery::mark_ready(&st.store, t, &head, "its finish line")?;
     }
-    let asked = if owned { asked_live(st, &t.id, &head, &verdicts, &reviews)? } else { 0 };
+    let asked = if owned {
+        asked_live(st, &t.id, &head, &verdicts, &reviews)?
+    } else if verdicts.iter().any(|v| v.sha == head && !v.passed) {
+        // Only a correction waits for these. Whether other work gets a review beside them is unchanged.
+        asked_beside(st, t, &head, &verdicts)?
+    } else {
+        0
+    };
     // Only finished resumes count. An attempt cut off by an exit keeps its number, so the next pass
     // waits for it (while it may still be running) and then takes over the same claim.
     let reopened = super::reopen::since(&done).unwrap_or(0);
@@ -1191,6 +1198,22 @@ fn asked_live(st: &AppState, thread: &str, head: &str, verdicts: &[Verdict], own
         .filter(|id| !own.iter().any(|c| c.detail.as_deref() == Some(id)) && !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
         .filter_map(|id| st.store.thread(&id).ok())
         .filter(|r| r.created_by != ORIGIN && (under_way(r, now) || awaits_recording(st, r).unwrap_or(true)) && !is_blocked(st, thread, &r.id))
+        .count())
+}
+
+/// The same for work that isn't enrolled, whose reviews have no rounds: cloud ones are pinned to the
+/// commit, local ones look at whatever is there. One that waits for somebody, or for work that isn't
+/// finished, could hold the correction forever, so it doesn't.
+fn asked_beside(st: &AppState, t: &Thread, head: &str, verdicts: &[Verdict]) -> Result<usize> {
+    let now = now_ms();
+    let mut found = asked_reviews(st, t, head)?;
+    found.extend(st.store.threads(Some(&t.project_id))?.into_iter().filter(|r| !r.cloud && r.kind == "worker" && r.profile == "read_only" && r.created_by != ORIGIN
+        && under_way(r, now) && crate::orchestration::dispatch::facts(&st.store, &r.id).is_ok_and(|f| f["review_of"] == t.id.as_str())));
+    Ok(found.into_iter()
+        .filter(|r| r.created_by != ORIGIN && !verdicts.iter().any(|v| v.by_thread == r.id && v.sha == head) && !is_blocked(st, &t.id, &r.id))
+        .filter(|r| under_way(r, now) || r.cloud && awaits_recording(st, r).unwrap_or(true))
+        .filter(|r| r.status != "waiting_for_you" || r.updated_at.is_some_and(|at| at >= now - STUCK_REVIEWER_MS))
+        .filter(|r| r.status != "queued" || crate::orchestration::dispatch::hold(st, r).is_ok_and(|why| why.as_deref() != Some("dependencies")))
         .count())
 }
 
@@ -4161,6 +4184,22 @@ mod tests {
         // The second one was for this very head: it hasn't failed review again yet.
         f.corrected = true;
         assert_eq!(decide(&f), Step::Correct { findings: vec!["r1 says false".into()] });
+    }
+
+    #[test]
+    fn a_correction_waits_for_every_review_of_the_commit() {
+        for owned in [true, false] {
+            let mut f = Facts { owned, ready: owned, reviewers: 2, required: 2, verdicts: vec![v("h1", false, "r1", "a2")], ..facts() };
+            assert_eq!(decide(&f), Step::Wait, "one owner {owned}");
+            // One that the coordinator started counts too, and one that never answers doesn't.
+            f.reviewers = 1;
+            f.asked = 1;
+            assert_eq!(decide(&f), Step::Wait, "one owner {owned}");
+            f.asked = 0;
+            f.reviewers = 2;
+            f.silent_reviewers = 1;
+            assert!(matches!(decide(&f), Step::Correct { .. }), "one owner {owned}");
+        }
     }
 
     #[test]

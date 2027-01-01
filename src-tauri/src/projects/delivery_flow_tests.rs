@@ -1225,3 +1225,24 @@ async fn a_commit_that_only_takes_in_main_uses_up_no_correction() {
     assert_eq!(corrections::cause(r.st(), &thread(&r, &id), &new).await.unwrap(), corrections::Cause::Finding);
     for w in waiting(&r) { std::fs::write(&w.3, "").unwrap(); }
 }
+
+/// Work that isn't enrolled gets everything that its reviews found in one correction as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_correction_waits_for_the_other_review_without_one_owner() {
+    let r = owned(3, 2);
+    r.st().settings.write().unwrap().single_owner = false;
+    let id = spawn(&r, "Export", "Do it.", &["a"], json!({})).await;
+    assert!(!delivery::enrolled(&r.st().store, &id).unwrap());
+    let w = next_review(&r, 1).await;
+    let second = second_look(&r, &id);
+    r.st().store.set_thread_status(&second.id, "working", None).unwrap();
+    answer(&r, &w[0], json!({"passed": false, "summary": "Empty input panics"})).await.unwrap();
+    beats(&r, 3).await;
+    assert!(causes(&r, &id).is_empty(), "{:?}", r.actions(&id));
+    fails(&r, &second, &id, &w[0].2, "The file handle leaks").await;
+    r.st().store.set_thread_status(&second.id, "idle", None).unwrap();
+    let next = review_after(&r, &w[0].2).await;
+    let sent = told(&r, &id, "An independent review of your commit");
+    assert!(sent.len() == 1 && sent[0].contains("Empty input panics") && sent[0].contains("The file handle leaks"), "{sent:?}");
+    std::fs::write(&next.3, "").unwrap();
+}
