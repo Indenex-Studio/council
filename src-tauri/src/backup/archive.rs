@@ -265,7 +265,19 @@ struct Parts<'a> {
 
 impl Parts<'_> {
     fn write(&mut self, rel: String, data: &[u8]) -> Result<()> {
-        let to = self.root.join(&rel);
+        self.save(&rel, data)?;
+        self.keep(rel, data.len() as u64);
+        Ok(())
+    }
+
+    /// It belongs in the backup. A file that isn't kept is deleted from the clone.
+    fn keep(&mut self, rel: String, len: u64) {
+        self.kept.insert(rel.into());
+        self.bytes += len;
+    }
+
+    fn save(&self, rel: &str, data: &[u8]) -> Result<()> {
+        let to = self.root.join(rel);
         let same = fs::metadata(&to).is_ok_and(|m| m.len() == data.len() as u64) && fs::read(&to).is_ok_and(|b| b == data);
         if !same {
             fs::create_dir_all(to.parent().context("no folder")?)?;
@@ -274,8 +286,6 @@ impl Parts<'_> {
             f.write_all(data)?;
             f.sync_all()?;
         }
-        self.kept.insert(rel.into());
-        self.bytes += data.len() as u64;
         Ok(())
     }
 }
@@ -423,14 +433,15 @@ impl Items {
         self.0.retain(|b, k| k.files.iter().enumerate().all(|(i, f)| Written::of(&d.join(item_file(*b, i))).as_ref() == Some(f)));
     }
 
-    fn put(&mut self, out: &mut Parts<'_>, block: i64, stamp: i64, (rows, data): (i64, Vec<u8>)) -> Result<()> {
+    /// Writes its files, and doesn't keep them yet: the block can change again before the backup is complete.
+    fn put(&mut self, out: &Parts<'_>, block: i64, stamp: i64, (rows, data): (i64, Vec<u8>)) -> Result<()> {
         // First: cut off or failing halfway, nothing may say that this block's files are right.
         self.0.remove(&block);
         let mut files = vec![];
         // One conversation entry can be longer than a file may be, so cut anywhere.
         for (i, part) in data.chunks(out.part).enumerate() {
             let rel = item_file(block, i);
-            out.write(rel.clone(), part)?;
+            out.save(&rel, part)?;
             files.push(Written::of(&out.root.join(rel)).context("a file is gone")?);
         }
         self.0.insert(block, Block { stamp, rows, files, sum: None });
@@ -539,7 +550,7 @@ pub fn write(s: &Store, scan: &mut LogScan, items: &mut Items, device: &str, d: 
             let Some(stamp) = c.query_row("SELECT stamp FROM item_blocks WHERE block=?1", [block], |r| r.get(0)).optional()? else { continue };
             (stamp, read_block(&c, &cols, block)?)
         };
-        items.put(&mut out, block, stamp, data)?;
+        items.put(&out, block, stamp, data)?;
         give_way();
     }
 
@@ -548,6 +559,8 @@ pub fn write(s: &Store, scan: &mut LogScan, items: &mut Items, device: &str, d: 
     let to = scratch_db(&tmp)?;
     to.execute_batch("BEGIN")?;
 
+    #[cfg(test)]
+    tests::BEFORE_THE_HOLD.with_borrow_mut(|f| f.take()).inspect(|f| f(s));
     let (changes, late, mut rows, after, versions, contents, item_rows, lines) = {
         // Until the end of this block nothing changes.
         let held = s.conn();
@@ -613,7 +626,7 @@ pub fn write(s: &Store, scan: &mut LogScan, items: &mut Items, device: &str, d: 
             let blocks: Vec<i64> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             for b in blocks {
                 // Written at once: all of them together can be more than fits in memory.
-                items.put(&mut out, b, stamps.get(&b).copied().unwrap_or_default(), read_block(c, &cols, b)?)?;
+                items.put(&out, b, stamps.get(&b).copied().unwrap_or_default(), read_block(c, &cols, b)?)?;
             }
             ensure!(items.rows() == item_rows, "the conversations don't add up");
         }
@@ -621,7 +634,7 @@ pub fn write(s: &Store, scan: &mut LogScan, items: &mut Items, device: &str, d: 
     };
 
     for (block, stamp, data) in late {
-        items.put(&mut out, block, stamp, data)?;
+        items.put(&out, block, stamp, data)?;
     }
     to.execute_batch("COMMIT")?;
     for v in versions {
@@ -642,10 +655,7 @@ pub fn write(s: &Store, scan: &mut LogScan, items: &mut Items, device: &str, d: 
     }
     for (b, k) in &items.0 {
         for (i, f) in k.files.iter().enumerate() {
-            let rel = item_file(*b, i);
-            if out.kept.insert(rel.into()) {
-                out.bytes += f.len;
-            }
+            out.keep(item_file(*b, i), f.len);
         }
     }
     let items_sha256 = items.sum(d)?;
