@@ -658,3 +658,27 @@ it("takes messages and images while a working coordinator keeps the history from
   expect(draft.pending).toHaveLength(0);
   expect(send).toHaveBeenLastCalledWith("garden", "Use this cover", ["shot"], ["lead", null, false], expect.any(String), undefined);
 });
+
+it("probe: a message sent while unverified names the recipients on screen, and its retry is the same message", async () => {
+  vi.spyOn(api, "projectChat").mockReturnValue(new Promise(() => {}));
+  const send = vi.spyOn(api, "projectChatSend").mockRejectedValueOnce(new Error("Project seats changed.")).mockResolvedValue(undefined);
+  const p = { ...project, id: "probe" } as Project;
+  const draft = projectDraft(p.id);
+  chat = mount(ProjectChat, { target, props: { project: p } });
+  await settle();
+  field().value = "For the lead";
+  field().dispatchEvent(new Event("input", { bubbles: true }));
+  await tick();
+  expect(toggle("Send").disabled).toBe(false); // never read at all
+  toggle("Send").click();
+  toggle("Send").click(); // a double click
+  await settle();
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls[0].slice(0, 4)).toEqual(["probe", "For the lead", [], ["lead", null, false]]);
+  expect(draft.text).toBe("For the lead");
+  const first = send.mock.calls[0][4];
+  toggle("Send").click();
+  await settle();
+  expect(send.mock.calls[1][4]).toBe(first); // the retry is the same message
+  expect(draft.text).toBe("");
+});

@@ -1824,6 +1824,88 @@ mod tests {
         assert!(f.delivered().is_empty(), "once");
     }
 
+    /// The retry of a failed message keeps its old place in the timeline.
+    #[tokio::test]
+    async fn probe_a_retried_message_is_brought_up_too() {
+        let mut f = fixture().await;
+        let token = uuid::Uuid::new_v4().to_string();
+        let c = f.st.store.thread(&f.coordinator).unwrap();
+        let (gone, closed) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed);
+        let live = f.st.workers.lock().await.insert(c.id.clone(), super::super::worker::Registration::fixture(c.generation, gone)).unwrap();
+        let send = || chat_send_with(f.st.clone(), f.sink.clone(), &f.project, "Which one is faster?", &[], None, Some(&token), None, &[]);
+        assert!(send().await.is_err());
+        f.st.workers.lock().await.insert(c.id.clone(), live);
+        f.st.store.add_item(&f.coordinator, "assistant", "x", "Worker 3 finished.", None, None, None).unwrap();
+        send().await.unwrap();
+        f.coordinator_is("idle");
+        assert!(f.delivered().iter().any(|l| l == "Which one is faster?"));
+        remind_unanswered(&f.st, &f.sink, &c).await;
+        let got = f.delivered();
+        assert!(got.iter().any(|l| l == "> Which one is faster?"), "no reminder: {got:?}");
+    }
+
+    /// It answered with a question card, and was told to stop there and wait.
+    #[tokio::test]
+    async fn probe_a_question_card_is_a_word_to_the_user() {
+        let mut f = fixture().await;
+        f.st.store.add_item(&f.coordinator, "user", "x", "Make me a logo", None, Some("sent"), None).unwrap();
+        f.st.store.add_decision(&f.project, &f.coordinator, "Coordinator", "Which colour?", &["Red".into(), "Blue".into()], None).unwrap();
+        let c = f.st.store.thread(&f.coordinator).unwrap();
+        remind_unanswered(&f.st, &f.sink, &c).await;
+        let got = f.delivered();
+        assert!(got.is_empty(), "told it said nothing: {got:?}");
+    }
+
+    /// Turns that came after the interrupt ended normally.
+    #[tokio::test]
+    async fn probe_an_old_interrupt_is_not_told_as_the_last_turn() {
+        let mut f = fixture().await;
+        f.st.store.seat_interrupted(&f.coordinator).unwrap();
+        f.coordinator_is("working");
+        f.st.store.add_item(&f.coordinator, "note", "Council", "[Council] Thread 1 finished", None, None, None).unwrap();
+        f.st.store.add_item(&f.coordinator, "assistant", "x", "Thread 1 is done.", None, None, None).unwrap();
+        chat_send(f.st.clone(), f.sink.clone(), &f.project, "How long will it take?").await.unwrap();
+        let got = f.delivered().join("\n");
+        println!("PROBE old interrupt, now working: {got}");
+        assert!(got.contains("Answer any question"), "mid-turn question without the request to answer: {got}");
+    }
+
+    /// The timer itself: nothing before 20 s, one reminder after, none when a turn runs by then.
+    #[tokio::test(start_paused = true)]
+    async fn probe_the_timer_is_wired() {
+        for (busy_by_then, expected) in [(false, 1), (true, 0)] {
+            let mut f = fixture().await;
+            f.st.store.add_item(&f.coordinator, "user", "x", "Hello?", None, Some("sent"), None).unwrap();
+            let ch = super::super::StatusChange { thread_id: f.coordinator.clone(), old: "working".into(), new: "idle".into(), request: None };
+            on_status(&f.st, &f.sink, &ch).await;
+            on_status(&f.st, &f.sink, &ch).await; // two turns ending close together
+            tokio::time::sleep(std::time::Duration::from_secs(19)).await;
+            assert!(f.delivered().is_empty());
+            if busy_by_then { f.coordinator_is("working"); }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let got = f.delivered();
+            assert_eq!(got.iter().filter(|l| *l == "> Hello?").count(), expected, "{got:?}");
+        }
+    }
+
+    /// Paused projects hold it; the user's next message takes it along, once.
+    #[tokio::test]
+    async fn probe_a_reminder_that_cannot_go_out_waits_and_goes_once() {
+        let mut f = fixture().await;
+        f.st.store.add_item(&f.coordinator, "user", "x", "Hello?", None, Some("sent"), None).unwrap();
+        let c = f.st.store.thread(&f.coordinator).unwrap();
+        let (gone, closed) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed);
+        let live = f.st.workers.lock().await.insert(c.id.clone(), super::super::worker::Registration::fixture(c.generation, gone)).unwrap();
+        remind_unanswered(&f.st, &f.sink, &c).await;
+        assert!(has_notes(&f.st, &f.project));
+        f.st.workers.lock().await.insert(c.id.clone(), live);
+        f.flush().await;
+        f.flush().await;
+        assert_eq!(f.delivered().iter().filter(|l| *l == "> Hello?").count(), 1);
+    }
+
     #[tokio::test]
     async fn settled_requests_are_not_reported() {
         let mut f = fixture().await;
