@@ -20,8 +20,9 @@ fn a_cloud_verdict_is_read_whole_and_never_lost_over_its_form() {
     let r = Report::from_text("Looks bad.\n- `COUNCIL_FINDING: {\"problem\":\"Panics\",\"steps\":\"run\",\"acceptance\":\"test\"}`\nCOUNCIL_FINDING: not JSON at all\nCOUNCIL_RESOLVED: F1, F3\nCOUNCIL_STILL_OPEN: F2\nCOUNCIL_UNRELATED: {\"title\":\"Typo\"}\nCOUNCIL_VERDICT: FAIL abc");
     assert_eq!(r.findings.iter().map(|f| f.problem.as_str()).collect::<Vec<_>>(), ["Panics", "not JSON at all"]);
     assert_eq!((r.resolved, r.still_open, r.unrelated), (vec![1, 3], vec![2], vec![("Typo".into(), String::new())]));
-    // A bare failure is still a finding.
-    let c = judge(&[], false, "r", "s", false, "It panics", &Report::default()).unwrap();
+    // A bare failure is asked about once. After that it is still a finding.
+    assert!(judge(&[], false, "r", "s", false, "It panics", &Report::default()).is_err());
+    let c = judge(&[], false, "r", "s", false, "It panics", &Report { asked: true, ..Default::default() }).unwrap();
     assert_eq!(c.add[0].problem, "It panics");
 }
 
@@ -103,7 +104,12 @@ fn reviewer(store: &Store, t: &Thread, n: u32) -> Thread {
     store.create_thread(&t.project_id, &format!("R{n}"), "x", "claude", t.account_id.as_deref().unwrap(), None, "read_only", "coordinator").unwrap()
 }
 
-fn say(store: &Store, t: &Thread, r: &Thread, sha: &str, passed: bool, rep: Report) -> Result<(String, Vec<String>)> {
+fn checked() -> Vec<Checked> {
+    vec![Checked { requirement: "It rounds".into(), how: "Read round.rs".into(), evidence: "round.rs:3".into() }]
+}
+
+fn say(store: &Store, t: &Thread, r: &Thread, sha: &str, passed: bool, mut rep: Report) -> Result<(String, Vec<String>)> {
+    if passed { rep.checked = checked(); }
     record(store, t, r, "R", passed, "summary", json!({"passed": passed, "commit": sha, "by_thread": r.id, "by_account": r.id}), &rep)
 }
 
@@ -180,7 +186,7 @@ fn prose_in_a_failed_recheck_reaches_the_owner() {
     say(&store, &t, &a, &s1, false, Report { findings: vec![f], strict: true, ..Default::default() }).unwrap();
     enrol(&store, &b, &json!({"review": {"target": t.id, "sha": s2, "mode": "focused", "since": s1}})).unwrap();
     let text = "F1 is fixed, but the correction deletes the user's data on save.\nCOUNCIL_VERDICT: FAIL";
-    record(&store, &t, &b, "R", false, text, json!({"passed": false, "commit": s2, "by_thread": b.id, "by_account": b.id}), &Report::from_text(text)).unwrap();
+    record(&store, &t, &b, "R", false, text, json!({"passed": false, "commit": s2, "by_thread": b.id, "by_account": b.id}), &Report { asked: true, ..Report::from_text(text) }).unwrap();
     let open: Vec<String> = findings(&store, &t.id).unwrap().iter().filter(|f| f.open()).map(Finding::text).collect();
     assert!(open.iter().any(|p| p.contains("deletes the user's data")), "the owner is sent only: {open:?}");
     // One with Council's tools is asked for what it left out.
@@ -211,4 +217,24 @@ fn a_cloud_launch_cut_off_by_a_restart_is_the_same_request() {
     store.mark_threads_interrupted().unwrap();
     let now = store.thread(&t.id).unwrap();
     assert_eq!(request(&store, &t.project_id, "k", false).unwrap(), Request::Existing(t.id.clone()), "{} {:?}", now.status, now.error);
+}
+
+#[test]
+fn a_full_pass_says_what_was_checked() {
+    let pass = |focused: bool, checked: Vec<Checked>| judge(&[], focused, "me", "now", true, "ok", &Report { checked, asked: true, ..Default::default() });
+    assert!(pass(false, vec![]).unwrap_err().0.contains("COUNCIL_CHECKED"), "asked before or not");
+    let half = Checked { evidence: String::new(), ..checked().remove(0) };
+    assert!(pass(false, vec![checked().remove(0), half]).is_err());
+    assert!(pass(false, checked()).is_ok() && pass(true, vec![]).is_ok(), "a recheck answers the findings");
+    let read = |text: &str| pass(false, Report::from_text(text).checked).is_ok();
+    assert!(read("COUNCIL_CHECKED: {\"requirement\":\"a\",\"how\":\"b\",\"evidence\":\"c\"}"));
+    assert!(!read("COUNCIL_CHECKED: everything") && !read("I read it all"));
+}
+
+#[test]
+fn a_cloud_finding_needs_steps_and_acceptance_or_one_question() {
+    let bare = Report::from_text("COUNCIL_FINDING: {\"problem\":\"Panics\"}");
+    let fail = |r: &Report| judge(&[], false, "me", "now", false, "no", r);
+    assert!(fail(&bare).is_err());
+    assert_eq!(fail(&Report { asked: true, ..bare }).unwrap().add[0].problem, "Panics");
 }

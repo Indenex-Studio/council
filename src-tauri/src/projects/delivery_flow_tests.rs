@@ -88,7 +88,8 @@ fn waiting(r: &Rig) -> Vec<(Thread, String, String, std::path::PathBuf)> {
 
 /// Record a verdict as this reviewer and end its turn.
 async fn answer(r: &Rig, w: &(Thread, String, String, std::path::PathBuf), extra: Value) -> Result<String> {
-    let mut args = json!({"id": w.1, "expected_sha": w.2, "passed": true, "summary": "Read it all."});
+    let mut args = json!({"id": w.1, "expected_sha": w.2, "passed": true, "summary": "Read it all.",
+        "checked": [{"requirement": "The task", "how": "Read the diff", "evidence": "work.txt:1"}]});
     args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     let said = as_worker(r, &w.0.id, "record_review", args).await?;
     std::fs::write(&w.3, "").unwrap();
@@ -1033,4 +1034,30 @@ async fn limits_hold_when_a_full_queue_opens() {
     // More slots and usage again: the project's own limit holds the rest.
     assert_eq!(running(), 3);
     std::fs::write(r.control().join("unhang"), "").unwrap();
+}
+
+/// A reviewer with Council's tools is told once what its failure lacks. The second one counts as it is,
+/// and so does the first when the turn ends without another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_failure_is_never_lost_over_its_form() {
+    for again in [true, false] {
+        let r = owned(3, 1);
+        let id = spawn(&r, "Parser", "Parse it", &["a"], json!({})).await;
+        let w = next_review(&r, 1).await;
+        let bare = json!({"passed": false, "summary": "Empty input panics"});
+        assert!(answer(&r, &w[0], bare.clone()).await.unwrap_err().to_string().contains("at least one finding"));
+        assert!(delivery::open_ids(&r.st().store, &id).unwrap().is_empty());
+        if again {
+            // It goes on, and a pass without evidence is no way out.
+            let empty = json!({"passed": true, "checked": []});
+            assert!(answer(&r, &w[0], empty).await.unwrap_err().to_string().contains("what was checked"));
+            answer(&r, &w[0], bare).await.unwrap();
+        } else {
+            std::fs::write(&w[0].3, "").unwrap();
+        }
+        until("the finding", LIMIT, || (!delivery::findings(&r.st().store, &id).unwrap().is_empty()).then_some(())).await;
+        let f = delivery::findings(&r.st().store, &id).unwrap();
+        assert_eq!((f.len(), f[0].problem.as_str()), (1, "Empty input panics"));
+        until("the correction", LIMIT, || r.actions(&id).iter().any(|a| a == "correct").then_some(())).await;
+    }
 }

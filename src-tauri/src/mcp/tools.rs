@@ -304,6 +304,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "findings": {"type": "array", "description": "For a fail: every blocking problem, all at once. Later rounds only check these.", "items": {"type": "object", "properties": {
                     "problem": {"type": "string"}, "steps": {"type": "string", "description": "How to reproduce it"}, "acceptance": {"type": "string", "description": "The test that shows it is fixed"}, "evidence": {"type": "string", "description": "File, line, output"},
                     "kind": {"type": "string", "enum": ["review", "regression", "gate"], "description": "In a recheck: regression when a correction caused it, gate when it must not ship for security, permissions, data integrity or publication"}, "why": {"type": "string", "description": "For a gate: why it must not ship"}}, "required": ["problem", "steps", "acceptance"]}},
+                "checked": {"type": "array", "description": "What you checked, one entry per requirement of the task. A full review can't pass without it.", "items": {"type": "object", "properties": {
+                    "requirement": {"type": "string"}, "how": {"type": "string", "description": "What you read or ran"}, "evidence": {"type": "string", "description": "File, line, output"}}, "required": ["requirement", "how", "evidence"]}},
                 "resolved": ids, "still_open": ids,
                 "unrelated": {"type": "array", "description": "Problems this change neither causes nor needs. They become separate work and don't hold it up.", "items": {"type": "object", "properties": {"title": {"type": "string"}, "detail": {"type": "string"}}, "required": ["title"]}}}),
             &["id", "expected_sha", "passed", "summary"],
@@ -483,6 +485,8 @@ async fn keep_late_findings(st: &Arc<AppState>, reviewer: &Thread, t: &Thread, s
     if head == expected {
         return Ok(None);
     }
+    // Nobody waits for a better report about a commit that is gone.
+    let report = &projects::delivery::Report { asked: true, ..report.clone() };
     let settled = projects::autopilot::fully_passed(st, t, &head)?;
     let text = if settled {
         format!("[Council] {by} failed thread {} \"{}\" at {}, after a newer commit had already passed review: {summary} Check whether it still applies, and start separate work if it does.", t.number, t.title, &expected[..8])
@@ -1354,8 +1358,19 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let summary = s(args, "summary")?;
             let expected = s(args, "expected_sha")?;
             let (backend, by) = author(st, g);
-            let report = projects::delivery::Report::from_args(args);
-            record_verdict(st, &reviewer, &mut t, passed, summary, expected, &backend, &by, &report).await
+            let mut report = projects::delivery::Report::from_args(args);
+            report.asked = projects::autopilot::report_refused(st, &reviewer.id, expected);
+            let said = record_verdict(st, &reviewer, &mut t, passed, summary, expected, &backend, &by, &report).await;
+            match &said {
+                Ok(_) => projects::autopilot::report_settled(st, &reviewer.id, expected),
+                // The reviewer is asked by this answer. If its turn ends without another one, its failure counts.
+                Err(e) if e.is::<projects::delivery::Incomplete>() => {
+                    let failure = (!passed).then(|| json!({"target": t.id, "summary": summary, "backend": backend, "by": by, "args": args}));
+                    projects::autopilot::refuse_report(st, &reviewer.id, expected, failure.as_ref())?;
+                }
+                Err(_) => {}
+            }
+            said
         }
         "settle_part" => {
             let t = worker_of(st, g, s(args, "id")?)?;

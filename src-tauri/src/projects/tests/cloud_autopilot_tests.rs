@@ -274,9 +274,12 @@ pub(super) async fn claude_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink,
     (d, st, sink, t)
 }
 
+/// What a full review has to say to pass work with one owner.
+pub(super) const CHECKED: &str = r#"COUNCIL_CHECKED: {"requirement":"The task","how":"Read the diff","evidence":"feature:1"}"#;
+
 /// Pin a cloud reviewer's task as a real launch would and give it a verdict line for `sha`.
 pub(super) async fn cloud_verdict(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, passed: bool) {
-    cloud_says(st, sink, r, sha, if passed { "PASS" } else { "FAIL" }, "Checked it.").await;
+    cloud_says(st, sink, r, sha, if passed { "PASS" } else { "FAIL" }, &format!("Checked it.\n{CHECKED}")).await;
 }
 
 async fn cloud_says(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, word: &str, text: &str) {
@@ -1022,9 +1025,10 @@ async fn lost_review(attached: bool) -> LostReview {
     fs::write(&codex, r#"#!/bin/sh
 dir=$(dirname "$0")
 receipt='{"type":"thread.started","thread_id":"cloud-review-1"}'
+# `reply` holds another answer, as JSON text.
 verdict() {
   printf '%s\n' '{"type":"turn.started"}' \
-    '{"type":"item.completed","item":{"id":"a2","type":"agent_message","text":"Read it all.\nCOUNCIL_VERDICT: PASS '"$(cat "$dir/head")"'"}}' \
+    '{"type":"item.completed","item":{"id":"a2","type":"agent_message","text":"'"$(cat "$dir/reply" 2>/dev/null || printf %s 'Read it all.\nCOUNCIL_VERDICT: PASS '"$(cat "$dir/head")")"'"}}' \
     '{"type":"turn.completed"}'
 }
 case "$*" in
@@ -1600,8 +1604,17 @@ impl LostReview {
     /// As the coordinator starts one, with handoffs off.
     fn by_coordinator(&self) {
         self.st.store.conn().execute("UPDATE threads SET created_by='cloud-review' WHERE id=?1", [&self.id]).unwrap();
-        crate::orchestration::dispatch::attach(&self.st.store, &self.reviewer(), &json!({"review_of": self.t.id})).ok();
+        crate::orchestration::dispatch::attach(&self.st.store, &self.reviewer(), &json!({"review_of": self.t.id, "routing_fallback": true})).unwrap();
         autopilot::pin_review_head(&self.st, &self.id, &self.head);
+    }
+
+    /// Work with one owner, whose review ends with a bare verdict while its launcher is attached.
+    async fn ends_incomplete(&self, own: bool, word: &str) {
+        crate::projects::delivery::enrol(&self.st.store, &self.t, &json!({"enrol": true})).unwrap();
+        if !own { self.by_coordinator(); }
+        fs::write(self.d.path().join("reply"), format!("Read it all.\\nCOUNCIL_VERDICT: {word} {}", self.head)).unwrap();
+        self.touch("go");
+        eventually("the review to end", || self.reviewer().status == "idle").await;
     }
 
     fn verdicts(&self) -> Vec<bool> {
@@ -1730,4 +1743,62 @@ async fn a_failure_that_comes_in_while_a_pass_is_acted_on_keeps_the_work_open() 
     assert_ne!(l.st.store.thread(&l.t.id).unwrap().status, "done");
     save("two", true);
     assert!(crate::projects::mark_passed_if(&l.st, &sink, &t, &l.head).await.unwrap());
+}
+
+/// Work with one owner. An incomplete cloud report is asked about once, in the reviewer's own task. After
+/// that a failure is kept as it is, and a pass that doesn't say what was checked never counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incomplete_cloud_report_is_asked_about_once() {
+    let checked = r#"COUNCIL_CHECKED: {\"requirement\":\"a\",\"how\":\"b\",\"evidence\":\"c\"}"#;
+    for own in [true, false] {
+        for (first, again, verdicts) in [
+            ("FAIL", "It panics.\\nCOUNCIL_VERDICT: FAIL @".to_string(), vec![false]),
+            ("FAIL", "I said so.".to_string(), vec![false]),
+            ("FAIL", "Fine.\\nCOUNCIL_VERDICT: PASS @".to_string(), vec![false]),
+            ("FAIL", format!("Fine after all.\\n{checked}\\nCOUNCIL_VERDICT: PASS @"), vec![true]),
+            ("PASS", "Fine.\\nCOUNCIL_VERDICT: PASS @".to_string(), vec![]),
+            ("PASS", format!("Fine.\\n{checked}\\nCOUNCIL_VERDICT: PASS @"), vec![true]),
+        ] {
+            let case = format!("own: {own}, {first}, then {again}");
+            let l = lost_review(true).await;
+            l.ends_incomplete(own, first).await;
+            l.touch("finished");
+            fs::write(l.d.path().join("reply"), again.replace('@', &l.head)).unwrap();
+            autopilot::advance(&l.st, &l.sink, &l.id).await;
+            assert!(l.verdicts().is_empty(), "{case}");
+            eventually("the question", || l.asked().len() == 1).await;
+            eventually("the answer", || l.reviewer().status == "idle" && l.waiting().is_none()).await;
+            for _ in 0..3 {
+                autopilot::advance(&l.st, &l.sink, &l.id).await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(l.verdicts(), verdicts, "{case}");
+            assert_eq!(l.asked().len(), 1, "{case}");
+            if verdicts == [false] {
+                let open = crate::projects::delivery::open_ids(&l.st.store, &l.t.id).unwrap();
+                assert_eq!(open, ["F1"], "{case}");
+            }
+            assert!(!verdicts.is_empty() || crate::projects::review_gate(&l.st, &l.t).await.is_err(), "{case}");
+        }
+    }
+}
+
+/// The reviewer's task is gone by the time its failure could be completed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incomplete_failure_outlives_its_reviewer() {
+    for own in [true, false] {
+        let l = lost_review(true).await;
+        l.ends_incomplete(own, "FAIL").await;
+        l.touch("drop");
+        autopilot::advance(&l.st, &l.sink, &l.id).await;
+        eventually("the stream to be lost", || l.reviewer().cloud_monitor.is_some_and(|m| m.disconnected)).await;
+        assert!(l.verdicts().is_empty());
+        for _ in 0..3 {
+            l.quiet(50);
+            l.st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-3000000 WHERE thread_id=?1", [&l.t.id]).unwrap();
+            autopilot::reconcile(&l.st, &l.sink).await;
+        }
+        assert_eq!(l.verdicts(), [false], "own: {own}");
+        assert_eq!(reviewers(&l.st, &l.t).len(), usize::from(own), "nobody takes its place");
+    }
 }

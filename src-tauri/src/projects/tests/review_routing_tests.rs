@@ -1,6 +1,7 @@
 //! The coordinator's reviews when no model has confirmed subscription coverage, which is how every
 //! installation starts: `review_of` asks the router for evidence that nobody has given.
 use super::*;
+use super::cloud_autopilot_tests::CHECKED;
 use std::fs;
 
 /// A pushed Codex cloud worker with both "run on the web" project settings and cloud first on.
@@ -326,7 +327,7 @@ async fn autopilot_reviews_on_claude_when_codex_is_nearly_out() {
     assert!(r.cloud && r.backend == "claude" && r.status == "cloud_pending", "{r:?}");
     autopilot::advance(&st, &st.sink(), &t.id).await;
     assert_eq!(of().len(), 1);
-    commit(&d, r.branch.as_deref().unwrap(), &"8".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(r, 0)));
+    commit(&d, r.branch.as_deref().unwrap(), &"8".repeat(40), &format!("Review\n\n{CHECKED}\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(r, 0)));
     autopilot::advance(&st, &st.sink(), &r.id).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while [&r.id, &t.id].iter().any(|id| st.store.thread(id).unwrap().status != "done") {
@@ -701,7 +702,7 @@ fn council_reviewers(st: &AppState, t: &Thread) -> Vec<Thread> {
 
 /// The tester's report on `head`, handed in as the web session does.
 async fn tested(d: &tempfile::TempDir, st: &Arc<AppState>, r: &Thread, head: &str, word: &str) {
-    commit(d, r.branch.as_deref().unwrap(), &"8".repeat(40), &format!("Review\n\ncargo test: 12 passed\nExtra test: halfway_restart ok\n\n{}\nCOUNCIL_VERDICT: {word} {head}", claude_cloud::done_line(r, 0)));
+    commit(d, r.branch.as_deref().unwrap(), &"8".repeat(40), &format!("Review\n\n{CHECKED}\n\ncargo test: 12 passed\nExtra test: halfway_restart ok\n\n{}\nCOUNCIL_VERDICT: {word} {head}", claude_cloud::done_line(r, 0)));
     autopilot::advance(st, &st.sink(), &r.id).await;
 }
 
