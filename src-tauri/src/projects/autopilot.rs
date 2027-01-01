@@ -227,8 +227,8 @@ pub(super) fn settled(st: &AppState, thread: &str, sha: &str) -> bool {
 }
 
 /// The worker's newest timeline entry of this kind.
-pub(super) fn newest(st: &AppState, thread: &str, kind: &str) -> Result<Option<String>> {
-    Ok(st.store.items(thread, None)?.into_iter().rev().find(|i| i.kind == kind).map(|i| i.id))
+pub(super) fn newest(st: &AppState, thread: &str, kind: &'static str) -> Result<Option<String>> {
+    Ok(st.store.newest_of(thread, kind)?.map(|i| i.id))
 }
 
 /// What a commit is judged by: its reviews and the user's decisions on its visuals.
@@ -237,7 +237,7 @@ const EVIDENCE: [&str; 2] = ["review", "signoff"];
 /// This commit lost its evidence of `kind`, until there is a newer entry of that kind: the verdict
 /// that turned it down may not have been recorded. Kept apart from `settle`: a commit cleared by
 /// somebody else in the meantime is no reason to take its label off.
-pub(super) fn turn_down(st: &AppState, thread: &str, sha: &str, kind: &str) {
+pub(super) fn turn_down(st: &AppState, thread: &str, sha: &str, kind: &'static str) {
     let entry = newest(st, thread, kind).ok().flatten();
     let c = st.store.conn();
     let _ = init(&c);
@@ -387,7 +387,7 @@ pub(crate) async fn passed(st: &AppState, t: &Thread) -> Result<bool> {
     } else {
         super::current_head(st, t).await?
     };
-    let items = st.store.items(&t.id, None)?;
+    let items = st.store.items_of(&t.id, "review")?;
     let last = items.iter().rev().find_map(|i| verdicts(std::slice::from_ref(i)).pop().filter(|v| v.sha == head).map(|v| (i.created_at, v.passed)));
     let Some((at, true)) = last else { return Ok(false) };
     if split_review::due(st, t, &head).is_some() {
@@ -410,7 +410,14 @@ pub(super) fn failed_at(item: &Item, head: &str) -> bool {
 
 /// Every verdict on this worker that still stands, oldest first.
 pub(super) fn verdicts_of(st: &AppState, t: &Thread) -> Result<Vec<Verdict>> {
-    Ok(verdicts(&st.store.items(&t.id, None)?))
+    Ok(verdicts(&st.store.items_of(&t.id, "review")?))
+}
+
+/// Its reviews and its last message: all of a timeline that says how its work stands.
+fn review_state(st: &AppState, t: &Thread) -> Result<Vec<Item>> {
+    let mut items = st.store.items_of(&t.id, "review")?;
+    items.extend(st.store.newest_of(&t.id, "assistant")?);
+    Ok(items)
 }
 
 fn verdicts(items: &[Item]) -> Vec<Verdict> {
@@ -1093,7 +1100,7 @@ async fn cloud_facts(st: &AppState, t: &Thread) -> Result<Facts> {
 }
 
 fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, dirty: bool) -> Result<Facts> {
-    let items = st.store.items(&t.id, None)?;
+    let items = review_state(st, t)?;
     let now = now_ms();
     let done = history(st, &t.id)?;
     // A reviewer launch cut off by an exit is neither started nor running: leave it out so the
@@ -1819,7 +1826,7 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
 /// earlier. A slot whose reviewer isn't recorded yet is the caller's own.
 pub(super) fn still_owed(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
     let now = now_ms();
-    let given = verdicts(&st.store.items(&t.id, None)?);
+    let given = verdicts(&st.store.items_of(&t.id, "review")?);
     let done = history(st, &t.id)?;
     let mut latest = std::collections::HashMap::new();
     for v in given.iter().filter(|v| v.sha == head) {
@@ -1930,7 +1937,7 @@ pub(crate) fn needless_review(st: &AppState, t: &Thread, head: &str) -> Result<O
     if delivery::part(&st.store, &t.id)?.is_some() {
         return Ok(Some("it is a part of another thread's deliverable, which is reviewed as a whole".into()));
     }
-    let items = st.store.items(&t.id, None)?;
+    let items = review_state(st, t)?;
     // A finished worker (an older pull request, say) can't hand anything in any more.
     if t.status != "done" && !super::claude_cloud::applies(t) && !delivery::is_ready(&st.store, t, &items, head)? {
         return Ok(Some("its author hasn't handed this commit in. Call ready_for_review with its id if the work is finished".into()));
@@ -1967,7 +1974,7 @@ fn counted(st: &AppState, t: &Thread, head: &str, verdicts: &[Verdict]) -> usize
 
 /// Every review this commit needs is in and passed, and no reviewer's latest word on it is a failure.
 pub(crate) fn fully_passed(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
-    let given = verdicts(&st.store.items(&t.id, None)?);
+    let given = verdicts(&st.store.items_of(&t.id, "review")?);
     let failed = given.iter().enumerate().any(|(i, v)| v.sha == head && !v.passed && !given[i + 1..].iter().any(|n| n.sha == head && n.by_thread == v.by_thread));
     Ok(!failed && counted(st, t, head, &given) >= required(st, t, head))
 }
@@ -2018,7 +2025,7 @@ pub(crate) fn stale_review(st: &AppState, r: &Thread) -> Result<Option<&'static 
         return Ok(Some("the work it was to review was removed"));
     }
     let t = st.store.thread(&target)?;
-    let given = verdicts(&st.store.items(&t.id, None)?);
+    let given = verdicts(&st.store.items_of(&t.id, "review")?);
     // Critical work gets every verdict it needs, also after the first one failed it: its owner then has
     // all the findings at once, and both accounts have read all of it.
     let answered: std::collections::HashSet<&str> = given.iter().filter(|v| v.sha == sha).map(|v| v.by_account.as_deref().unwrap_or(&v.by_thread)).collect();
@@ -2113,7 +2120,7 @@ fn over(st: &AppState, t: &Thread, sha: &str) -> Result<bool> {
         return Ok(false);
     }
     Ok(super::auto_publish::held(st, &t.id).is_some() || !asked_reviews(st, t, sha)?.iter().any(|r| r.created_by != ORIGIN)
-        || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == sha))
+        || verdicts(&st.store.items_of(&t.id, "review")?).iter().any(|v| v.sha == sha))
 }
 
 /// The cloud reviews that the coordinator started of this commit.
@@ -2209,7 +2216,7 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
     let gave_up = done.iter().find(|c| c.action == lost_step(&r.id)).map(|c| c.created_at);
     // Council then said that it can't start another one. Not over and over.
     let refused = gave_up.is_some_and(|at| done.iter().any(|c| c.action == "escalate" && c.created_at >= at));
-    if refused || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == head) || is_blocked(st, &t.id, &r.id)
+    if refused || verdicts(&st.store.items_of(&t.id, "review")?).iter().any(|v| v.sha == head) || is_blocked(st, &t.id, &r.id)
         || over(st, &t, &head)? || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
         || super::current_head(st, &t).await? != head
     {
@@ -2428,7 +2435,7 @@ pub(crate) fn continues_after_drop(st: &AppState, t: &Thread) -> bool {
 /// failed thread apply instead.
 async fn reconnect(st: &Arc<AppState>, sink: &Sink, t: &Thread, failed_at: i64) -> Result<bool> {
     if let Some(target) = review_target(st, t) {
-        let answered = verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == t.id) || is_blocked(st, &target, &t.id);
+        let answered = verdicts(&st.store.items_of(&target, "review")?).iter().any(|v| v.by_thread == t.id) || is_blocked(st, &target, &t.id);
         if answered || superseded(st, t, &target).await? {
             return Ok(false);
         }
@@ -2703,7 +2710,7 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
         return Ok(());
     }
     let Some(target) = review_target(st, r).or_else(|| cloud_reviewer_target(st, r)) else { return Ok(()) };
-    let answered = verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, &target, &r.id);
+    let answered = verdicts(&st.store.items_of(&target, "review")?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, &target, &r.id);
     let t = st.store.thread(&target)?;
     let started = history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha).unwrap_or_default();
     if answered || over(st, &t, &started)? || superseded(st, r, &target).await? {
@@ -3545,7 +3552,7 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
     }
     // The reviewer's newest message. An older verdict read again is harmless: each verdict for a
     // commit is recorded once.
-    let Some(last) = st.store.items(&r.id, None)?.into_iter().rev().find(|i| i.kind == "assistant") else { return Ok(()) };
+    let Some(last) = st.store.newest_of(&r.id, "assistant")? else { return Ok(()) };
     let Some((outcome, sha)) = super::cloud::parse_verdict(&last.text) else { return Ok(()) };
     let items = st.store.items(target, None)?;
     if verdicts(&items).iter().any(|v| v.by_thread == r.id && v.sha == sha) {
@@ -3672,7 +3679,7 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     if !super::same_turn(st, r)? {
         return Ok(());
     }
-    let answered = verdicts(&st.store.items(target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id);
+    let answered = verdicts(&st.store.items_of(target, "review")?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id);
     if answered {
         if super::mark_done_if(st, sink, r).await? && r.created_by == ORIGIN {
             Box::pin(advance(st, sink, target)).await;

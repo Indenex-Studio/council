@@ -251,6 +251,34 @@ fn a_saved_stream_is_counted_on_from_the_last_read() {
     assert_eq!(state(), None);
 }
 
+/// Passes that run every 30 seconds ask about every worker with a pull request or a review.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_over_all_workers_reads_no_whole_timeline() {
+    let b = big(&Shape { codex: 0, queued: 0, worktrees: 3, gone: 2, other: 0, ..SMALL });
+    let sha = "a".repeat(40);
+    for t in b.st.store.threads(None).unwrap() {
+        b.st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/o/r/pull/'||number WHERE id=?1", [&t.id]).unwrap();
+        let data = json!({"commit": sha, "expected_sha": sha, "passed": true, "by_thread": "r", "by_account": "a", "branch": t.branch});
+        b.st.store.add_item(&t.id, "review", "R", "fine", Some(&data), Some("passed"), None).unwrap();
+        b.st.store.add_item(&t.id, "signoff", "You", "", None, Some("approved"), None).unwrap();
+        b.st.store.add_item(&t.id, "assistant", "W", "done", None, None, None).unwrap();
+    }
+    {
+        let mut s = b.st.settings.write().unwrap();
+        (s.github_enabled, s.github_confirm_writes) = (true, true);
+    }
+    let sink = b.st.sink();
+    let whole = || b.st.store.whole.swap(0, std::sync::atomic::Ordering::Relaxed);
+    whole();
+    clear_sweep::run(&b.st, &sink).await;
+    auto_publish::run(&b.st, &sink).await;
+    assert_eq!(whole(), 0);
+    let t = b.st.store.threads(None).unwrap().remove(0);
+    let (evidence, commit) = clear_sweep::reviewed(&b.st, &t).unwrap();
+    let id = |kind| b.st.store.items(&t.id, None).unwrap().into_iter().find(|i| i.kind == kind).unwrap().id;
+    assert_eq!((evidence, commit), (format!("{}:{}", id("review"), id("signoff")), sha));
+}
+
 /// `cargo test --lib worker_list_tests::measure -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement, not a check"]

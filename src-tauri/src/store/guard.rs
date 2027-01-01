@@ -119,6 +119,9 @@ impl Store {
                 _ => anyhow::Error::new(e).context("locking the database"),
             });
         }
+        // The list of workers alone is over 10 MB in a large database, and it is read over and over.
+        // With SQLite's own 2 MB every one of those reads goes to the disk again.
+        conn.pragma_update(None, "cache_size", -32 * 1024)?;
         let mut store = Self::init(conn)?;
         // SQLite follows a link and keeps the log beside the real file.
         let db = path.canonicalize().context("finding the database")?;

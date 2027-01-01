@@ -189,6 +189,6 @@ pub(super) fn since(steps: &[autopilot::Claimed]) -> Option<i64> {
 /// was asked for since.
 pub(super) fn unanswered(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
     let Some(at) = since(&autopilot::history(st, &t.id)?) else { return Ok(false) };
-    Ok(!st.store.items(&t.id, None)?.iter().any(|i| i.kind == "review" && i.created_at > at
+    Ok(!st.store.items_of(&t.id, "review")?.iter().any(|i| i.kind == "review" && i.created_at > at
         && i.data.as_ref().is_some_and(|d| d["commit"] == head)))
 }

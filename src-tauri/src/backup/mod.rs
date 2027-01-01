@@ -126,6 +126,9 @@ fn state_file(p: &Paths) -> PathBuf {
 fn scan_file(p: &Paths) -> PathBuf {
     dir(p).join("log-lines.json")
 }
+fn items_file(p: &Paths) -> PathBuf {
+    dir(p).join("items.json")
+}
 fn pending_dir(p: &Paths) -> PathBuf {
     p.data.join("restore-pending")
 }
@@ -494,15 +497,14 @@ fn export(st: &AppState, d: &Path) -> Result<Exported> {
     let mut m = Mirror { root: d.into(), ..Default::default() };
     let include_media = st.settings().backup_media;
 
-    // Go through the workers' raw output a little at a time, so that Council can go on meanwhile.
-    let mut scan = archive::LogScan::load(&scan_file(&st.paths));
-    while scan.step(&st.store.conn(), 500)? {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let changes = st.store.change_count();
-    let (contents, db_bytes) = archive::write(&st.store.conn(), &mut scan, &device_name(&st.settings()), d, &mut m.kept)?;
+    let (mut scan, mut items) = (archive::LogScan::load(&scan_file(&st.paths)), archive::Items::load(&items_file(&st.paths)));
+    let archive::Done { contents, bytes: db_bytes, changes } = archive::write(&st.store, &mut scan, &mut items, &device_name(&st.settings()), d, &mut m.kept)?;
     let _ = crate::paths::private_dir(&dir(&st.paths));
     scan.save(&scan_file(&st.paths));
+    // Without it the next backup only takes longer.
+    if let Err(e) = items.save(&items_file(&st.paths)) {
+        eprintln!("council: couldn't save what the backup holds: {e:#}");
+    }
 
     fs::write(d.join("settings.toml"), toml::to_string_pretty(&redacted_settings(&st.settings()))?)?;
     m.kept.insert("settings.toml".into());
@@ -930,7 +932,9 @@ const ONLY_COPY: &str = ".only-copy";
 
 fn swap(paths: &Paths, pending: &Path, keep: &Path, moves: &mut Moves) -> Result<()> {
     let is_sync = pending.join(".sync").exists();
+    // Both are about the database that goes.
     let _ = fs::remove_file(scan_file(paths));
+    let _ = fs::remove_file(items_file(paths));
     // Defaults when there are none yet (a new computer); None when the file here can't be read.
     let old_settings = Settings::load(&paths.settings_file()).ok();
     if !pending.join(MOVED).exists() {

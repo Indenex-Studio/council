@@ -31,12 +31,12 @@ const OVERDUE_MS: i64 = 10 * 60_000;
 
 /// The worker's latest evidence, and the commit of its latest review.
 pub(super) fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
-    let items = st.store.items(&t.id, None)?;
-    let review = items.iter().rev().find(|i| i.kind == "review");
-    let sha = review.and_then(|i| i.data.as_ref()).and_then(|d| d["commit"].as_str()).unwrap_or_default();
-    let signoff = items.iter().rev().find(|i| i.kind == "signoff");
-    let id = |i: Option<&Item>| i.map(|i| i.id.clone()).unwrap_or_default();
-    Ok((format!("{}:{}", id(review), id(signoff)), sha.to_owned()))
+    // Asked about every worker on each pass, so never from the whole timeline.
+    let review = st.store.newest_of(&t.id, "review")?;
+    let sha = review.as_ref().and_then(|i| i.data.as_ref()).and_then(|d| d["commit"].as_str()).unwrap_or_default();
+    let signoff = st.store.newest_of(&t.id, "signoff")?;
+    let id = |i: &Option<Item>| i.as_ref().map(|i| i.id.clone()).unwrap_or_default();
+    Ok((format!("{}:{}", id(&review), id(&signoff)), sha.to_owned()))
 }
 
 /// A worker that was asked for more after its latest review is about to replace that commit, or has

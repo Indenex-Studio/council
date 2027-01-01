@@ -727,10 +727,9 @@ pub fn critical_verdicts(store: &Store, t: &Thread, head: &str) -> Result<()> {
     let mut threads = std::collections::HashSet::new();
     let mut passes = 0;
     for item in store
-        .items(&t.id, None)?
+        .items_of(&t.id, "review")?
         .into_iter()
         .rev()
-        .filter(|i| i.kind == "review")
     {
         let d = item.data.unwrap_or_default();
         // It came after the branch had left its commit, so it says nothing about a rewind.

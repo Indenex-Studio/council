@@ -1,5 +1,4 @@
 use super::*;
-use crate::store::Store;
 
 /// A database with something of everything a backup has to bring back.
 pub(crate) fn filled(path: &Path, workers: i64, items_each: i64) -> Store {
@@ -51,8 +50,8 @@ fn dump(c: &Connection) -> BTreeMap<String, Vec<String>> {
 
 fn export(s: &Store, d: &Path) -> (HashSet<PathBuf>, Contents) {
     let mut kept = HashSet::new();
-    let (contents, _) = write(&s.conn(), &mut LogScan::default(), "desk", d, &mut kept).unwrap();
-    (kept, contents)
+    let done = write(s, &mut LogScan::default(), &mut Items::default(), "desk", d, &mut kept).unwrap();
+    (kept, done.contents)
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -116,7 +115,7 @@ fn raw_output_stays_out_whatever_its_size() {
     let d = t.path().join("backup");
     fs::create_dir_all(&d).unwrap();
     let mut kept = HashSet::new();
-    let (_, bytes) = write(&s.conn(), &mut LogScan::default(), "desk", &d, &mut kept).unwrap();
+    let bytes = write(&s, &mut LogScan::default(), &mut Items::default(), "desk", &d, &mut kept).unwrap().bytes;
     assert!(bytes < 2_000_000, "{bytes}");
     assemble(&d).unwrap();
     let back = Store::open(&d.join("council.db")).unwrap();
@@ -206,4 +205,185 @@ fn raw_lines_are_scanned_once() {
     let other = filled(&t.path().join("other.db"), 1, 2);
     while scan.step(&other.conn(), 5).unwrap() {}
     assert_eq!((scan.upto, scan.keep.len()), (4, 1));
+}
+
+/// Bytes this process has asked the disk or its cache for.
+fn bytes_read() -> u64 {
+    fs::read_to_string("/proc/self/io").unwrap().lines().find_map(|l| l.strip_prefix("rchar: ")).unwrap().parse().unwrap()
+}
+
+/// `cargo test --lib archive::tests::measure -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure() {
+    let t = tempfile::tempdir().unwrap();
+    let s = Store::open(&t.path().join("live.db")).unwrap();
+    s.conn().execute_batch(
+        "PRAGMA foreign_keys=OFF; BEGIN;
+         INSERT INTO projects(id,name,created_at) VALUES('p','Project',1);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
+           INSERT INTO threads(id,project_id,title,task,backend,profile,status,session_id,created_by,cloud,cloud_phase,generation,started_at)
+           SELECT 'worker-with-a-long-id-like-a-uuid-'||i,'p','Worker '||i,hex(randomblob(1700)),'codex','edit_in_worktree','done','s'||i,'user',i%6=0,'sent',1,1 FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200000)
+           INSERT INTO thread_items(id,thread_id,kind,text,data,created_at)
+           SELECT 'item-with-a-long-id-like-a-uuid-'||i,'worker-with-a-long-id-like-a-uuid-'||(1+i/100),CASE i%4 WHEN 0 THEN 'assistant' WHEN 1 THEN 'system' ELSE 'tool' END,hex(randomblob(300)),json_object('x',hex(randomblob(800))),i FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000000)
+           INSERT INTO events(owner_kind,owner_id,seq,ts,raw) SELECT 'thread','worker-with-a-long-id-like-a-uuid-'||(1+i%2000),1+i/2000,1,
+             CASE WHEN i<2000 THEN json_object('type','thread.started','thread_id','s'||(1+i%2000)) ELSE json_object('type','item.completed','x',hex(randomblob(500))) END FROM n;
+         COMMIT; PRAGMA foreign_keys=ON;").unwrap();
+    let time = |what: &str, f: &mut dyn FnMut()| {
+        let (at, before) = (std::time::Instant::now(), bytes_read());
+        f();
+        eprintln!("{what:<40} {:>8.3} s {:>10.1} MB read", at.elapsed().as_secs_f64(), (bytes_read() - before) as f64 / 1e6);
+    };
+    for _ in 0..3 { time("Store::threads", &mut || { s.threads(None).unwrap(); }); }
+    time("count(*) events", &mut || { s.conn().query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0)).unwrap(); });
+    let d = t.path().join("backup");
+    fs::create_dir_all(&d).unwrap();
+    let mut scan = LogScan::default();
+    time("scan the raw lines", &mut || while scan.step(&s.conn(), 500).unwrap() {});
+    let mut items = Items::default();
+    for what in ["first backup", "nothing changed", "a few changes"] {
+        let (done, longest) = (std::sync::atomic::AtomicBool::new(false), std::sync::Mutex::new(std::time::Duration::ZERO));
+        // How long somebody else waits for the database meanwhile.
+        std::thread::scope(|scope| {
+            scope.spawn(|| while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let at = std::time::Instant::now();
+                drop(s.conn());
+                let mut l = longest.lock().unwrap();
+                *l = at.elapsed().max(*l);
+                drop(l);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            });
+            time(what, &mut || { write(&s, &mut scan, &mut items, "desk", &d, &mut HashSet::new()).unwrap(); });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        eprintln!("{:<40} {:>8.3} s", "  longest wait for the database", longest.lock().unwrap().as_secs_f64());
+        s.conn().execute("INSERT INTO thread_items(id,thread_id,kind,text,created_at) VALUES(?1,'worker-with-a-long-id-like-a-uuid-1','user','one more',5)", [what]).unwrap();
+    }
+}
+
+fn copies(t: &Path, d: &Path, n: &mut i32) -> BTreeMap<String, Vec<String>> {
+    *n += 1;
+    let to = t.join(format!("restored{n}"));
+    copy_dir(d, &to);
+    assemble(&to).unwrap();
+    dump(&Connection::open(to.join("council.db")).unwrap())
+}
+
+/// The sum over the conversations is the ordinary SHA-256 that every Council since 0.12.0 checks.
+#[test]
+fn the_sum_is_sha_256_wherever_it_is_cut() {
+    let data: Vec<u8> = (0..1000u32).map(|i| (i * 7) as u8).collect();
+    for len in [0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 1000] {
+        for step in [1, 7, 64, 100, 1000] {
+            let mut sum = Sum::default();
+            for part in data[..len].chunks(step) {
+                sum.update(part);
+                sum = serde_json::from_slice(&serde_json::to_vec(&sum).unwrap()).unwrap();
+            }
+            assert_eq!(sum.hex(), format!("{:x}", Sha256::digest(&data[..len])), "{len} by {step}");
+        }
+    }
+}
+
+/// Backup after backup with the same notes, as the app does it: each one restores to what the database held.
+#[test]
+fn a_backup_that_reads_only_what_changed_is_as_complete() {
+    let t = tempfile::tempdir().unwrap();
+    let s = filled(&t.path().join("live.db"), 5, 2000);
+    let (d, notes) = (t.path().join("backup"), t.path().join("items.json"));
+    fs::create_dir_all(&d).unwrap();
+    let mut scan = LogScan::default();
+    let mut n = 0;
+    let mut backup = |read: &[i64]| {
+        let mut items = Items::load(&notes);
+        items.check(&d);
+        let due: Vec<i64> = items.changed(&s.conn()).unwrap().into_iter().map(|b| b.0).collect();
+        assert_eq!(due, read);
+        let mut kept = HashSet::new();
+        write(&s, &mut scan, &mut items, "desk", &d, &mut kept).unwrap();
+        items.save(&notes).unwrap();
+        for f in sorted(&d.join("db/items")).unwrap() {
+            if !kept.contains(f.strip_prefix(&d).unwrap()) {
+                fs::remove_file(f).unwrap();
+            }
+        }
+        assert_eq!(copies(t.path(), &d, &mut n), dump(&s.conn()));
+    };
+    let sql = |q: &str| { s.conn().execute_batch(q).unwrap(); };
+    backup(&[0, 1, 2, 3, 4, 5]);
+    backup(&[]);
+    sql("INSERT INTO thread_items(id,thread_id,kind,text,created_at) VALUES('new','t1','user','one more',5)");
+    s.add_events("thread", "t2", &["{\"type\":\"turn.completed\"}".into()]).unwrap();
+    backup(&[5]);
+    sql("UPDATE thread_items SET text='edited' WHERE id='i2500'; DELETE FROM thread_items WHERE id='i6500'");
+    backup(&[1, 3]);
+    // A worker goes, with a whole block of its own.
+    sql("DELETE FROM events WHERE owner_id='t2'; DELETE FROM threads WHERE id='t2'; DELETE FROM thread_items WHERE rowid>=4000 AND rowid<6000");
+    backup(&[1, 2]);
+    // Files that aren't as they were written, as after a power cut.
+    fs::write(d.join("db/items/0000003.000"), "").unwrap();
+    fs::remove_file(d.join("db/items/0000000.000")).unwrap();
+    backup(&[0, 3]);
+    // Unreadable notes, and none.
+    fs::write(&notes, "{\"1\":").unwrap();
+    backup(&[0, 1, 2, 3, 4, 5]);
+    fs::remove_file(&notes).unwrap();
+    backup(&[0, 1, 2, 3, 4, 5]);
+    // A change that no stamp tells of: the number of entries gives it away.
+    sql("DROP TRIGGER item_blocks_delete; DELETE FROM thread_items WHERE id='i3000'");
+    backup(&[]);
+}
+
+/// Council goes on while a backup is made, and what the backup shows is still one moment.
+#[test]
+fn a_backup_made_during_work_shows_one_moment() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let t = tempfile::tempdir().unwrap();
+    let s = filled(&t.path().join("live.db"), 5, 2000);
+    let d = t.path().join("backup");
+    fs::create_dir_all(&d).unwrap();
+    s.conn().execute_batch("INSERT INTO meta(key,value) VALUES('tick','0')").unwrap();
+    let done = AtomicBool::new(false);
+    let (mut items, mut scan) = (Items::default(), LogScan::default());
+    /// Also ends the writer when the test fails, or the test would wait for it forever.
+    struct End<'a>(&'a AtomicBool);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    std::thread::scope(|scope| {
+        let _end = End(&done);
+        scope.spawn(|| {
+            let mut i = 0;
+            while !done.load(Ordering::Relaxed) {
+                i += 1;
+                // One step changes an old entry, a new one, a raw line and another table together.
+                let c = s.conn();
+                c.execute_batch(&format!(
+                    "BEGIN; UPDATE meta SET value='{i}' WHERE key='tick'; UPDATE thread_items SET text='tick {i}' WHERE id='i{}';
+                     UPDATE thread_items SET text='tick {i}' WHERE id='i9000';
+                     INSERT INTO thread_items(id,thread_id,kind,text,created_at) VALUES('w{i}','t1','user','tick {i}',5);
+                     INSERT INTO events(owner_kind,owner_id,seq,ts,raw) VALUES('thread','t3',{i}+10,1,'{{\"tick\":{i}}}'); COMMIT;", 10 + i % 5000)).unwrap();
+                drop(c);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        for n in 0..8 {
+            let mut kept = HashSet::new();
+            write(&s, &mut scan, &mut items, "desk", &d, &mut kept).unwrap();
+            let to = t.path().join(format!("restored{n}"));
+            copy_dir(&d, &to);
+            assemble(&to).unwrap();
+            let c = Connection::open(to.join("council.db")).unwrap();
+            let one = |sql: &str| c.query_row(&format!("SELECT CAST(({sql}) AS TEXT)"), [], |r| r.get::<_, String>(0)).unwrap();
+            let tick = one("SELECT value FROM meta WHERE key='tick'");
+            assert_ne!(tick, "0");
+            assert_eq!(one("SELECT count(*) FROM thread_items WHERE id LIKE 'w%'"), tick);
+            assert_eq!(one("SELECT text FROM thread_items WHERE id='i9000'"), format!("tick {tick}"));
+            assert_eq!(one("SELECT json_extract(raw,'$.tick') FROM events WHERE owner_id='t3' ORDER BY seq DESC LIMIT 1"), tick);
+        }
+    });
 }
