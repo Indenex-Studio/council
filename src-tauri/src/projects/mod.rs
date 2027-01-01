@@ -810,13 +810,22 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     // Recorded before anything can go wrong with the launch, which may leave the thread behind.
     let hold = options.as_object_mut().and_then(|o| o.remove("hold_pr"));
     let record = options.as_object_mut().and_then(|o| o.remove("delivery"));
-    let thread=prepare_thread(&st,&n,options)?;
-    if let Some(record) = &record {
-        if let Err(e) = delivery::enrol(&st.store, &thread, record) {
-            st.store.delete_thread(&thread.id)?;
-            return Err(e);
+    let thread = {
+        let round = record.as_ref().map(|r| &r["review"]).filter(|r| r.is_object());
+        // Nothing in here waits for anything outside Council.
+        let _starting = round.map(|_| autopilot::starting());
+        if let Some(round) = round {
+            autopilot::check_owed(&st, &n.created_by, round)?;
         }
-    }
+        let thread = prepare_thread(&st, &n, options)?;
+        if let Some(record) = &record {
+            if let Err(e) = delivery::enrol(&st.store, &thread, record) {
+                st.store.delete_thread(&thread.id)?;
+                return Err(e);
+            }
+        }
+        thread
+    };
     if let Some(why) = hold.as_ref().and_then(|w| w.as_str()) {
         if let Err(e) = auto_publish::set_aside(&st, &thread.id, why) {
             st.store.delete_thread(&thread.id)?;

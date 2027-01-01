@@ -512,8 +512,13 @@ impl Facts {
     /// Reviews of this head that may still give a verdict.
     fn outstanding(&self) -> usize {
         let answered = self.latest().len().saturating_sub(self.answered_elsewhere);
-        self.reviewers.saturating_sub(answered + self.silent_reviewers + self.blocked_reviewers.len()).max(self.unknown_reviewers) + self.asked
+        outstanding(self.reviewers, answered, self.silent_reviewers, self.blocked_reviewers.len(), self.unknown_reviewers) + self.asked
     }
+}
+
+/// How many of Council's own `started` reviewers may still give a verdict.
+fn outstanding(started: usize, answered: usize, silent: usize, blocked: usize, unknown: usize) -> usize {
+    started.saturating_sub(answered + silent + blocked).max(unknown)
 }
 
 pub(crate) fn decide(f: &Facts) -> Step {
@@ -1095,34 +1100,8 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     // next pass takes its claim over.
     let reviews: Vec<&Claimed> = done.iter().filter(|c| c.sha == head && c.action.starts_with("review:") && c.live(now)).collect();
     let verdicts = verdicts(&items);
-    let blocked: Vec<(&str, String)> = done
-        .iter()
-        .filter(|c| c.sha == head)
-        .filter_map(|c| Some((c.action.strip_prefix(BLOCKED)?, c.detail.clone().unwrap_or_default())))
-        .filter(|(id, _)| !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
-        .collect();
-    let unanswered: Vec<(Option<Thread>, i64)> = reviews
-        .iter()
-        .filter_map(|c| c.detail.as_deref().map(|id| (id, c.created_at)))
-        .filter(|(id, _)| !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
-        .filter(|(id, _)| !blocked.iter().any(|(b, _)| b == id))
-        .map(|(id, at)| (st.store.thread(id).ok(), at))
-        .collect();
-    // One that Council gave up on is no longer waited for, unless its task answers again.
-    let given_up = |r: &Thread| done.iter().any(|c| c.sha == head && c.action == lost_step(&r.id));
-    let unknown_reviewers = unanswered.iter().filter(|(r, _)| r.as_ref().is_some_and(|r| review_unknown(st, r) && !given_up(r))).count();
-    let silent_reviewers = unanswered
-        .iter()
-        .filter(|(r, at)| match r {
-            Some(r) if review_unknown(st, r) => given_up(r),
-            // Council continues it once the connection is back (see `reconnect`).
-            Some(r) if reconnects(st, r) => false,
-            // Cut off by its account's limit: another account takes the review now.
-            Some(r) => matches!(r.status.as_str(), "done" | "failed" | "usage_limit")
-                || (!matches!(r.status.as_str(), "working" | "starting" | "idle" | "queued" | "stopped" | "cloud_pending") && *at < now - STUCK_REVIEWER_MS),
-            None => true,
-        })
-        .count();
+    let blocked = blocked_reviews(&head, &done, &verdicts);
+    let (silent_reviewers, unknown_reviewers) = without_verdict(st, &head, &done, &reviews, &verdicts, &blocked, now);
     let owned = delivery::enrolled(&st.store, &t.id)?;
     // A web session's head counts as finished only through its own finish line (`claude_facts`).
     let ready = owned && idle && !head.is_empty() && (super::claude_cloud::applies(t) || delivery::is_ready(&st.store, t, &items, &head)?);
@@ -1167,6 +1146,46 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         part: owned && delivery::part(&st.store, &t.id)?.is_some(),
         asked,
     })
+}
+
+/// The reviewers of `head` whose environment couldn't run the required checks, with what they said.
+fn blocked_reviews<'a>(head: &str, done: &'a [Claimed], verdicts: &[Verdict]) -> Vec<(&'a str, String)> {
+    done
+        .iter()
+        .filter(|c| c.sha == head)
+        .filter_map(|c| Some((c.action.strip_prefix(BLOCKED)?, c.detail.clone().unwrap_or_default())))
+        .filter(|(id, _)| !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
+        .collect()
+}
+
+/// Of Council's own `reviews` of `head` without a verdict: how many are over, and of how many the
+/// outcome is unknown.
+fn without_verdict(st: &AppState, head: &str, done: &[Claimed], reviews: &[&Claimed], verdicts: &[Verdict], blocked: &[(&str, String)], now: i64) -> (usize, usize) {
+    let unanswered: Vec<(Option<Thread>, i64)> = reviews
+        .iter()
+        .filter_map(|c| c.detail.as_deref().map(|id| (id, c.created_at)))
+        .filter(|(id, _)| !verdicts.iter().any(|v| v.by_thread == *id && v.sha == *head))
+        .filter(|(id, _)| !blocked.iter().any(|(b, _)| b == id))
+        .map(|(id, at)| (st.store.thread(id).ok(), at))
+        .collect();
+    // One that Council gave up on is no longer waited for, unless its task answers again.
+    let given_up = |r: &Thread| done.iter().any(|c| c.sha == *head && c.action == lost_step(&r.id));
+    let unknown_reviewers = unanswered.iter().filter(|(r, _)| r.as_ref().is_some_and(|r| review_unknown(st, r) && !given_up(r))).count();
+    let silent_reviewers = unanswered
+        .iter()
+        .filter(|(r, at)| match r {
+            Some(r) if review_unknown(st, r) => given_up(r),
+            // Council continues it once the connection is back (see `reconnect`).
+            Some(r) if reconnects(st, r) => false,
+            // It has just been told to go on, by Council or anyone else. Or nobody can say.
+            Some(r) if !r.cloud && !matches!(super::net::last(st, r), Ok(last) if last != super::net::Last::Message) => false,
+            // Cut off by its account's limit: another account takes the review now.
+            Some(r) => matches!(r.status.as_str(), "done" | "failed" | "usage_limit")
+                || (!matches!(r.status.as_str(), "working" | "starting" | "idle" | "queued" | "stopped" | "cloud_pending") && *at < now - STUCK_REVIEWER_MS),
+            None => true,
+        })
+        .count();
+    (silent_reviewers, unknown_reviewers)
 }
 
 /// Reviews of this head that Council didn't start itself, still queued or at work.
@@ -1745,7 +1764,7 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
         }
         // What this pass decided on may be old by now: another pass can have ended the two steps, a
         // verdict can have arrived, or the coordinator can have started its own review meanwhile.
-        if !still_owed(st, t, head, owned && !asked)? {
+        if !still_owed(st, t, head)? {
             release(st, &t.id, head, &action);
             return Ok(());
         }
@@ -1776,6 +1795,14 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
             }
             Err(e) => {
                 release(st, &t.id, head, &action);
+                // Its tester didn't start, so nobody else's review may be discounted. A reviewer that got
+                // on record after all is adopted by the next pass, which marks the commit again.
+                if place == Place::CloudBeforeCodex {
+                    release(st, &t.id, head, split_review::STEP);
+                }
+                if e.is::<NotOwed>() {
+                    return Ok(());
+                }
                 if matches!(place, Place::CloudBeforeCodex | Place::AfterTests(_)) {
                     // A lost connection to GitHub: the next heartbeats try again for a while. After
                     // anything else, that one goes on without the second step.
@@ -1788,17 +1815,64 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
     Ok(())
 }
 
-/// Whether this commit still needs another review, by what is recorded now. The caller holds a review
-/// slot, so no other pass starts one meanwhile. `beside`: a review the coordinator started also counts.
-fn still_owed(st: &AppState, t: &Thread, head: &str, beside: bool) -> Result<bool> {
+/// Whether this commit still needs another review, by what is recorded now rather than what a pass read
+/// earlier. A slot whose reviewer isn't recorded yet is the caller's own.
+pub(super) fn still_owed(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
+    let now = now_ms();
     let given = verdicts(&st.store.items(&t.id, None)?);
+    let done = history(st, &t.id)?;
     let mut latest = std::collections::HashMap::new();
     for v in given.iter().filter(|v| v.sha == head) {
         latest.insert(v.by_thread.as_str(), v.passed);
     }
-    Ok(!latest.values().any(|passed| !passed)
-        && counted(st, t, head, &given) < required(st, t, head)
-        && !(beside && asked_live(st, &t.id, head, &given, &[])? > 0))
+    let started: Vec<&Claimed> = done.iter().filter(|c| c.sha == head && c.action.starts_with("review:") && c.detail.is_some()).collect();
+    let own = |id: &str| started.iter().any(|c| c.detail.as_deref() == Some(id));
+    let blocked: Vec<(&str, String)> = blocked_reviews(head, &done, &given).into_iter().filter(|(id, _)| own(id)).collect();
+    if latest.values().any(|passed| !passed) || !blocked.is_empty() {
+        return Ok(false);
+    }
+    let (silent, unknown) = without_verdict(st, head, &done, &started, &given, &blocked, now);
+    let answered = latest.keys().filter(|id| own(id)).count();
+    let asked = if delivery::enrolled(&st.store, &t.id)? { asked_live(st, &t.id, head, &given, &started)? } else { 0 };
+    let live = outstanding(started.len(), answered, silent, 0, unknown) + asked;
+    // Of two steps only one runs at a time.
+    let need = if split_review::active(st, &t.id, head) && live > 0 { 1 } else { required(st, t, head) };
+    Ok(counted(st, t, head, &given) + live < need)
+}
+
+/// Held from the last look at what a commit still needs until its reviewer is on record, so that no two
+/// starts, by Council or the coordinator, can both go by the same look.
+static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) fn starting() -> std::sync::MutexGuard<'static, ()> {
+    STARTING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// No reviewer was started, because the commit doesn't need one any more.
+#[derive(Debug)]
+pub(super) struct NotOwed(String);
+
+impl std::fmt::Display for NotOwed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotOwed {}
+
+/// The last look before a reviewer is created, under [`starting`]. `round`: what it is started for.
+pub(super) fn check_owed(st: &AppState, created_by: &str, round: &Value) -> Result<()> {
+    let (Some(target), Some(head)) = (round["target"].as_str(), round["sha"].as_str()) else { return Ok(()) };
+    let t = st.store.thread(target)?;
+    let why = if created_by == ORIGIN {
+        (!still_owed(st, &t, head)?).then(|| "the commit doesn't need another review any more".to_string())
+    } else {
+        needless_review(st, &t, head)?
+    };
+    match why {
+        Some(why) => Err(NotOwed(format!("No review was started for thread {}: {why}", t.number)).into()),
+        None => Ok(()),
+    }
 }
 
 /// The slot's reviewer, and that it is the one who tests, in one write: an exit can't leave the first
