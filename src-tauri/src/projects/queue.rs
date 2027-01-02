@@ -146,19 +146,20 @@ pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value
     if let Some(until) = super::cloud_capacity::waits_until(st, t) {
         return because(&format!("Its last launch failed before anything was sent; it tries again in {} min", (until - crate::store::now_ms() + 59_999) / 60_000));
     }
-    if refused(st, t) {
-        return because(REFUSED);
-    }
     // A new Codex cloud task waits for room on its account (see cloud_capacity).
     if let Some(reason) = super::cloud_capacity::hold(st, t) {
         return because(&reason);
     }
-    if spent(st, account) {
+    // Claude refuses its account: that is the reason only once nothing else holds it, because it may end
+    // for it (see leave_refused). Usage doesn't matter then: it has to go to another account anyway.
+    let refused = refused(st, t);
+    if !refused && spent(st, account) {
         return because("Its account is at a usage limit, or its usage can't be read");
     }
+    let ready = || refused.then(|| json!({"reason": REFUSED}));
     match dispatch::snapshot(st, t) {
-        Ok(None) => None,
-        Ok(Some(plan)) if dispatch::check(&plan, t).is_ok() => None,
+        Ok(None) => ready(),
+        Ok(Some(plan)) if dispatch::check(&plan, t).is_ok() => ready(),
         Ok(Some(plan)) => plan["blocked"].as_array().into_iter().flatten().find(|b| b["id"] == t.id).cloned()
             .or_else(|| because("not ready")),
         Err(_) => because("The planner couldn't check it"),
@@ -280,7 +281,7 @@ async fn start_ready(st: &Arc<AppState>, sink: &Sink, heartbeat: bool, launch: &
                     }
                 }
             }
-            // Nothing else holds it, so that a paused project or a sign-in that fixes it is waited for.
+            // Only when nothing else holds it: other work it needs, a paused project or a sign-in comes first.
             if refused(st, &t) && waiting_for(st, &t).is_some_and(|w| w["reason"] == REFUSED) {
                 let moved = match leave_refused(st, sink, &t) {
                     Ok(moved) => moved,

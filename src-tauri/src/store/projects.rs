@@ -2545,6 +2545,29 @@ impl Store {
         Ok(())
     }
 
+    /// Claude turned this launch down before it made a session, so it may be asked again. The worker's
+    /// first launch pins its commit anew (`set_thread_cloud`), a takeover keeps its pin.
+    pub(crate) fn take_back_cloud_dispatch(&self, id: &str, takeover: bool) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE threads SET cloud_phase=CASE WHEN ?2 THEN 'configured' ELSE '' END, cloud_env=CASE WHEN ?2 THEN cloud_env END
+             WHERE id=?1 AND backend='claude' AND cloud=1 AND status='starting' AND cloud_phase='sent' AND session_id IS NULL",
+            params![id, takeover],
+        )?;
+        if n != 1 { bail!("Cloud launch no longer owns this thread"); }
+        Ok(())
+    }
+
+    /// Claude may not accept a checkout of this repository that lacks most files: until `until` (unix ms),
+    /// launches download it whole.
+    pub(crate) fn set_whole_checkout(&self, repo: &str, until: i64) -> Result<()> {
+        self.conn().execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('whole-checkout:' || lower(?1), ?2)", params![repo, until.to_string()])?;
+        Ok(())
+    }
+
+    pub(crate) fn whole_checkout(&self, repo: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='whole-checkout:' || lower(?1) AND CAST(value AS INTEGER)>?2)", params![repo, now_ms()], |r| r.get(0))?)
+    }
+
     pub fn set_thread_visual(&self, id: &str, visual: bool) -> Result<()> {
         self.conn().execute("UPDATE threads SET visual = ?1 WHERE id = ?2", params![visual, id])?;
         Ok(())

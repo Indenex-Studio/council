@@ -1395,3 +1395,17 @@ async fn queued_workers_leave_a_refused_account() {
         assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), if other { 3 } else { 1 });
     }
 }
+
+/// A worker that waits for other work couldn't start yet, so a refusal meanwhile doesn't end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_does_not_end_a_worker_that_waits_for_other_work() {
+    let (_d, st, t, _head) = two_steps().await;
+    let first = account(&st, BackendKind::Claude);
+    let (w, _) = spawn(&st, &t, json!({"title":"Later","task":"Do it after","backend":"claude","cloud":true,"files":["zz"],"dependencies":[t.id]})).await.unwrap();
+    crate::orchestration::web_refusal::record(&st.store, &first.id, 429).unwrap();
+    for _ in 0..2 { queue::catch_up(&st, &st.sink()).await; }
+    let now = st.store.thread(&w.id).unwrap();
+    assert_eq!((now.status.as_str(), now.error), ("queued", None));
+    let why = queue::waiting_for(&st, &w).unwrap();
+    assert!(!why["reason"].as_str().unwrap().contains("refuses"), "{why}");
+}
