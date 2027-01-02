@@ -38,7 +38,7 @@ pub fn enabled(st: &AppState) -> Result<()> {
 
 /// One plain label that may be asked for. `gh` reads label arguments as CSV, so a quote, comma or
 /// line break could hide a second or a forbidden one.
-fn check_label(label: &str) -> Result<()> {
+pub(crate) fn check_label(label: &str) -> Result<()> {
     if label.contains(['"', ',']) || label.chars().any(char::is_control) {
         bail!("A label can't contain quotes, commas or line breaks");
     }
@@ -210,6 +210,21 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
     check_repo(repo)?;
     let v: Value = serde_json::from_str(&gh(st, &a(&["issue", "view", &number.to_string(), "--repo", repo, "--json", "number,title,state,url,labels,assignees,body,comments,updatedAt"])).await?)?;
     Ok(parse_issue(&v))
+}
+
+/// Fails for a pull request, which GitHub numbers and changes as an issue, and when GitHub doesn't say which it is.
+pub(crate) async fn only_issue(st: &AppState, repo: &str, number: i64) -> Result<()> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let v: Value = serde_json::from_str(&gh(st, &a(&["api", &format!("repos/{repo}/issues/{number}")])).await?)
+        .with_context(|| format!("Couldn't read whether #{number} is an issue"))?;
+    if v["number"] != number {
+        bail!("Couldn't read whether #{number} is an issue");
+    }
+    if !v["pull_request"].is_null() {
+        bail!("#{number} is a pull request, which only the coordinator changes. Ask it with message_coordinator");
+    }
+    Ok(())
 }
 
 /// The newest open issues, newest first, with a label if one is given. Without their text.

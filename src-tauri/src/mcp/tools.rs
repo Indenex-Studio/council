@@ -21,9 +21,18 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner == Owner::Lead {
         return lead_tools();
     }
+    if owner == Owner::Assistant {
+        return crate::assistant::list();
+    }
     let id = json!({"type": "string", "description": "Worker thread id, or its number (e.g. \"3\")"});
     let mut t = vec![];
     if owner == Owner::Coordinator {
+        t.push(tool(
+            "reply_to_assistant",
+            "Answer a question of the user's assistant. Only for a question that Council showed you with its id, and once for each. You can't write to the assistant otherwise.",
+            json!({"question": {"type": "string", "description": "The question's id"}, "text": {"type": "string", "description": "The answer, short and complete"}}),
+            &["question", "text"],
+        ));
         t.push(tool(
             "spawn_worker",
             "Start a worker (a Claude Code or Codex session) on one task, in its own git worktree and branch. Give it a self-contained brief. Returns its id. If too many workers are running it is queued.",
@@ -463,6 +472,7 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
     let t = st.store.thread(&g.thread_id).ok();
     let backend = t.as_ref().map(|t| t.backend.clone()).unwrap_or_else(|| "claude".into());
     let label = match (g.owner, &t) {
+        _ if crate::assistant::acts(st, g) => crate::assistant::NAME.to_string(),
         (Owner::Coordinator, _) => "Coordinator".to_string(),
         (Owner::Reviewer, _) => "Reviewer".to_string(),
         (Owner::Worker | Owner::Lead, Some(t)) => format!("Thread {}: {}", t.number, t.title),
@@ -627,6 +637,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     let Some(tool) = list(g.owner).into_iter().find(|t| t["name"] == name) else {
         bail!("The tool {name:?} isn't available to this session");
     };
+    if g.owner == Owner::Assistant {
+        return crate::assistant::call(st, g, name, args).await;
+    }
     let sink = st.sink();
     if matches!(name, "spawn_worker" | "message_worker" | "restart_worker" | "schedule_followup" | "open_pr") && projects::pause::is(st, &g.project_id) {
         bail!("This project is paused, so nothing was done. Only the user resumes it: in its Workspace, or on your resume_project card when they ask you to go on");
@@ -1013,6 +1026,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             Ok(serde_json::to_string_pretty(&v)?)
         }
+        "reply_to_assistant" => crate::assistant::answer(st, g, args).await,
         "park_idea" => {
             let (_, by) = author(st, g);
             let p = st.store.add_parked(crate::store::NewParked { project_id: &g.project_id, title: s(args, "title")?, detail: args["detail"].as_str().unwrap_or(""), source_kind: Some("thread"), source_id: Some(&g.thread_id), by_label: &by, ..Default::default() })?;
@@ -1517,6 +1531,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let repo = repo_of(st, g)?;
             let n = args["number"].as_i64().context("`number` is required")?;
             let ch: crate::github::IssueChange = serde_json::from_value(args.clone())?;
+            if crate::assistant::acts(st, g) {
+                crate::assistant::may_change(st, &repo, n, &[&ch.add_labels[..], &ch.remove_labels].concat()).await?;
+            }
             board_rests(st, g)?;
             if !confirm(st, g, &ch.describe(n)).await? {
                 return Ok("The user declined this change; nothing was changed on GitHub.".into());
@@ -1560,7 +1577,10 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 return Ok("The user declined; nothing was planned.".into());
             }
             let card = crate::design::plan::NewCard { title: title.into(), body: args["description"].as_str().unwrap_or("").into(), category: args["kind"].as_str().map(Into::into), tags: texts(&args["tags"]), part: args["part"].as_str().map(Into::into), under: args["under"].as_i64().filter(|n| *n > 0) };
-            match crate::design::plan::add(st, &g.project_id, card, "Coordinator", "Planned by the coordinator").await? {
+            let assistant = crate::assistant::acts(st, g);
+            let (by, why) = if assistant { (crate::assistant::NAME, "Planned by the assistant") } else { ("Coordinator", "Planned by the coordinator") };
+            match crate::design::plan::add(st, &g.project_id, card, by, why).await? {
+                Some(n) if assistant => Ok(format!("Planned as #{n}. Nobody works on it until the coordinator starts on it.")),
                 Some(n) => Ok(format!("Planned as #{n}. Pass issue: {n} to spawn_worker for the workers you start for it.")),
                 None if projects::pause::is(st, &g.project_id) => Ok("The card is saved, but the project was paused meanwhile, so it isn't finished on GitHub. Council finishes it by itself after the resume: don't plan it a second time.".into()),
                 None => Ok("The card is saved, but GitHub couldn't be reached, so it has no number yet. Council tries again by itself: don't plan it a second time. Read plan_board in a few minutes for its number before you start a worker for it.".into()),
@@ -1581,6 +1601,10 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             own_card(st, g, n)?;
             board_rests(st, g)?;
             let tags = texts(&args["tags"]);
+            let only_files = tags.is_empty() && ["kind", "remove", "under"].iter().all(|k| args[k].is_null());
+            if crate::assistant::acts(st, g) && !only_files {
+                crate::assistant::may_change(st, &repo_of(st, g)?, n, &[&tags[..], &texts(&args["remove"])].concat()).await?;
+            }
             if let Some(part) = args["part"].as_str() {
                 crate::design::plan::parts::file_card(st, &g.project_id, n, part)?;
             }
@@ -1590,7 +1614,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if !crate::design::plan::auto(st, &g.project_id) && !confirm(st, g, &ask).await? {
                     return Ok("The user declined; nothing was changed.".into());
                 }
-                crate::design::plan::nest(st, &g.project_id, n, Some(under).filter(|u| *u > 0), "Coordinator").await?;
+                crate::design::plan::nest(st, &g.project_id, n, Some(under).filter(|u| *u > 0), &author(st, g).1).await?;
             }
             if args["kind"].is_null() && tags.is_empty() && args["remove"].is_null() {
                 return Ok(format!("Filed #{n}."));
@@ -1629,6 +1653,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             board_rests(st, g)?;
             let b = board_of(st, g, false).await?;
             let card = b.cards.iter().find(|c| c.number == Some(n)).with_context(|| format!("Issue #{n} isn't on the board"))?;
+            anyhow::ensure!(card.kind == "issue" || !crate::assistant::acts(st, g), "#{n} is a pull request, which only the coordinator moves. Ask it with message_coordinator");
             if !confirm(st, g, &format!("Move #{n} “{}” to {status} on the board", card.title)).await? {
                 return Ok("The user declined; the card wasn't moved.".into());
             }
@@ -1829,14 +1854,18 @@ impl Drop for Claimed {
 async fn ask_allow(st: &Arc<AppState>, g: &Grant, question: &str) -> Result<bool> {
     anyhow::ensure!(question.chars().count() <= 2000, "Operation too long to confirm in full");
     let (_, label) = author(st, g);
-    let d = st.store.add_decision(&g.project_id, &g.thread_id, &label, question, &["Allow".into(), "Deny".into()], Some(0))?;
+    // The assistant asks in its own chat, where the user is, whichever project it changes.
+    let assistant = crate::assistant::acts(st, g);
+    let question = &if assistant { format!("In {}: {question}", st.store.project(&g.project_id)?.name) } else { question.to_string() };
+    let chat = if assistant { crate::assistant::ID } else { &g.project_id };
+    let d = st.store.add_decision(chat, &g.thread_id, &label, question, &["Allow".into(), "Deny".into()], Some(0))?;
     let id = d.id.clone();
     if wait_answer(st, g, d, question).await.as_deref() != Some("Allow") {
         return Ok(false);
     }
     let saved = st.store.decision(&id)?;
-    Ok(saved.project_id == g.project_id && saved.thread_id == g.thread_id
-        && saved.question == question && saved.answer.as_deref() == Some("Allow"))
+    Ok(saved.project_id == chat && saved.thread_id == g.thread_id
+        && saved.question == *question && saved.answer.as_deref() == Some("Allow"))
 }
 
 /// Asked before the question to the user, and again once it is answered.

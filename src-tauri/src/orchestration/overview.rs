@@ -160,7 +160,7 @@ pub fn read(st: &AppState) -> Result<Overview> {
     let from = measured_from.unwrap_or(now);
     let mut budget = MAX_EXPLAINED;
     let mut projects = Vec::new();
-    for p in st.store.projects()? {
+    for p in crate::assistant::others(st)? {
         let mine: Vec<_> = events.iter().filter(|e| e.project == p.id).cloned().collect();
         let measured = throughput::report(&mine, from, now);
         let mut row = Project {
