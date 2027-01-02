@@ -616,3 +616,86 @@ async fn a_web_session_that_stopped_says_so_and_why() {
     let s = web_watch::web_session(&f.1.store, &f.1.store.thread(&f.3.id).unwrap(), crate::store::now_ms()).unwrap();
     assert_eq!((s.state, s.check_in, s.check_in_at), ("starting", None, None));
 }
+
+async fn shown_now(f: &Fixture) -> crate::store::WebSession {
+    crate::projects::workers(&f.1).await.unwrap().into_iter().find(|r| r.thread.id == f.3.id).unwrap().thread.web_session.unwrap()
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_a_ended_turns() {
+    for how in ["failed rate_limit", "failed authentication_failed", "finished", "background"] {
+        let f = started().await;
+        check_in(&f, 0, "working: on it");
+        after(&f, 3).await;
+        turn_ended(&f, 0, how);
+        after(&f, 1).await;
+        let s1 = shown_now(&f).await.state;
+        after(&f, 2).await;
+        let s2 = shown_now(&f).await.state;
+        after(&f, 30).await;
+        println!("PROBE A {how}: at once {s1}, 2 min {s2}, 32 min {}, asked {}", shown_now(&f).await.state, said(&f.1, &f.3, ENDED));
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_b_slots_against_state() {
+    let f = started().await;
+    let t = &f.3;
+    check_in(&f, 0, "working: on it");
+    for m in [3, 30, 14, 5, 30, 10, 30] {
+        after(&f, m).await;
+        let now = f.1.store.thread(&t.id).unwrap();
+        println!("PROBE B +{m}: {:?} slot {} launches {} nudges {}", shown_now(&f).await, autopilot::web_session_active(&f.1.store, &now).unwrap(), lines(f.0.path(), "launches"), said(&f.1, t, "Council has seen no push"));
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_c_checkpoint_without_finish() {
+    let f = started().await;
+    let t = &f.3;
+    fs::write(f.0.path().join("head"), "c".repeat(40)).unwrap();
+    fs::write(f.0.path().join("message"), "checkpoint").unwrap();
+    for m in [1, 21, 20, 10, 30, 30, 60] {
+        after(&f, m).await;
+        let now = f.1.store.thread(&t.id).unwrap();
+        println!("PROBE C +{m}: {} slot {} reviewers {}", shown_now(&f).await.state, autopilot::web_session_active(&f.1.store, &now).unwrap(), reviewers(&f.1, t).len());
+    }
+}
+/// The report of turn 0 is read after message 1 was sent: the session goes on with message 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_d_message_queued_behind_the_ended_turn() {
+    for how in ["finished", "failed server_error"] {
+        let f = started().await;
+        let (st, t) = (&f.1, &f.3);
+        check_in(&f, 0, "working: on it");
+        after(&f, 10).await;
+        send(st.clone(), f.2.clone(), &t.id, "Also do this", "Coordinator").await.unwrap();
+        println!("PROBE D {how}: message sent {}", shown_now(&f).await.state);
+        turn_ended(&f, 0, how);
+        after(&f, 1).await;
+        println!("  end of turn 0 read: {}", shown_now(&f).await.state);
+        after(&f, 2).await;
+        println!("  2 min later: {} asked {}", shown_now(&f).await.state, said(st, t, ENDED));
+        check_in(&f, 1, "working: on the second thing");
+        after(&f, 0).await;
+        let s = shown_now(&f).await;
+        println!("  check-in for message 1, 2 min after that end: {} {:?}", s.state, s.check_in);
+        after(&f, 20).await;
+        println!("  20 min later: {}", shown_now(&f).await.state);
+    }
+}
+/// The answer comes right after the end, and the session checks in for it within three minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_e_quick_answer_and_check_in() {
+    let f = started().await;
+    let (st, t) = (&f.1, &f.3);
+    check_in(&f, 0, "working: on it");
+    after(&f, 10).await;
+    turn_ended(&f, 0, "failed server_error");
+    after(&f, 2).await;
+    println!("PROBE E ended: {}", shown_now(&f).await.state);
+    send(st.clone(), f.2.clone(), &t.id, "Go on", "Coordinator").await.unwrap();
+    check_in(&f, 1, "working: going on");
+    after(&f, 2).await;
+    let s = shown_now(&f).await;
+    println!("  checked in for message 1: {} {:?}", s.state, s.check_in);
+    after(&f, 20).await;
+    println!("  20 min later: {}", shown_now(&f).await.state);
+}

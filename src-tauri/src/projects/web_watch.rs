@@ -337,8 +337,13 @@ pub(crate) fn web_session(store: &Store, t: &Thread, now: i64) -> Result<WebSess
     let waiting = report.as_ref().is_some_and(|(at, r)| r.waiting && sign == Some(*at));
     // A turn that ended stays ended until someone writes to the session, whoever that is. One that left
     // something running goes on by itself.
+    let (_, newest) = web_turns::latest(store, &t.id)?;
     let ended = newest_end(store, &t.id)?
-        .filter(|(at, e)| *at > launched && e.state != "background" && sign.is_none_or(|s| s <= at + LATE_SIGN_MS));
+        .filter(|(at, e)| *at > launched && e.state != "background" && sign.is_none_or(|s| s <= at + LATE_SIGN_MS))
+        // A later message was already there when that turn ended, so the session went on with it.
+        .filter(|(at, e)| *at < messaged || e.turn >= newest)
+        // A check-in for a later message came after that end, however soon.
+        .filter(|(_, e)| report.as_ref().is_none_or(|(_, r)| r.turn <= e.turn));
     // Its finish line can still be on its way.
     let stopped = ended.as_ref().filter(|(at, e)| *at >= messaged && (e.state != "finished" || now - at >= STOPPED_MS));
     // Its turn was over when it was last sent something. Until its next sign nothing shows that it went on.
