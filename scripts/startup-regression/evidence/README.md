@@ -1,4 +1,23 @@
-# Results on 2026-12-31, UTC
+# Results
+
+## The integrated launcher, 2027-01-02, UTC
+
+T588 commit `2e7512a2fd6ecef8769e849e11cd365ed63fc0ae`: launcher, window, installer and Council from one tree, based on main `5fbba3c121a9155bea319d1c6fa6c66b795724df`.
+
+| Tested | Result | File |
+|---|---|---|
+| All scenarios, with the real `install.sh` and Council (debug build) | 58 of 58, packaging 7 of 7 | [integrated-t588.md](integrated-t588.md) |
+| With distrobox 1.7.0's own script | 10 of 10 chosen | [integrated-t588-real-distrobox.md](integrated-t588-real-distrobox.md) |
+| The 12 scenarios about clicks at once, crashes, killed launchers and the update, three more times | 36 of 36 | |
+| The 0.1.69 menu entry, as a control | fails 43 of 51, as before | |
+
+An earlier run on `83700c08` passed 57 of 58. `after_a_crash_left_its_runtime_files` failed on the suite's own check that it ends only
+its own processes. A dying process has no environment any more but isn't a zombie yet, so the suite couldn't tell whose it was
+(seen in 60 of 60 kills in a test of just that). The suite now waits up to two seconds for such a process to be gone.
+
+The rest of this page is T583's own, about the parts before they were put together.
+
+## The separate parts, 2026-12-31, UTC
 
 Base: main `cac77c0272093d4705de2a189666355755c8e41a`. The launcher, window and packaging branches still start from `afa015e`. All in a Claude cloud container, on the synthetic host, with
 `TMPDIR=/run/media/system/NVME2TB/WAR/council-test`.
