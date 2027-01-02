@@ -120,7 +120,7 @@ pub(super) fn due(st: &AppState, key: String) -> bool {
     due_every(st, key, AGAIN_MS)
 }
 
-fn due_every(st: &AppState, key: String, every: i64) -> bool {
+pub(super) fn due_every(st: &AppState, key: String, every: i64) -> bool {
     let now = now_ms();
     let mut polls = st.claude_polls.lock().unwrap_or_else(|p| p.into_inner());
     if polls.get(&key).is_some_and(|at| now - at < every) {

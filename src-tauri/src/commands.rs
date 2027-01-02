@@ -1117,6 +1117,11 @@ pub async fn from_issue(st: State<'_, Shared>, project_id: String, number: i64, 
     if i.labels.iter().any(|l| l.eq_ignore_ascii_case("claimed")) {
         return Err(format!("#{number} is already claimed"));
     }
+    // It claims the issue only once it starts.
+    let threads = st.store.threads(Some(&project_id)).map_err(err)?;
+    if let Some(t) = threads.iter().find(|t| t.kind == "worker" && t.issue == Some(number) && t.status == "queued") {
+        return Err(format!("Thread {} is already waiting to start on #{number}", t.number));
+    }
     let body: String = i.body.unwrap_or_default().chars().take(6000).collect();
     let mut msg = format!("Please take on GitHub issue #{number}: {}\n{}\n\n{body}\n\nWhen you start workers for it, pass issue: {number} to spawn_worker.", i.title, i.url);
     if !note.trim().is_empty() {

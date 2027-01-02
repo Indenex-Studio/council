@@ -101,6 +101,7 @@ pub(super) async fn open<'a>(st: &'a Arc<AppState>, sink: &Sink, t: &Thread) -> 
     let status = if claude { "cloud_pending" } else { "idle" };
     ensure!(st.store.reopen_worker(t, status)?, "Thread {} changed meanwhile. Read it before you send this again", t.number);
     auto_publish::needed_again(&st.store, &t.id)?;
+    super::issue_claim::started(st, sink, t);
     super::emit(sink, &t.id, "status", json!({"status": status, "generation": t.generation, "project_id": t.project_id}));
     // The status loop would take "idle" for the end of a turn.
     if claude { status_changed(st, &t.id, "done", status) } else { throughput::observe(st, t, "done", status) }

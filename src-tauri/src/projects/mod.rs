@@ -56,6 +56,8 @@ pub(crate) mod lifecycle;
 mod review;
 mod seat_move;
 pub(crate) mod review_gate;
+pub(crate) mod issue_claim;
+mod work_copy;
 use review::GITHUB_REVIEW;
 #[cfg(test)]
 mod review_tests;
@@ -922,21 +924,6 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     if let Some(why) = moved {
         note(&st, &sink, &thread.id, &why);
     }
-    // Issue work: claim it on GitHub (labels, assignee, CLAIM comment) when GitHub features are on.
-    if let (Some(issue), Some(repo), Some(branch)) = (thread.issue, project.github_repo.clone(), thread.branch.clone()) {
-        if st.settings().github_enabled {
-            let (st2, sink2, tid, backend, next) = (st.clone(), sink.clone(), thread.id.clone(), account.kind.as_str().to_string(), thread.title.clone());
-            let reserved = thread.clone();
-            tokio::spawn(async move {
-                let msg = match crate::github::claim(&st2, &repo, issue, &backend, &branch, &next,
-                    || st2.store.check_worker_target(&reserved, Some(&repo))).await {
-                    Ok(()) => format!("Claimed issue #{issue} on GitHub (labels claimed and lane: {backend}, assigned to you, CLAIM comment)."),
-                    Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
-                };
-                note(&st2, &sink2, &tid, &msg);
-            });
-        }
-    }
     let label = if n.created_by == "user" || crate::orchestration::review_host::assigned(&thread) { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
@@ -987,7 +974,7 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     st.store.thread(&thread.id)
 }
 
-/// A new cloud worker: name its branch, claim its issue, and start the cloud task with its brief.
+/// A new cloud worker: name its branch, and start the cloud task with its brief.
 async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str) -> Result<Thread> {
     let fail = |e: anyhow::Error| -> Result<Thread> {
         st.store.delete_thread(&thread.id)?;
@@ -1045,28 +1032,24 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
 /// A new cloud worker that left the queue and is now to be launched, once.
 struct CloudClaim {
     thread: Thread,
-    claim_issue: bool,
 }
 
 /// Only a durable, unconsumed queue entry can start a new cloud task.
 /// The queue lock spans the capacity checks and this claim. From here on the worker counts as
 /// starting everywhere, so its launch runs without the lock (but with `cloud_start`).
 fn claim_cloud_launch(st: &AppState, queued: &Thread) -> Result<Option<CloudClaim>> {
-    // Older Codex starts stamped started_at and claimed the issue before
-    // checking capacity. Never repeat that external write on upgrade.
-    let claim_issue = queued.started_at.is_none();
     let Some(thread) = st.store.claim_cloud_queue(&queued.id)? else { return Ok(None) };
     // The claim moves the row to starting without a status change report.
     throughput::observe(st, &thread, "queued", "starting");
-    Ok(Some(CloudClaim { thread, claim_issue }))
+    Ok(Some(CloudClaim { thread }))
 }
 
 /// Launch a claimed cloud worker. A failure that can pass (GitHub is slow or unreachable) before
 /// the provider was asked for anything puts it back in the queue instead of failing it for good.
 async fn run_cloud_launch(st: &Arc<AppState>, sink: &Sink, claimed: CloudClaim) -> Result<()> {
-    let CloudClaim { thread, claim_issue } = claimed;
+    let CloudClaim { thread } = claimed;
     let id = &thread.id;
-    let result = launch_cloud_queue(st.clone(), sink.clone(), &thread, claim_issue).await;
+    let result = launch_cloud_queue(st.clone(), sink.clone(), &thread).await;
     if let Err(e) = &result {
         if cloud_capacity::try_later(st, sink, &thread, e).await { return Ok(()); }
         let msg = format!("Cloud launch failed: {e:#}");
@@ -1081,7 +1064,7 @@ async fn run_cloud_launch(st: &Arc<AppState>, sink: &Sink, claimed: CloudClaim) 
     result
 }
 
-async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, claim_issue: bool) -> Result<()> {
+async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread) -> Result<()> {
     let project = st.store.project(&thread.project_id)?;
     let account = st.store.account(thread.account_id.as_deref().context("Missing cloud account")?)?;
     let claude = account.kind == BackendKind::Claude;
@@ -1121,22 +1104,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
     } else {
         start_codex_cloud(st.clone(), sink.clone(), thread, Some(brief), worker::CloudStart::Create).await?;
     }
-    if !claim_issue { return Ok(()); }
-    if let (Some(issue), Some(repo)) = (thread.issue, project.github_repo.clone()) {
-        if st.settings().github_enabled {
-            let (st2, sink2, tid, next) = (st.clone(), sink.clone(), thread.id.clone(), thread.title.clone());
-            let branch = branch.to_owned();
-            let reserved = thread.clone();
-            tokio::spawn(async move {
-                let msg = match crate::github::claim(&st2, &repo, issue, backend, &branch, &next,
-                    || st2.store.check_worker_target(&reserved, Some(&repo))).await {
-                    Ok(()) => format!("Claimed issue #{issue} on GitHub."),
-                    Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
-                };
-                note(&st2, &sink2, &tid, &msg);
-            });
-        }
-    }
+    issue_claim::started(&st, &sink, thread);
     Ok(())
 }
 
@@ -1751,7 +1719,9 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         if let Some(m) = msg {
             crate::chats::validate_prompt(&m)?;
             let label = st.settings().user_name;
-            return queue_codex(st, sink, thread, &m, &label, None).await;
+            queue_codex(st.clone(), sink.clone(), thread.clone(), &m, &label, None).await?;
+            issue_claim::started(&st, &sink, &thread);
+            return Ok(());
         }
         return start_cloud(st, sink, &thread, None).await;
     }
@@ -1761,7 +1731,11 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         emit_item(&sink, &it);
     }
     if claude_cloud::applies(&thread) {
-        return start_cloud(st, sink, &thread, msg).await;
+        let more = msg.is_some();
+        start_cloud(st.clone(), sink.clone(), &thread, msg).await?;
+        // Without a message it was only looked at.
+        if more { issue_claim::started(&st, &sink, &thread); }
+        return Ok(());
     }
     note(&st, &sink, thread_id, "Resumed.");
     let spec = worker_spec(&st, &thread).await?;
@@ -2051,6 +2025,8 @@ async fn remove_claimed(st: &AppState, thread_id: &str, delete_worktree: bool, f
     }
     // Even when the worktree is kept: deleting the record frees its reservations.
     confirm_stopped(st, thread_id, limit).await?;
+    let claim = issue_claim::held(st, &thread)?;
+    let left_behind = if claim.is_some() { work_copy::whereabouts(st, &thread) } else { String::new() };
     if thread.branch.is_some() && !thread.cloud && delete_worktree {
         let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
         if let Some((dev, dir)) = crate::devices::split(path) {
@@ -2070,7 +2046,12 @@ async fn remove_claimed(st: &AppState, thread_id: &str, delete_worktree: bool, f
             std::fs::remove_dir_all(cwd)?;
         }
     }
-    st.store.delete_thread(thread_id)
+    st.store.delete_thread(thread_id)?;
+    // The worker is gone either way: a claim that can't be taken back doesn't undo that.
+    if let Err(e) = issue_claim::released(st, &thread, claim, &left_behind) {
+        eprintln!("council: couldn't plan the release of thread {}'s issue: {e:#}", thread.number);
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -2213,6 +2194,8 @@ mod tests {
     mod looks_tests;
     mod reopen_tests;
     mod worker_list_tests;
+    mod work_copy_tests;
+    mod issue_claim_tests;
     #[path = "player_reports_tests.rs"]
     mod player_reports_tests;
     use super::*;
