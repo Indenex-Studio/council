@@ -21,7 +21,7 @@
 //! the message they answer, and the new session starts with a new number. Nor can it overwrite
 //! anything: nobody force-pushes, so the later push is refused until it has merged the earlier one.
 use super::{autopilot, claude_cloud, cloud, coordinator, note, web_turns, Sink};
-use crate::{backends::{Account, BackendKind}, github, state::AppState, store::{now_ms, Store, Thread}};
+use crate::{backends::{Account, BackendKind}, github, state::AppState, store::{now_ms, Store, Thread, WebSession}};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -313,13 +313,54 @@ pub(crate) fn summary(store: &Store, t: &Thread) -> Result<Value> {
     }))
 }
 
+/// Add what Council knows about its web session to a thread that a client reads.
+pub(crate) fn describe(store: &Store, t: &mut Thread) {
+    if claude_cloud::applies(t) && t.status == "cloud_pending" {
+        t.web_session = web_session(store, t, now_ms())
+            .map_err(|e| eprintln!("council: couldn't read the web session of thread {}: {e:#}", t.number)).ok();
+    }
+}
+
+pub(crate) fn web_session(store: &Store, t: &Thread, now: i64) -> Result<WebSession> {
+    let (report, pushed) = (last_report(store, &t.id)?, pushed_at(store, &t.id)?);
+    let launched = session_since(store, t)?;
+    let sign = pushed.max(report.as_ref().map(|(at, _)| *at)).filter(|at| *at > launched);
+    let messaged = autopilot::last_message(store, &t.id)?.unwrap_or(0);
+    let recent = |at: i64| now - at < SILENT_MS;
+    let state = if web_turns::finished(store, t)? {
+        "finished"
+    } else if report.as_ref().is_some_and(|(at, r)| r.waiting && sign == Some(*at) && *at >= messaged) {
+        "asked"
+    } else if given_up(store, t)? {
+        "quiet"
+    } else if sign.is_some_and(recent) {
+        "working"
+    } else if sign.is_none() && recent(launched) {
+        "starting"
+    // Council's own question to a silent session doesn't make it less silent.
+    } else if sign.is_some() && recent(messaged) && event_at(store, &t.id, "nudged")?.is_none_or(|at| at < messaged) {
+        "messaged"
+    } else {
+        // Council was closed, couldn't reach GitHub, or never followed this session: that is no silence.
+        let looked = event_at(store, &t.id, "read")?.max(event_at(store, &t.id, "heard")?);
+        if looked.is_some_and(|at| recent(at) || at - sign.unwrap_or(launched) >= SILENT_MS) { "quiet" } else { "unread" }
+    };
+    Ok(WebSession {
+        state,
+        sign_at: sign,
+        check_in_at: report.as_ref().map(|(at, _)| *at),
+        check_in: report.map(|(_, r)| r.text),
+        pushed_at: pushed,
+    })
+}
+
 fn replaced(store: &Store, thread: &str) -> Result<i64> {
     let c = store.conn();
     init(&c)?;
     Ok(c.query_row("SELECT count(*) FROM web_restarts WHERE thread_id=?1 AND outcome='started'", [thread], |r| r.get(0))?)
 }
 
-fn pushed_at(store: &Store, thread: &str) -> Result<Option<i64>> {
+pub(crate) fn pushed_at(store: &Store, thread: &str) -> Result<Option<i64>> {
     let c = store.conn();
     autopilot::init(&c)?;
     Ok(c.query_row("SELECT max(created_at) FROM autopilot_actions WHERE thread_id=?1 AND action='seen' AND completed=1", [thread], |r| r.get(0))?)
@@ -461,14 +502,17 @@ fn check_ins_arrive(store: &Store, t: &Thread) -> Result<bool> {
         params![t.project_id, now_ms() - CHECKS_IN_MS, t.profile == "read_only"], |r| r.get(0))?)
 }
 
+/// When the session that has the work now was launched.
+fn session_since(store: &Store, t: &Thread) -> Result<i64> {
+    let c = store.conn();
+    init(&c)?;
+    let restarted: Option<i64> = c.query_row("SELECT max(at) FROM web_restarts WHERE thread_id=?1 AND outcome<>'unsent'", [&t.id], |r| r.get(0))?;
+    Ok(restarted.or(t.started_at).unwrap_or(0))
+}
+
 /// Whether the session that has the work now ever pushed or checked in.
 fn ever_heard(store: &Store, t: &Thread) -> Result<bool> {
-    let since: Option<i64> = {
-        let c = store.conn();
-        init(&c)?;
-        c.query_row("SELECT max(at) FROM web_restarts WHERE thread_id=?1 AND outcome<>'unsent'", [&t.id], |r| r.get(0))?
-    };
-    let since = since.or(t.started_at).unwrap_or(0);
+    let since = session_since(store, t)?;
     Ok(pushed_at(store, &t.id)?.max(last_report(store, &t.id)?.map(|(at, _)| at)).is_some_and(|at| at > since))
 }
 

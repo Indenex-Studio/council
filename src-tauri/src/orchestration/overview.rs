@@ -116,8 +116,9 @@ pub struct Account {
     pub usage_read_at: Option<i64>,
 }
 
-#[derive(PartialEq)]
-enum Now {
+/// What a worker is doing now, as far as Council knows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Now {
     Running,
     NeedsYou,
     Quiet,
@@ -125,7 +126,8 @@ enum Now {
     Over,
 }
 
-fn now_of(st: &AppState, t: &Thread, now: i64) -> Now {
+/// For a Claude web session, `web_watch::web_session` says more: when it last gave a sign, and what it said.
+pub(crate) fn now_of(st: &AppState, t: &Thread, now: i64) -> Now {
     match t.status.as_str() {
         "queued" => Now::Queued,
         "waiting_for_you" => Now::NeedsYou,
@@ -134,9 +136,12 @@ fn now_of(st: &AppState, t: &Thread, now: i64) -> Now {
         "starting" | "working" => Now::Running,
         // A Claude web session keeps this status until it is marked done. One that said it finished
         // waits for its review or for the user, like any other worker whose turn is over.
-        "cloud_pending" if projects::web_turns::finished(&st.store, t).unwrap_or(false) => Now::Over,
-        "cloud_pending" if projects::autopilot::web_session_active(&st.store, t).unwrap_or(true) => Now::Running,
-        "cloud_pending" => Now::Quiet,
+        "cloud_pending" => match projects::web_watch::web_session(&st.store, t, now).map(|s| s.state) {
+            Ok("finished") => Now::Over,
+            Ok("quiet") => Now::Quiet,
+            Ok("unread") if !projects::autopilot::web_session_active(&st.store, t).unwrap_or(true) => Now::Quiet,
+            _ => Now::Running,
+        },
         _ => Now::Over,
     }
 }

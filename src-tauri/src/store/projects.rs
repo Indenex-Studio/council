@@ -266,6 +266,21 @@ pub struct CloudRecovery {
     env: Option<String>,
 }
 
+/// What Council knows about a Claude web session, derived on read. All it can see are the session's
+/// check-ins and pushes, and these times are when it first saw them.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct WebSession {
+    /// "starting": launched, no sign yet. "working": a recent sign. "asked": it waits for an answer.
+    /// "messaged": sent something, no sign since. "quiet": no sign for too long. "finished": it marked
+    /// its latest message finished. "unread": no recent sign, and Council hasn't looked since either.
+    pub state: &'static str,
+    /// The newest sign of the session that has the work now.
+    pub sign_at: Option<i64>,
+    pub check_in_at: Option<i64>,
+    pub check_in: Option<String>,
+    pub pushed_at: Option<i64>,
+}
+
 /// Derived on read. Never persist a relative age or a connectivity verdict.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct CloudStatus {
@@ -384,6 +399,9 @@ pub struct Thread {
     pub cloud_monitor: Option<CloudMonitor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud_status: Option<CloudStatus>,
+    /// Only on threads read for a client (see `web_watch::describe`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_session: Option<WebSession>,
     pub id: String,
     pub project_id: String,
     pub number: i64,
@@ -703,6 +721,7 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         generation: r.get(27)?,
         cloud_monitor: r.get::<_, Option<String>>(28)?.and_then(|s| serde_json::from_str(&s).ok()),
         cloud_status: None,
+        web_session: None,
     })
 }
 const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation, cloud_monitor";

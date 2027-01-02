@@ -20,8 +20,9 @@
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
+  import { webSessionOf } from "../lib/webSession";
   import { projects, workerStatus, cloudProgressAge, cloudTime, profileLabel, elapsed } from "../lib/projects.svelte";
-  import { api, type FileChange, type Item } from "../lib/api.svelte";
+  import { api, type FileChange, type Item, type WebSession } from "../lib/api.svelte";
   import { openGithub } from "../lib/openOutside";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -87,6 +88,14 @@
   let prCloses = $state(false);
   let pr = $state<{ state: string; url: string } | null>(null);
   const prUrl = $derived(timeline.view?.thread.pr_url);
+  const webNote: Partial<Record<WebSession["state"], string>> = {
+    starting: "Council sees only what the session checks in and pushes. It is asked to check in first.",
+    asked: "It stopped and waits for an answer to its question.",
+    messaged: "It was sent a message and hasn't shown a sign since.",
+    quiet: "No check-in or push for a while. It may still be working: open it on Claude to see.",
+    finished: "It says that it finished everything it was asked.",
+    unread: "Council hasn't looked for check-ins and pushes lately, so it can't tell whether this session is working. Open it on Claude to see.",
+  };
   const historyOnly = $derived(isCodexHistory(timeline.view?.thread));
   $effect(() => {
     let active = true;
@@ -116,7 +125,10 @@
     const ok = await timeline.mutate(() => parkMessage(pid, i.text, { kind: "thread", id: i.thread_id, item: i.id }));
     if (ok !== undefined) parked[i.id] = true;
   }
-  const t = $derived(v?.thread);
+  // The worker list is read again whenever Council looked for signs of a web session.
+  const listed = $derived(projects.workers.find(w => w.thread.id === id)?.thread);
+  const t = $derived(v && listed?.web_session && listed.status === v.thread.status ? { ...v.thread, web_session: listed.web_session } : v?.thread);
+  const web = $derived(t ? webSessionOf(t) : null);
   const cloud = $derived(t?.cloud && t.backend === "codex" ? t.cloud_monitor : null);
   const lastProgress = $derived(cloudTime(cloud?.last_activity, chat.now));
   const lastEvent = $derived(cloudTime(cloud?.last_event, chat.now));
@@ -290,11 +302,18 @@
           {/if}
         </div>
       {/if}
+      {#if web}
+        <div class="small muted">
+          {#if web.check_in_at}Last check-in <span title={cloudTime(web.check_in_at, chat.now)}>{elapsed(web.check_in_at, chat.now)} ago</span>{#if web.check_in}: “{web.check_in}”{/if}{:else}No check-in yet{/if}
+          · {#if web.pushed_at}Last push seen <span title={cloudTime(web.pushed_at, chat.now)}>{elapsed(web.pushed_at, chat.now)} ago</span>{:else}No push yet{/if}
+          {#if webNote[web.state]}<div class:warn-text={web.state === "quiet" || web.state === "asked"}>{webNote[web.state]}</div>{/if}
+        </div>
+      {/if}
       {#if !historyOnly}
       <div class="row actions">
         {#if claudeWeb}
           {#if t.session_id}
-            <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.openClaudeCloud(t.session_id!))}>Read replies or stop on Claude ↗</button>
+            <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.openClaudeCloud(t.session_id!))}>Open on Claude to read or stop it ↗</button>
             <button disabled={!timeline.canAct || busy} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>Check GitHub delivery</button>
           {:else}
             <span class="small muted">No confirmed session. Mark this done and start a new worker.</span>

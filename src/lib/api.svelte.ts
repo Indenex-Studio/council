@@ -467,9 +467,20 @@ export interface CloudStatus {
   busy_age_minutes: number | null;
 }
 
+/** A Claude web session as far as its check-ins and pushes show it (`WebSession` in Rust). Times are when Council first saw them. */
+export interface WebSession {
+  state: "starting" | "working" | "asked" | "messaged" | "quiet" | "finished" | "unread";
+  sign_at: number | null;
+  check_in_at: number | null;
+  check_in: string | null;
+  pushed_at: number | null;
+}
+
 export interface Thread {
   cloud_monitor?: CloudMonitor | null;
   cloud_status?: CloudStatus | null;
+  /** Only while the thread is `cloud_pending`. Older backends don't send it. */
+  web_session?: WebSession | null;
   id: string;
   project_id: string;
   number: number;
@@ -707,6 +718,8 @@ export interface WorkerRow {
 export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (
   | { thread_id: string; kind: "cloud_monitor"; monitor: CloudMonitor; cloud_status?: CloudStatus | null; session_id: string | null }
   | { thread_id: string; kind: "pr"; url: string }
+  /** Council just looked for check-ins and pushes of this web session. */
+  | { thread_id: string; kind: "web_session" }
   | { thread_id: string; kind: "process"; generation: number; running: boolean; requeued?: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
   | { thread_id: string; kind: "status"; status: ThreadStatus; cloud_status?: CloudStatus | null; session_id?: string | null; error?: string | null; turn_id?: string }

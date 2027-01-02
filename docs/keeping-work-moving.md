@@ -92,6 +92,11 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
   No measured reviewer gave a verdict later than 74 minutes without being asked. One that shows
   something after it was asked has both waits again. Once reviewers' check-ins are
   known to arrive, the times above hold. One that waits for an answer isn't silent.
+- **What the app shows.** `web_watch::web_session` turns these signs into one state for every list and count. *Running* needs a
+  push or check-in in the last 45 minutes. Before the first one the worker is *Starting*, and after 45 minutes without one it has
+  *Gone quiet*: it may still be working, but Council can't tell. *Waiting* means that it asked something, or hasn't shown a
+  sign since its last message. When Council hasn't read its branches since, for example while it was closed, the state is *Unknown*.
+  The worker's page shows the words and time of its last check-in, its last push and a button to open the session.
 - **No double work.** The new session starts at a new message number, so a finish line or check-in of
   the old one doesn't count. The old one is told to stop. Nobody force-pushes, so neither can overwrite
   the other. A launch that never reached Claude puts the old session back and is tried again. One that

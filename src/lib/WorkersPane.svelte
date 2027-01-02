@@ -2,6 +2,7 @@
   import { app } from "./state.svelte";
   import { chat } from "./chat.svelte";
   import { projects, cloudListDetail, elapsed } from "./projects.svelte";
+  import { webSessionOf } from "./webSession";
   import { isRunning } from "./features";
   import { byNeed, isFinished } from "./reviewers";
   import BackendMark from "./BackendMark.svelte";
@@ -63,7 +64,9 @@
   type Row = (typeof rows)[number];
   const first = (a: Row, b: Row) => +(b.w.thread.project_id === openProject) - +(a.w.thread.project_id === openProject);
   const live = $derived(rows.filter(r => !r.finished).sort((a, b) => first(a, b) || byNeed(a.w, b.w)));
-  const running = $derived(live.filter(r => isRunning(r.w.thread)));
+  const silent = (r: Row) => webSessionOf(r.w.thread)?.state === "quiet";
+  const running = $derived(live.filter(r => isRunning(r.w.thread) && !silent(r)));
+  const quiet = $derived(live.filter(silent));
   // What waits, stopped or needs you is in the feature list. Here it is folded away.
   const resting = $derived(live.filter(r => !isRunning(r.w.thread)));
   const finished = $derived(rows.filter(r => r.finished).sort((a, b) =>
@@ -74,6 +77,8 @@
     openResting = !openResting;
     try { localStorage.setItem("council.notRunning", openResting ? "open" : ""); } catch { /* not kept */ }
   }
+  let openQuiet = $state<boolean | null>(null);
+  const showQuiet = $derived(openQuiet ?? quiet.some(selected));
   let openFinished = $state<boolean | null>(null);
   const showFinished = $derived(openFinished ?? finished.some(selected));
 
@@ -84,6 +89,7 @@
   type Page = { scope: typeof scope; start: number };
   let activePage = $state.raw<Page | null>(null);
   let restingPage = $state.raw<Page | null>(null);
+  let quietPage = $state.raw<Page | null>(null);
   let finishedPage = $state.raw<Page | null>(null);
   function page(list: Row[], request: Page | null) {
     const start = request?.scope === scope
@@ -93,6 +99,7 @@
   }
   const active = $derived(page(running, activePage));
   const waiting = $derived(page(resting, restingPage));
+  const hushed = $derived(page(quiet, quietPage));
   const past = $derived(page(finished, finishedPage));
 </script>
 
@@ -118,8 +125,9 @@
     <span class="status">
       <strong>{item.label}</strong>{#if item.detail && item.detail !== item.label}{` · ${item.detail}`}{/if}
     </span>
+    {#if item.webSession && activity}<span class="muted activity small">“{activity}”</span>{/if}
     {#if details}
-      {#if activity && activity !== item.detail}<span class="muted activity">{activity}</span>{/if}
+      {#if !item.webSession && activity && activity !== item.detail}<span class="muted activity">{activity}</span>{/if}
       {#if event}
         <span class="muted small">Last confirmed event <time title={event.full} datetime={event.iso}>{event.short}</time></span>
       {/if}
@@ -163,6 +171,10 @@
     </button>
   </div>
   {@render feed(active, "active", next => activePage = next)}
+  {#if quiet.length}
+    <button class="ghost small fin" aria-expanded={showQuiet} onclick={() => (openQuiet = !showQuiet)} title="No check-in or push for 45 minutes or longer. They may still be working."><span aria-hidden="true">{showQuiet ? "▾" : "▸"}</span> Gone quiet <span class="muted">{quiet.length}</span></button>
+    {#if showQuiet}{@render feed(hushed, "quiet", next => quietPage = next)}{/if}
+  {/if}
   {#if resting.length}
     <button class="ghost small fin" aria-expanded={openResting} onclick={toggleResting}><span aria-hidden="true">{openResting ? "▾" : "▸"}</span> Not running <span class="muted">{resting.length}</span></button>
     {#if openResting}{@render feed(waiting, "waiting", next => restingPage = next)}{/if}

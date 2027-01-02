@@ -532,3 +532,46 @@ async fn both_status_branches_go_when_the_worker_is_done() {
     turn_ended(&f, 0, "finished");
     eventually("the second look", || !left()).await;
 }
+
+/// The state that the app shows. Council sees only check-ins and pushes, so a launch alone, a sign from long
+/// ago and a message that nobody answered never count as work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_session_shows_as_working_only_while_it_gives_signs() {
+    let f = started().await;
+    let (st, t) = (&f.1, &f.3);
+    let shown = || async {
+        let row = crate::projects::workers(st).await.unwrap().into_iter().find(|r| r.thread.id == t.id).unwrap();
+        row.thread.web_session.unwrap()
+    };
+    let state = || async { shown().await.state };
+    assert_eq!(state().await, "starting");
+    // Council was closed since the launch: it can't say that the session is silent.
+    minutes_pass(st, t, 50);
+    st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND action IN ('read','heard')", [&t.id]).unwrap();
+    assert_eq!(state().await, "unread");
+    autopilot::advance(st, &f.2, &t.id).await;
+    assert_eq!(state().await, "quiet");
+
+    check_in(&f, 0, "working: reading the platform service");
+    after(&f, 3).await;
+    let s = shown().await;
+    assert_eq!((s.state, s.check_in.as_deref(), s.sign_at), ("working", Some("reading the platform service"), s.check_in_at));
+    assert!(s.pushed_at.is_none());
+    check_in(&f, 0, "waiting: Which port?");
+    after(&f, 3).await;
+    assert_eq!(state().await, "asked");
+    minutes_pass(st, t, 60);
+    send(st.clone(), f.2.clone(), &t.id, "8080", "Coordinator").await.unwrap();
+    assert_eq!(state().await, "messaged");
+    minutes_pass(st, t, 46);
+    autopilot::advance(st, &f.2, &t.id).await;
+    assert_eq!(said(st, t, "Council has seen no push"), 2, "once after the launch, and once now");
+    assert_eq!(state().await, "quiet", "Council's own question is no sign of life");
+
+    let head = "c".repeat(40);
+    fs::write(f.0.path().join("head"), &head).unwrap();
+    fs::write(f.0.path().join("message"), "A checkpoint").unwrap();
+    after(&f, 3).await;
+    let s = shown().await;
+    assert_eq!((s.state, s.sign_at), ("working", s.pushed_at));
+}

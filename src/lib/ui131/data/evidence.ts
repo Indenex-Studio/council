@@ -1,5 +1,6 @@
 // What saved records prove about one worker. Mirrors the rules in projects/publication.rs,
 // store/signoff.rs and `workerStatus`, but only reports: nothing here grants or repeats a permission.
+import { webSessionOf } from "../../webSession";
 import type { Decision, Item, Thread, Visual } from "../../api.svelte";
 import { isSavedHistory } from "../../codexHistory";
 import type {
@@ -112,7 +113,11 @@ function observedActivity(t: ActivityThread, running: boolean | null, now: numbe
     case "idle": return { state: "not_running", reason: "turn_finished" };
     case "done": case "failed": case "stopped": case "usage_limit": return { state: "not_running", reason: "ended" };
     // A Claude web session keeps this status while it works and after it.
-    case "cloud_pending": return unconfirmed("web_session");
+    case "cloud_pending": {
+      const s = webSessionOf(t);
+      return s?.state === "working" ? { state: "running", reason: "web_signs" }
+        : s?.state === "finished" ? { state: "not_running", reason: "turn_finished" } : unconfirmed("web_session");
+    }
     case "starting": return unconfirmed("starting");
     case "working": case "waiting_for_you": break;
     default: return unconfirmed("unknown_status");
@@ -143,13 +148,14 @@ function observedActivity(t: ActivityThread, running: boolean | null, now: numbe
 // What the worker's own CLI produced. Notes, reviews, sign-offs and messages to it are somebody else's.
 const OWN = new Set<Item["kind"]>(["assistant", "tool", "approval", "denied"]);
 
-export function lastEvent(t: Pick<Thread, "cloud_monitor"> | null, items: readonly Item[], now: number): ConfirmedEvent | null {
+export function lastEvent(t: Partial<Thread> | null, items: readonly Item[], now: number): ConfirmedEvent | null {
   let best: ConfirmedEvent | null = null;
   const offer = (at: number | null, source: ConfirmedEvent["source"], itemId: string | null = null) => {
     if (at !== null && (!best || at > best.at)) best = { at, source, itemId };
   };
   offer(time(t?.cloud_monitor?.last_activity, now), "provider_progress");
   offer(time(t?.cloud_monitor?.last_event, now), "provider_event");
+  offer(time(t && webSessionOf(t)?.sign_at, now), "provider_event");
   for (const i of items) if (OWN.has(i.kind)) offer(time(i.created_at, now), "conversation", i.id);
   return best;
 }

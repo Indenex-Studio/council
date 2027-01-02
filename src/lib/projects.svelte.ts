@@ -1,5 +1,6 @@
 // Projects, threads and workers, with live updates from running workers.
-import { api, type Chat, onEvent, type Decision, type FileInfo, type Item, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow, remoteState } from "./api.svelte";
+import { webSessionOf } from "./webSession";
+import { api, type Chat, onEvent, type Decision, type FileInfo, type Item, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WebSession, type WorkerRow, remoteState } from "./api.svelte";
 import { streamEntries, clearStream, idleSnapshot, observeThreads, pauseStream, processSnapshot, streamText, streamVersion } from "./timeline.svelte";
 import { ReplyRecovery } from "./replyRecovery";
 import { endsReply, OpeningThread } from "./openingThread";
@@ -971,7 +972,7 @@ class ProjectStore {
 export const projects = new ProjectStore();
 
 export const statusInfo: Record<string, { label: string; dot: string }> = {
-  cloud_pending: { label: "Web session · progress unknown", dot: "unknown" },
+  cloud_pending: { label: "Web session · Council can't see it", dot: "unknown" },
   queued: { label: "Queued", dot: "unknown" },
   starting: { label: "Starting", dot: "unknown" },
   working: { label: "Working", dot: "work" },
@@ -981,6 +982,16 @@ export const statusInfo: Record<string, { label: string; dot: string }> = {
   failed: { label: "Failed", dot: "bad" },
   stopped: { label: "Stopped", dot: "unknown" },
   usage_limit: { label: "Usage limit", dot: "warn" },
+};
+
+const webInfo: Record<WebSession["state"], { label: string; dot: string }> = {
+  starting: { label: "Starting", dot: "unknown" },
+  working: { label: "Working", dot: "work" },
+  asked: { label: "Waiting for an answer", dot: "warn" },
+  messaged: { label: "Hasn't read its last message yet", dot: "unknown" },
+  quiet: { label: "Gone quiet", dot: "warn" },
+  finished: { label: "Turn finished", dot: "ok" },
+  unread: statusInfo.cloud_pending,
 };
 
 // A local restart, CLI probe or busy rejection cannot advance provider progress.
@@ -1007,7 +1018,7 @@ export function cloudListDetail(t: Thread, now: number): string {
 
 export function workerStatus(t: Thread, now = Date.now()) {
   if (isSavedHistory(t)) return { label: "Saved history", dot: "unknown" };
-  if (!t.cloud || t.backend !== "codex") return statusInfo[t.status];
+  if (!t.cloud || t.backend !== "codex") return webSessionOf(t) ? webInfo[webSessionOf(t)!.state] : statusInfo[t.status];
   const monitor = t.cloud_monitor;
   const provider = t.cloud_status;
   const stale = monitor?.state === "stale" || provider?.provider_status === "stale";
