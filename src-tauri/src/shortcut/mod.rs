@@ -23,9 +23,11 @@ pub struct Scripts {
     pub dialog: &'static [u8],
 }
 
-/// None until both scripts are in the repository: then no entry is moved to the launcher and new
-/// installs get the direct entry. docs/startup-packaging.md has the lines that turn it on.
-const SCRIPTS: Option<Scripts> = None;
+/// None would switch the launcher off: no entry is moved to it, and new installs get the direct one.
+const SCRIPTS: Option<Scripts> = Some(Scripts {
+    launcher: include_bytes!("../../../scripts/council-launcher.py"),
+    dialog: include_bytes!("../../../scripts/council-startup-dialog.py"),
+});
 
 /// scripts/install.sh looks for this text in a downloaded executable before running `council shortcut`:
 /// a version that doesn't know the command would open its window instead.
@@ -268,6 +270,12 @@ fn host_has_python(at: &Places) -> bool {
     })
 }
 
+/// Whether the launcher takes this app and box (`parse` in scripts/council-launcher.py). It refuses paths that
+/// `distrobox enter` would hand to a shell, so those keep the direct entry that they have.
+fn launcher_takes(app: &Path, bx: &str) -> bool {
+    bx.len() <= 128 && app.to_str().is_some_and(|a| a.len() <= 1024 && a.chars().all(|c| c.is_ascii_alphanumeric() || "_./@+:,=-".contains(c)))
+}
+
 fn write_entry(at: &Places, app: &Path, starts: &Starts, was: Option<&str>) -> Result<Done> {
     let new = render(app, starts)?;
     if was == Some(new.as_str()) {
@@ -288,10 +296,15 @@ fn write_entry(at: &Places, app: &Path, starts: &Starts, was: Option<&str>) -> R
 /// entry keeps its box. Never creates an entry: one that is gone was removed by the user.
 fn refresh_at(at: &Places, scripts: Option<Scripts>) -> Result<Done> {
     let Some(scripts) = scripts else { return Ok(Done::Unchanged) };
+    let can = |app: &Path, bx: &str| launcher_takes(app, bx) && host_has_python(at);
     let (text, app, bx) = match read_entry(at)? {
-        Entry::Ours { text, app, starts: Starts::Direct { bx } } if host_has_python(at) => (text, app, bx),
-        Entry::Ours { text, app, starts: Starts::Launcher { bx } } if host_has_python(at) => (text, app, bx),
-        // The host lost its Python, so the launcher can't start any more.
+        Entry::Ours { text, app, starts: Starts::Direct { bx } } if can(&app, &bx) => (text, app, bx),
+        Entry::Ours { text, app, starts: Starts::Launcher { bx } } if can(&app, &bx) => (text, app, bx),
+        // Nothing for the launcher, but up to v0.1.69 such a path had no quotes, and never started.
+        Entry::Ours { text, app, starts: starts @ Starts::Direct { .. } } if !launcher_takes(&app, "") => {
+            return write_entry(at, &app, &starts, Some(&text));
+        }
+        // The host lost its Python, so the launcher can't start any more. Or it would refuse this path.
         Entry::Ours { text, app, starts: Starts::Launcher { bx } } => return write_entry(at, &app, &Starts::Direct { bx }, Some(&text)),
         Entry::Ours { .. } => return Ok(Done::Unchanged),
         // An entry the user changed may still start the launcher.
@@ -305,6 +318,9 @@ fn refresh_at(at: &Places, scripts: Option<Scripts>) -> Result<Done> {
     };
     // First, so that the entry never names a launcher that isn't there.
     let here = at.apps.first().context("no installed app")?;
+    if !launcher_takes(here, &bx) {
+        return Ok(Done::Unchanged);
+    }
     put_scripts(here, scripts)?;
     // It keeps its spelling, unless that leads nowhere in this box, where the app has to start.
     let app = if app.exists() { &app } else { here };
@@ -326,7 +342,7 @@ fn install_at(at: &Places, scripts: Option<Scripts>, bx: &str) -> Result<Done> {
         }
     };
     let bx = bx.to_string();
-    let starts = match scripts.filter(|_| host_has_python(at)) {
+    let starts = match scripts.filter(|_| launcher_takes(app, &bx) && host_has_python(at)) {
         Some(s) => {
             put_scripts(app, s)?;
             Starts::Launcher { bx }

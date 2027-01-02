@@ -4,9 +4,9 @@
     python3 scripts/startup-packaging-check.py
 
 Exports the commit to a temporary folder, builds it there with the launcher built in, installs it in an empty home folder
-that has the menu entry of v0.1.69, opens it, and starts the entry it leaves the way a desktop does. While
-the real launcher and dialog aren't in the repository, the export gets stand-ins, which only write down how
-they were started. No container, account or real desktop is involved, and nothing in this checkout is used
+that has the menu entry of v0.1.69, opens it, and looks at the entry it leaves. In a commit without the
+launcher and dialog, the export gets stand-ins, which only write down how they were started, and the entry is
+started the way a desktop does. With the real ones, scripts/startup-regression/ starts it. No container, account or real desktop is involved, and nothing in this checkout is used
 or changed. It compiles everything from scratch, which takes about ten minutes and 4 GB.
 Exit codes as for scripts/proof.py: 0 passed, 1 failed, 2 can't run here.
 """
@@ -194,6 +194,18 @@ def rehearse(built, stand_ins, tree, home):
              "starting the entry runs the launcher with --box and --app, the path in one piece")
 
 
+def refused(built, home):
+    """A home folder whose path the launcher doesn't take keeps the direct entry, now with quotes."""
+    share = home / ".local/share"
+    app, entry = share / "council/app/council", share / "applications/council.desktop"
+    app.parent.mkdir(parents=True)
+    shutil.copy2(built, app)
+    done = subprocess.run([str(app), "shortcut", "--box", "claude"], env=proof.desktop(home), capture_output=True, text=True, timeout=60)
+    need(done.returncode == 0 and 'Exec=distrobox enter claude -- "/' in entry.read_text() and "launcher" not in entry.read_text(),
+         "an unusual home folder gets the direct entry")
+    need(not any(app.with_name(n).exists() for n in NAMES), "and no launcher")
+
+
 def main():
     why = proof.refuse_reason(os.environ, proof.git("status", "--porcelain"), True, "")
     if why:
@@ -202,7 +214,8 @@ def main():
         tree = Path(folder) / "tree"
         built, stand_ins = build(tree)
         print(f"Commit {proof.git('rev-parse', 'HEAD')}, with {'stand-in' if stand_ins else 'the real'} launcher scripts")
-        rehearse(built, stand_ins, tree, Path(folder) / "home of $USER 100%")
+        rehearse(built, stand_ins, tree, Path(folder) / "home")
+        refused(built, Path(folder) / "home of $USER 100%")
     print("Passed.")
 
 

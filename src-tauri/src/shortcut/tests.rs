@@ -356,8 +356,48 @@ fn odd_paths_are_quoted_for_the_menu() {
     let h = home("Al's 100% $HOME (new)");
     h.set(&v0_1_69("claude", h.app())); // which never started: the path had no quotes
     assert_eq!(h.refresh(), Done::Written);
-    assert!(h.entry().contains(r#"--app "/"#) && h.entry().contains(r"Al's 100%% \\$HOME (new)/.local"));
+    assert!(h.entry().contains(r#"Exec=distrobox enter claude -- "/"#) && h.entry().contains(r"Al's 100%% \\$HOME (new)/.local"));
     assert_eq!(h.refresh(), Done::Unchanged);
+}
+
+/// The launcher refuses a path or box that it doesn't take, so an entry for one would open nothing but that message.
+#[test]
+fn what_the_launcher_refuses_keeps_the_direct_entry() {
+    let long = "b".repeat(129);
+    for (name, bx) in [("us er", "claude"), ("gé", "claude"), ("user", long.as_str())] {
+        let h = home(name);
+        let direct = render(h.app(), &Starts::Direct { bx: bx.into() }).unwrap();
+        h.set(&direct);
+        assert_eq!(h.refresh(), Done::Unchanged);
+        assert_eq!(h.entry(), direct);
+        fs::remove_file(&h.at.entry).unwrap();
+        assert_eq!(install_at(&h.at, Some(FAKE), bx).unwrap(), Done::Written);
+        assert_eq!(h.entry(), direct);
+        assert!(!h.script(LAUNCHER).exists());
+        // One that an unreleased build moved goes back.
+        h.set(&render(h.app(), &Starts::Launcher { bx: bx.into() }).unwrap());
+        assert_eq!(h.refresh(), Done::Written);
+        assert_eq!(h.entry(), direct);
+    }
+}
+
+/// Both sides of that agree: the real launcher gets past its arguments exactly when an entry would use it.
+#[test]
+fn the_launcher_takes_what_the_menu_entry_gives_it() {
+    const PARSE: &str = "import importlib.util, sys\nsys.dont_write_bytecode = True\n\
+        spec = importlib.util.spec_from_file_location('launcher', sys.argv[1])\n\
+        m = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\n\
+        try:\n    m.parse(sys.argv[2:])\nexcept ValueError:\n    sys.exit(7)\n";
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().find(|d| d.join("scripts").join(LAUNCHER).exists()).unwrap().join("scripts").join(LAUNCHER);
+    let (b128, b129, path) = ("b".repeat(128), "b".repeat(129), |n: usize| format!("/{}", "a".repeat(n - 1)));
+    for (app, bx) in [
+        ("/home/a/council", "claude"), ("/var/home/a-b_c/.local/x@1+2:3,4=5/council", "a.b-c_d"), ("/a b/council", "claude"), ("/é/council", "claude"),
+        ("/a%b/council", "claude"), ("/a$b/council", "claude"), ("/a~b/council", "claude"), ("/a/council", &b128), ("/a/council", &b129),
+        (&path(1024), "claude"), (&path(1025), "claude"),
+    ] {
+        let code = std::process::Command::new("python3").args(["-B", "-c", PARSE]).arg(&script).args(["--box", bx, "--app", app]).status().unwrap().code();
+        assert_eq!(code, Some(if launcher_takes(Path::new(app), bx) { 0 } else { 7 }), "{bx} {app}");
+    }
 }
 
 /// `/home` is a link to `/var/home` on Bazzite: the entry may hold either path, and keeps it.
@@ -405,13 +445,12 @@ fn the_other_spelling_of_the_home_folder_is_known() {
     assert!(!spellings(h.app().to_path_buf(), real).contains(&app));
 }
 
-/// Once the real scripts are built in they must be programs, not stand-ins or empty files.
+/// The launcher is switched on, with programs and not stand-ins or empty files.
 #[test]
 fn built_in_scripts_are_programs() {
-    if let Some(s) = SCRIPTS {
-        for (name, content) in [(LAUNCHER, s.launcher), (DIALOG, s.dialog)] {
-            assert!(content.starts_with(b"#!") && content.len() > 500, "{name}");
-        }
+    let s = SCRIPTS.expect("the launcher is switched on");
+    for (name, content) in [(LAUNCHER, s.launcher), (DIALOG, s.dialog)] {
+        assert!(content.starts_with(b"#!") && content.len() > 500, "{name}");
     }
 }
 

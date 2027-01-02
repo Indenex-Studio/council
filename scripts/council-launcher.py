@@ -52,6 +52,7 @@ MAX_STARTS = 3        # of the box, and only for the one storage failure known t
 MAX_ERRORS = 3        # in a row, for answers that can't be a passing state
 KEEP_LOGS = 10
 MAX_LOG = 256 * 1024
+SUMMARY = 30          # seconds between lines that only say how often an unchanged answer came again
 MAX_OUTPUT = 4 * 1024 * 1024
 PROC = "/proc"
 CONTAINER_MARK = "/run/.containerenv"
@@ -173,12 +174,16 @@ class Log:
     """One private file per launch. Only fixed words and numbers get in, never what a program printed."""
 
     WORD = re.compile(r"[a-z0-9_]{1,40}\Z")
+    # What is asked again and again while waiting. Everything else is a step of the start, and always written.
+    PROBES = {"inspect", "exists", "container", "init_system", "ready_check", "user", "app_file", "app_libraries",
+              "display"}
     NAME = re.compile(r"startup-\d{8}T\d{6}(-\d+)+\.log\Z")
 
     def __init__(self, folder):
         self.path, self.file, self.size = None, None, 0
         self.begin = time.monotonic()
         self.lines = queue.SimpleQueue()
+        self.asked, self.turn = {}, threading.Lock()  # the last answer to each probe
         if folder is None:
             return
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -232,6 +237,34 @@ class Log:
             done.wait(T.write)
 
     def __call__(self, stage, **fields):
+        """Write a step. A probe with the same answer as last time is only counted. The count is written as
+        `repeated` every SUMMARY seconds, when the answer changes, and before any other step."""
+        with self.turn:
+            if stage not in self.PROBES:
+                for probe in self.asked:
+                    self.count(probe)
+                self.asked.clear()
+                self.put(stage, fields)
+                return
+            answer = {k: v for k, v in fields.items() if k != "took_ms"}
+            last = self.asked.get(stage)
+            if last is not None and last.answer == answer:
+                last.held += 1
+                if time.monotonic() - last.at >= SUMMARY:
+                    self.count(stage)
+                return
+            if last is not None:
+                self.count(stage)
+            self.asked[stage] = SimpleNamespace(answer=answer, held=0, at=time.monotonic())
+            self.put(stage, fields)
+
+    def count(self, probe):
+        last = self.asked[probe]
+        if last.held:
+            self.put(probe, {**last.answer, "repeated": last.held})
+            last.held, last.at = 0, time.monotonic()
+
+    def put(self, stage, fields):
         entry = {"time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"),
                  "elapsed_ms": int((time.monotonic() - self.begin) * 1000), "stage": stage}
         for key, value in fields.items():
@@ -375,8 +408,8 @@ def app_processes(app):
         except OSError:
             continue
         args = arguments(pid)
-        # `council mcp` and `council node` are helpers that come and go without a window (main.rs).
-        if not args or args[1:2] in (["mcp"], ["node"]):
+        # These are helpers that come and go without a window (main.rs).
+        if not args or args[1:2] in (["mcp"], ["node"], ["shortcut"]):
             continue
         if same(args[0]):
             found.append(pid)

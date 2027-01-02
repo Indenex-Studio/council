@@ -746,8 +746,8 @@ class HandingOver(Fixture):
         self.assertEqual(len(self.apps()), 1)
 
     def test_helpers_of_council_are_not_council(self):
-        # As main.rs tells them apart: the same program with `mcp` or `node` first.
-        for word in ("mcp", "node"):
+        # As main.rs tells them apart: the same program with one of these words first.
+        for word in ("mcp", "node", "shortcut"):
             (self.root / word).write_text("import time\ntime.sleep(60)\n")
             child = subprocess.Popen([self.app, word], executable=sys.executable, cwd=self.root, start_new_session=True)
             self.children.append(child)
@@ -1210,12 +1210,70 @@ class Telling(Fixture):
         log.flush()
         self.assertEqual(len(self.logs()), launcher.KEEP_LOGS)
         self.assertTrue((folder / "mine.txt").exists())
-        for _ in range(4000):
-            log("inspect", exit_code=0, timed_out=False, reason="a" * 40)
+        for n in range(4000):
+            log("inspect", exit_code=n, timed_out=False, reason="a" * 40)
         log("result", reason=SECRET)
         log.flush()
         self.assertLess(os.path.getsize(log.path), launcher.MAX_LOG + 1000)
         self.assertEqual(json.loads(Path(log.path).read_text().splitlines()[-1])["reason"], "other")
+
+    def probes(self):
+        folder = self.root / "state/council/startup"
+        folder.mkdir(parents=True)
+        log = launcher.Log(str(folder))
+
+        def lines():
+            log.flush()
+            return [{k: v for k, v in json.loads(line).items() if k not in ("time", "elapsed_ms", "took_ms")}
+                    for line in Path(log.path).read_text().splitlines()]
+        return log, lines
+
+    def test_the_same_answer_again_is_counted(self):
+        log, lines = self.probes()
+        for n in range(1000):
+            log("inspect", exit_code=0, timed_out=False, took_ms=n)
+            log("container", state="running", health="starting", container_exit_code=0)
+        inspect = {"stage": "inspect", "exit_code": 0, "timed_out": False}
+        starting = {"stage": "container", "state": "running", "health": "starting", "container_exit_code": 0}
+        self.assertEqual(lines(), [inspect, starting])
+        # A new answer is written at once, after the count of the old one.
+        log("container", state="running", health="unhealthy", container_exit_code=0)
+        self.assertEqual(lines()[2:], [{**starting, "repeated": 999}, {**starting, "health": "unhealthy"}])
+        # And so is a new failure of a probe that had worked.
+        log("inspect", exit_code=125, timed_out=False, took_ms=1)
+        self.assertEqual(lines()[4:], [{**inspect, "repeated": 999}, {**inspect, "exit_code": 125}])
+
+    def test_steps_are_always_written_and_come_after_the_counts(self):
+        log, lines = self.probes()
+        for attempt in (1, 1, 1):
+            log("exists", exit_code=0)
+            log("exists", exit_code=0)
+            log("start_failed", reason="container_start_failed", attempt=attempt, exit_code=125)
+        once = [("exists", None), ("exists", 1), ("start_failed", None)]
+        self.assertEqual([(e["stage"], e.get("repeated")) for e in lines()], once * 3)
+
+    def test_a_long_wait_shows_its_count_before_it_ends(self):
+        before = launcher.SUMMARY
+        self.addCleanup(setattr, launcher, "SUMMARY", before)
+        launcher.SUMMARY = 0.2
+        log, lines = self.probes()
+        log("inspect", exit_code=0)
+        log("inspect", exit_code=0)
+        self.assertEqual(len(lines()), 1)
+        time.sleep(0.3)
+        log("inspect", exit_code=0)
+        self.assertEqual([e.get("repeated") for e in lines()], [None, 2])
+
+    def test_a_wait_writes_few_lines_and_loses_no_answer(self):
+        """A box that never finishes its setup: many looks, and the window still gets its facts."""
+        self.plan(pid=os.getpid())
+        self.fails("container_init_timeout", ready=3)
+        asked = len([c for c in self.calls("podman", "container", "inspect")])
+        self.assertGreater(asked, 3)
+        for stage in ("inspect", "container"):
+            told = self.reached(stage)()
+            self.assertLessEqual(len(told), 2)
+            self.assertEqual(sum(e.get("repeated", 1) for e in told), asked)
 
     def test_a_log_that_is_being_shown_is_never_rotated_away(self):
         self.plan(there=False, dialog="wait")
