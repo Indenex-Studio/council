@@ -449,7 +449,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
             } else {
                 let mut context = String::new();
                 if let Some(c) = st.store.seat_thread(project_id, "coordinator")? {
-                    let last = st.store.items(&t.id, None)?.iter().filter(|i| i.kind == "assistant").map(|i| i.created_at).max().unwrap_or(0);
+                    let last = st.store.newest_of(&t.id, "assistant")?.map_or(0, |i| i.created_at);
                     for i in st.store.items(&c.id, Some(last + 1))?.iter().filter(|i| i.kind == "assistant") {
                         context.push_str(&format!("[Coordinator said]: {}\n\n", i.text.chars().take(4000).collect::<String>()));
                     }
@@ -1196,11 +1196,9 @@ fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<PendingNo
 
 fn last_said(st: &AppState, thread_id: &str) -> String {
     st.store
-        .items(thread_id, None)
-        .unwrap_or_default()
-        .iter()
-        .rev()
-        .find(|i| i.kind == "assistant")
+        .newest_of(thread_id, "assistant")
+        .ok()
+        .flatten()
         .map(|i| {
             let t: String = i.text.split_whitespace().collect::<Vec<_>>().join(" ");
             if t.chars().count() > 400 { format!("{}…", t.chars().take(400).collect::<String>()) } else { t }
@@ -1327,7 +1325,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 // An idle monitor restored from disk has no new outcome.
                 "idle" if codex_cloud && !t.cloud_monitor.as_ref().is_some_and(|m| m.state == "completed" && !m.passive) => None,
                 "idle" if was_running => {
-                    let full = st.store.items(&t.id, None).unwrap_or_default().into_iter().rev().find(|i| i.kind == "assistant").map(|i| i.text).unwrap_or_default();
+                    let full = st.store.newest_of(&t.id, "assistant").ok().flatten().map(|i| i.text).unwrap_or_default();
                     crate::knowledge::work_finished(st, &t, &full);
                     let outcome = if codex_cloud { "reported a completed Codex turn" } else { "finished" };
                     (!quiet).then(|| format!("{outcome}: {}", last_said(st, &t.id)))
