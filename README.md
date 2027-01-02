@@ -184,6 +184,12 @@ Find boards).
   opens from a local cache and refreshes from GitHub every 2 minutes while open.
 * **Claims**: a worker started for an issue claims it (labels `claimed` and `lane: claude|codex`, assigned
   to you, a `CLAIM lane:… branch:… next:…` comment). **Release issue** undoes that with a `RELEASE` comment.
+* **Folders of finished workers**: each local worker has its own copy of the project. Three days after a worker is done
+  (Settings → Workers), Council removes that folder if all its work is merged, nothing in it is uncommitted, and nothing of it
+  waits for you or for other work. Files that Git ignores also keep a folder, unless they are known build output or caches such as
+  `target` and `node_modules`. The branch and the worker's history stay, and resuming the worker makes the folder again. Folders
+  from before this version go only when you pick them under **Look for folders to remove**. Workers on your other computers and
+  projects without a repo aren't covered.
 * **PRs**: with automatic handoffs on and "Ask me before the coordinator changes anything on GitHub" off, Council opens a
   worker's PR by itself once its review (and your visual sign-off, for graphical work) passed on its latest commit, and
   pushes later reviewed commits to it. Tell the coordinator to hold a piece of work and it stays unpublished until you let

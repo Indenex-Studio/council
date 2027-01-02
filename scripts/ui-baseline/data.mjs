@@ -41,7 +41,7 @@ export function settings() {
     codex_branch_pattern: "codex/{ticket}-{slug}", claude_model: "", codex_model: "", user_name: "Tester", mcp_servers: [],
     gh_path: "", github_confirm_writes: true, auto_update: false, allowed_sites: [], remote_enabled: false, remote_port: 1,
     remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5,
-    stall_minutes: 20, resume_after_restart: false, autonomous_handoffs: true, cloud_first: false, cloud_overflow: false,
+    stall_minutes: 20, worktree_keep_days: 3, resume_after_restart: false, autonomous_handoffs: true, cloud_first: false, cloud_overflow: false,
     cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true,
     font: "lexend", text_size: 16, ui_zoom: 100, chunked_replies: true, coordinator_delegates: true, web_research: true,
     auto_approve: "all", devices: [], default_device: "", visual_device: "", runner_units: [], backup_repo: "", backup_hours: 24,

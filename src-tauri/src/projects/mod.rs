@@ -30,6 +30,7 @@ pub(crate) mod parts;
 pub(crate) mod pause;
 pub(crate) mod player_reports;
 pub(crate) mod workspace;
+pub(crate) mod worktree_cleanup;
 pub mod heartbeat;
 pub mod net;
 pub mod instructions;
@@ -2022,6 +2023,8 @@ async fn remove_claimed(st: &AppState, thread_id: &str, delete_worktree: bool, f
         bail!("Only worker threads can be removed");
     }
     let project = st.store.project(&thread.project_id)?;
+    // Council removed the folder before.
+    let delete_worktree = delete_worktree && worktree_cleanup::removed(st, &thread)?.is_none();
     // A force confirmation covers known changes, never a failed Git lookup.
     // Verify the whole local mapping before stopping the worker.
     let mut local = None;
@@ -2106,7 +2109,11 @@ pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, kno
     };
     let metadata = limit.unwrap_or(0) == 0;
     let (delivery, git_error) = if metadata {
-        match checked_delivery(&thread) {
+        match worktree_cleanup::removed(st, &thread).and_then(|gone| match gone {
+            // Everything it had was merged.
+            Some(_) => Ok(Some(git::Delivery { pushed: true, ..Default::default() })),
+            None => checked_delivery(&thread),
+        }) {
             Ok(info) => (info, None),
             Err(e) => (None, Some(format!("Cannot verify Git worktree: {e:#}"))),
         }
@@ -2141,6 +2148,9 @@ pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {
     let t = st.store.thread(thread_id)?;
     if t.cloud {
         bail!("This is a cloud worker: its changes are on its branch on GitHub");
+    }
+    if worktree_cleanup::removed(st, &t)?.is_some() {
+        bail!("Council removed this worker's folder once its work was merged. Its commits are on branch {}", t.branch.as_deref().unwrap_or_default());
     }
     match (&t.worktree_path, &t.base, &t.branch) {
         (Some(wt), Some(base), Some(_)) => git::changes(Path::new(wt), base),
@@ -2204,6 +2214,7 @@ mod tests {
     mod leads_tests;
     mod reopen_tests;
     mod worker_list_tests;
+    mod worktree_cleanup_tests;
     #[path = "player_reports_tests.rs"]
     mod player_reports_tests;
     use super::*;
