@@ -48,6 +48,9 @@
   const written = $derived(summaries[project.id]);
   const items = $derived(recent?.items ?? []);
   const list = $derived(only ? items.filter(i => did(i, only!)) : items);
+  const FEW = 10;
+  const unfinished = $derived(recent?.unfinished ?? []);
+  let all = $state(false);
   const cardOf = (i: RecentItem) => plan.cards.find(c => c.id === i.card);
   const partOf = (i: RecentItem) => plan.parts.find(p => p.id === cardOf(i)?.part)?.title;
   function open(i: RecentItem, from: HTMLElement) {
@@ -84,11 +87,11 @@
       {/if}
     </section>
   {/if}
-  {#if list.length}
+  {#snippet rows(list: RecentItem[], until: number)}
     <ol class:old={shown !== minutes}>
       {#each list as i (i.card ?? i.thread)}
         <li><button class:selected={!!i.card && card === i.card} data-card={i.card} onclick={e => open(i, e.currentTarget)}>
-          <span class="top"><strong>{i.title}</strong><small>{ago(i.at, recent.until)}</small></span>
+          <span class="top"><strong>{i.title}</strong><small>{ago(i.at, until)}</small></span>
           {#if i.worked?.said}<span class="said">{i.worked.said}</span>{/if}
           <span class="what">
             {#if i.completed}<span class="chip done" title={i.completed.why}>Completed</span>{/if}
@@ -98,7 +101,17 @@
           </span></button></li>
       {/each}
     </ol>
+  {/snippet}
+  {#if list.length}{@render rows(list, recent.until)}
   {:else}<p class="none">{items.length ? `Nothing was ${only === "worked" ? "worked on" : only} in the last ${span(shown)}.` : `Nothing happened in the last ${span(shown)}. Choose a longer time to look further back.`}</p>{/if}
+  {#if !only && unfinished.length}
+    <section class="quiet" aria-labelledby="recent-quiet">
+      <h3 id="recent-quiet">Unfinished, but quiet <span>{unfinished.length}</span></h3>
+      <p class="none">Started and never marked done, and nothing happened in the last {span(shown)}. The time is that of the last sign.</p>
+      {@render rows(all ? unfinished : unfinished.slice(0, FEW), recent.until)}
+      {#if unfinished.length > FEW}<button aria-expanded={all} onclick={() => (all = !all)}>{all ? "Show fewer" : `Show all ${unfinished.length}`}</button>{/if}
+    </section>
+  {/if}
 {:else if loading}<p class="none">Looking at what happened…</p>{/if}
 
 <style>
@@ -138,6 +151,10 @@
   .chip { padding: 1px 10px; border-radius: 999px; background: var(--code-bg); font-size: 13px; }
   .chip.done { background: var(--ok); color: var(--surface); font-weight: 600; }
   .chip.pushed { background: var(--selected); }
+  .quiet { display: grid; justify-items: start; gap: 10px; margin-top: 28px; }
+  .quiet ol { width: 100%; }
+  .quiet h3 { margin: 0 6px; }
+  .quiet h3 span { color: var(--muted); font-weight: 450; }
   .none { max-width: 60ch; margin: 0 6px; color: var(--muted); }
   @container (max-width: 620px) { .views { flex-wrap: wrap; } .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts button { padding: 10px 12px; } .facts strong { font-size: 26px; } }
 </style>

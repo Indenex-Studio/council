@@ -83,7 +83,7 @@ it("separates worker claims, numbered findings, holds, previous passes and visua
     text: "**Council proof: PASS**\n\nCommit `" + head + "`, tree `" + old + "`, on top of main.\n\n| Check | Result | Time |\n|---|---|---|\n| UI | pass: 42 tests | 1 s |" });
   decisions.push({ ...request, project_id: "x", question: "Private" });
   await start();
-  for (const text of ["Reported PASS", "42 tests", "R12", "Failed", "Pending", "Manual hold", "Check dispatch", "Excluded", "Live head unconfirmed"]) expect(body()).toContain(text);
+  for (const text of ["Reported PASS", "42 tests", "R12", "Failed", "Waiting for you", "Manual hold", "Check dispatch", "Excluded", "Live head unconfirmed"]) expect(body()).toContain(text);
   expect(body()).not.toMatch(/Private|Recorded pass|Worker x3/);
   expect(target.querySelector("img")).toBeNull();
   expect(button("Approve")).toBeUndefined();
@@ -422,7 +422,7 @@ it.each([
   decisions = rows;
   await start();
   expect(button("View decision")).toBeUndefined();
-  expect(check("Visual sign-off")).toBe("Pending");
+  expect(check("Visual sign-off")).toBe("Waiting for you");
   expect(section("Visual decision")).toContain("Check the latest request and visuals in project chat.");
 });
 
@@ -529,7 +529,7 @@ const corrected = () => [verdict("p2", false, 1, "R12 Overlap", old), message(2)
 const usable = () => {
   expect(target.querySelector("code")?.textContent).toBe(head);
   expect(check("Author proof")).toBe("Reported PASS");
-  expect(check("Visual sign-off")).toBe("Pending");
+  expect(check("Visual sign-off")).toBe("Waiting for you");
   expect(button("View decision").disabled).toBe(false);
 };
 

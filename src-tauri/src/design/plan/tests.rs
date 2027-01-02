@@ -698,12 +698,24 @@ async fn recent_work_hears_a_web_worker_by_its_check_ins() {
         f.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'report',?3,?4,1)",
             params![w, sha, json!({"turn": 1, "waiting": false, "text": text}).to_string(), now_ms() - ago * 60_000]).unwrap();
     };
+    let started = |ago: i64| f.st.store.conn().execute("UPDATE threads SET started_at=?2 WHERE id=?1", params![w, now_ms() - ago * 60_000]).unwrap();
+    started(2);
+    assert!(recent::get(&f.st, &f.p, 60).await.unwrap().unfinished.is_empty(), "only just launched");
+    started(95);
     report("a", "Started", 90);
-    assert!(recent::get(&f.st, &f.p, 60).await.unwrap().items.is_empty());
+    let r = recent::get(&f.st, &f.p, 60).await.unwrap();
+    assert!(r.items.is_empty());
+    let u = &r.unfinished[0];
+    assert_eq!((r.unfinished.len(), u.number, u.worked.as_ref().unwrap().said.as_str()), (1, Some(n), "Started"), "quiet work that isn't finished still shows");
+    assert!((now_ms() - u.at) / 60_000 >= 89);
     report("b", "Tuning the float", 5);
     let r = recent::get(&f.st, &f.p, 60).await.unwrap();
     let worked = r.items[0].worked.as_ref().unwrap();
     assert_eq!((r.items[0].number, worked.said.as_str(), worked.workers.len()), (Some(n), "Tuning the float", 1));
+    assert!(r.unfinished.is_empty());
+    f.st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-3*86400000", []).unwrap();
+    f.is(&w, "done");
+    assert!(recent::get(&f.st, &f.p, 60).await.unwrap().unfinished.is_empty());
 }
 
 #[tokio::test]
