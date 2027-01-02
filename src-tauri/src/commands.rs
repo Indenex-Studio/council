@@ -588,6 +588,9 @@ pub struct NewThreadReq {
     issue: Option<i64>,
     #[serde(default)]
     visual: bool,
+    /// Graphical work without looks to pick from first.
+    #[serde(default)]
+    small_tweak: bool,
     #[serde(default)]
     cloud: bool,
     /// None = the default computer; "" = this one; else a device name.
@@ -601,6 +604,7 @@ pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThread
     if let Some(task) = req.orchestration_task { options["task"] = task; }
     if let Some(e) = req.effort { options["effort"] = e.into(); }
     if let Some(s) = req.speed { options["speed"] = s.into(); }
+    if req.visual && req.small_tweak { options["looks"] = serde_json::json!({"words": [req.task], "tweak": "The user chose this when they started the worker."}); }
     projects::start_configured(
         st.inner().clone(),
         chats::tauri_sink(app),

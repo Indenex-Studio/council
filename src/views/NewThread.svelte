@@ -19,6 +19,7 @@
   let profile = $state<Profile>("edit_in_worktree");
   let model = $state("");
   let visual = $state(false);
+  let smallTweak = $state(false);
 
   // Which computer: starts at the default from Settings → Devices.
   let device = $state(app.settings?.default_device ?? "");
@@ -57,7 +58,7 @@
     err = null;
     starting = true;
     try {
-      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud, device: cloud ? null : device });
+      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, small_tweak: visual && smallTweak, cloud, device: cloud ? null : device });
       await projects.loadWorkers();
       app.view = { kind: "thread", id: t.id, projectId: project.id };
     } catch (e) {
@@ -112,7 +113,10 @@
       {/if}
     </div>
     <span>Graphical work</span>
-    <label class="check top"><input type="checkbox" bind:checked={visual} /> <span>Concept art first, progress images as it goes, and your visual sign-off before its PR <span class="small muted block">For models, textures, animation, UI art and levels.</span></span></label>
+    <div class="accts">
+      <label class="check top"><input type="checkbox" bind:checked={visual} /> <span>You pick from a few looks before it builds one, and sign off the result before its PR <span class="small muted block">For anything you judge by looking at it: models, lighting, weather, animation, UI style, levels.</span></span></label>
+      {#if visual}<label class="check top"><input type="checkbox" bind:checked={smallTweak} /> <span>Small tweak: skip the looks <span class="small muted block">When you already say exactly what should change.</span></span></label>{/if}
+    </div>
     <label for="ti">GitHub issue<span class="small muted block">Optional. Goes into the branch name; with GitHub features on, Council claims it.</span></label>
     <input id="ti" type="text" class="narrow" inputmode="numeric" bind:value={issueNo} placeholder="e.g. 5671" />
     <label for="tm">Model<span class="small muted block">Optional. An explicit choice overrides routing defaults.</span></label>

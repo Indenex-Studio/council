@@ -114,9 +114,10 @@ fn a_lead_has_only_the_tools_it_needs() {
         "list_files", "list_workers", "message_worker", "read_file", "read_knowledge", "read_worker", "search_knowledge", "spawn_worker"];
     assert_eq!(lead.iter().map(String::as_str).collect::<Vec<_>>(), want);
     let spawn = tools::list(Owner::Lead).into_iter().find(|t| t["name"] == "spawn_worker").unwrap();
-    for never in ["cloud", "device", "permission_profile", "hold_pr", "review_of", "part_of", "account", "model", "issue", "lead", "visual", "start_from_branch"] {
+    for never in ["cloud", "device", "permission_profile", "hold_pr", "review_of", "part_of", "account", "model", "issue", "lead", "start_from_branch"] {
         assert!(spawn["inputSchema"]["properties"].get(never).is_none(), "{never}");
     }
+    assert_eq!(spawn["inputSchema"]["properties"]["visual"]["enum"], json!([false]), "it can only say that work isn't graphical");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -875,4 +876,22 @@ async fn a_codex_lead_runs_a_deliverable() {
     cloud_verdict(&r.st, &r.sink, &reviewer, &head, true).await;
     eventually("the lead to be done", || r.st.store.thread(&lead.id).unwrap().status == "done").await;
     eventually("its report", || r.notes("Its report: The export button writes CSV.") == 1).await;
+}
+
+/// Nobody can pick a look in a lead's chat, so such work goes back to the coordinator.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_starts_no_work_about_looks() {
+    let r = rig();
+    let lead = r.lead(json!({"title": "Lead the rain", "task": "Make the rain look better.", "visual": false})).await;
+    let mut a = owner_args();
+    a["title"] = json!("Better rain");
+    for (visual, why) in [(json!(null), "the task says \"rain\""), (json!(true), "isn't a lead's")] {
+        if !visual.is_null() {
+            a["visual"] = visual;
+        }
+        let e = r.call(Owner::Lead, &lead.id, "spawn_worker", a.clone()).await.unwrap_err().to_string();
+        assert!(e.contains(why) && e.contains("tell the coordinator"), "{e}");
+    }
+    a["visual"] = json!(false);
+    r.call(Owner::Lead, &lead.id, "spawn_worker", a).await.unwrap();
 }

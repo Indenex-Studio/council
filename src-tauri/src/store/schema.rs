@@ -541,8 +541,10 @@ fn ensure_image_schema(conn: &Connection) -> Result<()> {
     if !has_column(&tx, "messages", "prompt_id")? {
         tx.execute_batch("ALTER TABLE messages ADD COLUMN prompt_id TEXT;")?;
     }
-    if !has_column(&tx, "visuals", "before_id")? {
-        tx.execute_batch("ALTER TABLE visuals ADD COLUMN before_id TEXT;")?;
+    for (table, column) in [("visuals", "before_id"), ("visuals", "source"), ("decisions", "looks"), ("decisions", "looks_for")] {
+        if !has_column(&tx, table, column)? {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT;"))?;
+        }
     }
     tx.execute_batch("
         CREATE TABLE IF NOT EXISTS send_routes(id TEXT PRIMARY KEY, binding BLOB NOT NULL);

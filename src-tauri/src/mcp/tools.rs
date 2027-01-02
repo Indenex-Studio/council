@@ -58,7 +58,9 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers (a Codex cloud reviewer for Codex cloud work, ending with a COUNCIL_VERDICT line); edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
-                "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR. Leave cloud, model and effort out: it runs on Codex cloud, also when the project's Claude workers run on the web"},
+                "visual": {"type": "boolean", "description": "Say this every time. true for graphical work: anything the user will judge by looking at it (rain, lighting, models, textures, animation, UI style, levels), also when the change itself is code. The worker first shows at least three looks in a quick demo, the user picks one, and they sign off the real result before its PR. false for everything else, and for reviews. A lead can't take graphical work, so start that worker yourself, without lead: false is right for a lead only when nothing in its task changes what the user sees. With true, leave cloud, model and effort out: it runs on Codex cloud, also when the project's Claude workers run on the web"},
+                "user_words": {"type":"array","items":{"type":"string"},"maxItems":10,"description":"Required with visual=true: the user's own messages about it, copied word for word from the chat, complaints and earlier feedback included. Council checks them and gives them to the worker and its reviewer, who judge the result by them. Never sum them up. An empty list only when the user never wrote about it"},
+                "small_tweak": {"type":"string","description":"With visual=true, only when no looks are needed: the user named the exact change (\"make this button blue\") or asked for no looks. Say why in one sentence. A complaint that something looks bad is never a small tweak"},
                 "scope": {"type":"array","items":{"type":"string"},"description":"Paths this worker may add to `files` by itself while it works (expand_files), when nobody else writes them. Give the folders the approved work could reasonably reach, so it doesn't have to stop and ask."},
                 "part_of": {"type":"string","description":"Only for separable work that saves time done beside its owner: the ID of the worker that owns the deliverable and takes this part into its branch. Needs output, why_parallel and files the owner doesn't write. A part gets no review or pull request of its own. Work that one worker can do in sequence stays with that worker."},
                 "output": {"type":"string","description":"With part_of: what this part hands over, in one sentence"},
@@ -70,7 +72,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there. Only for work that needs a computer (a GPU, desktop art software or local hardware): under cloud first, naming a device doesn't keep other work off the cloud"},
                 "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Running on this computer is a last resort. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it truly needs this computer (a GPU, desktop art software or local hardware). Reviews, read-only checks and graphical work (screenshots committed under .council/visuals/) run in the cloud too. When every Codex account is busy the work waits in the cloud queue. The reply's placement says where and why. Under cloud first, false doesn't keep work on this computer: only work that needs a GPU, desktop art software or local hardware runs here (say which in the task, or set task_kind gpu, art or hardware). Never run tests or builds on the user's computers: if the user must check something there, ask them to run it. For Claude omit device, use edit_in_worktree. Read-only cloud work is Codex only, except reviews. Cloud workers can't use Council's tools or local apps (Blender, Gaea, Cascadeur, Tripo in the browser); they push their branch, the coordinator shares their committed images with share_media, and Council handles review and the PR"}
             }),
-            &["title", "task"],
+            &["title", "task", "visual"],
         ));
     }
     if owner == Owner::Coordinator {
@@ -231,7 +233,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "notes": {"type": "string", "description": "For a bug: where to look and what matters, in your own words"},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "For a bug: the files or folders the fix most likely touches, as narrow as you can. Other work on them waits meanwhile"},
                 "duplicate_of": {"type": "integer", "description": "The issue that already covers it"},
-                "visual": {"type": "boolean", "description": "Fixing it changes how something looks, so the user signs off the visuals"}
+                "visual": {"type": "boolean", "description": "Fixing it changes how something looks. The user picks a look first, unless you give small_tweak, and signs off the result"},
+                "small_tweak": {"type": "string", "description": "With visual, when the fix only puts back how it was meant to look, such as a flicker or a missing texture: why no looks are needed, in one sentence. Never for a report that something looks bad"}
             }),
             &["number", "verdict"],
         ));
@@ -369,9 +372,21 @@ pub fn list(owner: Owner) -> Vec<Value> {
     ));
     if owner != Owner::Reviewer {
         t.push(tool(
+            "request_look_pick",
+            "Ask the user which look a graphical worker should build, on a card with each look's pictures. Before anything is built. Share the pictures first with share_media as kind \"concept\". The first card shows 3 or 4 looks that really differ. After the user asked for something else, one is enough. Returns at once: the answer comes as a message. Workers ask about their own work only (leave id out).",
+            json!({"id": id, "question": {"type": "string", "description": "What they pick, e.g. 'Which rain should go in the game?'"},
+                "looks": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "object", "properties": {
+                    "name": {"type": "string", "description": "A short plain name that says what it looks like, e.g. 'Fine drizzle with wet ground'"},
+                    "note": {"type": "string", "description": "One short sentence: what is good about it and what it costs"},
+                    "images": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Visual ids from share_media, the best one first. That one has to be a still picture, so that the user can judge it where a video doesn't play"}
+                }, "required": ["name", "images"], "additionalProperties": false}},
+                "recommended": {"type": "integer", "description": "Index (0-based) of the look you recommend"}}),
+            &["question", "looks"],
+        ));
+        t.push(tool(
             "request_visual_signoff",
-            "Ask the user to approve a worker's visuals (concept art before building, or the finished look before its PR), showing the images. Scratch workers can request concept approval only. Publication requires at least one final image in the approved set. Waits for the answer. Workers may only ask about their own work (leave id out).",
-            json!({"id": id, "question": {"type": "string", "description": "What to approve, e.g. 'Approve this concept for the bridge?'"}, "images": {"type": "array", "items": {"type": "string"}, "description": "Visual ids from share_media; default: the worker's images not yet approved"}}),
+            "Ask the user to approve a worker's finished visuals before its PR, showing the images. Looks to choose from before building go on request_look_pick. Scratch workers can request concept approval only. Publication requires at least one final image in the approved set. Waits for the answer. Workers may only ask about their own work (leave id out).",
+            json!({"id": id, "question": {"type": "string", "description": "What to approve, e.g. 'Approve the finished bridge?'"}, "images": {"type": "array", "items": {"type": "string"}, "description": "Visual ids from share_media; default: the worker's images not yet approved"}}),
             &["question"],
         ));
     }
@@ -435,7 +450,8 @@ fn lead_tools() -> Vec<Value> {
                 "risk": {"type": "string", "enum": ["routine", "standard", "low", "medium", "high", "critical"]},
                 "backend": {"type": "string", "enum": ["claude", "codex"], "description": "Only when your task says which. Council chooses otherwise."},
                 "output": {"type": "string", "description": "Only for a part: what it hands over, in one sentence"},
-                "why_parallel": {"type": "string", "description": "Only for a part: what doing it at the same time saves"}
+                "why_parallel": {"type": "string", "description": "Only for a part: what doing it at the same time saves"},
+                "visual": {"type": "boolean", "enum": [false], "description": "false when nothing the user sees changes. Anything they judge by looking at it isn't yours: leave it to the coordinator and say so in your report"}
             }),
             &["title", "task", "request_id"],
         ),
@@ -658,6 +674,8 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let mut standard = crate::orchestration::standard_request(args);
                 let mut record = json!({});
                 let _starts = if g.owner == Owner::Lead {
+                    projects::looks::led(args)?;
+                    if let Some(o) = standard.as_object_mut() { o.remove("visual"); }
                     let one = projects::leads::STARTS.lock().await;
                     standard = projects::leads::request(st, g, &standard)?;
                     record["led_by"] = json!(g.thread_id);
@@ -666,6 +684,11 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     None
                 };
                 let lead = standard.get("lead").map(|v| v.as_bool().context("lead must be a boolean")).transpose()?.unwrap_or(false);
+                // A lead never owns graphical work, and says so itself. What one starts was checked above.
+                let looks = if g.owner == Owner::Lead || (lead && standard["visual"] == true) { None } else { projects::looks::request(st, &g.project_id, &standard)? };
+                if let Some(o) = standard.as_object_mut().filter(|o| o.get("visual").is_some_and(|v| v == false)) {
+                    o.remove("visual");
+                }
                 if lead {
                     (standard, record["lead"]) = projects::leads::start(st, &g.project_id, &standard)?;
                 } else if let Some(o) = standard.as_object_mut() {
@@ -846,7 +869,10 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let mut contract = String::new();
                 if let Some(id) = args["review_of"].as_str() {
                     let target = worker_of(st, g, id)?;
-                    contract = projects::autopilot::later_instructions(&st.store, &target)?;
+                    if let Some(why) = projects::looks::review_held(st, &target)? {
+                        bail!("No review was started for thread {}: {why}", target.number);
+                    }
+                    contract = projects::autopilot::later_instructions(&st.store, &target)? + &projects::looks::review(st, &target, cloud)?;
                     if projects::delivery::enrolled(&st.store, &target.id)? {
                         let head = match review_head.clone().or(local_review.as_ref().map(|(_, h)| h.clone())) {
                             Some(head) => head,
@@ -880,6 +906,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if let Some(why) = &hold { options["hold_pr"] = json!(why); }
                 if record["part_of"].is_string() { options["hold_pr"] = json!("another worker takes this part into its branch"); }
                 options["delivery"] = record;
+                if let Some(looks) = looks { options["looks"] = looks; }
                 let started = projects::start_configured(
                     st.clone(),
                     sink.clone(),
@@ -963,11 +990,20 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         }
         "message_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
+            // The user's pick goes along in their own words, whatever the message makes of it.
+            let pick = projects::looks::untold(&st.store, &t.id)?;
+            let mut with_pick = args.clone();
+            if let Some((words, _)) = &pick { with_pick["text"] = json!(format!("{}\n\n{words}", s(args, "text")?)); }
+            let args = &with_pick;
+            let heard = || pick.as_ref().map_or(Ok(()), |(_, card)| projects::looks::told(&st.store, &t.id, card));
             if !t.cloud && t.kind == "worker" {
-                return message_local_worker(st, &sink, &t, args).await;
+                let sent = message_local_worker(st, &sink, &t, args).await?;
+                heard()?;
+                return Ok(sent);
             }
             let from = if g.owner == Owner::Lead { projects::leads::SENDER } else { "Coordinator" };
             projects::send(st.clone(), sink, &t.id, s(args, "text")?, from).await?;
+            heard()?;
             if t.status == "done" {
                 let held = projects::auto_publish::held(st, &t.id).map(|why| format!(" Its pull request is still on hold ({why}).")).unwrap_or_default();
                 return Ok(format!("Opened thread {} ({}) again and sent it the message. It goes on in its own session, on `{}`.{held}", t.number, t.title, t.branch.as_deref().unwrap_or_default()) + &match projects::web_watch::successor(&st.store, &t) {
@@ -1314,6 +1350,18 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             Ok(json!({"visual": v.id, "kind": v.kind, "before": v.before_id, "shown_in_project_chat": g.owner != Owner::Worker}).to_string())
         }
+        "request_look_pick" => {
+            let mut t = own_or_named(st, g, args)?;
+            if t.branch.is_some() { crate::github::reservation::verify(st, &mut t).await?; }
+            let looks: Vec<projects::looks::Look> = serde_json::from_value(args["looks"].clone()).context("Give `looks`, each with a name and the visual IDs of its pictures")?;
+            let (_, label) = author(st, g);
+            let question = s(args, "question")?.chars().take(2000).collect::<String>();
+            let d = projects::looks::ask(st, &g.thread_id, &label, &t, &question, looks, args["recommended"].as_i64()).await?;
+            // Nobody waits in a turn for this: a worker that did would keep its slot until the user has looked.
+            sink("decision", json!({"decision": d}));
+            projects::coordinator::notify_desktop(st, "Council has looks for you to pick from", &question);
+            Ok("The card is open. End your turn: the user's answer comes to you as a message.".into())
+        }
         "request_visual_signoff" => {
             let mut t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
                 (Owner::Worker, Some(id)) if worker_of(st, g, id).map(|w| w.id != g.thread_id).unwrap_or(true) => bail!("Workers may only ask about their own visuals"),
@@ -1322,10 +1370,13 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 (_, None) => bail!("`id` is required"),
             };
             let scratch = !t.cloud && t.branch.is_none();
+            let held = projects::looks::signoff_held(st, &t)?;
+            if let Some(why) = held { bail!(why); }
+            let concepts = scratch || projects::looks::summary(st, &t).is_none();
             let images: Vec<String> = if let Some(ids) = args.get("images") {
                 serde_json::from_value(ids.clone()).context("Expected an array of visual IDs")?
             } else {
-                let mut images: Vec<String> = st.store.visuals(&g.project_id, Some(&t.id))?.into_iter().filter(|v| v.status == "new" && (!scratch || v.kind == "concept")).map(|v| v.id).collect();
+                let mut images: Vec<String> = st.store.visuals(&g.project_id, Some(&t.id))?.into_iter().filter(|v| v.status == "new" && (!scratch || v.kind == "concept") && (concepts || v.kind != "concept")).map(|v| v.id).collect();
                 // How it looked before is shown beside its after, not put up for approval.
                 let befores: Vec<String> = st.store.visuals(&g.project_id, Some(&t.id))?.into_iter().filter_map(|v| v.before_id).collect();
                 images.retain(|id| !befores.contains(id));
@@ -1900,22 +1951,47 @@ async fn confirm_publication(st: &Arc<AppState>, g: &Grant, destination: &crate:
 /// Copy one file into the project's visuals: from this computer, the worker's device, or a cloud worker's pushed branch.
 #[allow(clippy::too_many_arguments)]
 async fn share_file(st: &Arc<AppState>, g: &Grant, worker: Option<&Thread>, thread: &str, path: &str, kind: &str, caption: &str, by: &str, backend: &str) -> Result<crate::store::Visual> {
+    let mut source = None;
     let bytes = if let Some(w) = worker.filter(|w| w.cloud && w.kind == "worker") {
         // Read from its pushed branch on GitHub, at its head.
-        projects::autopilot::file_at_cloud_head(st, w, path).await?
+        let (bytes, at) = projects::autopilot::file_at_cloud_head(st, w, path).await?;
+        source = Some(at);
+        bytes
     } else if let Some(dev) = st.store.thread(thread).ok().and_then(|t| t.worktree_path).and_then(|w| crate::devices::split(&w).map(|(d, _)| d.to_string())) {
         // A worker on another computer: fetch the file from there first.
         let p2 = path.to_string();
         tokio::task::spawn_blocking(move || crate::devices::read_file(&dev, &p2)).await??
     } else {
-        return crate::visuals::share(st, &g.project_id, Some(thread), std::path::Path::new(path), kind, caption, by, backend);
+        let v = crate::visuals::share(st, &g.project_id, Some(thread), std::path::Path::new(path), kind, caption, by, backend)?;
+        return match st.store.thread(thread).ok().and_then(|t| committed(&t, path)) {
+            Some(at) => st.store.set_visual_source(&v.id, &at),
+            None => Ok(v),
+        };
     };
     let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = st.paths.data.join(format!("incoming-{}.{ext}", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, &bytes)?;
     let r = crate::visuals::share(st, &g.project_id, Some(thread), &tmp, kind, caption, by, backend);
     let _ = std::fs::remove_file(&tmp);
-    r
+    match source.filter(|at| showable(at)) {
+        Some(at) => st.store.set_visual_source(&r?.id, &at),
+        None => r,
+    }
+}
+
+/// Whether a reviewer can be given this place in a command as it is.
+fn showable(at: &str) -> bool {
+    !at.contains(['\'', '\n'])
+}
+
+/// Where a local worker's shared file is in its last commit, as `<commit>:<path>`, if exactly that file is there.
+fn committed(t: &Thread, path: &str) -> Option<String> {
+    let wt = std::fs::canonicalize(t.worktree_path.as_deref().filter(|_| t.branch.is_some())?).ok()?;
+    let file = std::fs::canonicalize(path).ok()?;
+    let rel = file.strip_prefix(&wt).ok()?.to_str()?;
+    let git = |args: &[&str]| projects::git::git(&wt, args).ok().map(|o| o.trim().to_string());
+    let at = format!("{}:{rel}", git(&["rev-parse", "HEAD"])?);
+    (showable(&at) && git(&["rev-parse", "--verify", "--quiet", &at])? == git(&["hash-object", "--", rel])?).then_some(at)
 }
 
 /// Put shared media in the calling seat's timeline, which is what the project chat shows.

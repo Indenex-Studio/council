@@ -159,6 +159,13 @@ the assistant asks it for those, and can ask it questions. Both chats show that.
 it can only answer, once for each question. Your approvals and decision cards stay yours. The assistant runs on
 one of your accounts (Claude first, change it in its Seats) and uses that account's usage.
 
+## Work you judge by looking
+
+Say in your own words what looks wrong. For rain, lighting, a screen or anything else you judge by eye, Council gives the worker
+your exact words, and the worker first makes about three different looks in a quick demo. You pick one on a card, and can write what
+should be different. Only then does it go into the project, and the reviewer compares pictures of the real thing with your pick.
+Small tweaks skip the demo. See [Graphical work](docs/graphical-work.md).
+
 ## The project chat and coordinator
 
 Pick the coordinator's account at the top of a project's chat and tell it what you want. It splits the

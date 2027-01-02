@@ -226,9 +226,11 @@ fn settled(st: &AppState, t: &Thread, needed: &HashSet<String>, rest_ms: i64) ->
     let waits = {
         let c = st.store.conn();
         let asks = |sql: &str| c.query_row(sql, [&t.id], |r| r.get::<_, bool>(0));
-        asks("SELECT EXISTS(SELECT 1 FROM decisions WHERE answer IS NULL AND (thread_id=?1 OR signoff_for=?1))")?
+        asks("SELECT EXISTS(SELECT 1 FROM decisions WHERE answer IS NULL AND (thread_id=?1 OR signoff_for=?1 OR looks_for=?1))")?
             || asks("SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='approval' AND status='open')")?
-            || asks("SELECT EXISTS(SELECT 1 FROM visuals WHERE thread_id=?1 AND status='new')")?
+            // A look that the user saw on a card and passed over keeps the status it had.
+            || asks("SELECT EXISTS(SELECT 1 FROM visuals v WHERE thread_id=?1 AND status='new'
+                AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.looks_for=?1 AND d.answer IS NOT NULL AND instr(d.images,v.id)))")?
     };
     if waits {
         return Ok(Err(keep("waiting", "something of it still waits for your answer")));

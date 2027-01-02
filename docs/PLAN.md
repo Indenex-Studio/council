@@ -418,8 +418,8 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   a worker's earlier media in project chat by its visual ID. `ask_user` takes visual IDs for its card.
   A before and after are two files in one call (`before`), stored as a pair (`visuals.before_id`) that opens
   in the comparison view. Workers are told never to join them into one image.
-- **Graphical workers** (`visual`, set at start): brief says concept art first (Tripo when the project uses
-  it) → `request_visual_signoff` → build with progress images → final images, review and sign-off.
+- **Graphical workers** (`visual`, set at start): a few looks in a quick demo → the user picks one → build →
+  final images, review and sign-off. See [graphical-work.md](graphical-work.md).
   A sign-off is a decision card with images (Approve / Request changes + what to change); the answer
   marks the images and records a `signoff` item with the commit. `open_pr` for graphical workers also
   needs an approved sign-off of the current commit. Only the user signs off.

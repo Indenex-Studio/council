@@ -482,3 +482,15 @@ async fn a_pull_request_that_council_opens_itself_waits_for_the_yes_too() {
     clear_sweep::run(&st, &sink).await;
     assert_eq!(label_writes(root), [format!("POST {sha}")]);
 }
+
+/// The player's words are part of the task, and may sound like it is about looks.
+#[tokio::test]
+async fn a_plain_bug_that_mentions_looks_still_gets_a_worker() {
+    let (d, st, sink, p) = fixture().await;
+    put(d.path(), &[issue(7, "F8: Crash on load", "It looks like the save is gone after the animation.")]);
+    setting(&st, &p, on).unwrap();
+    pass(&st, &sink).await;
+    sort(&st, &p, json!({"number": 7, "verdict": "bug", "severity": "critical", "title": "Crash on load", "files": ["src/save"]})).await.unwrap();
+    pass(&st, &sink).await;
+    assert_eq!(workers(&st, &p).len(), 1);
+}
