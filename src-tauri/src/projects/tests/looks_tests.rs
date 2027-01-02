@@ -244,6 +244,44 @@ async fn making_looks_holds_no_files() {
     assert!(dispatch::writer_of(&r.st, &other, &["src/rain/a.rs".into()]).unwrap().is_some());
 }
 
+/// A worker that the user started in New thread has no task facts.
+#[tokio::test]
+async fn making_looks_holds_no_files_either_when_none_were_declared() {
+    let r = rig(asked());
+    let db = |sql: &str, id: &str| r.st.store.conn().execute(sql, [id]).unwrap();
+    db("DELETE FROM orchestration_tasks WHERE id=?1", &r.t.id);
+    db("UPDATE threads SET status='working' WHERE id=?1", &r.t.id);
+    let account = r.t.account_id.clone().unwrap();
+    let other = |files: serde_json::Value| r.st.store.create_configured_thread(&r.project.id, "Roof", "Roof", "codex", &account, None, "edit_in_worktree",
+        "coordinator", "worker", &files, &json!({}), false, false).unwrap();
+    let (named, bare) = (other(json!({"files": ["src/rain"]})), other(json!({})));
+    let held = |t: &Thread| dispatch::hold(&r.st, t).unwrap().inspect(|why| eprintln!("T{} waits: {why}", t.number)).is_some();
+    for t in [&named, &bare] {
+        db("UPDATE threads SET status='idle' WHERE id=?1", &t.id);
+    }
+    assert!(!held(&named) && !held(&bare));
+    // Nor does it wait for others.
+    db("UPDATE threads SET status='working' WHERE id=?1", &named.id);
+    db("UPDATE threads SET status='queued' WHERE id=?1", &r.t.id);
+    assert!(!held(&r.t) && held(&bare));
+    db("UPDATE threads SET status='idle' WHERE id=?1", &named.id);
+    db("UPDATE threads SET status='working' WHERE id=?1", &r.t.id);
+
+    r.call(Owner::Worker, "request_look_pick", r.three()).await.unwrap();
+    let card = r.st.store.open_decisions().unwrap().pop().unwrap();
+    r.st.store.answer_decision(&card.id, "Mist").unwrap();
+    assert!(held(&named));
+}
+
+/// The demo has to stay apart on another computer too, and "can't tell" is no yes.
+#[tokio::test]
+async fn looks_from_another_computer_wait_until_council_can_read_its_branch() {
+    let r = rig(asked());
+    r.st.store.set_thread_worktree(&r.t.id, "@away:~/rain", Some("codex/rain"), Some("main")).unwrap();
+    r.refused(Owner::Worker, "request_look_pick", r.three(), "couldn't read what this worker changed").await;
+    assert!(r.st.store.open_decisions().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_small_tweak_skips_the_looks_but_not_the_comparison() {
     let r = rig(json!({"words": ["make this button blue"], "tweak": "The user named the color."}));

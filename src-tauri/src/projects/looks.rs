@@ -292,11 +292,15 @@ async fn touched(st: &AppState, t: &Thread) -> Result<Vec<String>> {
             list(Path::new(&repo), &["diff", "--name-only", "-z", "--no-renames", &format!("{base}...{head}")])
         })?
     } else {
-        let (Some(wt), Some(base), None) = (t.worktree_path.as_deref(), t.base.as_deref(), t.worktree_path.as_deref().and_then(crate::devices::split)) else { return Ok(vec![]) };
-        let mut files = list(Path::new(wt), &["diff", "--name-only", "-z", "--no-renames", &format!("{base}...HEAD")])?;
-        files.extend(list(Path::new(wt), &["diff", "--name-only", "-z", "--no-renames", "HEAD"])?);
-        files.extend(list(Path::new(wt), &["ls-files", "--others", "--exclude-standard", "-z"])?);
-        files
+        let (Some(wt), Some(base)) = (t.worktree_path.clone(), t.base.clone()) else { bail!("Nothing was asked: thread {} has no worktree, so Council can't tell what it changed", t.number) };
+        // On another computer too, where git may take a while to answer.
+        tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let wt = Path::new(&wt);
+            let mut files = list(wt, &["diff", "--name-only", "-z", "--no-renames", &format!("{base}...HEAD")])?;
+            files.extend(list(wt, &["diff", "--name-only", "-z", "--no-renames", "HEAD"])?);
+            files.extend(list(wt, &["ls-files", "--others", "--exclude-standard", "-z"])?);
+            Ok(files)
+        }).await?.context("Nothing was asked: Council couldn't read what this worker changed")?
     };
     files.retain(|f| !f.starts_with(OWN));
     files.sort();
