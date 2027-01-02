@@ -669,7 +669,9 @@ pub async fn thread_interrupt(st: State<'_, Shared>, id: String) -> R<()> {
 
 #[tauri::command]
 pub async fn thread_stop(st: State<'_, Shared>, id: String) -> R<()> {
-    control_worker(&st, &id, projects::worker::Cmd::Stop).await
+    control_worker(&st, &id, projects::worker::Cmd::Stop).await?;
+    projects::rounds::stopping(&st.store, &id, "user");
+    Ok(())
 }
 
 #[tauri::command]

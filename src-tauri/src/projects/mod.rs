@@ -53,6 +53,7 @@ pub(crate) mod throughput;
 pub mod worker;
 pub(crate) mod web_turns;
 pub(crate) mod web_watch;
+pub(crate) mod rounds;
 pub(crate) mod lifecycle;
 mod review;
 mod seat_move;
@@ -2201,7 +2202,7 @@ mod tests {
     mod merge_keeper_tests;
     mod publication_tests;
     mod review_routing_tests;
-    mod cloud_autopilot_tests;
+    pub(super) mod cloud_autopilot_tests;
     mod web_watch_tests;
     mod stall_tests;
     mod cloud_launch_tests;

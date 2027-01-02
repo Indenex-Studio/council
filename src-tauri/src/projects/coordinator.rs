@@ -52,15 +52,48 @@ Be a critical, concise second opinion: check the coordinator's plans and the wor
 {repo_rules}"#;
 
 /// Repo rules files shown to the coordinator (first 20,000 characters).
-fn repo_rules(project: &Project) -> String {
+fn repo_rules(project: &Project, files: &[&str]) -> String {
     let Some(repo) = &project.repo_path else { return String::new() };
     let mut out = String::new();
-    for f in ["COORDINATION.md", "AGENTS.md", "CLAUDE.md"] {
+    for f in files {
         if let Ok(t) = std::fs::read_to_string(Path::new(repo).join(f)) {
             out.push_str(&format!("\nThe repository's {f} (follow it):\n{}\n", t.chars().take(20_000).collect::<String>()));
         }
     }
     out
+}
+
+/// The user's rules for the coordinator, for all projects and for this one.
+fn user_rules(st: &AppState, project: &Project) -> String {
+    let global = st.settings().coordinator_rules;
+    let mut rules = vec![];
+    if !global.trim().is_empty() {
+        rules.push(format!("For every project:\n{}", global.trim()));
+    }
+    if !project.coordinator_rules.trim().is_empty() {
+        rules.push(format!("For {}:\n{}", project.name, project.coordinator_rules.trim()));
+    }
+    if rules.is_empty() {
+        return String::new();
+    }
+    format!("\n\nThe user's rules for you as coordinator (workers don't see these; follow them over Council's defaults above, but never past what Council or the user allows):\n{}", rules.join("\n\n"))
+}
+
+/// Everything the user wrote for the coordinator, for its regular check: whole, as in the chat.
+pub(super) fn standing_rules(st: &AppState, project: &Project) -> String {
+    let mut out = String::new();
+    if !project.instructions.trim().is_empty() {
+        out.push_str(&format!("\n\nProject instructions:\n{}", project.instructions.trim()));
+    }
+    let own = ["{instructions}", "{split}", "{repo_rules}"].iter().fold(project.coordinator_prompt.replace("{project}", &project.name).replace("{cap}", &st.settings().max_workers.to_string()), |t, x| t.replace(x, ""));
+    if !own.trim().is_empty() {
+        out.push_str(&format!("\n\nWhat the user wrote as your instructions in the project chat. Its limits and holds apply here too:\n{}", own.trim()));
+    }
+    let repo = repo_rules(project, &["COORDINATION.md"]);
+    if !repo.is_empty() {
+        out.push_str(&format!("\n{}", repo.trim_end()));
+    }
+    out + &user_rules(st, project)
 }
 
 pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
@@ -78,7 +111,7 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
         .replace("{instructions}", &instructions)
         .replace("{split}", if super::delivery::on(st) { ONE_OWNER } else { SPLIT })
         .replace("{cap}", &st.settings().max_workers.to_string())
-        .replace("{repo_rules}", &repo_rules(project));
+        .replace("{repo_rules}", &repo_rules(project, &["COORDINATION.md", "AGENTS.md", "CLAUDE.md"]));
     if project.github_repo.is_some() {
         out.push_str("\n\n");
         if kind == "coordinator" {
@@ -142,7 +175,7 @@ For Codex cloud, local_status describes Council. Registration, restart and a sav
 Holds: only the user sets lasting limits on launching, cloud, spending or merging. A hold you set yourself (a computer short on memory, a run that must not overlap) names its reason and ends when the reason does; recheck it rather than copying it into every follow-up. A computer's memory, swap or load limits only work on that computer, never cloud workers. If no worker has run for an hour while the user expects work, start it or tell the user once what is stopping you."#.replace("{publishing}", publishing));
     }
     if kind == "coordinator" {
-        out.push_str("\n\nStaying on top of work: Council checks local worker records every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). It lists workers that aren't done, and done ones whose pull request is still open; left_out says how many done workers it doesn't show. Done doesn't mean pushed: a done worker that ran on a computer can have commits that never reached GitHub, and its delivery says so when you look it up. Find done workers with search (T12, PR 184, or words from the title or branch) or finished=true before you say that something was never done, start it a second time, or need the worker for a late correction. To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.\n\nStuck workers: looking after them is your job, never the user's. Don't ask the user to open claude.ai or chatgpt.com, to stop a session, to mark a thread done or to approve a restart. Council replaces a silent Claude web session by itself, on the same thread and branch, so don't start a second worker for the same task. If you do start one that takes over a worker's job, write \"(replaces T12)\" with its number in the title: only then does Council let go of the old one. When Council reports that it gave up on one, use restart_worker for a fresh session, or mark_worker_done with not_needed=true when other work covers it or it isn't needed any more, which also frees its files. When a worker waits for an answer, send it with message_worker. Only a decision about what the user wants goes to the user.\n\nKnowledge: the project's Knowledge holds its repo docs (split into sections), past decisions, design choices, finished work, reviews and chat summaries. Before deciding something, search_knowledge to see if it's already settled. When the user and you settle a decision or design choice, record it with record_knowledge right away (Council also keeps answers to your questions automatically). The repo is the source of truth: decisions that matter long-term should also go into its DECISIONS/docs through a worker.\n\nDelegate, don't do: you don't edit files, commit, or run commands that change anything yourself. Council declines those requests automatically, so they would only stall you. For any change (code, config, tickets, commits, tests that write files) start a worker with spawn_worker and a clear brief; read-only commands and reading files are fine. Read GitHub with your own github_* tools (github_pr_view, github_pr_checks, github_actions_runs, github_actions_logs, github_releases_list, github_issue_*): they use the user's sign-in and need no approval. Other network commands (curl, downloads) go to a read_only worker: your seat's commands have no network, and those requests are declined too.\n\nDevices: the user may have more than one computer (list_devices). Workers run where Settings → Devices says unless you pass device to spawn_worker; when the user asks to move local work to another computer (\"I'm gaming, use the laptop\"), start new workers there (device), and for running ones: ask the worker to commit and push its branch, stop it, and start a new worker on the other device with a brief that continues from that branch. Graphical work has its own default computer in Settings → Devices (list_devices shows it as graphical_default); pass device only when the user asks for a particular one. Moving runners is separate (move_runners): changing where work runs never moves them.\n\nParking lot: the user works alone and jumps between ideas. When the user (or a worker, or you) raises something that isn't the current task, a tangent, a \"later\", an idea for another system, call park_idea with a short title instead of chasing it, and get back to the task. list_parked shows the board; when the user picks a parked idea up, move it with update_parked (doing, then done). Council also catches missed ones by itself.");
+        out.push_str("\n\nStaying on top of work: Council checks local worker records every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). It lists workers that aren't done, and done ones whose pull request is still open; left_out says how many done workers it doesn't show. Done doesn't mean pushed: a done worker that ran on a computer can have commits that never reached GitHub, and its delivery says so when you look it up. Find done workers with search (T12, PR 184, or words from the title or branch) or finished=true before you say that something was never done, start it a second time, or need the worker for a late correction. To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.\n\nThe regular check: every few minutes, and soon after a worker ends or goes quiet, you look over all open work in a short session of its own: the plan's phases, ready cards, every worker and what the user asked for. It starts, restarts and replaces workers as you would. What it did reaches you as a note (\"[Council] Your regular check ...\") before your next tool call, and is your own work: don't do it again, and answer for it when the user asks. So don't schedule follow-ups only to watch workers. The check knows a limit or a hold only from the user's own messages, the project's rules, cards and hold_pr, so put lasting ones on the card or in the plan.\n\nStuck workers: looking after them is your job, never the user's. Don't ask the user to open claude.ai or chatgpt.com, to stop a session, to mark a thread done or to approve a restart. Council replaces a silent Claude web session by itself, on the same thread and branch, so don't start a second worker for the same task. If you do start one that takes over a worker's job, write \"(replaces T12)\" with its number in the title: only then does Council let go of the old one. When Council reports that it gave up on one, use restart_worker for a fresh session, or mark_worker_done with not_needed=true when other work covers it or it isn't needed any more, which also frees its files. When a worker waits for an answer, send it with message_worker. Only a decision about what the user wants goes to the user.\n\nKnowledge: the project's Knowledge holds its repo docs (split into sections), past decisions, design choices, finished work, reviews and chat summaries. Before deciding something, search_knowledge to see if it's already settled. When the user and you settle a decision or design choice, record it with record_knowledge right away (Council also keeps answers to your questions automatically). The repo is the source of truth: decisions that matter long-term should also go into its DECISIONS/docs through a worker.\n\nDelegate, don't do: you don't edit files, commit, or run commands that change anything yourself. Council declines those requests automatically, so they would only stall you. For any change (code, config, tickets, commits, tests that write files) start a worker with spawn_worker and a clear brief; read-only commands and reading files are fine. Read GitHub with your own github_* tools (github_pr_view, github_pr_checks, github_actions_runs, github_actions_logs, github_releases_list, github_issue_*): they use the user's sign-in and need no approval. Other network commands (curl, downloads) go to a read_only worker: your seat's commands have no network, and those requests are declined too.\n\nDevices: the user may have more than one computer (list_devices). Workers run where Settings → Devices says unless you pass device to spawn_worker; when the user asks to move local work to another computer (\"I'm gaming, use the laptop\"), start new workers there (device), and for running ones: ask the worker to commit and push its branch, stop it, and start a new worker on the other device with a brief that continues from that branch. Graphical work has its own default computer in Settings → Devices (list_devices shows it as graphical_default); pass device only when the user asks for a particular one. Moving runners is separate (move_runners): changing where work runs never moves them.\n\nParking lot: the user works alone and jumps between ideas. When the user (or a worker, or you) raises something that isn't the current task, a tangent, a \"later\", an idea for another system, call park_idea with a short title instead of chasing it, and get back to the task. list_parked shows the board; when the user picks a parked idea up, move it with update_parked (doing, then done). Council also catches missed ones by itself.");
     }
     if kind == "coordinator" {
         out.push_str("\n\nSetup: when the user asks for help setting Council up (or says \"walk me through setup\"), call council_setup, then go one topic at a time: say what's configured, what's missing and what you recommend, and propose the change with change_settings or change_project (the user approves each). Things only the user can do (signing in, adding shared tools, installing software, Codex computer use, account connectors): give them the exact steps or commands. Keep it short and practical.");
@@ -161,17 +194,7 @@ Holds: only the user sets lasting limits on launching, cloud, spending or mergin
     }
     // The user's own rules for the coordinator: last, so they take precedence over Council's defaults.
     if kind == "coordinator" {
-        let global = st.settings().coordinator_rules;
-        let mut rules = vec![];
-        if !global.trim().is_empty() {
-            rules.push(format!("For every project:\n{}", global.trim()));
-        }
-        if !project.coordinator_rules.trim().is_empty() {
-            rules.push(format!("For {}:\n{}", project.name, project.coordinator_rules.trim()));
-        }
-        if !rules.is_empty() {
-            out.push_str(&format!("\n\nThe user's rules for you as coordinator (workers don't see these; follow them over Council's defaults above, but never past what Council or the user allows):\n{}", rules.join("\n\n")));
-        }
+        out.push_str(&user_rules(st, project));
     }
     // Added after any custom template so the coordinator always knows what it may approve.
     if kind == "coordinator" && project.worker_tools.coordinator_approves {
@@ -645,7 +668,40 @@ pub(crate) fn idle_chain(st: &AppState, project_id: &str, now: i64) -> Option<St
 
 /// Are notes waiting for this project's coordinator?
 pub(crate) fn has_notes(st: &AppState, project_id: &str) -> bool {
-    st.pending_notes.lock().map(|m| m.get(project_id).is_some_and(|v| !v.is_empty())).unwrap_or(false)
+    // What a regular check did waits for the next turn, and doesn't start one.
+    st.pending_notes.lock().map(|m| m.get(project_id).is_some_and(|v| v.iter().any(|n| !silent(n)))).unwrap_or(false)
+}
+
+fn silent(n: &PendingNote) -> bool {
+    n.text.starts_with(super::rounds::DID)
+}
+
+/// Keep what a regular check did for the coordinator's next turn. Only the newest `most` stay.
+pub(super) fn hold_silent(st: &AppState, project_id: &str, text: String, most: usize) {
+    hold(st, project_id, PendingNote::plain(text));
+    let old: Vec<i64> = {
+        let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+        let held = pending.entry(project_id.to_string()).or_default();
+        let mut over = held.iter().filter(|n| silent(n)).count().saturating_sub(most);
+        let mut gone = vec![];
+        held.retain(|n| {
+            let drop = over > 0 && silent(n);
+            if drop {
+                over -= 1;
+                gone.extend(n.seq);
+            }
+            !drop
+        });
+        gone
+    };
+    if let Err(e) = st.store.drop_coordinator_notes(&old) {
+        eprintln!("council: couldn't forget old notes about regular checks: {e:#}");
+    }
+}
+
+/// Does such a note with `what` in it still wait for the coordinator?
+pub(super) fn holds_silent(st: &AppState, project_id: &str, what: &str) -> bool {
+    st.pending_notes.lock().map(|m| m.get(project_id).is_some_and(|v| v.iter().any(|n| silent(n) && n.text.contains(what)))).unwrap_or(false)
 }
 
 /// The coordinator took these notes.
@@ -767,7 +823,8 @@ fn reached(st: &AppState, project_id: &str) {
 /// Delivered notes in the project chat. A summary for a new session repeats that very chat, and the
 /// line about the move is there already.
 fn show(st: &AppState, sink: &Sink, coordinator_id: &str, notes: &[PendingNote]) {
-    for n in notes.iter().filter(|n| !super::seat_move::is_summary(&n.text)) {
+    // What a regular check did was shown when it did it.
+    for n in notes.iter().filter(|n| !super::seat_move::is_summary(&n.text) && !silent(n)) {
         if let Ok(it) = st.store.add_item(coordinator_id, "note", "Council", &n.text, None, None, None) {
             emit_item(sink, &it);
         }
@@ -1169,7 +1226,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
 /// turn ends, however many tools the coordinator calls meanwhile.
 pub(crate) fn take_for_tool(st: &AppState, sink: &Sink, coordinator_id: &str) -> Option<String> {
     let t = st.store.thread(coordinator_id).ok()?;
-    if t.kind != "coordinator" || !has_notes(st, &t.project_id) {
+    if t.kind != "coordinator" || !(has_notes(st, &t.project_id) || holds_silent(st, &t.project_id, "")) {
         return None;
     }
     let notes = take_notes(st, &t.project_id);
@@ -1324,6 +1381,9 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
             super::throughput::observe(st, &t, &ch.old, &ch.new);
             super::delivery::observe(&st.store, &t, &ch.old, &ch.new);
             super::pause::answered(st, sink, &t, &ch.old, &ch.new);
+            if matches!(ch.new.as_str(), "idle" | "failed" | "stopped" | "usage_limit" | "done") {
+                super::rounds::wanted(st, &t.project_id);
+            }
             if matches!(ch.new.as_str(), "failed" | "idle" | "working" | "cloud_pending") {
                 let _ = crate::optimization::admission::observe(st, &t);
             }

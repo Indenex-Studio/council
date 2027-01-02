@@ -74,7 +74,7 @@ impl Store {
 
     /// When the project's oldest waiting note was written.
     pub fn oldest_coordinator_note(&self, project_id: &str) -> Result<Option<i64>> {
-        Ok(self.conn().query_row("SELECT MIN(created_at) FROM coordinator_notes WHERE project_id = ?1", [project_id], |r| r.get(0)).optional()?.flatten())
+        Ok(self.conn().query_row("SELECT MIN(created_at) FROM coordinator_notes WHERE project_id = ?1 AND text NOT LIKE ?2", params![project_id, format!("{}%", crate::projects::rounds::DID)], |r| r.get(0)).optional()?.flatten())
     }
 
     /// The coordinator took these notes: forget them, and mark their follow-ups fired.
