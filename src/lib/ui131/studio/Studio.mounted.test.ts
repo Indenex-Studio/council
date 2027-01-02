@@ -166,7 +166,7 @@ it("uses the installed T625 store exclusively and disables annotation if absent"
   text.value = "Move the flower";
   text.dispatchEvent(new Event("input", { bubbles: true }));
   flushSync();
-  click("form.note .primary");
+  click("form.note [type=submit]");
   const stored = annotations.listDrafts(id).drafts[0];
   expect(stored.target).toMatchObject({ project_id: id, visual_id: still.id, width: 800, commit: null });
   expect(annotations.openDraft(stored.target).view.notes[0]).toMatchObject({ time: null, shape: { x: .51, y: .5 }, text: text.value });

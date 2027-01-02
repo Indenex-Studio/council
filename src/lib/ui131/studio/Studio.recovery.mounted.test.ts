@@ -171,7 +171,7 @@ it("brings back the unfinished note when the browser closes the studio despite a
     expect(document.activeElement).toBe(field);
   }
   // The note can still be kept, and other media can still be opened.
-  click("form.note .primary");
+  click("form.note [type=submit]");
   expect(find("article.note")!.textContent).toContain("Move the flower");
   click(".exit");
   expect(find("dialog")).toBeNull();
@@ -279,7 +279,7 @@ it("plays a video of unknown length and holds back seeking, comparing and notes 
   flushSync();
   expect(state.currentTime).toBe(1.25);
   await write("This frame");
-  click("form.note .primary");
+  click("form.note [type=submit]");
   expect(find("article.note")!.textContent).toContain("00:01.250");
 
   mode("Compare").click();

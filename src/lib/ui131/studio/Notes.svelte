@@ -4,18 +4,21 @@
   import type { Draft, DraftView, Note, Shape } from "./annotations";
   import { formatTime } from "./time";
 
-  let { view, draft, editable, selected, editing = $bindable(), textField = $bindable(), jump, cancel, save }:
+  let { view, draft, editable, selected, editing = $bindable(), textField = $bindable(), jump, cancel, save, send, sending, blocked, outcome }:
     { view: DraftView; draft: Draft; editable: boolean; selected: string | null;
       editing: { id?: string; time: number | null; shape: Shape; text: string } | null;
       textField?: HTMLTextAreaElement; jump: (note: Note, edit: boolean) => void;
-      cancel: () => void; save: () => void } = $props();
+      cancel: () => void; save: () => void;
+      send: (notes?: readonly Note[]) => void; sending: boolean; /** Why nothing can be sent. */ blocked: string;
+      outcome: { text: string; failed: boolean } | null } = $props();
   let error = $state("");
+  const unsent = $derived(view.notes.filter(n => n.sent_at === undefined));
   const percent = (v: number) => Math.round(v * 10000) / 100;
   const stamp = (t: number | null) => t === null ? "Image" : formatTime(t);
   const problems = {
     unavailable: "Local storage is unavailable. Some notes may be missing.",
     unreadable: "This saved draft is damaged or uses a newer format.",
-    full: "Local storage is full. Free space in Private drafts, then retry.",
+    full: "Local storage is full. Free space in Your notes, then retry.",
     conflict: "Another window changed this draft.",
   };
   function act(change: () => void) {
@@ -24,6 +27,14 @@
   }
   async function sure(question: string, ok: string, change: () => void) {
     if (await ask(question, { ok, danger: true })) act(change);
+  }
+  function sendThis() {
+    const before = new Set(view.notes);
+    const { id } = editing!;
+    save();
+    // Only the note that was being written. Other drafts wait for their own button.
+    const note = view.notes.find(n => id ? n.id === id : !before.has(n));
+    if (note) send([note]);
   }
   function position(axis: "x" | "y", input: HTMLInputElement) {
     const n = input.valueAsNumber;
@@ -54,7 +65,7 @@
       <b>{editing.id ? "Edit note" : "New note"}</b>
       <span class="mono">{stamp(editing.time)}</span>
     </div>
-    <textarea aria-label="Private note" bind:this={textField} value={editing.text} oninput={e => { if (editing) editing.text = e.currentTarget.value; }} maxlength="4000" rows="2"
+    <textarea aria-label="Note" bind:this={textField} value={editing.text} oninput={e => { if (editing) editing.text = e.currentTarget.value; }} maxlength="4000" rows="2"
       placeholder="What needs attention?" required></textarea>
     <div class="coords">
       <Icon name="place" />
@@ -66,10 +77,12 @@
         </label>
       {/each}
     </div>
+    <button type="button" class="primary send" disabled={!editable || !editing.text.trim() || sending || !!blocked} onclick={() => act(sendThis)}>Send to coordinator</button>
     <div class="line">
       <button type="button" class="ghost" onclick={cancel}>Cancel</button>
-      <button type="submit" class="primary" disabled={!editable || !editing.text.trim()}>Keep draft</button>
+      <button type="submit" class="ghost" disabled={!editable || !editing.text.trim()}>Keep draft</button>
     </div>
+    {#if blocked}<p class="small muted">{blocked}</p>{/if}
   </form>
 {/if}
 {#each view.notes as note, index (note.id)}
@@ -83,10 +96,12 @@
         <button class="ghost" aria-label={"Edit note " + (index + 1)} disabled={!editable || !!editing || note.shape.kind !== "point"}
           onclick={() => jump(note, true)}><Icon name="edit" size={15}/></button>
         <button class="ghost" aria-label={"Remove note " + (index + 1)} disabled={!!editing}
-          onclick={() => { const { id } = note; void sure("Remove this private note?", "Remove", () => draft.remove(id)); }}><Icon name="close" size={16}/></button>
+          onclick={() => { const { id } = note; void sure("Remove this note?", "Remove", () => draft.remove(id)); }}><Icon name="close" size={16}/></button>
       </div>
     </div>
     <p>{note.text}</p>
+    <div class="state small" class:sent={note.sent_at !== undefined}>
+      {note.sent_at === undefined ? "Not sent" : "Sent " + new Date(note.sent_at).toLocaleString()}</div>
     <div class="coords mono"><Icon name="place" size={15}/> X {percent(note.shape.x)}% &nbsp; Y {percent(note.shape.y)}%</div>
   </article>
 {:else}
@@ -94,6 +109,11 @@
   <p class="small muted">Use Add note to mark a spot on this {view.target.mime.startsWith("video/") ? "frame" : "image"}.</p>
   {/if}
 {/each}
+{#if outcome}<p role={outcome.failed ? "alert" : "status"}>{outcome.text}</p>{/if}
+{#if unsent.length && !editing}
+  <button class="primary send" disabled={sending || !!blocked} onclick={() => send()}>{sending ? "Sending…" : unsent.length === 1 ? "Send note to coordinator" : `Send ${unsent.length} notes to coordinator`}</button>
+  {#if blocked}<p class="small muted">{blocked}</p>{/if}
+{/if}
 {#if view.canUndo || view.notes.length || !view.saved}
   <div class="line footer">
     <button class="ghost" disabled={!view.canUndo || !!editing} onclick={() => act(() => draft.undo())}><Icon name="undo" size={16}/> Undo</button>
@@ -105,6 +125,9 @@
   .note { padding: 13px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow-wrap: anywhere; }
   .note.current { background: var(--bg); border-color: var(--accent); box-shadow: inset 0 0 0 .5px var(--accent); }
   .note p { margin: 9px 0 13px; white-space: pre-wrap; }
+  .send { justify-content: center; width: 100%; }
+  .state { color: var(--warn); margin-bottom: 8px; }
+  .state.sent { color: var(--muted); }
   .line, .coords, .tools, .coords label, button { display: flex; align-items: center; }
   .line { justify-content: space-between; gap: 5px; flex-wrap: wrap; font-size: .88rem; }
   .tools { margin-left: auto; }

@@ -125,8 +125,8 @@ export class Studio {
     return (this.state.entries as Entry<K>[]).filter(e => e.kind === kind && (subject === undefined || e.subject === subject));
   }
   /** Leave `id` out to add. Decisions can only be added; notes, presets and stages can be changed. */
-  async save<K extends EntryKind>(kind: K, subject: string | null, data: EntryDataOf[K], id?: string): Promise<Entry<K>> {
-    const saved = await api.designEntrySave(this.projectId, { id: id ?? null, kind, subject, revision: this.snapshot?.revision ?? "", data: $state.snapshot(data) as EntryDataOf[K] });
+  async save<K extends EntryKind>(kind: K, subject: string | null, data: EntryDataOf[K], id?: string, revision = this.snapshot?.revision ?? ""): Promise<Entry<K>> {
+    const saved = await api.designEntrySave(this.projectId, { id: id ?? null, kind, subject, revision, data: $state.snapshot(data) as EntryDataOf[K] });
     this.state = { ...this.state, entries: [saved, ...this.state.entries.filter(e => e.id !== saved.id)] };
     return saved as Entry<K>;
   }
