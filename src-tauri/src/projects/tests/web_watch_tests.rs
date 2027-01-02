@@ -616,3 +616,47 @@ async fn a_web_session_that_stopped_says_so_and_why() {
     let s = web_watch::web_session(&f.1.store, &f.1.store.thread(&f.3.id).unwrap(), crate::store::now_ms()).unwrap();
     assert_eq!((s.state, s.check_in, s.check_in_at), ("starting", None, None));
 }
+
+/// Which message a turn answered counts, not only when Council read that it ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_turn_says_nothing_about_a_later_message() {
+    for how in ["finished", "failed server_error"] {
+        // Message 1 was sent during turn 0, so the session goes on with it when that turn ends.
+        let f = started().await;
+        let (st, t) = (&f.1, &f.3);
+        let shown = || web_watch::web_session(&st.store, &st.store.thread(&t.id).unwrap(), crate::store::now_ms()).unwrap().state;
+        check_in(&f, 0, "working: on it");
+        after(&f, 10).await;
+        send(st.clone(), f.2.clone(), &t.id, "Also do this", "Coordinator").await.unwrap();
+        turn_ended(&f, 0, how);
+        after(&f, 1).await;
+        minutes_pass(st, t, 2);
+        assert_eq!(shown(), "working", "{how}: the end of turn 0 was read after message 1");
+        check_in(&f, 1, "working: on the second thing");
+        after(&f, 0).await;
+        assert_eq!(shown(), "working", "{how}");
+        minutes_pass(st, t, 20);
+        assert_eq!(shown(), "working", "{how}");
+        turn_ended(&f, 1, how);
+        after(&f, 1).await;
+        minutes_pass(st, t, 2);
+        assert_eq!(shown(), "stopped", "{how}: nothing is left to go on with");
+    }
+
+    // The answer comes right after the end, and the session checks in for it at once.
+    let f = started().await;
+    let (st, t) = (&f.1, &f.3);
+    let shown = || web_watch::web_session(&st.store, &st.store.thread(&t.id).unwrap(), crate::store::now_ms()).unwrap().state;
+    check_in(&f, 0, "working: on it");
+    after(&f, 10).await;
+    turn_ended(&f, 0, "failed server_error");
+    after(&f, 2).await;
+    assert_eq!(shown(), "stopped");
+    send(st.clone(), f.2.clone(), &t.id, "Go on", "Coordinator").await.unwrap();
+    assert_eq!(shown(), "messaged");
+    check_in(&f, 1, "working: going on");
+    after(&f, 0).await;
+    assert_eq!(shown(), "working");
+    minutes_pass(st, t, 20);
+    assert_eq!(shown(), "working");
+}
