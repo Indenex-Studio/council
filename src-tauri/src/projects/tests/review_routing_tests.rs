@@ -1282,6 +1282,53 @@ async fn a_web_pass_from_before_the_newest_message_does_not_count() {
     }
 }
 
+/// A web reviewer passes the commit and then fails it without saying how. It is asked once, and its failure
+/// is kept as it is, also when it never answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_reviewers_bare_failure_after_its_own_pass_is_kept() {
+    for (own, then) in [(true, Some("FAIL")), (true, None), (false, Some("FAIL")), (false, Some("PASS")), (false, None)] {
+        let case = format!("own {own}, {then:?}");
+        let (d, st, t, head) = pushed().await;
+        web(&d, &st, &head);
+        weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+        let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+        crate::projects::delivery::enrol(&st.store, &t, &json!({"enrol": true})).unwrap();
+        if own {
+            st.settings.write().unwrap().autonomous_handoffs = true;
+            st.store.conn().execute("UPDATE threads SET created_by='autopilot' WHERE id=?1", [&r.id]).unwrap();
+            st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'review:1',?3,?4,1)", rusqlite::params![t.id, head, r.id, crate::store::now_ms()]).unwrap();
+        }
+        // Recorded while a message was on its way to it, so that it isn't marked done.
+        st.store.add_item(&t.id, "review", "Review", "Fine.", Some(&json!({"passed": true, "branch": t.branch, "commit": head, "expected_sha": head,
+            "by_thread": r.id, "by_account": r.account_id, "answer": "earlier"})), Some("passed"), None).unwrap();
+        crate::projects::send(st.clone(), st.sink(), &r.id, "Look at the migration too before you decide", "Coordinator").await.unwrap();
+        let says = |n: char, turn: i64, word: &str| commit(&d, r.branch.as_deref().unwrap(), &n.to_string().repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: {word} {head}", claude_cloud::done_line(&r, turn)));
+        let asked = || fs::read_to_string(d.path().join("followups")).unwrap_or_default().matches("Your verdict wasn't recorded").count();
+        let passed = || verdicts(&st, &t).into_iter().map(|v| v.0 == "passed").collect::<Vec<_>>();
+        let pass = async |minutes: i64| {
+            super::cloud_autopilot_tests::minutes_pass(&st, &r, minutes);
+            st.claude_polls.lock().unwrap().clear();
+            autopilot::advance(&st, &st.sink(), &r.id).await;
+        };
+        let gate = async || crate::projects::review_gate(&st, &st.store.thread(&t.id).unwrap()).await.map(|_| ()).map_err(|e| format!("{e:#}"));
+        assert_eq!(gate().await, Ok(()), "{case}");
+        says('3', 1, "FAIL");
+        pass(0).await;
+        assert_eq!((passed(), gate().await.is_err(), st.store.thread(&r.id).unwrap().status.as_str()), (vec![true], true, "cloud_pending"), "{case}: {:?}",
+            autopilot::history(&st, &r.id).unwrap().iter().map(|c| (c.action.clone(), c.completed)).collect::<Vec<_>>());
+        for _ in 0..3 {
+            if asked() > 0 { break; }
+            pass(76).await;
+        }
+        assert_eq!((asked(), passed()), (1, vec![true]), "{case}");
+        if let Some(word) = then { says('4', 2, word); }
+        for _ in 0..4 { pass(200).await; }
+        assert_eq!((asked(), passed()), (1, vec![true, false]), "{case}");
+        assert!(gate().await.is_err(), "{case}");
+        assert_eq!(st.store.thread(&r.id).unwrap().status, "done", "{case}: {:?}", autopilot::history(&st, &r.id).unwrap().iter().map(|c| (c.action.clone(), c.completed)).collect::<Vec<_>>());
+    }
+}
+
 /// Without GitHub a web reviewer's silence says nothing: its report may be there already.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_web_reviewer_is_not_given_up_while_github_is_away() {

@@ -59,7 +59,9 @@ pub(super) async fn cause(st: &AppState, t: &Thread, head: &str) -> Result<Cause
     let Some(last) = done.iter().filter(|c| c.action == "correct" && c.completed && c.sha != head && c.created_at > since).max_by_key(|c| c.created_at) else {
         return Ok(Cause::Finding);
     };
-    if only_took_in_base(st, t, &last.sha, head).await {
+    // A correction that an exit cut off already says so: that needs no second look at GitHub.
+    let written = done.iter().any(|c| c.action == "correct" && c.sha == head && Cause::of(c) == Cause::Base);
+    if written || only_took_in_base(st, t, &last.sha, head).await {
         return Ok(Cause::Base);
     }
     let found = open(st, t, head)?;

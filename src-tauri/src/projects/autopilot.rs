@@ -1513,6 +1513,10 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
             f.steps = None;
         }
     }
+    // Somebody failed this commit and is asked to complete that. Nothing is decided about it before.
+    if f.idle && f.ahead && !f.failed && !f.dirty && waits_for_failure(st, sink, t, &head).await? {
+        return escalate_lost_reviews(st, sink, t, &f).await;
+    }
     // Found after the correction went out: the owner hears of it before anything else is asked of it.
     if f.idle && f.ahead && !f.failed && !f.dirty && !f.part
         && corrections::send_late(st, sink, t, &head, f.outstanding() == 0 && f.latest().is_empty()).await?
@@ -1608,7 +1612,8 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
                 };
                 // Read once, so that what goes out and what is written down as sent are the same.
                 let told = corrections::open(st, t, &head)?;
-                carry(st, &t.id, &head, &corrections::carries(f.cause, &told))?;
+                let cause = corrections::cause(st, t, &head).await?;
+                carry(st, &t.id, &head, &corrections::carries(cause, &told))?;
                 let numbered: Vec<_> = told.iter().filter(|f| f.numbered()).collect();
                 if numbered.is_empty() {
                     for finding in told.iter().map(|f| &f.text).chain(findings.iter().filter(|_| told.is_empty())) {
@@ -1629,7 +1634,7 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
                 }
                 send_step(st, sink, &t.id, &text, || release(st, &t.id, &head, "correct")).await?;
                 complete(st, &t.id, &head, "correct");
-                delivery::log(&st.store, &t.id, "correction", Some(&head), json!({"cause": f.cause.word()}));
+                delivery::log(&st.store, &t.id, "correction", Some(&head), json!({"cause": cause.word()}));
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" failed review at {}. Council sent the findings back for correction.", t.number, t.title, &head[..8])).await;
             } else if corrections::told_at(st, &t.id, &head).is_some_and(|at| t.updated_at.is_some_and(|u| u > at)) {
                 // A cloud task that can't push sends its fix as a patch instead.
@@ -2647,7 +2652,7 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
         let now = now_ms();
         // Nothing more can ever arrive from a launch without a task ID, so there's no point waiting.
         let unlaunched = st.store.cloud_launch_unconfirmed(&r)?;
-        if !(unlaunched || given_up(st, &r, review.created_at, now)?) || f.verdicts.iter().any(|v| v.by_thread == r.id && v.sha == f.head) {
+        if !(unlaunched || given_up(st, &r, review.created_at, now)?) || f.verdicts.iter().any(|v| v.by_thread == r.id && v.sha == f.head) && open_failure(st, &r, &t.id)?.is_none() {
             continue;
         }
         // Hidden from the board by the user: Council leaves it exactly as it is.
@@ -2957,7 +2962,8 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
         }
         return;
     }
-    let answered = verdicts(&items).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id);
+    let Ok(failing) = open_failure(st, r, target) else { return };
+    let answered = failing.is_none() && (verdicts(&items).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id));
     // Its remote turn may still be running: a message could repeat the review, and giving up on it
     // would start a second one. It stays outstanding (see `escalate_lost_reviews`).
     if r.status == "stopped" && outcome_unknown(r) {
@@ -3030,6 +3036,10 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
             }
         }
         Box::pin(advance(st, sink, target)).await;
+        return;
+    }
+    // A question would only wait behind that message.
+    if r.cloud && unsent(st, r).unwrap_or(true) {
         return;
     }
     if claim(st, &r.id, "", "remind", None).unwrap_or(false) {
@@ -3633,8 +3643,18 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
         }
         return Ok(());
     };
-    let earlier = own_verdict(st, target, &r.id, &sha)?;
-    let Some(step) = answer_step(outcome, earlier, &last.id) else { return Ok(()) };
+    let mut earlier = own_verdict(st, target, &r.id, &sha)?;
+    // Its last word was a failure that isn't recorded yet, so a pass is its opposite.
+    if outcome == Outcome::Pass && earlier == Some(true) && open_failure(st, r, target)?.is_some_and(|(_, at)| at == sha) {
+        earlier = Some(false);
+    }
+    let Some(step) = answer_step(outcome, earlier, &last.id) else {
+        // Nothing new, so it doesn't complete a failure that it was asked about.
+        if asked_again(st, r)? {
+            keep_failure(st, r, target).await?;
+        }
+        return Ok(());
+    };
     // This very answer was incomplete: it waits for the reviewer's next one.
     let incomplete = format!("incomplete:{}", last.id);
     if completed_at(st, &r.id, &sha, &incomplete).is_some() {
@@ -3672,7 +3692,7 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
         // It says nothing for a message that came after it.
         if !answer.latest(&st.store.conn())? {
             release(st, &r.id, &sha, &step);
-            return Ok(());
+            return tell_unsent(st, r, &t, &sha, &last.id);
         }
         return blocked(st, r, &t, &sha, &last.text).await;
     }
@@ -3694,10 +3714,10 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
             complete(st, &r.id, &sha, &step);
             Ok(())
         }
-        // Someone wrote to the reviewer after this pass: its answer to that decides.
+        // Someone wrote to the reviewer and this pass doesn't answer that: its answer to that decides.
         Err(e) if matches!(e.downcast_ref(), Some(NotRecorded::Outdated)) => {
             release(st, &r.id, &sha, &step);
-            Ok(())
+            tell_unsent(st, r, &t, &sha, &last.id)
         }
         // Nothing was recorded, so nothing passes. The reviewer is asked for what is missing.
         Err(e) if e.is::<delivery::Incomplete>() => {
@@ -3737,23 +3757,91 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
     }
 }
 
+/// Somebody's message to this Codex reviewer that nothing sends unless someone acts on it.
+fn unsent(st: &AppState, r: &Thread) -> Result<bool> {
+    Ok(st.store.cloud_open(&r.id)?.iter().any(|m| m.label != "Council" && resting(m)))
+}
+
+/// Say once that an answer can't count before such a message is settled.
+fn tell_unsent(st: &AppState, r: &Thread, t: &Thread, sha: &str, answer: &str) -> Result<()> {
+    // The end of a pause comes first.
+    if !unsent(st, r)? || super::pause::is(st, &r.project_id) {
+        return Ok(());
+    }
+    let text = format!("The review of thread {} \"{}\" at {} by thread {} has ended, but it doesn't count yet: a message to that reviewer wasn't delivered, or Council can't tell whether it was. Open thread {} and settle that message. The reviewer's answer to it then decides.",
+        t.number, t.title, &sha[..8.min(sha.len())], r.number, r.number);
+    report_once(st, &st.sink(), t, sha, &format!("unsent-message:{answer}"), &text).map(|_| ())
+}
+
 /// Whether this cloud reviewer was asked for a complete report, and has ended another turn since.
 fn asked_again(st: &AppState, r: &Thread) -> Result<bool> {
     let Some(asked) = completed_at(st, &r.id, "", "remind") else { return Ok(false) };
     Ok(st.store.items(&r.id, None)?.iter().rev().find(|i| i.kind == "assistant").is_some_and(|i| i.created_at > asked))
 }
 
+/// The last failure of this cloud reviewer that was refused as incomplete, with its commit, while nothing
+/// that it said later about that commit is recorded. A pass that it gave before doesn't settle it.
+fn open_failure(st: &AppState, r: &Thread, target: &str) -> Result<Option<(Item, String)>> {
+    let done = history(st, &r.id)?;
+    let refused = done.iter().rev().filter(|c| c.completed).find_map(|c| {
+        let item = st.store.item(c.action.strip_prefix("incomplete:")?).ok()?;
+        matches!(super::cloud::parse_verdict(&item.text), Some((Outcome::Fail, sha)) if sha == c.sha).then(|| (item, c.sha.clone()))
+    });
+    let Some((item, sha)) = refused else { return Ok(None) };
+    if done.iter().any(|c| c.completed && c.sha == sha && c.action == format!("keep-failure:{}", item.id)) {
+        return Ok(None);
+    }
+    // Compared by the answers, which are stored in the order they were given. Verdicts of an older version don't name theirs.
+    let settled: bool = st.store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_items v WHERE v.thread_id=?1 AND v.kind='review' AND coalesce(v.status,'')<>'stale'
+             AND json_extract(v.data,'$.invalidated') IS NOT 1 AND json_extract(v.data,'$.by_thread')=?2
+             AND coalesce(json_extract(v.data,'$.expected_sha'),json_extract(v.data,'$.commit'))=?3
+             AND coalesce((SELECT a.rowid FROM thread_items a WHERE a.id=json_extract(v.data,'$.answer')),v.rowid)
+                 >=(SELECT rowid FROM thread_items WHERE id=?4))",
+        params![target, r.id, sha, item.id], |r| r.get(0))?;
+    Ok((!settled).then_some((item, sha)))
+}
+
+/// The reviewers of `t` whose last word on `head` is such a failure.
+pub(super) fn open_failures(st: &AppState, t: &Thread, head: &str) -> Result<Vec<Thread>> {
+    let ids: Vec<String> = {
+        let c = st.store.conn();
+        init(&c)?;
+        let mut q = c.prepare("SELECT DISTINCT thread_id FROM autopilot_actions WHERE sha=?1 AND action LIKE 'incomplete:%' AND completed=1")?;
+        let rows = q.query_map([head], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    let mut found = vec![];
+    for r in ids.iter().filter_map(|id| st.store.thread(id).ok()) {
+        if review_target(st, &r).or_else(|| cloud_reviewer_target(st, &r)).as_deref() == Some(t.id.as_str())
+            && open_failure(st, &r, &t.id)?.is_some_and(|(_, sha)| sha == head)
+        {
+            found.push(r);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether `t` waits for a reviewer to complete its failure of `head`. One that can't any more has it
+/// kept as it is.
+async fn waits_for_failure(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str) -> Result<bool> {
+    let open = open_failures(st, t, head)?;
+    for r in &open {
+        let over = r.status == "done" || matches!(r.status.as_str(), "failed" | "usage_limit") && !outcome_unknown(r)
+            || crate::orchestration::archive::is_archived(&st.store.conn(), &r.id);
+        if over && keep_failure(st, r, &t.id).await? {
+            spawn_advance(st.clone(), sink.clone(), t.id.clone());
+        }
+    }
+    Ok(!open.is_empty())
+}
+
 /// A failure is never lost over its form: once its reviewer was asked to complete it and didn't, or
 /// can't any more, it is recorded as it was given. True when it is. An error leaves it for later.
 async fn keep_failure(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<bool> {
-    let refused = history(st, &r.id)?.into_iter().rev().filter(|c| c.completed).find_map(|c| {
-        let item = st.store.item(c.action.strip_prefix("incomplete:")?).ok()?;
-        matches!(super::cloud::parse_verdict(&item.text), Some((Outcome::Fail, sha)) if sha == c.sha).then_some((item, c.sha))
-    });
-    let Some((item, sha)) = refused else { return Ok(false) };
+    let Some((item, sha)) = open_failure(st, r, target)? else { return Ok(false) };
     let step = format!("keep-failure:{}", item.id);
-    // It said something complete about this commit since, or this was done before.
-    if own_verdict(st, target, &r.id, &sha)?.is_some() || !claim(st, &r.id, &sha, &step, None)? {
+    if !claim(st, &r.id, &sha, &step, None)? {
         return Ok(false);
     }
     let answer = Answer { reviewer: r.id.clone(), item: item.id.clone(), turn: None, failed: true };
@@ -3923,7 +4011,7 @@ impl std::fmt::Display for NotRecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Already => "this answer is already recorded",
-            Self::Outdated => "the reviewer got another message after this answer",
+            Self::Outdated => "the reviewer has another message that this doesn't answer",
         })
     }
 }
@@ -3931,16 +4019,17 @@ impl std::fmt::Display for NotRecorded {
 impl std::error::Error for NotRecorded {}
 
 impl Answer {
-    /// Whether nobody may have written to the reviewer since.
+    /// Whether it answers everything that anybody may have written to the reviewer.
     fn latest(&self, c: &rusqlite::Connection) -> Result<bool> {
         if let Some(turn) = self.turn {
             return Ok(turn >= super::web_turns::latest_in(c, &self.reviewer)?.1);
         }
-        // Council itself only ever asks for the verdict.
+        // Codex gets a message sent during its turn after that turn, so one that is still waiting or on its
+        // way isn't answered, whenever it was written. Council itself only ever asks for the verdict.
         Ok(!c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='user' AND label<>'Council'
-                 AND coalesce(status,'') NOT IN ('failed','cloud_rejected','cloud_acknowledged')
-                 AND rowid>(SELECT rowid FROM thread_items WHERE id=?2))",
+            &format!("SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND label<>'Council' AND ({open}
+                 OR kind='user' AND coalesce(status,'') NOT IN ('failed','cloud_acknowledged')
+                 AND rowid>(SELECT rowid FROM thread_items WHERE id=?2)))", open = crate::store::CLOUD_OPEN),
             params![self.reviewer, self.item], |r| r.get::<_, bool>(0))?)
     }
 
@@ -4011,7 +4100,8 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     if !super::same_turn(st, r)? || awaits_recording(st, r)? {
         return Ok(());
     }
-    let answered = verdicts(&st.store.items(target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id);
+    let answered = open_failure(st, r, target)?.is_none()
+        && (verdicts(&st.store.items(target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id));
     if answered {
         if super::mark_done_if(st, sink, r).await? && r.created_by == ORIGIN {
             Box::pin(advance(st, sink, target)).await;

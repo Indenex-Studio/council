@@ -1226,6 +1226,45 @@ async fn a_commit_that_only_takes_in_main_uses_up_no_correction() {
     for w in waiting(&r) { std::fs::write(&w.3, "").unwrap(); }
 }
 
+/// Council exits while it sends a correction, before or after it wrote down what it is for. The pass that
+/// takes it over sends it for the same reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_correction_keeps_its_cause() {
+    let cut = |r: &Rig, id: &str, sha: &str, detail: Option<&str>| {
+        r.st().store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'correct',?3,?4,0)",
+            rusqlite::params![id, sha, detail, now_ms() - 6 * 60_000]).unwrap();
+    };
+    for detail in [Some("missed: F2"), None] {
+        let r = owned(3, 1);
+        let id = spawn(&r, "Export", "Do it.", &["a"], json!({})).await;
+        let mut missed = finding("It crashes on start");
+        missed["kind"] = json!("missed");
+        let mut w = review_after(&r, "").await;
+        answer(&r, &w, json!({"passed": false, "summary": "no", "findings": [finding("Empty input panics")]})).await.unwrap();
+        w = review_after(&r, &w.2).await;
+        cut(&r, &id, &w.2, detail);
+        answer(&r, &w, json!({"passed": false, "summary": "no", "resolved": ["F1"], "findings": [missed]})).await.unwrap();
+        w = review_after(&r, &w.2).await;
+        let c = causes(&r, &id);
+        std::fs::write(&w.3, "").unwrap();
+        assert_eq!(c, ["finding", "missed"], "{detail:?}");
+    }
+    for detail in [Some("base: F1"), None] {
+        let r = owned(3, 1);
+        let id = spawn(&r, "Export", "Do it. [steady]", &["a"], json!({})).await;
+        let w = review_after(&r, "").await;
+        answer(&r, &w, json!({"passed": false, "summary": "no", "findings": [finding("Empty input panics")]})).await.unwrap();
+        until("the correction's turn", LIMIT, || (told(&r, &id, "An independent review of your commit").len() == 1 && r.status(&id) == "idle").then_some(())).await;
+        let new = takes_in_main(&r, &id).await;
+        let w = review_after(&r, &w.2).await;
+        cut(&r, &id, &new, detail);
+        answer(&r, &w, json!({"passed": false, "summary": "no", "still_open": ["F1"]})).await.unwrap();
+        until("the second correction", LIMIT, || (told(&r, &id, "An independent review of your commit").len() == 2).then_some(())).await;
+        assert_eq!(causes(&r, &id), ["finding", "base"], "{detail:?}");
+        for w in waiting(&r) { std::fs::write(&w.3, "").unwrap(); }
+    }
+}
+
 /// Work that isn't enrolled gets everything that its reviews found in one correction as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_correction_waits_for_the_other_review_without_one_owner() {

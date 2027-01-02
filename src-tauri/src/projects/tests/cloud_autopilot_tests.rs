@@ -1802,3 +1802,174 @@ async fn an_incomplete_failure_outlives_its_reviewer() {
         assert_eq!(reviewers(&l.st, &l.t).len(), usize::from(own), "nobody takes its place");
     }
 }
+
+impl LostReview {
+    /// The review's turn ends with this message (`@` is the commit).
+    async fn ends(&self, text: &str) {
+        let _ = crate::projects::stop(&self.st, &self.id).await;
+        launch_settled(&self.st, &self.reviewer()).await;
+        self.st.store.add_item(&self.id, "assistant", "Codex", &text.replace('@', &self.head), None, None, None).unwrap();
+        completed_turn(&self.st, &self.reviewer());
+    }
+
+    /// What the stand-in answers from now on.
+    fn replies(&self, text: &str) {
+        let text = serde_json::to_string(&text.replace('@', &self.head)).unwrap();
+        fs::write(self.d.path().join("reply"), text.trim_matches('"')).unwrap();
+    }
+
+    fn message(&self, status: &str) -> String {
+        self.st.store.add_item(&self.id, "user", "Coordinator", "Look at the migration too before you decide", None, Some(status), None).unwrap().id
+    }
+
+    async fn gate(&self) -> Result<crate::projects::publication::Approval> {
+        crate::projects::review_gate(&self.st, &self.st.store.thread(&self.t.id).unwrap()).await
+    }
+
+    async fn passes(&self, n: usize) {
+        for _ in 0..n {
+            autopilot::reconcile(&self.st, &self.sink).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// A reviewer passes the commit, and then fails the same commit without saying how. It is asked once. The
+/// failure counts whether it then repeats itself, adds nothing, or never answers again. Until then nothing
+/// is finished on the strength of its pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_failure_after_the_reviewers_own_pass_is_kept() {
+    let pass = format!("Fine.\n{CHECKED}\nCOUNCIL_VERDICT: PASS @");
+    for own in [true, false] {
+        for (then, all) in [
+            (Some("I already said so.".to_string()), vec![true, false]),
+            (Some("It deletes data.\nCOUNCIL_VERDICT: FAIL @".into()), vec![true, false]),
+            (Some("Fine.\nCOUNCIL_VERDICT: PASS @".into()), vec![true, false]),
+            (Some(pass.replace("Fine.", "Fine after all.")), vec![true, true]),
+            (None, vec![true, false]),
+        ] {
+            let case = format!("own {own}, then {then:?}");
+            let l = lost_review(true).await;
+            // The pass is recorded while the reviewer gets more to do, so it isn't marked done.
+            l.st.store.add_item(&l.t.id, "review", "Review", "Fine.", Some(&json!({"passed": true, "branch": l.t.branch, "commit": l.head, "expected_sha": l.head,
+                "by_thread": l.id, "by_account": l.reviewer().account_id, "answer": "earlier"})), Some("passed"), None).unwrap();
+            assert!(l.gate().await.is_ok(), "{case}");
+            l.ends_incomplete(own, "FAIL").await;
+            l.touch("finished");
+            match &then { Some(text) => l.replies(text), None => l.touch("drop") }
+            l.touch("hold");
+            autopilot::advance(&l.st, &l.sink, &l.id).await;
+            eventually("the question", || l.asked().len() == 1).await;
+            autopilot::advance(&l.st, &l.sink, &l.t.id).await;
+            assert!(l.verdicts() == [true] && l.reviewer().status != "done", "{case}");
+            assert!(l.st.store.thread(&l.t.id).unwrap().status != "done" && l.gate().await.is_err(), "{case}");
+            fs::remove_file(l.d.path().join("hold")).unwrap();
+            if then.is_none() {
+                eventually("the stream to be lost", || l.reviewer().cloud_monitor.is_some_and(|m| m.disconnected)).await;
+            } else {
+                eventually("the answer", || l.reviewer().status == "idle" && l.waiting().is_none()).await;
+            }
+            for _ in 0..40 {
+                if l.verdicts().len() == 2 { break; }
+                if then.is_none() {
+                    l.quiet(50);
+                    l.st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-3000000 WHERE thread_id=?1", [&l.t.id]).unwrap();
+                }
+                l.passes(1).await;
+            }
+            l.passes(2).await;
+            assert_eq!((l.verdicts(), l.asked().iter().filter(|a| !a.starts_with("Council lost")).count()), (all.clone(), 1), "{case}: {:?}", l.asked());
+            assert_eq!(l.gate().await.is_ok(), all[1], "{case}");
+            if own && then.is_some() { assert_eq!(l.reviewer().status, "done", "{case}"); }
+            assert_eq!(reviewers(&l.st, &l.t).len(), usize::from(own), "{case}: nobody takes its place");
+        }
+    }
+}
+
+/// The user marks the reviewer done before it completes its failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_failure_outlives_a_reviewer_that_is_marked_done() {
+    for own in [true, false] {
+        let l = lost_review(true).await;
+        l.ends_incomplete(own, "FAIL").await;
+        l.touch("finished");
+        l.touch("hold");
+        autopilot::advance(&l.st, &l.sink, &l.id).await;
+        eventually("the question", || l.asked().len() == 1).await;
+        crate::projects::mark_done(&l.st, &l.sink, &l.id).await.unwrap();
+        l.passes(3).await;
+        assert_eq!(l.verdicts(), [false], "own: {own}");
+    }
+}
+
+/// No pass counts while somebody's message to the reviewer waits or is on its way, whenever it was written.
+/// A failure does. The answer to the message decides once it is delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_from_before_an_undelivered_message_does_not_count() {
+    for status in ["cloud_pending", "cloud_queued", "cloud_retry", "cloud_sending", "cloud_rejected", "cloud_uncertain"] {
+        for word in ["PASS", "FAIL"] {
+            let l = lost_review(false).await;
+            l.by_coordinator();
+            let _ = crate::projects::stop(&l.st, &l.id).await;
+            launch_settled(&l.st, &l.reviewer()).await;
+            let m = l.message(status);
+            l.ends(&format!("Read it all.\nCOUNCIL_VERDICT: {word} @")).await;
+            l.st.store.conn().execute("UPDATE thread_items SET status=?2 WHERE id=?1", [&m, status]).unwrap();
+            for _ in 0..3 { autopilot::advance(&l.st, &l.sink, &l.id).await; }
+            if word == "FAIL" {
+                assert_eq!(l.verdicts(), [false], "{status}");
+                continue;
+            }
+            assert!(l.verdicts().is_empty(), "{status}");
+            let resting = matches!(status, "cloud_pending" | "cloud_rejected" | "cloud_uncertain");
+            assert_eq!(l.told("settle that message"), usize::from(resting), "{status}");
+            l.st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE id=?1", [&m]).unwrap();
+            l.ends("The migration deletes data.\nCOUNCIL_VERDICT: FAIL @").await;
+            autopilot::advance(&l.st, &l.sink, &l.id).await;
+            assert_eq!(l.verdicts(), [false], "{status}");
+        }
+    }
+}
+
+/// The same through Council's own ways: the message is written during the review's turn and held by a pause.
+/// After the pause it goes out, and its answer decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_held_by_a_pause_keeps_the_pass_from_counting() {
+    for own in [true, false] {
+        for (form, answer) in [
+            ("complete", "No.\nCOUNCIL_FINDING: {\"problem\":\"It deletes data\",\"steps\":\"run\",\"acceptance\":\"kept\"}\nCOUNCIL_VERDICT: FAIL @"),
+            ("bare", "The migration deletes data.\nCOUNCIL_VERDICT: FAIL @"),
+        ] {
+            let case = format!("own {own}, {form}");
+            let l = lost_review(true).await;
+            crate::projects::delivery::enrol(&l.st.store, &l.t, &json!({"enrol": true})).unwrap();
+            if !own { l.by_coordinator(); }
+            l.replies(&format!("Fine.\n{CHECKED}\nCOUNCIL_VERDICT: PASS @"));
+            crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, "Look at the migration too before you decide", "Coordinator").await.unwrap();
+            crate::projects::pause::pause(&l.st, &l.sink, &l.t.project_id, None).await.unwrap();
+            l.touch("finished");
+            l.touch("go");
+            eventually("the turn to end", || l.reviewer().status == "idle").await;
+            for _ in 0..4 { autopilot::advance(&l.st, &l.sink, &l.id).await; }
+            assert_eq!((l.verdicts(), l.waiting().as_deref(), l.asked().len()), (vec![], Some("cloud_pending"), 0), "{case}");
+            l.touch("hold");
+            crate::projects::pause::resume(&l.st, &l.sink, &l.t.project_id).await.unwrap();
+            if let Some(m) = l.st.store.cloud_head(&l.id).unwrap().filter(|m| m.status.as_deref() == Some("cloud_pending")) {
+                crate::projects::recover_cloud(&l.st, &l.sink, &l.id, l.reviewer().generation, &m.id, "cloud_pending").await.unwrap();
+            }
+            eventually("the message to go out", || l.asked().len() == 1).await;
+            autopilot::advance(&l.st, &l.sink, &l.id).await;
+            assert!(l.verdicts().is_empty(), "{case}: it is on its way");
+            l.replies(answer);
+            fs::remove_file(l.d.path().join("hold")).unwrap();
+            eventually("the failure", || l.st.store.items(&l.id, None).unwrap().iter().any(|i| i.kind == "assistant" && i.text.contains("FAIL"))).await;
+            l.replies("I already said so.");
+            for _ in 0..40 {
+                if !l.verdicts().is_empty() { break; }
+                l.passes(1).await;
+            }
+            assert_eq!(l.verdicts(), [false], "{case}");
+            assert!(l.gate().await.is_err(), "{case}");
+        }
+    }
+}

@@ -79,6 +79,9 @@ fn settled(st: &AppState, t: &Thread, head: &str, review: &Item) -> Result<()> {
     ensure!(items.iter().rev().find(|i| i.kind == "review").is_none_or(|i| i.id == review.id),
         "Review or visual sign-off changed during publication. Confirm again.");
     standing(&items, head)?;
+    if let Some(r) = super::autopilot::open_failures(st, t, head)?.first() {
+        return Err(Failed(format!("Thread {} failed this commit in a report that isn't complete yet. That stands until the same reviewer passes it or a new commit is reviewed", r.number)).into());
+    }
     if crate::orchestration::dispatch::critical(&st.store, t)? && super::delivery::enrolled(&st.store, &t.id)? {
         ensure!(super::delivery::whole_readers(&items) >= 2, "Critical work has to be read in full by two accounts, and so far only one did");
     }

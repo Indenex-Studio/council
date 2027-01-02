@@ -498,7 +498,7 @@ pub struct Item {
 
 // The timeline row is also the durable outbox entry. Never reconstruct the
 // queue from user text, timestamps, or messages from before this feature.
-const CLOUD_OPEN: &str = "kind='user' AND status IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain')";
+pub(crate) const CLOUD_OPEN: &str = "kind='user' AND status IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain')";
 
 // Shared by the v24 reconciliation and the atomic launch claim. T191's
 // native reservations have no started_at yet. A legacy start stamp is
