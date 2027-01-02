@@ -23,6 +23,7 @@ Each was taken in by a merge of exactly this commit. The coordinator confirmed t
 
 - **One merge conflict**, in `src-tauri/src/lib.rs`: `main` had added the module `settings_patch` where T586 added `shortcut`. Both stay.
   `README.md` and `docs/project-notes.md` merged by themselves and keep what `main` says.
+  `main` `c43f19d4` (0.14.3) came in last, without a conflict. It changes the front end and the version, nothing that takes part in the start.
 - **The switch** in `shortcut/mod.rs` is on.
 - **Paths.** The packaging quoted any path for the launcher, but the launcher refuses a space and other characters that
   a shell would read. Such an entry would only ever have shown an error. It now keeps the direct command. A Rust test asks the real launcher, so that the
