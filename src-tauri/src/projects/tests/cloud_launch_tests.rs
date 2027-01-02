@@ -322,41 +322,115 @@ async fn a_cloud_launch_that_github_held_up_starts_again_by_itself() {
     assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 1);
 }
 
-/// Every launch used to download all of a large repository, 5.7 GB for one game, and delete it again.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_launch_from_a_large_repository_leaves_its_files_on_github() {
+/// A fixture whose repository GitHub calls large, with files below its top folder.
+fn large_repository() -> (tempfile::TempDir, Arc<AppState>, Sink, Project) {
     let (d, st, sink, proj) = web_fixture();
     let repo = d.path().join("repo");
-    for (file, text) in [("CLAUDE.md", "rules"), (".claude/settings.json", "{}"), ("art/world.bin", "large"), ("src/game/main.rs", "fn main() {}")] {
+    for (file, text) in [("CLAUDE.md", "rules"), ("art/world.bin", "large"), ("src/game/main.rs", "fn main() {}")] {
         fs::create_dir_all(repo.join(file).parent().unwrap()).unwrap();
         fs::write(repo.join(file), text).unwrap();
         git::git(&repo, &["add", file]).unwrap();
     }
     git::git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "files"]).unwrap();
+    fs::write(d.path().join("size"), "2500000").unwrap();
+    (d, st, sink, proj)
+}
+
+async fn launch_web(st: &Arc<AppState>, sink: &Sink, proj: &Project, title: &str) -> anyhow::Result<Thread> {
+    let mut req = new(proj, st, BackendKind::Claude, title);
+    req.cloud = true;
+    start_thread(st.clone(), sink.clone(), req).await
+}
+
+/// "light" or "whole" for each checkout that Claude was asked from.
+fn asked(d: &tempfile::TempDir) -> Vec<String> {
+    fs::read_to_string(d.path().join("asked")).unwrap().lines().map(String::from).collect()
+}
+
+fn sessions(d: &tempfile::TempDir) -> usize {
+    fs::read_to_string(d.path().join("launches")).map_or(0, |s| s.lines().count())
+}
+
+/// Every launch used to download all of a large repository, 5.7 GB for one game, and delete it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_from_a_large_repository_leaves_its_files_on_github() {
+    let (d, st, sink, proj) = large_repository();
+    let repo = d.path().join("repo");
     let all: Vec<String> = git::git(&repo, &["ls-files"]).unwrap().lines().map(String::from).collect();
     let head = git::git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
-    let launch = |title: &str| {
-        let mut req = new(&proj, &st, BackendKind::Claude, title);
-        req.cloud = true;
-        start_thread(st.clone(), sink.clone(), req)
-    };
     let checkout = || -> (Vec<String>, u64) {
         let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(d.path().join("checkout")).unwrap()).unwrap();
         (serde_json::from_value(v["files"].clone()).unwrap(), v["missing"].as_u64().unwrap())
     };
+    let t = launch_web(&st, &sink, &proj, "large").await.unwrap();
+    assert_eq!(t.status, "cloud_pending", "{:?}", t.error);
+    let top: Vec<String> = all.iter().filter(|f| !f.contains('/')).cloned().collect();
+    assert!(top.contains(&"CLAUDE.md".into()));
+    assert_eq!(checkout(), (top, 2), "art and src stay on GitHub");
+    assert_eq!(st.store.thread(&t.id).unwrap().cloud_env.unwrap(), format!("org/demo@{head}"));
 
     // Where Claude can't clone by itself, it uploads the checkout, so a small one is whole.
-    let t = launch("small").await.unwrap();
-    assert_eq!(t.status, "cloud_pending", "{:?}", t.error);
-    assert_eq!(checkout(), (all.clone(), 0));
+    fs::remove_file(d.path().join("size")).unwrap();
+    launch_web(&st, &sink, &proj, "small").await.unwrap();
+    assert_eq!(checkout(), (all, 0));
+    assert_eq!(asked(&d), ["light", "whole"]);
+}
 
-    fs::write(d.path().join("size"), "2500000").unwrap();
-    let t = launch("large").await.unwrap();
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_light_checkout_is_replaced_by_a_whole_one_in_the_same_launch() {
+    let (d, st, sink, proj) = large_repository();
+    // The terminal moves the cursor in place of the spaces.
+    fs::write(d.path().join("refuse-light"), "Error:Notuploadingthisworkingtree:trackedfilesaremissing\n").unwrap();
+    let t = launch_web(&st, &sink, &proj, "refused").await.unwrap();
     assert_eq!(t.status, "cloud_pending", "{:?}", t.error);
-    let expected: Vec<String> = all.into_iter().filter(|f| !f.contains('/') || f.starts_with(".claude/")).collect();
-    assert!(expected.contains(&"CLAUDE.md".into()) && expected.contains(&".claude/settings.json".into()));
-    assert_eq!(checkout(), (expected, 2), "art and src stay on GitHub");
-    assert_eq!(st.store.thread(&t.id).unwrap().cloud_env.unwrap(), format!("org/demo@{head}"));
+    assert!(t.session_id.is_some() && t.cloud_env.is_some());
+    assert_eq!((asked(&d), sessions(&d)), (vec!["light".to_string(), "whole".into()], 1));
+    assert_eq!(texts(&st, &t.id).iter().filter(|x| x.contains("asks once more")).count(), 1);
+    // The next one doesn't try the light one again, until a day has passed.
+    launch_web(&st, &sink, &proj, "next").await.unwrap();
+    assert_eq!(asked(&d)[2..], ["whole"]);
+    fs::remove_file(d.path().join("refuse-light")).unwrap();
+    st.store.set_whole_checkout("Org/Demo", now_ms() - 1).unwrap();
+    launch_web(&st, &sink, &proj, "later").await.unwrap();
+    assert_eq!(asked(&d)[3..], ["light"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_that_ends_without_a_reason_is_not_repeated_but_the_next_is_whole() {
+    let (d, st, sink, proj) = large_repository();
+    fs::write(d.path().join("refuse-light"), "").unwrap();
+    assert!(launch_web(&st, &sink, &proj, "silent").await.is_err());
+    assert_eq!((asked(&d), sessions(&d)), (vec!["light".to_string()], 0), "a session may exist");
+    let t = launch_web(&st, &sink, &proj, "next").await.unwrap();
+    assert_eq!(t.status, "cloud_pending", "{:?}", t.error);
+    assert_eq!((asked(&d)[1..].to_vec(), sessions(&d)), (vec!["whole".to_string()], 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_account_or_a_lost_connection_says_nothing_about_the_checkout() {
+    let (d, st, sink, proj) = large_repository();
+    for said in ["Error:Cloudsessioncreatefailed:Requestfailedwithstatuscode403\n", "Error: connection reset\n",
+        // It speaks of the checkout, but also of a session, so this launch must not be repeated.
+        "Created cloud session: Task\nError: bundle upload failed\n"] {
+        fs::write(d.path().join("refuse-light"), said).unwrap();
+        let before = asked_count(&d);
+        assert!(launch_web(&st, &sink, &proj, "x").await.is_err());
+        assert_eq!(asked(&d)[before..], ["light"], "{said}");
+    }
+    assert!(st.store.whole_checkout("org/demo").unwrap(), "only the last one may be about the checkout");
+}
+
+fn asked_count(d: &tempfile::TempDir) -> usize {
+    fs::read_to_string(d.path().join("asked")).map_or(0, |s| s.lines().count())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_light_download_that_fails_is_made_whole() {
+    let (d, st, sink, proj) = large_repository();
+    fs::write(d.path().join("no-filter"), "").unwrap();
+    let t = launch_web(&st, &sink, &proj, "old git").await.unwrap();
+    assert_eq!(t.status, "cloud_pending", "{:?}", t.error);
+    assert_eq!(asked(&d), ["whole"]);
 }
 
 /// A merge to main during the download used to fail the launch for good.

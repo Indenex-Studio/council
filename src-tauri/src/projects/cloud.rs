@@ -65,9 +65,8 @@ async fn output_within(mut command: tokio::process::Command, limit: std::time::D
     Ok(None)
 }
 
-/// One git command in a launcher checkout that nothing else uses meanwhile (`PREPARING`, or the slot of a
-/// Claude launch).
-pub(super) async fn run_git(args: Vec<String>, cwd: Option<PathBuf>, limit: std::time::Duration) -> Result<String> {
+/// One git command of `prepare_launcher`, which holds `PREPARING`.
+async fn run_git(args: Vec<String>, cwd: Option<PathBuf>, limit: std::time::Duration) -> Result<String> {
     let mut c = tokio::process::Command::new("git");
     if let Some(d) = &cwd {
         c.arg("-C").arg(d);

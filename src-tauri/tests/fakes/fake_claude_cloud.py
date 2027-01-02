@@ -81,13 +81,10 @@ elif a[:2]==['repo','clone'] and (root/'slow-clones').exists() and int((root/'sl
     sys.exit('gh took too long')
 elif a[:2]==['repo','clone']:
     assert a[4]=='--'
+    if (root/'no-filter').exists() and '--sparse' in a: sys.exit('error: unknown option `filter')
     origin = (root/'repo').as_uri()
     git('-C',str(root/'repo'),'config','uploadpack.allowFilter','true')
     git('clone','-q',*a[5:],origin,a[3])
-    # What is left out comes from the same place, tried before the real GitHub.
-    if '--filter=blob:none' in a:
-        git('-C',a[3],'config','remote.fixture.url',origin)
-        git('-C',a[3],'config','remote.fixture.promisor','true')
     git('-C',a[3],'remote','set-url','origin','https://github.com/org/demo.git')
     # "main-moves": during this many downloads, something is merged to main.
     moves = int((root/'main-moves').read_text()) if (root/'main-moves').exists() else 0
@@ -251,6 +248,11 @@ elif '--cloud' in a and '-p' in a:
     with (root/'followups').open('a') as log: print(a[a.index('-p')+1], file=log)
     print('{"ok":true,"session_id":"'+a[-1]+'"}')
 elif '--cloud' in a:
+    light = subprocess.run(['git','config','--bool','core.sparseCheckout'],capture_output=True,text=True).stdout.strip()=='true'
+    with open(root/'asked','a') as f: print('light' if light else 'whole',file=f)
+    # "refuse-light": what Claude prints when it turns down a checkout that lacks files. May be nothing.
+    if light and (root/'refuse-light').exists():
+        print((root/'refuse-light').read_text(), end='', flush=True); sys.exit(1)
     assert git('status','--porcelain')=='' and 'Council requires org/demo' in a[-1]
     assert 'private-file' not in os.listdir()
     # The files of the launcher checkout, and how many of the repository's it didn't download.

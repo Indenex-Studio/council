@@ -2,7 +2,7 @@
 use super::{cloud, git, note, web_turns, web_watch, AppState, Project, Sink, Thread};
 use crate::{
     backends::{
-        claude::cloud::{seed_folder, valid_id, Client},
+        claude::cloud::{seed_folder, valid_id, Client, NoSession},
         Account, BackendKind,
     },
     github,
@@ -16,6 +16,7 @@ use std::{
         unix::fs::{DirBuilderExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::SeqCst},
     time::Duration,
 };
 
@@ -323,24 +324,56 @@ const MOVED_TRIES: usize = 2;
 /// that was gigabytes, written and deleted again with every launch.
 const LARGE: u64 = 500_000_000;
 
-/// Claude Code's settings for the repository, which can name the cloud environment to use.
-const SETTINGS: &str = ".claude";
+/// How long launches download a repository whole after Claude may not have accepted less.
+const WHOLE_FOR_MS: i64 = 24 * 3_600_000;
 
-/// Download the newest commit of `base` into `dir`. Of a large repository, only the files in its top
-/// folder and in `SETTINGS`.
-async fn download(st: &AppState, dir: &Path, repo: &str, base: &str, large: bool) -> Result<()> {
+fn download_whole_for_a_while(st: &AppState, repo: &str) {
+    if let Err(e) = st.store.set_whole_checkout(repo, crate::store::now_ms() + WHOLE_FOR_MS) {
+        eprintln!("council: couldn't note that {repo} needs a whole checkout: {e:#}");
+    }
+}
+
+/// Whether a launch may leave most of the repository's files on GitHub. Without an answer, no: a whole
+/// download works for every repository.
+async fn may_be_light(st: &AppState, repo: &str) -> bool {
+    !st.store.whole_checkout(repo).unwrap_or(true) && github::repo_size(st, repo).await.is_ok_and(|bytes| bytes >= LARGE)
+}
+
+/// What a launch that made no session says about its light checkout.
+#[derive(Debug, PartialEq)]
+enum Light {
+    /// Claude turned the checkout down, so there is no session and it can be asked again.
+    Refused,
+    /// The checkout may be why. A session may exist, so this launch isn't repeated.
+    Suspect,
+    /// The cause is another one.
+    Innocent,
+}
+
+fn judge(e: &anyhow::Error) -> Light {
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>().to_lowercase();
+    let text = squeeze(&format!("{e:#}"));
+    // Claude's service answered, so the launcher was done with the checkout. This is also how a
+    // refused account looks.
+    if text.contains("statuscode") || text.contains("cloudsessioncreatefailed") {
+        return Light::Innocent;
+    }
+    let Some(none) = e.downcast_ref::<NoSession>() else { return Light::Suspect };
+    let shown = squeeze(&none.shown);
+    if ["notuploading", "workingtree", "sparse", "partialclone", "promisor", "missingblob", "bundle"].iter().any(|w| shown.contains(w)) {
+        return Light::Refused;
+    }
+    if super::autopilot::may_pass(&anyhow::anyhow!("{}", none.shown)) { Light::Innocent } else { Light::Suspect }
+}
+
+/// Download the newest commit of `base` into `dir`. `light` leaves out every file below the top folder.
+async fn download(st: &AppState, dir: &Path, repo: &str, base: &str, light: bool) -> Result<()> {
     let path = dir.to_str().context("Invalid launcher path")?;
     let mut clone = ["repo", "clone", repo, path, "--", "--depth", "1", "--single-branch", "--branch", base].map(String::from).to_vec();
-    if large {
+    if light {
         clone.extend(["--filter=blob:none", "--sparse"].map(String::from));
     }
-    github::gh_within(st, &clone, CLONE_LIMIT).await?;
-    if large {
-        // Fetches the files that it adds.
-        let args = ["-c", "credential.helper=", "-c", &cloud::gh_helper(st)?, "sparse-checkout", "add", SETTINGS].map(String::from);
-        cloud::run_git(args.to_vec(), Some(dir.to_path_buf()), CLONE_LIMIT).await?;
-    }
-    Ok(())
+    github::gh_within(st, &clone, CLONE_LIMIT).await.map(|_| ())
 }
 
 /// A fresh checkout of the base on GitHub to launch from, and its commit. Only reads GitHub.
@@ -348,12 +381,19 @@ async fn download(st: &AppState, dir: &Path, repo: &str, base: &str, large: bool
 /// The download takes minutes in a large repository, and a merge may land on the base meanwhile.
 /// The session starts from GitHub's newest commit and is told to stop on any other, so an outdated
 /// download is made again. It used to fail the launch for good, more often the more was merged.
-async fn checkout(st: &AppState, slot: &LaunchSlot, repo: &str, base: &str, branch: &str, continues: bool) -> Result<(tempfile::TempDir, String)> {
-    // Without an answer, download it whole: that works for every repository.
-    let large = github::repo_size(st, repo).await.is_ok_and(|bytes| bytes >= LARGE);
+async fn checkout(st: &AppState, slot: &LaunchSlot, repo: &str, base: &str, branch: &str, continues: bool, mut light: bool) -> Result<(tempfile::TempDir, String)> {
     for _ in 0..MOVED_TRIES {
-        let dir = slot.fresh()?;
-        download(st, dir.path(), repo, base, large).await?;
+        let mut dir = slot.fresh()?;
+        if let Err(e) = download(st, dir.path(), repo, base, light).await {
+            if !light || super::autopilot::may_pass(&e) {
+                return Err(e);
+            }
+            eprintln!("council: the light checkout of {repo} failed, downloading it whole: {e:#}");
+            light = false;
+            drop(dir);
+            dir = slot.fresh()?;
+            download(st, dir.path(), repo, base, light).await?;
+        }
         let expected = github::branch_head(st, repo, base)
             .await?
             .filter(|v| sha(v))
@@ -404,9 +444,42 @@ pub(super) async fn launch(
     st.store.check_branch_owner(p, &t.id, branch)?;
     let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
     let slot = LaunchSlot::acquire(&st.paths.data, account, repo).await?;
+    let mut light = may_be_light(st, repo).await;
+    loop {
+        let mut verdict = Light::Innocent;
+        let result = attempt(st, t, account, brief, takeover, &program, &slot, (repo, base, branch), light, &mut verdict).await;
+        if !light || result.is_ok() || verdict == Light::Innocent {
+            return result;
+        }
+        download_whole_for_a_while(st, repo);
+        if verdict == Light::Suspect {
+            return result;
+        }
+        st.store.take_back_cloud_dispatch(&t.id, takeover.is_some())?;
+        let text = format!("Claude didn't accept a checkout of {repo} without all its files, and started nothing. Council downloads the whole repository and asks once more.");
+        st.store.add_item(&t.id, "system", "Council", &text, None, None, None)?;
+        light = false;
+    }
+}
+
+/// One download and one request. After a request that failed without naming a session, `verdict` says
+/// whether a light checkout may be why.
+#[allow(clippy::too_many_arguments)]
+async fn attempt(
+    st: &AppState,
+    t: &Thread,
+    account: &Account,
+    brief: &str,
+    takeover: Option<i64>,
+    program: &Path,
+    slot: &LaunchSlot,
+    (repo, base, branch): (&str, &str, &str),
+    light: bool,
+    verdict: &mut Light,
+) -> Result<String> {
     // Nothing has been asked of Claude yet, so a slow GitHub is worth a second try.
-    let (dir, expected) = match checkout(st, &slot, repo, base, branch, takeover.is_some()).await {
-        Err(e) if format!("{e:#}").contains(github::TOO_LONG) => checkout(st, &slot, repo, base, branch, takeover.is_some()).await?,
+    let (dir, expected) = match checkout(st, slot, repo, base, branch, takeover.is_some(), light).await {
+        Err(e) if format!("{e:#}").contains(github::TOO_LONG) => checkout(st, slot, repo, base, branch, takeover.is_some(), light).await?,
         done => done?,
     };
     let cwd = dir.path();
@@ -430,8 +503,9 @@ pub(super) async fn launch(
         super::autopilot::web_session_event(&st.store, &t.id, web_watch::CHECKS_IN)?;
     }
     let _use = st.gate.try_enter(&account.id).ok_or_else(|| crate::account_gate::held(account))?;
-    Client {
-        program: &program,
+    let (asked, named) = (AtomicBool::new(false), AtomicBool::new(false));
+    let launched = Client {
+        program,
         account,
         cwd,
         before_dispatch: &|| {
@@ -439,19 +513,28 @@ pub(super) async fn launch(
             st.store.check_worker_target(t, Some(repo))?;
             crate::orchestration::dispatch::require_ready(st,t)?;
             crate::orchestration::launch(&st.store,&st.settings(),account,Some(&t.project_id),Some(&t.id),t.model.as_deref(),None)?;
-            st.store.begin_cloud_dispatch(&t.id)
+            st.store.begin_cloud_dispatch(&t.id)?;
+            asked.store(true, SeqCst);
+            Ok(())
         },
     }
     .launch(
         &task,
         |id| {
+            named.store(true, SeqCst);
             let text = format!("Claude named the session https://claude.ai/code/{id}, not confirmed yet.");
             st.store.add_item(&t.id, "system", "Council", &text, None, None, None)?;
             Ok(())
         },
         |id| st.store.save_cloud_receipt(&t.id, id),
     )
-    .await
+    .await;
+    if let Err(e) = &launched {
+        if asked.load(SeqCst) && !named.load(SeqCst) {
+            *verdict = judge(e);
+        }
+    }
+    launched
     // A pause is no trouble with the folder, and the caller has to recognize it.
     .map_err(|e| if super::pause::caused(&e) || crate::account_gate::caused(&e) { e } else { anyhow::anyhow!("{e:#} For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()) })
 }

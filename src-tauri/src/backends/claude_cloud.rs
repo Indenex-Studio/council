@@ -26,11 +26,29 @@ struct Receipts {
     first: Option<String>,
     views: usize,
     created: bool,
+    /// A line said that a session was made.
+    banner: bool,
     unexpected: bool,
     resume: Option<String>,
     /// What Claude printed that Council didn't recognise, cleaned for display.
     shown: Vec<String>,
 }
+
+/// The launcher ended by itself without naming a session or saying that it made one. What it printed
+/// instead is in `shown`, perhaps without spaces: the terminal moves the cursor in their place.
+#[derive(Debug)]
+pub struct NoSession {
+    text: String,
+    pub shown: String,
+}
+
+impl std::fmt::Display for NoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for NoSession {}
 
 /// The longest excerpt of unrecognised Claude output an error repeats.
 const SHOWN_LIMIT: usize = 400;
@@ -169,6 +187,15 @@ impl Receipts {
         (!text.is_empty()).then(|| format!(" Claude printed: \"{}\".", text.chars().take(SHOWN_LIMIT).collect::<String>()))
     }
 
+    /// What was printed, if nothing in it speaks of a session.
+    fn names_none(&self) -> Option<String> {
+        let shown = self.excerpt().unwrap_or_default();
+        let text: String = shown.split_whitespace().collect::<String>().to_lowercase();
+        let made = self.banner || self.views > 0 || self.resume.is_some()
+            || ["view:", "--teleport", "createdcloudsession", "linkremoved"].iter().any(|w| text.contains(w));
+        (!made).then_some(shown)
+    }
+
     fn push(&mut self, chunk: &[u8], remember: &impl Fn(&str) -> Result<()>) -> Result<()> {
         for part in chunk.split_inclusive(|b| *b == b'\n') {
             self.partial.extend_from_slice(part);
@@ -209,6 +236,7 @@ impl Receipts {
                     self.show(line.as_bytes());
                 }
                 self.created = true;
+                self.banner |= banner;
             }
         }
         Ok(())
@@ -500,7 +528,11 @@ impl Client<'_> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let id = receipts.finish()?;
+            let none = receipts.names_none();
+            let id = receipts.finish().map_err(|e| match none {
+                Some(shown) => NoSession { text: format!("{e:#}"), shown }.into(),
+                None => e,
+            })?;
             // PTY EOF alone is insufficient: the process can close its output
             // before exiting. Only a natural, successful exit confirms creation.
             stage = "terminal EOF after receipt, awaiting launcher exit";
