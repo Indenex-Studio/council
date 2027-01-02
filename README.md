@@ -167,6 +167,9 @@ your exact words, and the worker first makes about three different looks in a qu
 should be different. Only then does it go into the project, and the reviewer compares pictures of the real thing with your pick.
 Small tweaks skip the demo. See [Graphical work](docs/graphical-work.md).
 
+To comment on a shared picture or video, open it under Studio, press Add note, point at the spot and press Send to coordinator.
+Notes you only keep as drafts stay on that device, and the Studio page says how many were never sent.
+
 ## The project chat and coordinator
 
 Pick the coordinator's account at the top of a project's chat and tell it what you want. It splits the

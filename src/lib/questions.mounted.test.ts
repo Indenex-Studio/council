@@ -104,7 +104,7 @@ const places: [string, string, string, () => Promise<MockInstance>][] = [
   ["a note on a picture", "Remove", "Remove", async () => {
     const studio = new Studio("p1");
     studio.state = { ...studio.state, entries: [{ id: "n", kind: "note", subject: "m", revision: "", data: { text: "Too dark" }, by: "You", created_at: 1, updated_at: 1 }] as never };
-    show(GalleryNotes, { studio, media: { id: "m", kind: "image" } as never, time: 0, onseek: () => {} });
+    show(GalleryNotes, { studio, project: { id: "p", coordinator_account_id: "a" } as never, media: { id: "m", kind: "image" } as never, time: 0, onseek: () => {} });
     return vi.spyOn(studio, "remove").mockResolvedValue();
   }],
   ["an account", "Remove", "Remove", async () => {

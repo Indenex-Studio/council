@@ -2,7 +2,7 @@
 // No UI here. How to use it: docs/ui131-annotations.md.
 //
 // Notes stay in this window's localStorage. Nothing here calls Council, so opening or editing a draft can't
-// share it, answer a sign-off or change the media.
+// share it, answer a sign-off or change the media. The view sends them (lib/pictureNotes.ts) and then calls markSent.
 import type { Decision, Project, Visual } from "../../api.svelte";
 import { onForget } from "../../historyCache";
 
@@ -53,6 +53,8 @@ export interface Note {
   text: string;
   created_at: number;
   updated_at: number;
+  /** When the coordinator got it as it reads now. Absent until then, and again after a change. */
+  sent_at?: number;
 }
 
 /** What `id` was before one change: null means the change added it. */
@@ -144,12 +146,13 @@ function validShape(s: Shape): Readonly<Shape> {
 }
 
 function validNote(n: Note, mime: string): Readonly<Note> {
-  if (!isId(n?.id) || !isTime(n.created_at) || !isTime(n.updated_at)) refuse("invalid", "That note is damaged.");
+  if (!isId(n?.id) || !isTime(n.created_at) || !isTime(n.updated_at) || (n.sent_at !== undefined && !isTime(n.sent_at))) refuse("invalid", "That note is damaged.");
   if (isVideo(mime) ? !isTime(n.time) : n.time !== null)
     refuse("invalid", isVideo(mime) ? "A note on a video needs the time of its frame." : "A note on an image has no time.");
   if (typeof n.text !== "string") refuse("invalid", "That note has no text.");
   if (n.text.length > LIMITS.text) refuse("limit", `A note can have at most ${LIMITS.text} characters.`);
-  return Object.freeze({ id: n.id, time: n.time, shape: validShape(n.shape), text: n.text, created_at: n.created_at, updated_at: n.updated_at });
+  return Object.freeze({ id: n.id, time: n.time, shape: validShape(n.shape), text: n.text, created_at: n.created_at, updated_at: n.updated_at,
+    ...(n.sent_at === undefined ? {} : { sent_at: n.sent_at }) });
 }
 
 /** Bind notes to a visual of the open project. `size` is naturalWidth/Height or videoWidth/Height. */
@@ -377,9 +380,18 @@ class AnnotationDraft {
     this.alive();
     const index = this.indexOf(id);
     const old = this.notes[index];
-    const next = validNote({ ...old, shape: patch.shape ?? old.shape, text: patch.text ?? old.text, updated_at: Date.now() }, this.target.mime);
+    const next = validNote({ ...old, shape: patch.shape ?? old.shape, text: patch.text ?? old.text, updated_at: Date.now(), sent_at: undefined }, this.target.mime);
     if (next.text === old.text && JSON.stringify(next.shape) === JSON.stringify(old.shape)) return;
     this.change(this.notes.map(n => n === old ? next : n), merge && this.undoSteps.at(-1)?.id === id ? undefined : { id, index, note: old });
+  }
+
+  /** The coordinator got these. One that was changed while it was on its way stays unsent. Not an undo step. */
+  markSent(sent: readonly Pick<Note, "id" | "text" | "shape">[]) {
+    this.alive();
+    const now = Date.now();
+    const same = (a: Pick<Note, "text" | "shape">, b: Pick<Note, "text" | "shape">) => a.text === b.text && JSON.stringify(a.shape) === JSON.stringify(b.shape);
+    const notes = this.notes.map(n => sent.some(s => s.id === n.id && same(s, n)) ? Object.freeze({ ...n, sent_at: now }) : n);
+    if (notes.some((n, i) => n !== this.notes[i])) this.change(notes);
   }
 
   /** Delete one note. Undo brings it back. */
@@ -481,6 +493,8 @@ export interface DraftSummary {
   target: Readonly<MediaTarget>;
   /** Can be 0: the notes were deleted, but the deletion isn't saved yet or can still be undone. */
   notes: number;
+  /** How many of them the coordinator hasn't got. */
+  unsent: number;
   canUndo: boolean;
   /** The last change to any note in it, deleted ones included. 0 when there is none. */
   updated_at: number;
@@ -489,7 +503,7 @@ export interface DraftSummary {
 
 function summarize(target: Readonly<MediaTarget>, notes: readonly Readonly<Note>[], undo: readonly UndoStep[], saved: boolean): DraftSummary {
   const times = [...notes, ...undo.flatMap(s => s.note ?? [])].map(n => n.updated_at);
-  return { target, notes: notes.length, canUndo: undo.length > 0, updated_at: Math.max(0, ...times), saved };
+  return { target, notes: notes.length, unsent: notes.filter(n => n.sent_at === undefined).length, canUndo: undo.length > 0, updated_at: Math.max(0, ...times), saved };
 }
 
 /**

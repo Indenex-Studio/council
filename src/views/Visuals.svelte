@@ -22,6 +22,7 @@
     void version;
     return !studio && annotations?.listDrafts(project.id);
   });
+  const unsent = $derived(drafts ? drafts.drafts.reduce((n, d) => n + d.unsent, 0) : 0);
   async function discard(key: string) {
     const { id } = project;
     if (!await ask("Permanently delete this unreadable draft?", { ok: "Delete", danger: true })) return;
@@ -125,14 +126,15 @@
   </div>
   <p class="small muted">Open a preview to compare two images or videos. Models open in the 3D viewer. Review and sign-off stay in the original conversation.</p>
   {#if drafts}
-    <details class="drafts">
-      <summary>Private drafts ({drafts.drafts.length + drafts.unreadable.length})</summary>
+    {#if unsent}<p class="unsent" role="status">{unsent === 1 ? "1 note hasn't" : `${unsent} notes haven't`} been sent to the coordinator. Open {unsent === 1 ? "it" : "them"} below to send.</p>{/if}
+    <details class="drafts" open={unsent > 0}>
+      <summary>Your notes ({drafts.drafts.length + drafts.unreadable.length})</summary>
       {#if !drafts.available}<p>Storage is unavailable. Some notes may be missing.</p>{/if}
       {#each drafts.drafts as d}
         {@const media = list.find(v => v.project_id === project.id && v.id === d.target.visual_id)}
         <button onclick={() => studio = d.target}>
           {media?.caption || (!media && !failed && !loading ? "Missing media" : "Media")} · {short(d.target.visual_id)}
-          {d.target.commit ? " · " + short(d.target.commit) : ""} · {d.notes} notes
+          {d.target.commit ? " · " + short(d.target.commit) : ""} · {d.notes} {d.notes === 1 ? "note" : "notes"}{d.notes ? d.unsent ? `, ${d.unsent} not sent` : ", sent" : ""}
           {d.saved ? "" : " · Not saved"}{d.canUndo && !d.notes ? " · Undo available" : ""}
         </button>
       {/each}
@@ -173,6 +175,7 @@
 {/if}
 
 <style>
+  .unsent { color: var(--warn); margin-block: 14px 0; }
   .drafts { margin-block: 14px; overflow-wrap: anywhere; }
   .drafts summary { cursor: pointer; color: var(--accent); width: fit-content; }
   .drafts button { margin-top: 5px; display: block; max-width: 100%; }

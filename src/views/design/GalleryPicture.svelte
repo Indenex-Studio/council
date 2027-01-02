@@ -80,7 +80,7 @@
     <h3>Decide about this version</h3>
     <DecisionForm {studio} {project} subject={media.id} {media} record={records.length === 1 ? records[0].id : undefined} blocked={shown ? "" : "The file has to be on screen before you can judge it."} />
   </section>
-  <section aria-label="Notes"><GalleryNotes {studio} {media} {time} bind:marked onseek={t => viewer?.seek(t)} /></section>
+  <section aria-label="Notes"><GalleryNotes {studio} {project} {media} {time} bind:marked onseek={t => viewer?.seek(t)} /></section>
 </div>
 
 {#if past.length}

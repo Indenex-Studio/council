@@ -6,6 +6,7 @@
   import { app } from "../../state.svelte";
   import { projects } from "../../projects.svelte";
   import ModelViewer from "../../ModelViewer.svelte";
+  import { markedPicture, sendNotes, visualName } from "../../pictureNotes";
   import { contain, zoomBox } from "../../zoom";
   import { Zoomer } from "../../zoomer.svelte";
   import ZoomControls from "../../ZoomControls.svelte";
@@ -332,6 +333,34 @@
     editing = null;
   }
 
+  let sending = $state(false);
+  let outcome = $state<{ text: string; failed: boolean } | null>(null);
+  const noSend = $derived(project.coordinator_account_id ? "" : "This project has no coordinator to send notes to.");
+  /** Without `only`, everything the coordinator hasn't got. */
+  async function send(only?: readonly Note[]) {
+    if (!draft || !view || sending) return;
+    const to = draft;
+    const { notes, target } = view;
+    const list = only ?? notes.filter(n => n.sent_at === undefined);
+    if (!list.length) return;
+    const numbered = list.map(n => ({ number: notes.findIndex(x => x.id === n.id) + 1, text: n.text, time: n.time, at: { x: n.shape.x, y: n.shape.y } }));
+    const still = !!b && !outdated && kind(b) === "image";
+    sending = true;
+    outcome = null;
+    try {
+      const from = (projects.threads[project.id] ?? []).find(t => t.id === item?.thread_id);
+      await sendNotes(project, {
+        name: visualName({ id: target.visual_id, mime: target.mime, caption: item && title(item) }, from, target.commit), notes: numbered,
+        picture: still ? () => markedPicture(target.visual_id, numbered) : undefined,
+      });
+      outcome = { text: "Sent to the coordinator. The answer comes in the project chat.", failed: false };
+    } catch (e) {
+      outcome = { text: `Not sent. ${e instanceof Error ? e.message : String(e)} Your notes are kept here.`, failed: true };
+      return;
+    } finally { sending = false; }
+    try { to.markSent(list); } catch { /* The project was removed meanwhile. */ }
+  }
+
   export const discardNote = () => ask("Discard the unfinished note?", { ok: "Discard", cancel: "Keep writing", danger: true });
   export function hasEditor() { return !!editing; }
   export function escape() {
@@ -465,7 +494,7 @@
 </section>
 <aside class="notes" aria-label="Frame notes" inert={blocked || expanded}>
   <div class="heading"><h2>Frame notes</h2>{#if view}<b>{view.notes.length}</b>{/if}
-    <div class="privacy"><Icon name="lock" size={16}/> Private on this device</div>
+    <div class="privacy"><Icon name="lock" size={16}/> Kept on this device until you send them</div>
   </div>
   <div class="source">
     {#if reference}<b>B</b>{/if}
@@ -485,16 +514,16 @@
   {#if model}
     <p>3D views move as you orbit. Frame notes are available on images and videos.</p>
   {:else if !annotations}
-    <p role="status">Private frame notes are unavailable in this build.</p>
+    <p role="status">Frame notes are unavailable in this build.</p>
   {:else if draftError}
     <p role="alert">{draftError}</p>
   {:else if draft && view}
     {#if outdated}<p role="status">These notes belong to the original revision. Pins are hidden.</p>{/if}
     {#if unconfirmed && !outdated}<p role="status">Waiting to confirm that this sign-off is still open.</p>{/if}
     {#if ref.mime === "image/gif" || ref.mime === "image/webp"}<p class="small">Notes apply to the whole image, including any animation.</p>{/if}
-    <Notes {view} {draft} {editable} {selected} bind:editing bind:textField {jump} {save} cancel={() => editing = null} />
+    <Notes {view} {draft} {editable} {selected} bind:editing bind:textField {jump} {save} {send} {sending} {outcome} blocked={noSend} cancel={() => editing = null} />
   {:else if failure}
-    <p class="muted">No private notes found for this revision.</p>
+    <p class="muted">No notes found for this revision.</p>
   {/if}
   {#if thread}
     <button class="ghost thread" disabled={!!editing}
