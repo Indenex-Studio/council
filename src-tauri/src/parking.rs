@@ -158,6 +158,10 @@ fn worth_parking(found: Vec<Idea>, lines: &[Line], board: &[String]) -> Vec<(Ide
 
 /// Scan a conversation in the background after `delay` (so replies that finish together make one scan).
 pub fn trigger(st: &Arc<AppState>, project_id: Option<&str>, kind: &'static str, source_id: &str, delay: Duration) {
+    // What the user asks the assistant is about projects, not one of its own.
+    if project_id.is_some_and(crate::assistant::is) {
+        return;
+    }
     let s = st.settings();
     if !s.index_auto && !(s.parking_auto && project_id.is_some()) {
         return;
@@ -372,7 +376,7 @@ pub async fn backfill(st: &Arc<AppState>, limit: usize) -> Result<usize> {
         }
     }
     for t in st.store.threads(None)? {
-        if t.kind == "coordinator" || t.kind == "worker" {
+        if (t.kind == "coordinator" || t.kind == "worker") && !crate::assistant::is(&t.project_id) {
             todo.push((t.updated_at.unwrap_or(0), Some(t.project_id.clone()), "thread", t.id));
         }
     }

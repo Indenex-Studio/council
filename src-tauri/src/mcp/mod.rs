@@ -26,6 +26,8 @@ pub enum Owner {
     Worker,
     /// A local worker that runs one deliverable through cloud workers (`projects::leads`).
     Lead,
+    /// The Council assistant, which reads every project (`assistant`).
+    Assistant,
 }
 
 #[derive(Debug, Clone)]
@@ -130,7 +132,7 @@ pub async fn handle_line(st: &Arc<AppState>, line: &str) -> Value {
             };
             // A coordinator in a long turn gets its due follow-ups and notes now, not at its end.
             // First, so a CLI that shortens long tool output never cuts them off.
-            if grant.owner == Owner::Coordinator {
+            if matches!(grant.owner, Owner::Coordinator | Owner::Assistant) {
                 if let Some(notes) = crate::projects::coordinator::take_for_tool(st, &st.sink(), &grant.thread_id) {
                     text = format!("[Council] Updates that arrived while you were working:\n{notes}\n\n[Tool result]\n{text}");
                 }

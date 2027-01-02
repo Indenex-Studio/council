@@ -373,7 +373,7 @@ fn owes(st: &AppState, t: &Thread, head: Option<&str>) -> Result<bool> {
     if autopilot::completed_at(st, &t.id, head, "correct").is_some() {
         return Ok(true);
     }
-    let failed = st.store.items(&t.id, None)?.iter().rev()
+    let failed = st.store.items_of(&t.id, "review")?.iter().rev()
         .find(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| i.created_at);
     Ok(failed.is_some_and(|at| autopilot::last_message(&st.store, &t.id).ok().flatten().is_some_and(|m| m > at)))
 }
@@ -843,7 +843,7 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
 fn unanswered(st: &AppState, t: &Thread, head: &str) -> Result<String> {
     let mut parts: Vec<String> = vec![];
     if !head.is_empty() && autopilot::completed_at(st, &t.id, head, "correct").is_none() {
-        parts.extend(st.store.items(&t.id, None)?.iter().filter(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| format!("An independent review of commit {} failed:\n{}", &head[..8], i.text)));
+        parts.extend(st.store.items_of(&t.id, "review")?.iter().filter(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| format!("An independent review of commit {} failed:\n{}", &head[..8], i.text)));
     }
     if !head.is_empty() {
         parts.extend(super::corrections::late(st, t, head, false)?.into_iter().map(|f| format!("Another independent review of commit {} failed:\n{}", &f.sha[..8.min(f.sha.len())], f.text)));

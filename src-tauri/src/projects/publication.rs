@@ -74,7 +74,7 @@ fn enforce(st:&AppState,t:&Thread,head:&str,review:&Item)->Result<()> {
 
 /// No other reviewer's failure of this commit, and no open finding.
 fn settled(st: &AppState, t: &Thread, head: &str, review: &Item) -> Result<()> {
-    let items = st.store.items(&t.id, None)?;
+    let items = st.store.items_of(&t.id, "review")?;
     // A newer verdict replaced the one that was approved: say that, whatever the newer one says.
     ensure!(items.iter().rev().find(|i| i.kind == "review").is_none_or(|i| i.id == review.id),
         "Review or visual sign-off changed during publication. Confirm again.");
@@ -194,7 +194,7 @@ async fn evidence(st: &AppState, sink: &Sink, t: &Thread) -> Result<(String, Ite
 
 /// `stale`: where to report that a review of another commit no longer counts for this worker.
 fn evidence_at(st: &AppState, stale: Option<&Sink>, t: &Thread, commit: &str) -> Result<(Item, Option<Item>)> {
-    let items = st.store.items(&t.id, None)?;
+    let items = [st.store.items_of(&t.id, "review")?, st.store.items_of(&t.id, "signoff")?].concat();
     let latest = |kind: &str| items.iter().rev().find(|i| i.kind == kind);
     let review =
         latest("review").context("No review yet: start a read-only reviewer on this branch")?;

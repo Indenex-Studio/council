@@ -11,6 +11,7 @@
   // Projects, threads and artifacts join this list as they arrive (milestones 4 and 5).
   const entries = $derived<Entry[]>([
     { label: "Ask", hint: "New chat", view: { kind: "ask" }, chatId: null },
+    { label: "Assistant", hint: "Ask about any project", view: { kind: "assistant" } },
     { label: "Check setup", hint: "CLIs and accounts", view: { kind: "settings", section: "accounts" } },
     { label: "Settings", hint: "Accounts, paths, limits", view: { kind: "settings" } },
     { label: "Artifacts", hint: "All artifacts", view: { kind: "artifacts" } },

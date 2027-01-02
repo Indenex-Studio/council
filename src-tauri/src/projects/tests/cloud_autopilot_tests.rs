@@ -1720,6 +1720,8 @@ async fn a_pass_from_before_the_newest_message_does_not_count() {
         autopilot::advance(&l.st, &l.sink, &l.id).await;
         assert_eq!(l.verdicts().len(), counts, "{word}");
         if counts == 0 {
+            // Delivered, and answered.
+            l.st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE thread_id=?1 AND status LIKE 'cloud_%'", [&l.id]).unwrap();
             l.says("PASS").await;
             autopilot::advance(&l.st, &l.sink, &l.id).await;
             assert_eq!(l.verdicts(), [true]);

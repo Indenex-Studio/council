@@ -8,6 +8,7 @@ import { applyThemeChoice } from "./themes";
 
 export type View =
   | { kind: "ask" }
+  | { kind: "assistant" }
   | { kind: "settings"; appearance?: "theme" | "type"; section?: "accounts" }
   | { kind: "artifacts" }
   | { kind: "index"; q?: string }
@@ -15,7 +16,7 @@ export type View =
   | { kind: "project_new" }
   | { kind: "thread"; id: string; projectId: string };
 
-export type RightTab = "workers" | "artifact" | "file";
+export type RightTab = "workers" | "assistant" | "artifact" | "file";
 
 class AppState {
   view = $state<View>({ kind: "ask" });

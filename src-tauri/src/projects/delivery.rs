@@ -555,7 +555,7 @@ pub(crate) fn whole_readers(items: &[Item]) -> usize {
 /// Plan a review of `head` by each of these accounts. As many accounts as the work requires read all
 /// of it, so an account is asked for a recheck only once it did that itself or enough others have.
 pub(crate) fn plan_rounds(store: &Store, t: &Thread, head: &str, required: usize, accounts: &[&str]) -> Result<Vec<Value>> {
-    let read = readers(&store.items(&t.id, None)?);
+    let read = readers(&store.items_of(&t.id, "review")?);
     let mut missing = required.saturating_sub(read.iter().filter(|r| r.2).count());
     Ok(accounts.iter().map(|account| {
         let own = read.iter().find(|r| r.0 == *account);

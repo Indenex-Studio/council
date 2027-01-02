@@ -8,7 +8,11 @@ import { projects } from "./projects.svelte";
 import { app, type View } from "./state.svelte";
 
 /** What is open in the Plan: a card, a part of the design tree, a design doc. */
-export interface PlanSpot { view: string; card: string | null; part: string | null; doc: string | null }
+export interface PlanSpot {
+  view: string; card: string | null; part: string | null; doc: string | null;
+  /** What is open, in words. For the assistant beside the page. */
+  name?: string;
+}
 interface Spot {
   view: View;
   /** The chat that Ask shows. Null is a new one. */

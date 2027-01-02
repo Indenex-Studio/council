@@ -61,7 +61,8 @@ it("reuses project and worker rows through zero-row validation without sharing d
       const preview = document.querySelector(`main [data-item="${row}"]`);
       expect(preview).toBeTruthy();
       expect(field().value).toBe(draft);
-      expect(send().disabled).toBe(true);
+      // A message to the coordinator needs no verified history. One to a worker goes by its status.
+      expect(send().disabled).toBe(view.kind === "thread");
       expect(document.querySelector("main .approval.open button")).toBeNull();
       expect(read.mock.calls.at(-1)).toEqual([view.id, PAGE, cold.revision]);
       edit(draft + " edited");

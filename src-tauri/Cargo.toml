@@ -1,6 +1,6 @@
 [package]
 name = "council"
-version = "0.12.1"
+version = "0.13.0"
 description = "Claude and ChatGPT side by side, through their own signed-in CLIs"
 edition = "2021"
 rust-version = "1.80"
@@ -33,7 +33,7 @@ similar = "3"
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = "2"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "query"] }
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false, features = ["compress"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 futures-util = { version = "0.3", default-features = false }
 whisper-rs = { version = "0.16", features = ["vulkan"] }
@@ -46,3 +46,6 @@ tempfile = "3"
 lto = true
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

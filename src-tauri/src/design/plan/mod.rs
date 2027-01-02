@@ -221,9 +221,9 @@ fn lock(project: &str) -> Arc<tokio::sync::Mutex<()>> {
 // ---- labels ------------------------------------------------------------------------------------------
 
 /// Labels that steer Council or the repository's own merging. Never shown as tags, never set from here.
-fn steers(label: &str) -> bool {
+pub(crate) fn steers(label: &str) -> bool {
     let l = label.trim().to_lowercase();
-    ["claimed", "cleared", "hold"].contains(&l.as_str()) || l.starts_with("lane:")
+    ["claimed", "cleared", "hold"].contains(&l.as_str()) || l.starts_with("lane:") || crate::github::robot::holds(&l)
 }
 
 fn category_of(label: &str) -> Option<&'static str> {
@@ -724,8 +724,8 @@ pub fn start_message(st: &AppState, project: &str, number: i64) -> Result<String
     Ok(format!("Please start on card #{number} of the plan board: {title}{body}\n\n{how}"))
 }
 
-/// The words that ask the coordinator to make or tidy the design model.
-pub const ARRANGE: &str = "Please go through the design model of this project: the tree of the game's parts. Read plan_board first. Build the tree from the design docs, the repository's own design files and the cards, or tidy it where it no longer fits, with design_part. Then file every card (tag_card) and every design doc (write_design_doc with its id, unchanged=true and part) under the part it belongs to. Don't start workers for this and don't change what the docs say. Tell me in a few lines what you changed.";
+/// The words that ask the assistant to make or tidy the design model.
+pub const ARRANGE: &str = "please go through the design model of this project: the tree of the game's parts. Read plan_board first. Build the tree from the design docs, the repository's own design files and the cards, or tidy it where it no longer fits, with design_part. Then file every card (tag_card) and every design doc (write_design_doc with its id, unchanged=true and part) under the part it belongs to. Don't start workers for this and don't change what the docs say. Tell me in a few lines what you changed.";
 
 /// The board in short, for the coordinator.
 pub async fn view(st: &AppState, project: &str) -> Result<String> {

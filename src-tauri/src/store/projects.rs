@@ -861,6 +861,11 @@ fn item_row(r: &Row) -> rusqlite::Result<Item> {
 }
 const ITEM_COLS: &str = "id, thread_id, kind, label, text, data, status, ref, created_at";
 
+/// The kind is written out: SQLite uses an index `WHERE kind='review'` only when it can read that here.
+fn of_kind(kind: &'static str, rest: &str) -> String {
+    format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND kind='{kind}' {rest}")
+}
+
 pub fn validate_short(s: &str) -> Result<()> {
     if s.is_empty() || s.len() > 12 || !s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
         bail!("Short code must be 1 to 12 lowercase letters or digits (it goes into branch names)");
@@ -912,11 +917,15 @@ impl Store {
     // ---- projects ----
 
     pub fn create_project(&self, p: &ProjectInput) -> Result<Project> {
+        self.create_project_as(&uuid::Uuid::new_v4().to_string(), p)
+    }
+
+    /// A project with an ID of Council's own. One that is there already stays as it is.
+    pub(crate) fn create_project_as(&self, id: &str, p: &ProjectInput) -> Result<Project> {
         validate_project(p)?;
-        let id = uuid::Uuid::new_v4().to_string();
         let t = now_ms();
         self.conn().execute(
-            &format!("INSERT INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
+            &format!("INSERT OR IGNORE INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
             params![
                 id,
                 p.name.trim(),
@@ -937,7 +946,7 @@ impl Store {
                 p.coordinator_rules.trim()
             ],
         )?;
-        self.project(&id)
+        self.project(id)
     }
 
     pub fn update_project(&self, id: &str, p: &ProjectInput) -> Result<Project> {
@@ -996,6 +1005,8 @@ impl Store {
             bail!("Project missing or Claude cloud launch still in progress");
         }
         crate::orchestration::review_outbox::retire_in(&tx, id)?;
+        // The assistant's questions to this project's coordinator.
+        tx.execute("DELETE FROM meta WHERE key LIKE 'question:' || ?1 || ':%'", params![id])?;
         tx.commit()?;
         Ok(())
     }
@@ -2298,7 +2309,7 @@ impl Store {
     /// Every approval request still waiting for an answer: (thread id, item id).
     pub fn open_approvals(&self) -> Result<Vec<(String, String)>> {
         let c = self.conn();
-        let mut q = c.prepare("SELECT thread_id, id FROM thread_items WHERE kind = 'approval' AND status = 'open' ORDER BY rowid")?;
+        let mut q = c.prepare("SELECT thread_id, id FROM thread_items INDEXED BY timeline_open WHERE kind = 'approval' AND status = 'open' ORDER BY rowid")?;
         let v = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(v)
     }
@@ -2383,11 +2394,43 @@ impl Store {
         self.item(id)
     }
 
+    /// The whole timeline, or what came at `since` or later. For one kind of entry there are `items_of` and `newest_of`.
     pub fn items(&self, thread_id: &str, since: Option<i64>) -> Result<Vec<Item>> {
+        #[cfg(test)]
+        self.whole.fetch_add(since.is_none() as usize, std::sync::atomic::Ordering::Relaxed);
         let c = self.conn();
         let mut st = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id = ?1 AND created_at >= ?2 ORDER BY rowid"))?;
         let rows = st.query_map(params![thread_id, since.unwrap_or(0)], item_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The latest messages of the user and of the seat itself in a chat, oldest first.
+    pub fn chat_lines(&self, thread_id: &str, limit: u32) -> Result<Vec<Item>> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items INDEXED BY timeline_time
+            WHERE thread_id = ?1 AND created_at >= 0 AND kind IN ('user', 'assistant') ORDER BY created_at DESC, rowid DESC LIMIT ?2"))?;
+        let mut items = st.query_map(params![thread_id, limit], item_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        items.reverse();
+        Ok(items)
+    }
+
+    /// Its entries of one kind, oldest first. A timeline can have tens of thousands of entries, so whoever
+    /// needs one kind must not read them all: reviews and sign-offs have an index of their own.
+    pub fn items_of(&self, thread_id: &str, kind: &'static str) -> Result<Vec<Item>> {
+        let c = self.conn();
+        let mut st = c.prepare(&of_kind(kind, "ORDER BY rowid"))?;
+        let rows = st.query_map([thread_id], item_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The newest entry of one kind.
+    pub fn newest_of(&self, thread_id: &str, kind: &'static str) -> Result<Option<Item>> {
+        Ok(self.conn().query_row(&of_kind(kind, "ORDER BY rowid DESC LIMIT 1"), [thread_id], item_row).optional()?)
+    }
+
+    /// When the newest entry came.
+    pub fn last_item_at(&self, thread_id: &str) -> Option<i64> {
+        self.conn().query_row("SELECT created_at FROM thread_items WHERE thread_id=?1 ORDER BY rowid DESC LIMIT 1", [thread_id], |r| r.get(0)).ok()
     }
 
     /// Latest items plus any earlier unanswered approvals. Worker timelines use insertion
@@ -2410,15 +2453,16 @@ impl Store {
         items.truncate(limit as usize);
         items.reverse();
         if more {
-            let mut pending = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items
-                WHERE thread_id = ?1 AND ((kind = 'approval' AND status = 'open') OR ({CLOUD_OPEN})) ORDER BY rowid"))?;
-            let mut earlier = Vec::new();
-            for row in pending.query_map(params![id], item_row)? {
-                let approval = row?;
-                if !items.iter().any(|i| i.id == approval.id) {
-                    earlier.push(approval);
+            // Two queries, each with its own index. As one, it reads the whole timeline each time.
+            let mut found: Vec<(i64, Item)> = Vec::new();
+            for open in ["kind = 'approval' AND status = 'open'", CLOUD_OPEN] {
+                let mut pending = c.prepare(&format!("SELECT {ITEM_COLS}, rowid FROM thread_items WHERE thread_id = ?1 AND {open}"))?;
+                for row in pending.query_map(params![id], |r| Ok((r.get(9)?, item_row(r)?)))? {
+                    found.push(row?);
                 }
             }
+            found.sort_by_key(|f| f.0);
+            let mut earlier: Vec<Item> = found.into_iter().map(|f| f.1).filter(|f| !items.iter().any(|i| i.id == f.id)).collect();
             earlier.append(&mut items);
             items = earlier;
         }
@@ -2601,6 +2645,17 @@ impl Store {
         let mut st = c.prepare(&format!("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE project_id = ?1 {filter} ORDER BY ts"))?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A question from the assistant to a project's coordinator. It stays until it is answered.
+    pub fn add_question(&self, id: &str, project_id: &str, text: &str) -> Result<()> {
+        self.conn().execute("INSERT INTO meta(key, value) VALUES ('question:' || ?1 || ':' || ?2, ?3)", params![project_id, id, text])?;
+        Ok(())
+    }
+
+    /// Takes an open question of this project, so that it has one answer. None: there is none with this id.
+    pub fn take_question(&self, id: &str, project_id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("DELETE FROM meta WHERE key = 'question:' || ?1 || ':' || ?2 RETURNING value", params![project_id, id], |r| r.get(0)).optional()?)
     }
 
     /// Every open question across projects (for the sidebar badge and thread views).

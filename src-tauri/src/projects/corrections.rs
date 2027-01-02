@@ -138,7 +138,7 @@ pub(super) fn open(st: &AppState, t: &Thread, sha: &str) -> Result<Vec<Found>> {
         }
     }
     let mut latest: Vec<(String, bool, Found)> = vec![];
-    for i in st.store.items(&t.id, None)? {
+    for i in st.store.items_of(&t.id, "review")? {
         let Some(v) = autopilot::verdict(&i).filter(|v| v.sha == sha) else { continue };
         latest.retain(|(by, ..)| *by != v.by_thread);
         latest.push((v.by_thread, v.passed, Found { id: format!("review-{}", &i.id[..8.min(i.id.len())]), sha: v.sha, text: v.summary, at: i.created_at, missed: false }));

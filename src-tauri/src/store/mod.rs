@@ -1,5 +1,6 @@
 //! SQLite store. One connection behind a mutex; every query lives in this module.
 
+pub(crate) mod blocks;
 mod chats;
 mod projects;
 pub(crate) mod schema;
@@ -38,6 +39,9 @@ pub struct Store {
     files: Option<guard::Files>,
     /// What each Codex worker's saved stream said up to where it was last read.
     streams: Mutex<projects::Streams>,
+    /// How often a whole timeline was read, for the tests of what may not do that.
+    #[cfg(test)]
+    pub(crate) whole: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -96,7 +100,8 @@ impl Store {
         crate::projects::leads::init(&conn)?;
         crate::projects::pause::init(&conn)?;
         coordinator_notes::init(&conn)?;
-        Ok(Self { conn: Mutex::new(conn), handoffs: Default::default(), files: None, streams: Default::default() })
+        blocks::init(&conn)?;
+        Ok(Self { conn: Mutex::new(conn), handoffs: Default::default(), files: None, streams: Default::default(), #[cfg(test)] whole: Default::default() })
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
