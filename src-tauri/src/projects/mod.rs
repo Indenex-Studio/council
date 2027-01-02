@@ -1711,7 +1711,9 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         if let Some(m) = msg {
             crate::chats::validate_prompt(&m)?;
             let label = st.settings().user_name;
-            return queue_codex(st, sink, thread, &m, &label, None).await;
+            queue_codex(st.clone(), sink.clone(), thread.clone(), &m, &label, None).await?;
+            issue_claim::started(&st, &sink, &thread);
+            return Ok(());
         }
         return start_cloud(st, sink, &thread, None).await;
     }
@@ -1721,7 +1723,11 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         emit_item(&sink, &it);
     }
     if claude_cloud::applies(&thread) {
-        return start_cloud(st, sink, &thread, msg).await;
+        let more = msg.is_some();
+        start_cloud(st.clone(), sink.clone(), &thread, msg).await?;
+        // Without a message it was only looked at.
+        if more { issue_claim::started(&st, &sink, &thread); }
+        return Ok(());
     }
     note(&st, &sink, thread_id, "Resumed.");
     let spec = worker_spec(&st, &thread).await?;

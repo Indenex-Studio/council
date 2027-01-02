@@ -90,7 +90,7 @@ async fn unapproved_commits_are_copied_out_of_sight() {
 #[tokio::test]
 async fn work_is_not_copied_where_it_should_stay_here() {
     type Change = fn(&Here);
-    let cases: [(&str, Change, &str); 10] = [
+    let cases: [(&str, Change, &str); 12] = [
         ("public", |h| fs::write(h.d.path().join("visibility"), "public").unwrap(), "isn't a private repository"),
         ("internal", |h| fs::write(h.d.path().join("visibility"), "internal").unwrap(), "isn't a private repository"),
         ("asks first", |h| h.st.settings.write().unwrap().github_confirm_writes = true, ""),
@@ -100,6 +100,23 @@ async fn work_is_not_copied_where_it_should_stay_here() {
             // The user's own commits on main, which the worker started from.
             git::git(&h.d.path().join("repo"), &["commit", "--allow-empty", "-qm", "private"]).unwrap();
             git::git(&h.wt, &["merge", "-q", "--no-edit", "main"]).unwrap();
+        }, "aren't on GitHub"),
+        ("merged commits that the user took off main again", |h| {
+            let repo = h.d.path().join("repo");
+            git::git(&repo, &["commit", "--allow-empty", "-qm", "private"]).unwrap();
+            git::git(&h.wt, &["merge", "-q", "--no-edit", "main"]).unwrap();
+            git::git(&repo, &["reset", "-q", "--hard", "origin/main"]).unwrap();
+        }, "aren't on GitHub"),
+        ("started from such commits", |h| {
+            let repo = h.d.path().join("repo");
+            git::git(&repo, &["commit", "--allow-empty", "-qm", "private"]).unwrap();
+            git::git(&repo, &["worktree", "remove", "--force", h.wt.to_str().unwrap()]).unwrap();
+            git::git(&repo, &["branch", "-qD", "codex/task"]).unwrap();
+            git::add_worktree(&repo, &h.wt, "codex/task", "main").unwrap();
+            git::git(&repo, &["reset", "-q", "--hard", "origin/main"]).unwrap();
+            // Only the worker's branch still remembers where it began.
+            git::git(&repo, &["reflog", "expire", "--expire=now", "--expire-unreachable=now", "refs/heads/main"]).unwrap();
+            h.commit("work");
         }, "aren't on GitHub"),
         ("other origin", |h| { git::git(&h.wt, &["remote", "set-url", "--push", "origin", "https://github.com/org/other.git"]).unwrap(); }, "differs from the approved"),
         ("read only", |h| { h.st.store.conn().execute("UPDATE threads SET profile='read_only' WHERE id=?1", [&h.t.id]).unwrap(); }, ""),

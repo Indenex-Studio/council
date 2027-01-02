@@ -46,7 +46,7 @@ fn covers(st: &AppState, t: &Thread) -> bool {
 enum Work {
     /// Nothing that isn't on GitHub, as far as this checkout knows.
     Safe,
-    /// It builds on commits of the base branch that the user never pushed.
+    /// It builds on commits that the user never pushed, or that can't be ruled out.
     OnLocalBase,
     Here { head: String, commits: i64 },
 }
@@ -61,13 +61,24 @@ fn work(t: &Thread) -> Result<Work> {
     if commits == 0 {
         return Ok(Work::Safe);
     }
+    let lines = |args: &[&str]| -> Result<Vec<String>> { Ok(git::git(wt, args)?.lines().map(|l| l.trim().to_owned()).collect()) };
+    // Where the worker's branch began. Without that, nobody can tell whose its commits are.
+    let branch = format!("refs/heads/{}", t.branch.as_deref().context("Missing branch")?);
+    let Some(mut began) = lines(&["rev-list", "-g", &branch, "--"])?.pop().map(|first| vec![first]) else { return Ok(Work::OnLocalBase) };
     let base = format!("refs/heads/{}", t.base.as_deref().context("Missing base")?);
-    if !git::git(wt, &["for-each-ref", "--format=%(refname)", &base])?.trim().is_empty() {
+    if !lines(&["for-each-ref", "--format=%(refname)", &base])?.is_empty() {
         // All of them, for histories that were merged more than once.
-        for start in git::git(wt, &["merge-base", "--all", &base, &head])?.split_whitespace() {
-            if missing(start)? > 0 {
-                return Ok(Work::OnLocalBase);
-            }
+        began.extend(lines(&["merge-base", "--all", &base, &head])?);
+        // And wherever the base has been: the user may have taken commits off it since, which the
+        // worker had started from or merged.
+        let own: std::collections::HashSet<String> = lines(&["rev-list", &head, "--not", "--remotes=origin"])?.into_iter().collect();
+        if lines(&["rev-list", "-g", &base, "--"])?.iter().any(|tip| own.contains(tip)) {
+            return Ok(Work::OnLocalBase);
+        }
+    }
+    for start in began {
+        if missing(&start)? > 0 {
+            return Ok(Work::OnLocalBase);
         }
     }
     Ok(Work::Here { head, commits })

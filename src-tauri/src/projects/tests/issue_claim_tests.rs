@@ -141,3 +141,19 @@ async fn a_release_waits_for_github_and_ends_when_the_work_goes_on() {
     sweep(&st, &sink).await;
     assert_eq!(count("RELEASE "), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_worker_that_is_opened_again_claims_its_issue_again() {
+    let (d, st, sink, t) = super::cloud_autopilot_tests::claude_fixture().await;
+    fs::write(d.path().join("race"), "stable").unwrap();
+    st.store.set_thread_issue(&t.id, N).unwrap();
+    note(&st, &sink, &t.id, "Claimed issue #42 on GitHub.");
+    st.store.set_thread_status(&t.id, "done", None).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    on_github(d.path(), &[format!("CLAIM lane:claude branch:{} next:Rain", t.branch.as_deref().unwrap())]);
+    issue_claim::not_needed(&st, &t).unwrap();
+    sweep(&st, &sink).await;
+    assert_eq!(noted(&st, &t.id, "Council released issue #42"), 1);
+    send(st.clone(), sink.clone(), &t.id, "Needed after all", "Coordinator").await.unwrap();
+    soon("the second claim", || comments(d.path()).iter().any(|c| c.starts_with("CLAIM "))).await;
+}
