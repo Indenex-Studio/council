@@ -15,6 +15,7 @@ mod parked;
 mod topics;
 
 pub use chats::{Chat, Message, NewMessage, Seat};
+pub(crate) use projects::CLOUD_OPEN;
 pub use projects::{CloudDisconnect, CloudDisconnectCause, CloudMonitor, validate_short, Decision, Item, PlayerReports, Project, ProjectInput, ReceiptBinding, Thread, WorkerTools};
 pub use visuals::{NewVisual, Visual};
 pub use devices::Device;

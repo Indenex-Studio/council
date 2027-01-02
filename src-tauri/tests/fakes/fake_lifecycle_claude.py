@@ -29,7 +29,7 @@ turn with `COUNCIL_READY: <its commit>`, unless its task has one of these marker
 * `[checkpoint]`: the first turn only commits a checkpoint. Asked whether it is finished, it
   commits the rest and hands that in.
 * `[question]`: it never hands anything in.
-* `[steady]`: a correction commits nothing new.
+* `[steady]`: a correction commits nothing new, nor does being asked to hand the work in.
 
 A worker's task can name files as `writes:a,b`; each turn then adds a line to every one of them.
 CONTROL_DIR/pace holds the seconds that the work on one file takes.
@@ -129,6 +129,10 @@ while True:
     cut_off = None
     send(type="system", subtype="init", session_id=f"lifecycle-{os.getpid()}", model=model)
     crashed = os.path.join(control, "crashed." + os.getcwd().replace(os.sep, "_"))
+    # Kept for a later process of the same worker, which doesn't see the task again.
+    steady = os.path.join(control, "steady." + os.getcwd().replace(os.sep, "_"))
+    if "[steady]" in task and "Independently review" not in task:
+        open(steady, "w").close()
     crashy = os.path.join(control, "crashy." + os.getcwd().replace(os.sep, "_"))
     if os.path.exists(offline):
         cut_off = text
@@ -164,6 +168,8 @@ while True:
         os._exit(3)
     elif "without handing the work in" in text and "[question]" in task:
         result = "Which colour should it be?"
+    elif "without handing the work in" in text and os.path.exists(steady):
+        result = "Finished."
     elif "without handing the work in" in text:
         commit(f"the rest (turn {turn})")
         result = "Finished."
@@ -172,7 +178,7 @@ while True:
         subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                         "merge", "-q", "--no-edit", sha], check=True, capture_output=True)
         result = "Took the part in."
-    elif "An independent review of your commit" in text and "[steady]" in task:
+    elif "An independent review of your commit" in text and os.path.exists(steady):
         result = "I see nothing to change."
     elif "An independent review of your commit" in text:
         commit(f"fix after review (turn {turn})")

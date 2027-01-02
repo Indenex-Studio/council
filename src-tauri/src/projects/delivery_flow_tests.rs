@@ -7,6 +7,7 @@ use super::*;
 use crate::mcp::{Grant, Owner};
 use crate::store::{now_ms, Store};
 use serde_json::Value;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -88,7 +89,8 @@ fn waiting(r: &Rig) -> Vec<(Thread, String, String, std::path::PathBuf)> {
 
 /// Record a verdict as this reviewer and end its turn.
 async fn answer(r: &Rig, w: &(Thread, String, String, std::path::PathBuf), extra: Value) -> Result<String> {
-    let mut args = json!({"id": w.1, "expected_sha": w.2, "passed": true, "summary": "Read it all."});
+    let mut args = json!({"id": w.1, "expected_sha": w.2, "passed": true, "summary": "Read it all.",
+        "checked": [{"requirement": "The task", "how": "Read the diff", "evidence": "work.txt:1"}]});
     args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     let said = as_worker(r, &w.0.id, "record_review", args).await?;
     std::fs::write(&w.3, "").unwrap();
@@ -490,7 +492,7 @@ async fn one_whole_review_one_correction_and_a_recheck_of_the_findings_only() {
 
     // A recheck can't turn into a second whole review, nor pass over a finding.
     let wider = answer(&r, &w[0], json!({"passed": false, "summary": "More.", "resolved": ["F1", "F2"], "findings": [finding("The menu is misaligned")]})).await.unwrap_err().to_string();
-    assert!(wider.contains("report it as unrelated"), "{wider}");
+    assert!(wider.contains("needs its kind") && wider.contains("report it as unrelated"), "{wider}");
     let silent = answer(&r, &w[0], json!({"resolved": ["F1"]})).await.unwrap_err().to_string();
     assert!(silent.contains("The file handle leaks"), "{silent}");
     assert_eq!(delivery::open_ids(&r.st().store, &id).unwrap(), ["F1", "F2"], "a refused verdict changes nothing");
@@ -1033,4 +1035,267 @@ async fn limits_hold_when_a_full_queue_opens() {
     // More slots and usage again: the project's own limit holds the rest.
     assert_eq!(running(), 3);
     std::fs::write(r.control().join("unhang"), "").unwrap();
+}
+
+/// A reviewer with Council's tools is told once what its failure lacks. The second one counts as it is,
+/// and so does the first when the turn ends without another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_failure_is_never_lost_over_its_form() {
+    for again in [true, false] {
+        let r = owned(3, 1);
+        let id = spawn(&r, "Parser", "Parse it", &["a"], json!({})).await;
+        let w = next_review(&r, 1).await;
+        let bare = json!({"passed": false, "summary": "Empty input panics"});
+        assert!(answer(&r, &w[0], bare.clone()).await.unwrap_err().to_string().contains("at least one finding"));
+        assert!(delivery::open_ids(&r.st().store, &id).unwrap().is_empty());
+        if again {
+            // It goes on, and a pass without evidence is no way out.
+            let empty = json!({"passed": true, "checked": []});
+            assert!(answer(&r, &w[0], empty).await.unwrap_err().to_string().contains("what was checked"));
+            answer(&r, &w[0], bare).await.unwrap();
+        } else {
+            std::fs::write(&w[0].3, "").unwrap();
+        }
+        until("the finding", LIMIT, || (!delivery::findings(&r.st().store, &id).unwrap().is_empty()).then_some(())).await;
+        let f = delivery::findings(&r.st().store, &id).unwrap();
+        assert_eq!((f.len(), f[0].problem.as_str()), (1, "Empty input panics"));
+        until("the correction", LIMIT, || r.actions(&id).iter().any(|a| a == "correct").then_some(())).await;
+    }
+}
+
+// ---- findings that come late ----------------------------------------------------------------------
+
+/// Another reviewer of this work, which the coordinator started by itself.
+fn second_look(r: &Rig, id: &str) -> Thread {
+    let st = r.st();
+    let account = &r.reviewers[1];
+    let t = st.store.create_thread(&r.project.id, "Second look", "x", account.kind.as_str(), &account.id, None, "read_only", "coordinator").unwrap();
+    st.store.set_thread_status(&t.id, "idle", None).unwrap();
+    save_facts(st, &t.id, &json!({"task_kind": "review", "review_of": id}));
+    st.store.thread(&t.id).unwrap()
+}
+
+async fn fails(r: &Rig, by: &Thread, id: &str, sha: &str, problem: &str) {
+    as_worker(r, &by.id, "record_review", json!({"id": id, "expected_sha": sha, "passed": false, "summary": problem, "findings": [finding(problem)]})).await.unwrap();
+}
+
+fn told(r: &Rig, id: &str, what: &str) -> Vec<String> {
+    r.st().store.items(id, None).unwrap().into_iter().filter(|i| i.kind == "user" && i.text.contains(what)).map(|i| i.text).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finding_after_the_correction_reaches_the_owner_once() {
+    for single_owner in [true, false] {
+        let r = owned(3, 2);
+        r.st().settings.write().unwrap().single_owner = single_owner;
+        let id = spawn(&r, "Export", "Do it.", &["a"], json!({})).await;
+        let w = next_review(&r, 1).await;
+        let second = second_look(&r, &id);
+        // The correction takes a while, so the other failure still meets the same commit.
+        std::fs::write(r.control().join("pace"), "1.5").unwrap();
+        answer(&r, &w[0], json!({"passed": false, "summary": "Empty input panics", "findings": [finding("Empty input panics")]})).await.unwrap();
+        until("the correction to be at work", LIMIT, || (autopilot::completed_at(r.st(), &id, &w[0].2, "correct").is_some() && r.status(&id) == "working").then_some(())).await;
+        fails(&r, &second, &id, &w[0].2, "The file handle leaks").await;
+        std::fs::remove_file(r.control().join("pace")).unwrap();
+
+        let next = next_review(&r, 1).await;
+        let sent = told(&r, &id, "The file handle leaks");
+        assert_eq!(sent.len(), 1, "one owner {single_owner}: {sent:?}");
+        assert!(sent[0].starts_with("Another independent review") && !sent[0].contains("Empty input panics"), "{}", sent[0]);
+        let steps = r.actions(&id);
+        assert_eq!((steps.iter().filter(|a| *a == "correct").count(), steps.iter().filter(|a| a.starts_with("correct:")).count()), (1, 1), "{steps:?}");
+        // Council was cut off right after the message was stored: the next start sends no second one.
+        r.st().store.conn().execute("UPDATE autopilot_actions SET completed=0,created_at=1 WHERE thread_id=?1 AND action LIKE 'correct:%'", [&id]).unwrap();
+        corrections::send_late(r.st(), &r.st().sink(), &thread(&r, &id), &next[0].2, true).await.unwrap();
+        assert_eq!(told(&r, &id, "The file handle leaks").len(), 1);
+        assert!(corrections::late(r.st(), &thread(&r, &id), &next[0].2, true).unwrap().is_empty());
+
+        answer(&r, &next[0], if single_owner { json!({"resolved": ["F1", "F2"]}) } else { json!({}) }).await.unwrap();
+        finish(&r, "the work to be done", || r.status(&id) == "done").await;
+        if single_owner {
+            let m = &overview(&r, &id)["metrics"];
+            assert_eq!((&m["correction_rounds"], &m["reviews"]), (&json!(1), &json!(2)), "{m}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_of_finished_work_is_somebodys_to_decide() {
+    for single_owner in [true, false] {
+        let r = owned(3, 2);
+        r.st().settings.write().unwrap().single_owner = single_owner;
+        let id = spawn(&r, "Export", "Do it.", &["a"], json!({})).await;
+        let w = next_review(&r, 1).await;
+        let second = second_look(&r, &id);
+        answer(&r, &w[0], json!({})).await.unwrap();
+        finish(&r, "the work to be done", || r.status(&id) == "done").await;
+        let said = || r.st().store.items(&id, None).unwrap().into_iter().filter(|i| i.text.contains("after the work was done")).count();
+        // It arrives during a pause, and nobody hears of it before the project goes on.
+        pause::pause(r.st(), &r.st().sink(), &r.project.id, None).await.unwrap();
+        fails(&r, &second, &id, &w[0].2, "The file handle leaks").await;
+        beats(&r, 2).await;
+        assert_eq!(said(), 0);
+        pause::resume(r.st(), &r.st().sink(), &r.project.id).await.unwrap();
+        beats(&r, 3).await;
+        assert_eq!(said(), 1, "one owner {single_owner}: {:?}", r.actions(&id));
+        // An exit before its step was finished repeats nothing.
+        r.st().store.conn().execute("UPDATE autopilot_actions SET completed=0 WHERE action LIKE 'failed-after-done:%'", []).unwrap();
+        beats(&r, 2).await;
+        assert_eq!((said(), r.status(&id).as_str()), (1, "done"));
+        if single_owner {
+            assert_eq!(overview(&r, &id)["next"]["who"], "coordinator", "{}", overview(&r, &id));
+        }
+    }
+}
+
+// ---- what uses up the corrections ------------------------------------------------------------------
+
+/// Take the base branch in and hand that in, as an owner does that has nothing else to correct.
+async fn takes_in_main(r: &Rig, id: &str) -> String {
+    let repo = PathBuf::from(r.project.repo_path.as_deref().unwrap());
+    let who = ["-c", "user.name=F", "-c", "user.email=f@example.invalid"];
+    git::git(&repo, &[&who[..], &["commit", "--allow-empty", "-qm", "main moves"]].concat()).unwrap();
+    let wt = PathBuf::from(thread(r, id).worktree_path.unwrap());
+    git::git(&wt, &[&who[..], &["merge", "-q", "--no-ff", "--no-edit", "main"]].concat()).unwrap();
+    // Council may look before that is handed in, and then asks the worker, which commits nothing ("[steady]").
+    beats(r, 2).await;
+    let new = head(r, id);
+    delivery::mark_ready(&r.st().store, &thread(r, id), &new, "the test").unwrap();
+    new
+}
+
+/// The `n`th correction is over and committed nothing ("[steady]"): Council has finished sending it, its turn has
+/// answered, and nothing is left in the worktree.
+async fn corrected(r: &Rig, id: &str, n: usize) {
+    until("the correction's turn", LIMIT, || {
+        let sent = autopilot::history(r.st(), id).unwrap().iter().filter(|c| c.action == "correct" && c.completed).count();
+        let answered = r.st().store.items(id, None).unwrap().iter().filter(|i| i.kind == "assistant" && i.text.contains("I see nothing to change")).count();
+        let clean = || !git::has_uncommitted_work(&PathBuf::from(thread(r, id).worktree_path.unwrap())).unwrap();
+        (sent == n && answered == n && told(r, id, "An independent review of your commit").len() == n && r.status(id) == "idle" && clean()).then_some(())
+    }).await;
+}
+
+/// The next review of this commit or a newer one than `old`.
+async fn review_after(r: &Rig, old: &str) -> (Thread, String, String, PathBuf) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Some(w) = waiting(r).into_iter().find(|w| w.2 != old) {
+            return w;
+        }
+        heartbeat::tick(r.st(), &r.st().sink(), now_ms(), false).await;
+        assert!(Instant::now() < deadline, "no review: {:?}", r.summary());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn causes(r: &Rig, id: &str) -> Vec<&'static str> {
+    autopilot::history(r.st(), id).unwrap().iter().filter(|c| c.action == "correct").map(|c| corrections::Cause::of(c).word()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_reported_findings_use_up_the_corrections() {
+    let r = owned(3, 1);
+    // Retries are for crashes: more of them give no more corrections.
+    let id = spawn(&r, "Export", "Do it.", &["a"], json!({"max_retries": 5})).await;
+    let missed = |p: &str| { let mut f = finding(p); f["kind"] = json!("missed"); f };
+    let mut w = review_after(&r, "").await;
+    answer(&r, &w, json!({"passed": false, "summary": "no", "findings": [finding("Empty input panics")]})).await.unwrap();
+    w = review_after(&r, &w.2).await;
+    answer(&r, &w, json!({"passed": false, "summary": "no", "resolved": ["F1"], "findings": [missed("It crashes on start")]})).await.unwrap();
+    w = review_after(&r, &w.2).await;
+    answer(&r, &w, json!({"passed": false, "summary": "no", "resolved": ["F2"], "findings": [missed("The export is empty")]})).await.unwrap();
+    w = review_after(&r, &w.2).await;
+    assert_eq!(causes(&r, &id), ["finding", "missed", "missed"]);
+    // What it was told and didn't fix is a reported finding, whatever it was at first.
+    answer(&r, &w, json!({"passed": false, "summary": "no", "still_open": ["F3"]})).await.unwrap();
+    w = review_after(&r, &w.2).await;
+    assert_eq!(causes(&r, &id), ["finding", "missed", "missed", "finding"]);
+    answer(&r, &w, json!({"passed": false, "summary": "no", "still_open": ["F3"]})).await.unwrap();
+    until("the escalation", LIMIT, || r.actions(&id).contains(&"escalate".to_string()).then_some(())).await;
+    beats(&r, 2).await;
+    assert_eq!(causes(&r, &id).len(), 4, "the limit stays two: {:?}", r.actions(&id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_that_only_takes_in_main_uses_up_no_correction() {
+    let r = owned(3, 1);
+    let id = spawn(&r, "Export", "Do it. [steady]", &["a"], json!({})).await;
+    let mut w = review_after(&r, "").await;
+    for n in 0..3 {
+        let old = w.2.clone();
+        answer(&r, &w, if n == 0 { json!({"passed": false, "summary": "no", "findings": [finding("Empty input panics")]}) } else { json!({"passed": false, "summary": "no", "still_open": ["F1"]}) }).await.unwrap();
+        // Its correction commits nothing.
+        corrected(&r, &id, n + 1).await;
+        let new = takes_in_main(&r, &id).await;
+        assert!(corrections::cause(r.st(), &thread(&r, &id), &new).await.unwrap() == corrections::Cause::Base);
+        w = review_after(&r, &old).await;
+        assert_eq!(w.2, new);
+    }
+    assert_eq!(causes(&r, &id), ["finding", "base", "base"]);
+    // A commit of its own among them is a correction.
+    let wt = PathBuf::from(thread(&r, &id).worktree_path.unwrap());
+    git::git(&wt, &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "--allow-empty", "-qm", "a fix"]).unwrap();
+    let new = head(&r, &id);
+    assert_eq!(corrections::cause(r.st(), &thread(&r, &id), &new).await.unwrap(), corrections::Cause::Finding);
+    for w in waiting(&r) { std::fs::write(&w.3, "").unwrap(); }
+}
+
+/// Council exits while it sends a correction, before or after it wrote down what it is for. The pass that
+/// takes it over sends it for the same reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_correction_keeps_its_cause() {
+    let cut = |r: &Rig, id: &str, sha: &str, detail: Option<&str>| {
+        r.st().store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'correct',?3,?4,0)",
+            rusqlite::params![id, sha, detail, now_ms() - 6 * 60_000]).unwrap();
+    };
+    for detail in [Some("missed: F2"), None] {
+        let r = owned(3, 1);
+        let id = spawn(&r, "Export", "Do it.", &["a"], json!({})).await;
+        let mut missed = finding("It crashes on start");
+        missed["kind"] = json!("missed");
+        let mut w = review_after(&r, "").await;
+        answer(&r, &w, json!({"passed": false, "summary": "no", "findings": [finding("Empty input panics")]})).await.unwrap();
+        w = review_after(&r, &w.2).await;
+        cut(&r, &id, &w.2, detail);
+        answer(&r, &w, json!({"passed": false, "summary": "no", "resolved": ["F1"], "findings": [missed]})).await.unwrap();
+        w = review_after(&r, &w.2).await;
+        let c = causes(&r, &id);
+        std::fs::write(&w.3, "").unwrap();
+        assert_eq!(c, ["finding", "missed"], "{detail:?}");
+    }
+    for detail in [Some("base: F1"), None] {
+        let r = owned(3, 1);
+        let id = spawn(&r, "Export", "Do it. [steady]", &["a"], json!({})).await;
+        let w = review_after(&r, "").await;
+        answer(&r, &w, json!({"passed": false, "summary": "no", "findings": [finding("Empty input panics")]})).await.unwrap();
+        corrected(&r, &id, 1).await;
+        let new = takes_in_main(&r, &id).await;
+        let w = review_after(&r, &w.2).await;
+        cut(&r, &id, &new, detail);
+        answer(&r, &w, json!({"passed": false, "summary": "no", "still_open": ["F1"]})).await.unwrap();
+        corrected(&r, &id, 2).await;
+        assert_eq!(causes(&r, &id), ["finding", "base"], "{detail:?}");
+        for w in waiting(&r) { std::fs::write(&w.3, "").unwrap(); }
+    }
+}
+
+/// Work that isn't enrolled gets everything that its reviews found in one correction as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_correction_waits_for_the_other_review_without_one_owner() {
+    let r = owned(3, 2);
+    r.st().settings.write().unwrap().single_owner = false;
+    let id = spawn(&r, "Export", "Do it.", &["a"], json!({})).await;
+    assert!(!delivery::enrolled(&r.st().store, &id).unwrap());
+    let w = next_review(&r, 1).await;
+    let second = second_look(&r, &id);
+    r.st().store.set_thread_status(&second.id, "working", None).unwrap();
+    answer(&r, &w[0], json!({"passed": false, "summary": "Empty input panics"})).await.unwrap();
+    beats(&r, 3).await;
+    assert!(causes(&r, &id).is_empty(), "{:?}", r.actions(&id));
+    fails(&r, &second, &id, &w[0].2, "The file handle leaks").await;
+    r.st().store.set_thread_status(&second.id, "idle", None).unwrap();
+    let next = review_after(&r, &w[0].2).await;
+    let sent = told(&r, &id, "An independent review of your commit");
+    assert!(sent.len() == 1 && sent[0].contains("Empty input panics") && sent[0].contains("The file handle leaks"), "{sent:?}");
+    std::fs::write(&next.3, "").unwrap();
 }

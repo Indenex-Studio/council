@@ -845,6 +845,9 @@ fn unanswered(st: &AppState, t: &Thread, head: &str) -> Result<String> {
     if !head.is_empty() && autopilot::completed_at(st, &t.id, head, "correct").is_none() {
         parts.extend(st.store.items_of(&t.id, "review")?.iter().filter(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| format!("An independent review of commit {} failed:\n{}", &head[..8], i.text)));
     }
+    if !head.is_empty() {
+        parts.extend(super::corrections::late(st, t, head, false)?.into_iter().map(|f| format!("Another independent review of commit {} failed:\n{}", &f.sha[..8.min(f.sha.len())], f.text)));
+    }
     parts.extend(web_turns::unanswered(&st.store, t)?.into_iter().filter(|m| ![NUDGE, STOPPED, autopilot::ASK_FINISH].contains(&m.as_str())));
     if parts.is_empty() {
         return Ok(String::new());

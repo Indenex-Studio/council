@@ -498,7 +498,7 @@ pub struct Item {
 
 // The timeline row is also the durable outbox entry. Never reconstruct the
 // queue from user text, timestamps, or messages from before this feature.
-pub(super) const CLOUD_OPEN: &str = "kind='user' AND status IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain')";
+pub(crate) const CLOUD_OPEN: &str = "kind='user' AND status IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain')";
 
 // Shared by the v24 reconciliation and the atomic launch claim. T191's
 // native reservations have no started_at yet. A legacy start stamp is
@@ -1317,8 +1317,19 @@ impl Store {
 
     pub(crate) fn finish_worker(&self, id: &str, generation: i64,
         proof: Option<&crate::optimization::completion::Verified>) -> Result<bool> {
+        self.finish_passed_worker(id, generation, proof, None)
+    }
+
+    /// `passed`: the commit whose review finishes it. No failure of that commit may stand.
+    pub(crate) fn finish_passed_worker(&self, id: &str, generation: i64,
+        proof: Option<&crate::optimization::completion::Verified>, passed: Option<&str>) -> Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(head) = passed {
+            let reviews = tx.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND kind='review' ORDER BY rowid"))?
+                .query_map([id], item_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            crate::projects::publication::standing(&reviews, head)?;
+        }
         let before = Self::thread_in(&tx, id)?;
         let n = tx.execute(
             "UPDATE threads SET status='done', error=NULL, last_activity=NULL, updated_at=?2
@@ -2306,6 +2317,21 @@ impl Store {
     pub fn add_item(&self, thread_id: &str, kind: &str, label: &str, text: &str, data: Option<&serde_json::Value>, status: Option<&str>, ref_: Option<&str>) -> Result<Item> {
         let id = uuid::Uuid::new_v4().to_string();
         self.add_item_with_id(&id, thread_id, kind, label, text, data, status, ref_)
+    }
+
+    /// A verdict. One read from a cloud reviewer's message is checked against it in the same transaction.
+    pub(crate) fn add_review(&self, t: &Thread, by: &str, text: &str, data: &serde_json::Value, passed: bool, answer: Option<&crate::projects::autopilot::Answer>) -> Result<Item> {
+        let id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut c = self.conn();
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(a) = answer { a.check(&tx, &t.id)?; }
+            tx.execute("INSERT INTO thread_items(id,thread_id,kind,label,text,data,status,created_at) VALUES(?1,?2,'review',?3,?4,?5,?6,?7)",
+                params![id, t.id, by, text, data.to_string(), if passed { "passed" } else { "failed" }, now_ms()])?;
+            if !passed { crate::projects::corrections::mark_after_done(&tx, &t.id, data["commit"].as_str().unwrap_or_default(), &id)?; }
+            tx.commit()?;
+        }
+        self.item(&id)
     }
 
     /// Streamed assistant messages reserve their timeline ID before the first delta.

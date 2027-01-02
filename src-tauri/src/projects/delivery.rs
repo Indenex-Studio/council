@@ -447,7 +447,7 @@ pub(crate) fn standing(st: &AppState, t: &Thread) -> String {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct Finding {
     pub number: i64,
-    /// review, regression or gate.
+    /// review, regression, gate or missed.
     pub origin: String,
     pub sha: String,
     pub reviewer: String,
@@ -488,6 +488,14 @@ fn findings_in(c: &Connection, thread: &str) -> Result<Vec<Finding>> {
         number: r.get(0)?, origin: r.get(1)?, sha: r.get(2)?, reviewer: r.get(3)?, problem: r.get(4)?,
         steps: r.get(5)?, acceptance: r.get(6)?, evidence: r.get(7)?, status: r.get(8)?,
     }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// When each finding was recorded, by number.
+pub(super) fn found_at(store: &Store, thread: &str) -> Result<std::collections::HashMap<i64, i64>> {
+    let c = store.conn();
+    let mut q = c.prepare("SELECT number,created_at FROM review_findings WHERE thread_id=?1")?;
+    let rows = q.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -570,10 +578,10 @@ pub(crate) fn review_contract(store: &Store, t: &Thread, round: &Value, cloud: b
     if round["mode"] == "focused" {
         s.push_str(&format!(
             "This is a recheck. The whole change was already reviewed at {since}. Check each open finding below, and what the corrections in `git diff {since}..{}` could have broken. Don't review the rest again. If {since} isn't an ancestor of that commit, compare the two trees instead.\n\
-             A recheck fails only for a finding below that is still open, for a regression that a correction caused (kind \"regression\"), or for a problem in security, permissions, data integrity or publication that must not ship (kind \"gate\", with the reason in \"why\"). Anything else you notice is separate work: report it as unrelated and don't fail for it.\n",
+             A recheck fails only for a finding below that is still open, for a regression that a correction caused (kind \"regression\"), for a problem in security, permissions, data integrity or publication that must not ship (kind \"gate\", with the reason in \"why\"), or for another defect of this change that the earlier review missed and that blocks it, such as a crash or a requirement that isn't met (kind \"missed\"). Anything else you notice is separate work: report it as unrelated and don't fail for it.\n",
             round["sha"].as_str().unwrap_or_default()));
     } else {
-        s.push_str("This is the one full review of this change. Read all of it before you answer, and report every blocking problem at once: later rounds only check these findings and what their corrections touch. Problems that this change neither causes nor needs are separate work: report them as unrelated and don't fail for them.\n");
+        s.push_str("This is the one full review of this change. Read all of it before you answer, and report every blocking problem at once: later rounds only check these findings and what their corrections touch. A pass has to say what you checked: an entry for each thing the task requires, with how you checked it and what you saw. Problems that this change neither causes nor needs are separate work: report them as unrelated and don't fail for them.\n");
     }
     if !open.is_empty() {
         s.push_str("\nOpen findings. Say for each whether it is resolved at this commit; a pass has to resolve them all:\n");
@@ -585,12 +593,13 @@ pub(crate) fn review_contract(store: &Store, t: &Thread, round: &Value, cloud: b
     if cloud {
         s.push_str(&format!(
             "Above your {verdict} line, write these lines, each on a line of its own:\n\
-             - `COUNCIL_FINDING: {{\"problem\":\"…\",\"steps\":\"how to reproduce it\",\"acceptance\":\"the test that must pass\",\"evidence\":\"file:line, output\",\"kind\":\"review|regression|gate\",\"why\":\"\"}}` for every blocking problem\n\
+             - `COUNCIL_FINDING: {{\"problem\":\"…\",\"steps\":\"how to reproduce it\",\"acceptance\":\"the test that must pass\",\"evidence\":\"file:line, output\",\"kind\":\"review|regression|gate|missed\",\"why\":\"\"}}` for every blocking problem\n\
+             - `COUNCIL_CHECKED: {{\"requirement\":\"…\",\"how\":\"what you read or ran\",\"evidence\":\"file:line, output\"}}` for every requirement you checked. A full review can't pass without them\n\
              - `COUNCIL_RESOLVED: F1 F2` for open findings that are fixed, and `COUNCIL_STILL_OPEN: F3` for ones that are not\n\
              - `COUNCIL_UNRELATED: {{\"title\":\"…\",\"detail\":\"…\"}}` for separate work",
             verdict = super::cloud::VERDICT_PREFIX));
     } else {
-        s.push_str("Give record_review the blocking problems in `findings` (each with problem, steps to reproduce, acceptance test and evidence), the fixed ones in `resolved`, the others in `still_open`, and separate work in `unrelated`.");
+        s.push_str("Give record_review the blocking problems in `findings` (each with problem, steps to reproduce, acceptance test and evidence), the fixed ones in `resolved`, the others in `still_open`, separate work in `unrelated`, and what you checked in `checked` (requirement, how and evidence). A full review can't pass without `checked`.");
     }
     Ok(s)
 }
@@ -605,6 +614,14 @@ pub(crate) struct New {
     pub why: String,
 }
 
+/// One thing a reviewer checked.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Checked {
+    pub requirement: String,
+    pub how: String,
+    pub evidence: String,
+}
+
 /// A reviewer's answer beyond pass or fail.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Report {
@@ -612,9 +629,14 @@ pub(crate) struct Report {
     pub resolved: Vec<i64>,
     pub still_open: Vec<i64>,
     pub unrelated: Vec<(String, String)>,
-    /// From a tool call: the reviewer is still there and can be told what is missing. A cloud
-    /// reviewer's failure is kept whatever its form, and never lost over it.
+    pub checked: Vec<Checked>,
+    /// From a tool call, where a finding number that doesn't exist is a slip that is easily put right.
     pub strict: bool,
+    /// The reviewer was already asked to complete its report. A failure is now kept whatever its form,
+    /// and never lost over it. A pass still has to be complete.
+    pub asked: bool,
+    /// The cloud reviewer's message it was read from.
+    pub answer: Option<super::autopilot::Answer>,
 }
 
 /// The reviewer has to complete its answer. Nothing was recorded.
@@ -640,6 +662,17 @@ impl New {
     }
 }
 
+impl Checked {
+    fn read(v: &Value) -> Self {
+        let get = |k: &str| v[k].as_str().unwrap_or_default().trim().chars().take(1000).collect::<String>();
+        Checked { requirement: get("requirement"), how: get("how"), evidence: get("evidence") }
+    }
+
+    fn whole(&self) -> bool {
+        !self.requirement.is_empty() && !self.how.is_empty() && !self.evidence.is_empty()
+    }
+}
+
 impl Report {
     pub fn from_args(args: &Value) -> Self {
         let ids = |k: &str| args[k].as_array().into_iter().flatten().filter_map(Value::as_str).flat_map(numbers).collect();
@@ -649,7 +682,10 @@ impl Report {
             still_open: ids("still_open"),
             unrelated: args["unrelated"].as_array().into_iter().flatten()
                 .filter_map(|v| Some((v["title"].as_str()?.to_string(), v["detail"].as_str().unwrap_or_default().to_string()))).collect(),
+            checked: args["checked"].as_array().into_iter().flatten().map(Checked::read).collect(),
             strict: true,
+            asked: false,
+            answer: None,
         }
     }
 
@@ -664,7 +700,11 @@ impl Report {
             still_open: ids("COUNCIL_STILL_OPEN:"),
             unrelated: line(text, "COUNCIL_UNRELATED:").filter_map(object)
                 .filter_map(|v| Some((v["title"].as_str()?.to_string(), v["detail"].as_str().unwrap_or_default().to_string()))).collect(),
+            // One that can't be read is there and incomplete.
+            checked: line(text, "COUNCIL_CHECKED:").map(|l| object(l).as_ref().map(Checked::read).unwrap_or_default()).collect(),
             strict: false,
+            asked: false,
+            answer: None,
         }
     }
 }
@@ -685,7 +725,9 @@ fn judge(known: &[Finding], focused: bool, reviewer: &str, sha: &str, passed: bo
     let ids = |v: &[i64]| v.iter().map(|n| format!("F{n}")).collect::<Vec<_>>().join(", ");
     let incomplete = |s: String| Err(Incomplete(s));
     let unknown: Vec<i64> = r.resolved.iter().chain(&r.still_open).copied().filter(|n| !known.iter().any(|f| f.number == *n)).collect();
-    if r.strict && !unknown.is_empty() {
+    // A failure that was already asked about once is kept as it is.
+    let keep = !passed && r.asked;
+    if r.strict && !keep && !unknown.is_empty() {
         return incomplete(format!("there is no finding {} on this work", ids(&unknown)));
     }
     let mine = |f: &&Finding| f.open() && (f.sha != sha || f.reviewer == reviewer);
@@ -701,40 +743,44 @@ fn judge(known: &[Finding], focused: bool, reviewer: &str, sha: &str, passed: bo
             let text = known.iter().filter(|f| left.contains(&f.number)).map(|f| format!("\n- {}", f.text())).collect::<String>();
             return incomplete(format!("a pass has to say that each open finding is resolved at this commit; nothing was said about:{text}"));
         }
+        if !focused && (r.checked.is_empty() || !r.checked.iter().all(Checked::whole)) {
+            return incomplete("the pass of a full review has to say what was checked, and doesn't. Give for each requirement of the task the requirement, how you checked it and the evidence: in `checked` of record_review, or from the cloud as one line `COUNCIL_CHECKED: {\"requirement\":\"…\",\"how\":\"…\",\"evidence\":\"…\"}` each. If something wasn't checked, check it now".into());
+        }
         return Ok(Change { close, ..Default::default() });
     }
     let mut add = vec![];
     for f in &r.findings {
         let mut f = f.clone();
-        if !matches!(f.kind.as_str(), "regression" | "gate") {
-            f.kind = "review".into();
+        // What a recheck fails for has one of three kinds, in whatever form it was reported. Anything
+        // that still has none when it is kept wasn't on the list, so an earlier review missed it.
+        let named = matches!(f.kind.as_str(), "regression" | "gate") || focused && f.kind == "missed";
+        if !named {
+            f.kind = if focused { "missed" } else { "review" }.into();
         }
-        if r.strict {
+        if !keep {
             if f.problem.is_empty() || f.steps.is_empty() || f.acceptance.is_empty() {
                 return incomplete("each finding needs the problem, the steps that reproduce it and the acceptance test that shows it is fixed".into());
             }
-            if focused && f.kind == "review" {
-                return incomplete(format!("this is a recheck, so \"{:.80}\" can't fail it: if a correction caused it, set kind to regression; if it must not ship for security, permissions, data integrity or publication, set kind to gate and say why; otherwise report it as unrelated", f.problem));
+            if focused && !named {
+                return incomplete(format!("this is a recheck, so \"{:.80}\" needs its kind: regression if a correction caused it; gate, with why, if it must not ship for security, permissions, data integrity or publication; missed if it is another defect of this change that blocks it and the earlier review didn't see; otherwise report it as unrelated", f.problem));
             }
             if f.kind == "gate" && f.why.is_empty() {
                 return incomplete("a gate finding needs the reason in `why`".into());
             }
         }
-        // A cloud reviewer can be asked again too. What it wrote in some other form stays a finding.
-        if !r.strict && focused && f.kind == "review" && !f.steps.is_empty() {
-            return incomplete(format!("this is a recheck, so \"{:.80}\" can't fail it: if a correction caused it, set kind to regression; if it must not ship for security, permissions, data integrity or publication, set kind to gate and say why; otherwise report it as unrelated", f.problem));
-        }
         if !f.why.is_empty() {
             f.evidence = format!("{} {}", f.evidence, f.why).trim().to_string();
         }
-        add.push(f);
+        if !f.problem.is_empty() {
+            add.push(f);
+        }
     }
     // Without either, what it wrote may be about something new. An open finding must not hide that.
     if add.is_empty() && still.is_empty() {
-        if r.strict {
-            return incomplete("a failure needs at least one finding, or `still_open` with each open one that isn't fixed".into());
+        if !keep {
+            return incomplete("a failure needs at least one finding, with its problem, steps and acceptance test, or `still_open` with each open one that isn't fixed".into());
         }
-        add.push(New { problem: summary.chars().take(2000).collect(), kind: if focused { "regression" } else { "review" }.into(), ..Default::default() });
+        add.push(New { problem: summary.chars().take(2000).collect(), kind: if focused { "missed" } else { "review" }.into(), ..Default::default() });
     }
     Ok(Change { add, close, reopen: still, stands: left })
 }
@@ -758,6 +804,10 @@ pub(crate) fn record(store: &Store, t: &Thread, reviewer: &Thread, by: &str, pas
     let open = {
         let mut c = store.conn();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(answer) = &r.answer {
+            answer.check(&tx, &t.id)?;
+            data["answer"] = json!(answer.item);
+        }
         let known = findings_in(&tx, &t.id)?;
         let change = judge(&known, focused, &reviewer.id, &sha, passed, summary, r)?;
         let mut next = known.iter().map(|f| f.number).max().unwrap_or(0);
@@ -793,12 +843,18 @@ pub(crate) fn record(store: &Store, t: &Thread, reviewer: &Thread, by: &str, pas
             }
         }
         data["mode"] = json!(if focused { "focused" } else { "full" });
+        if !r.checked.is_empty() {
+            data["checked"] = json!(r.checked.iter().map(|c| json!({"requirement": c.requirement, "how": c.how, "evidence": c.evidence})).collect::<Vec<_>>());
+        }
         data["findings"] = json!(added);
         data["resolved"] = json!(change.close.iter().map(|n| format!("F{n}")).collect::<Vec<_>>());
         tx.execute("INSERT INTO thread_items(id,thread_id,kind,label,text,data,status,created_at) VALUES(?1,?2,'review',?3,?4,?5,?6,?7)",
             params![id, t.id, by, summary, data.to_string(), if passed { "passed" } else { "failed" }, now])?;
         tx.execute("INSERT INTO delivery_log(thread_id,at,kind,sha,body) VALUES(?1,?2,'verdict',?3,?4)",
             params![t.id, now, sha, json!({"passed": passed, "reviewer": reviewer.id, "mode": data["mode"], "added": added, "resolved": data["resolved"]}).to_string()])?;
+        if !passed {
+            super::corrections::mark_after_done(&tx, &t.id, &sha, &id)?;
+        }
         let open = findings_in(&tx, &t.id)?.iter().filter(|f| f.open()).map(Finding::id).collect();
         tx.commit()?;
         open
@@ -881,7 +937,7 @@ pub(crate) fn metrics(store: &Store, t: &Thread, now: i64) -> Result<Value> {
         "to_pr_ready_ms": first(&log, |e| e.kind == "accepted").map(|at| at - start),
         "waiting_for_slot_or_files_ms": queued,
         "waiting_for_review_ms": review,
-        "handoffs": count(&|e| matches!(e.kind.as_str(), "correction" | "part")),
+        "handoffs": count(&|e| matches!(e.kind.as_str(), "correction" | "supplement" | "part")),
         "sessions_started": count(&|e| e.kind == "status" && e.body["old"] == "queued" || e.kind == "restart"),
         "duplicate_launches_avoided": count(&|e| e.kind == "duplicate"),
         "full_proofs": count(&|e| evidence(e, &["proof"])),
@@ -939,13 +995,15 @@ pub(crate) fn overview_of(st: &AppState, t: &Thread, now: i64) -> Result<Value> 
     for a in asks.iter().rev().filter(|a| a.action.starts_with("no-reviewer:") && Some(a.sha.as_str()) == ready.as_deref() && review == "waiting for a reviewer").take(1) {
         blockers.push(a.detail.clone().unwrap_or_else(|| "No permitted reviewer is available".into()));
     }
-    let undelivered = !open.is_empty() && last_verdict.is_some_and(|v| v.body["passed"] != true && !log.iter().any(|e| e.kind == "correction" && e.at >= v.at));
+    let undelivered = !open.is_empty() && last_verdict.is_some_and(|v| v.body["passed"] != true && !log.iter().any(|e| matches!(e.kind.as_str(), "correction" | "supplement") && e.at >= v.at));
     if undelivered && (super::autopilot::is_held(st, &t.id) || dispatch::hold(st, t)?.is_some()) { blockers.push("The findings wait to be sent: a slot or its files are taken".into()); }
     if t.error.is_some() && run == "failed" { blockers.push(t.error.clone().unwrap_or_default()); }
     let escalated = asks.iter().rev().find(|a| a.action == "escalate" && (Some(a.sha.as_str()) == ready.as_deref() || a.sha.is_empty() || Some(&a.sha) == head.as_ref()));
     if let Some(e) = escalated.filter(|_| t.status != "done") { blockers.push(e.detail.clone().unwrap_or_default()); }
     let numbered = |id: &str| store.thread(id).map_or(0, |t| t.number);
-    let (who, action) = if t.status == "done" && review != "passed" && own_part.is_none() {
+    let (who, action) = if t.status == "done" && review != "passed" && super::corrections::failed_after_done(&asks) {
+        ("coordinator", "Decide about the review that failed after it was done".to_string())
+    } else if t.status == "done" && review != "passed" && own_part.is_none() {
         ("nobody", "Closed without an accepted review".to_string())
     } else if paused.is_some() {
         ("you", "Resume the project".into())

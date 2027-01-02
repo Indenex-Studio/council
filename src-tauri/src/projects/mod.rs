@@ -17,6 +17,7 @@ mod clear_sweep;
 pub(crate) mod codex_health;
 mod codex_progress;
 pub mod coordinator;
+pub(crate) mod corrections;
 pub(crate) mod delivery;
 pub(crate) mod delivery_notices;
 pub mod files;
@@ -41,7 +42,7 @@ pub(crate) mod recovery;
 pub(crate) mod reopen;
 pub mod resource_pause;
 pub(crate) mod queue_health;
-mod publication;
+pub(crate) mod publication;
 pub use publication::{open_pr, review_gate};
 pub(crate) use publication::{local_completion_gate, publish_reviewed, withdraw_clearance, Withdrawn};
 pub mod routine;
@@ -1858,6 +1859,16 @@ fn message_underway(st: &AppState, thread_id: &str) -> Result<bool> {
 
 /// Mark done only the turn that was `seen`. False when the thread has moved on: it is left alone.
 pub(crate) async fn mark_done_if(st: &Arc<AppState>, sink: &Sink, seen: &Thread) -> Result<bool> {
+    mark_seen_done(st, sink, seen, None).await
+}
+
+/// As [mark_done_if], for a worker whose commit passed review: an error ([publication::Failed]) when a
+/// failure of that commit stands by the time it is stored.
+pub(crate) async fn mark_passed_if(st: &Arc<AppState>, sink: &Sink, seen: &Thread, head: &str) -> Result<bool> {
+    mark_seen_done(st, sink, seen, Some(head)).await
+}
+
+async fn mark_seen_done(st: &Arc<AppState>, sink: &Sink, seen: &Thread, passed: Option<&str>) -> Result<bool> {
     // A web session has no process or turn here. Messages to it go out under their own lock, so
     // either this sees the message or the message finds the thread done.
     let web = claude_cloud::applies(seen);
@@ -1882,20 +1893,24 @@ pub(crate) async fn mark_done_if(st: &Arc<AppState>, sink: &Sink, seen: &Thread)
         || (web && t.profile != "read_only" && !autopilot::web_session_settled(&st.store, &t)?) {
         return Ok(false);
     }
-    finish(st, sink, workers, t).await?;
+    finish_passed(st, sink, workers, t, passed).await?;
     Ok(true)
 }
 
 type Workers<'a> = tokio::sync::MutexGuard<'a, std::collections::HashMap<String, worker::Registration>>;
 
 fn finish<'a>(st: &'a Arc<AppState>, sink: &'a Sink, workers: Workers<'a>, t: Thread) -> Boxed<'a, Result<()>> {
-    Box::pin(finish_now(st, sink, workers, t))
+    finish_passed(st, sink, workers, t, None)
 }
 
-async fn finish_now(st: &Arc<AppState>, sink: &Sink, workers: Workers<'_>, t: Thread) -> Result<()> {
+fn finish_passed<'a>(st: &'a Arc<AppState>, sink: &'a Sink, workers: Workers<'a>, t: Thread, passed: Option<&'a str>) -> Boxed<'a, Result<()>> {
+    Box::pin(finish_now(st, sink, workers, t, passed))
+}
+
+async fn finish_now(st: &Arc<AppState>, sink: &Sink, workers: Workers<'_>, t: Thread, passed: Option<&str>) -> Result<()> {
     let thread_id = t.id.as_str();
     let proof = crate::optimization::completion::verify(st, &t).await;
-    let applied = st.store.finish_worker(thread_id, t.generation, proof.as_ref())?;
+    let applied = st.store.finish_passed_worker(thread_id, t.generation, proof.as_ref(), passed)?;
     // Released before anything below can start a worker (which takes the same lock).
     drop(workers);
     web_watch::clean_up(st, &t);

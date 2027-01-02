@@ -274,9 +274,12 @@ pub(super) async fn claude_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink,
     (d, st, sink, t)
 }
 
+/// What a full review has to say to pass work with one owner.
+pub(super) const CHECKED: &str = r#"COUNCIL_CHECKED: {"requirement":"The task","how":"Read the diff","evidence":"feature:1"}"#;
+
 /// Pin a cloud reviewer's task as a real launch would and give it a verdict line for `sha`.
 pub(super) async fn cloud_verdict(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, passed: bool) {
-    cloud_says(st, sink, r, sha, if passed { "PASS" } else { "FAIL" }, "Checked it.").await;
+    cloud_says(st, sink, r, sha, if passed { "PASS" } else { "FAIL" }, &format!("Checked it.\n{CHECKED}")).await;
 }
 
 async fn cloud_says(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, word: &str, text: &str) {
@@ -1023,9 +1026,10 @@ async fn lost_review(attached: bool) -> LostReview {
     fs::write(&codex, r#"#!/bin/sh
 dir=$(dirname "$0")
 receipt='{"type":"thread.started","thread_id":"cloud-review-1"}'
+# `reply` holds another answer, as JSON text.
 verdict() {
   printf '%s\n' '{"type":"turn.started"}' \
-    '{"type":"item.completed","item":{"id":"a2","type":"agent_message","text":"Read it all.\nCOUNCIL_VERDICT: PASS '"$(cat "$dir/head")"'"}}' \
+    '{"type":"item.completed","item":{"id":"a2","type":"agent_message","text":"'"$(cat "$dir/reply" 2>/dev/null || printf %s 'Read it all.\nCOUNCIL_VERDICT: PASS '"$(cat "$dir/head")")"'"}}' \
     '{"type":"turn.completed"}'
 }
 case "$*" in
@@ -1577,4 +1581,441 @@ async fn a_message_waits_for_a_sign_in_but_not_past_done() {
     let e = waiting.await.unwrap().unwrap_err();
     assert!(format!("{e:#}").contains("marked done"), "{e:#}");
     assert!(!sent().contains("Too late") && !sent().contains("After done"));
+}
+
+impl LostReview {
+    /// Every request to GitHub fails from now on, as without a connection, or works again.
+    fn github(&self, up: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let gh = self.d.path().join("maybe-gh");
+        fs::write(&gh, "#!/bin/sh\ndir=$(dirname \"$0\")\n[ -f \"$dir/gh-down\" ] && { echo 'error connecting to api.github.com' >&2; exit 1; }\nexec \"$dir/fake\" \"$@\"\n").unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        if up { let _ = fs::remove_file(self.d.path().join("gh-down")); } else { self.touch("gh-down"); }
+        self.st.settings.write().unwrap().gh_path = gh.display().to_string();
+    }
+
+    /// The review ends with this verdict. Its launcher is gone, and its last sign is a while ago.
+    async fn says(&self, word: &str) {
+        let _ = crate::projects::stop(&self.st, &self.id).await;
+        launch_settled(&self.st, &self.reviewer()).await;
+        self.st.store.add_item(&self.id, "assistant", "Codex", &format!("Read it all, {word}.\nCOUNCIL_VERDICT: {word} {}", self.head), None, None, None).unwrap();
+        completed_turn(&self.st, &self.reviewer());
+    }
+
+    /// As the coordinator starts one, with handoffs off.
+    fn by_coordinator(&self) {
+        self.st.store.conn().execute("UPDATE threads SET created_by='cloud-review' WHERE id=?1", [&self.id]).unwrap();
+        crate::orchestration::dispatch::attach(&self.st.store, &self.reviewer(), &json!({"review_of": self.t.id, "routing_fallback": true})).unwrap();
+        autopilot::pin_review_head(&self.st, &self.id, &self.head);
+    }
+
+    /// Work with one owner, whose review ends with a bare verdict while its launcher is attached.
+    async fn ends_incomplete(&self, own: bool, word: &str) {
+        crate::projects::delivery::enrol(&self.st.store, &self.t, &json!({"enrol": true})).unwrap();
+        if !own { self.by_coordinator(); }
+        fs::write(self.d.path().join("reply"), format!("Read it all.\\nCOUNCIL_VERDICT: {word} {}", self.head)).unwrap();
+        self.touch("go");
+        eventually("the review to end", || self.reviewer().status == "idle").await;
+    }
+
+    fn verdicts(&self) -> Vec<bool> {
+        self.st.store.items(&self.t.id, None).unwrap().iter().filter(|i| i.kind == "review").map(|i| i.data.as_ref().unwrap()["passed"] == true).collect()
+    }
+
+    fn told(&self, what: &str) -> usize {
+        self.st.store.items(&self.t.id, None).unwrap().iter().filter(|i| i.kind == "system" && i.text.contains(what)).count()
+    }
+}
+
+/// GitHub is away for longer than three passes while a review ends. The verdict waits, across a restart
+/// too: nobody is asked again, nothing takes the review's place, it is said once, and the failure is
+/// recorded once when GitHub is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_failure_is_recorded_once_when_github_is_back() {
+    for own in [true, false] {
+        let l = lost_review(false).await;
+        if !own { l.by_coordinator(); }
+        l.says("FAIL").await;
+        l.github(false);
+        let at = l.st.store.items(&l.id, None).unwrap().iter().filter(|i| i.kind == "user").count();
+        for _ in 0..6 {
+            autopilot::reconcile(&l.st, &l.sink).await;
+            // An hour passes, for everything but the answer itself.
+            l.quiet(60);
+            l.st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at+1800000 WHERE thread_id=?1 AND action LIKE 'cloud-verdict-wait:%'", [&l.id]).unwrap();
+            l.st.store.conn().execute("UPDATE thread_items SET created_at=created_at-3600000 WHERE thread_id=?1", [&l.id]).unwrap();
+        }
+        l.st.store.mark_threads_interrupted().unwrap();
+        assert_eq!((l.verdicts(), l.told("can't be checked and recorded")), (vec![], 1), "own: {own}");
+        assert_eq!(reviewers(&l.st, &l.t).len(), usize::from(own), "nobody replaces it");
+        assert_eq!(l.st.store.items(&l.id, None).unwrap().iter().filter(|i| i.kind == "user").count(), at, "not asked again");
+        assert_ne!(l.reviewer().status, "done");
+
+        l.github(true);
+        for _ in 0..3 { autopilot::reconcile(&l.st, &l.sink).await; }
+        assert_eq!(l.verdicts(), [false], "own: {own}");
+        eventually("the reviewer to be done", || l.reviewer().status == "done").await;
+    }
+}
+
+/// After three passes the attempts get rarer, but never stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn attempts_to_record_a_verdict_get_rarer() {
+    let l = lost_review(false).await;
+    l.says("FAIL").await;
+    l.github(false);
+    let attempts = || autopilot::history(&l.st, &l.id).unwrap().iter().filter(|c| c.action.starts_with("cloud-verdict-wait:")).count();
+    for _ in 0..5 { autopilot::advance(&l.st, &l.sink, &l.id).await; }
+    assert_eq!(attempts(), 3);
+    l.st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-360000 WHERE thread_id=?1", [&l.id]).unwrap();
+    l.st.store.conn().execute("UPDATE thread_items SET created_at=created_at-360000 WHERE thread_id=?1", [&l.id]).unwrap();
+    for _ in 0..3 { autopilot::advance(&l.st, &l.sink, &l.id).await; }
+    assert_eq!(attempts(), 4);
+}
+
+/// An older version marked the verdict handled after three attempts without GitHub.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verdict_an_older_version_dropped_is_recorded_after_all() {
+    for attempts in [3, 2] {
+        let l = lost_review(false).await;
+        l.by_coordinator();
+        l.says("FAIL").await;
+        let step = |action: &str| l.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,?3,?4,1)",
+            rusqlite::params![l.id, l.head, action, now_ms()]).unwrap();
+        step("cloud-verdict");
+        for n in 1..=attempts { step(&format!("cloud-verdict-retry:{n}")); }
+        for _ in 0..3 { autopilot::advance(&l.st, &l.sink, &l.id).await; }
+        // With fewer, it was refused for a reason of its own.
+        assert_eq!(l.verdicts(), if attempts == 3 { vec![false] } else { vec![] });
+    }
+}
+
+/// A cloud reviewer changes its mind about the same commit: both verdicts are recorded, once each, and
+/// the newest one of that reviewer stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_reviewers_second_opposite_verdict_counts() {
+    let l = lost_review(false).await;
+    l.by_coordinator();
+    l.st.settings.write().unwrap().autonomous_handoffs = false;
+    let gate = || async { crate::projects::review_gate(&l.st, &l.st.store.thread(&l.t.id).unwrap()).await.is_ok() };
+    let mut all = vec![];
+    for word in ["PASS", "FAIL", "FAIL", "PASS", "FAIL"] {
+        l.says(word).await;
+        for _ in 0..2 { autopilot::advance(&l.st, &l.sink, &l.id).await; }
+        let passed = word == "PASS";
+        if all.last() != Some(&passed) { all.push(passed); }
+        assert_eq!(l.verdicts(), all);
+        assert_eq!(gate().await, passed, "{all:?}");
+    }
+}
+
+/// Someone writes to the reviewer after its answer, and Council reads that answer later. A pass then
+/// waits for the next answer. A failure stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_from_before_the_newest_message_does_not_count() {
+    for (word, counts) in [("PASS", 0), ("FAIL", 1)] {
+        let l = lost_review(false).await;
+        l.by_coordinator();
+        l.says(word).await;
+        l.st.store.add_item(&l.id, "user", "Coordinator", "Look at the migration too before you decide", None, Some("cloud_queued"), None).unwrap();
+        autopilot::advance(&l.st, &l.sink, &l.id).await;
+        assert_eq!(l.verdicts().len(), counts, "{word}");
+        if counts == 0 {
+            // Delivered, and answered.
+            l.st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE thread_id=?1 AND status LIKE 'cloud_%'", [&l.id]).unwrap();
+            l.says("PASS").await;
+            autopilot::advance(&l.st, &l.sink, &l.id).await;
+            assert_eq!(l.verdicts(), [true]);
+        }
+    }
+}
+
+/// A failure is saved between the check of the evidence and the end of the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_that_comes_in_while_a_pass_is_acted_on_keeps_the_work_open() {
+    let l = lost_review(false).await;
+    l.says("PASS").await;
+    l.st.settings.write().unwrap().autonomous_handoffs = false;
+    autopilot::advance(&l.st, &l.sink, &l.t.id).await;
+    let (sink, t) = (l.sink.clone(), l.st.store.thread(&l.t.id).unwrap());
+    let save = |by: &str, passed: bool| l.st.store.add_item(&l.t.id, "review", by, "x", Some(&json!({"passed":passed,"commit":l.head,"expected_sha":l.head,"by_thread":by})), Some("x"), None).unwrap();
+    save("one", true);
+    save("two", false);
+    let e = crate::projects::mark_passed_if(&l.st, &sink, &t, &l.head).await.unwrap_err();
+    assert!(e.is::<crate::projects::publication::Failed>(), "{e:#}");
+    assert_ne!(l.st.store.thread(&l.t.id).unwrap().status, "done");
+    save("two", true);
+    assert!(crate::projects::mark_passed_if(&l.st, &sink, &t, &l.head).await.unwrap());
+}
+
+/// Work with one owner. An incomplete cloud report is asked about once, in the reviewer's own task. After
+/// that a failure is kept as it is, and a pass that doesn't say what was checked never counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incomplete_cloud_report_is_asked_about_once() {
+    let checked = r#"COUNCIL_CHECKED: {\"requirement\":\"a\",\"how\":\"b\",\"evidence\":\"c\"}"#;
+    for own in [true, false] {
+        for (first, again, verdicts) in [
+            ("FAIL", "It panics.\\nCOUNCIL_VERDICT: FAIL @".to_string(), vec![false]),
+            ("FAIL", "I said so.".to_string(), vec![false]),
+            ("FAIL", "Fine.\\nCOUNCIL_VERDICT: PASS @".to_string(), vec![false]),
+            ("FAIL", format!("Fine after all.\\n{checked}\\nCOUNCIL_VERDICT: PASS @"), vec![true]),
+            ("PASS", "Fine.\\nCOUNCIL_VERDICT: PASS @".to_string(), vec![]),
+            ("PASS", format!("Fine.\\n{checked}\\nCOUNCIL_VERDICT: PASS @"), vec![true]),
+        ] {
+            let case = format!("own: {own}, {first}, then {again}");
+            let l = lost_review(true).await;
+            l.ends_incomplete(own, first).await;
+            l.touch("finished");
+            fs::write(l.d.path().join("reply"), again.replace('@', &l.head)).unwrap();
+            autopilot::advance(&l.st, &l.sink, &l.id).await;
+            assert!(l.verdicts().is_empty(), "{case}");
+            eventually("the question", || l.asked().len() == 1).await;
+            eventually("the answer", || l.reviewer().status == "idle" && l.waiting().is_none()).await;
+            for _ in 0..3 {
+                autopilot::advance(&l.st, &l.sink, &l.id).await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(l.verdicts(), verdicts, "{case}");
+            assert_eq!(l.asked().len(), 1, "{case}");
+            if verdicts == [false] {
+                let open = crate::projects::delivery::open_ids(&l.st.store, &l.t.id).unwrap();
+                assert_eq!(open, ["F1"], "{case}");
+            }
+            assert!(!verdicts.is_empty() || crate::projects::review_gate(&l.st, &l.t).await.is_err(), "{case}");
+        }
+    }
+}
+
+/// The reviewer's task is gone by the time its failure could be completed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incomplete_failure_outlives_its_reviewer() {
+    for own in [true, false] {
+        let l = lost_review(true).await;
+        l.ends_incomplete(own, "FAIL").await;
+        l.touch("drop");
+        autopilot::advance(&l.st, &l.sink, &l.id).await;
+        eventually("the stream to be lost", || l.reviewer().cloud_monitor.is_some_and(|m| m.disconnected)).await;
+        assert!(l.verdicts().is_empty());
+        for _ in 0..3 {
+            l.quiet(50);
+            l.st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-3000000 WHERE thread_id=?1", [&l.t.id]).unwrap();
+            autopilot::reconcile(&l.st, &l.sink).await;
+        }
+        assert_eq!(l.verdicts(), [false], "own: {own}");
+        assert_eq!(reviewers(&l.st, &l.t).len(), usize::from(own), "nobody takes its place");
+    }
+}
+
+impl LostReview {
+    /// The review's turn ends with this message (`@` is the commit).
+    async fn ends(&self, text: &str) {
+        let _ = crate::projects::stop(&self.st, &self.id).await;
+        launch_settled(&self.st, &self.reviewer()).await;
+        self.st.store.add_item(&self.id, "assistant", "Codex", &text.replace('@', &self.head), None, None, None).unwrap();
+        completed_turn(&self.st, &self.reviewer());
+    }
+
+    /// What the stand-in answers from now on.
+    fn replies(&self, text: &str) {
+        let text = serde_json::to_string(&text.replace('@', &self.head)).unwrap();
+        fs::write(self.d.path().join("reply"), text.trim_matches('"')).unwrap();
+    }
+
+    fn message(&self, status: &str) -> String {
+        self.st.store.add_item(&self.id, "user", "Coordinator", "Look at the migration too before you decide", None, Some(status), None).unwrap().id
+    }
+
+    async fn gate(&self) -> Result<crate::projects::publication::Approval> {
+        crate::projects::review_gate(&self.st, &self.st.store.thread(&self.t.id).unwrap()).await
+    }
+
+    async fn passes(&self, n: usize) {
+        for _ in 0..n {
+            autopilot::reconcile(&self.st, &self.sink).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// A reviewer passes the commit, and then fails the same commit without saying how. It is asked once. The
+/// failure counts whether it then repeats itself, adds nothing, or never answers again. Until then nothing
+/// is finished on the strength of its pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_failure_after_the_reviewers_own_pass_is_kept() {
+    let pass = format!("Fine.\n{CHECKED}\nCOUNCIL_VERDICT: PASS @");
+    for own in [true, false] {
+        for (then, all) in [
+            (Some("I already said so.".to_string()), vec![true, false]),
+            (Some("It deletes data.\nCOUNCIL_VERDICT: FAIL @".into()), vec![true, false]),
+            (Some("Fine.\nCOUNCIL_VERDICT: PASS @".into()), vec![true, false]),
+            (Some(pass.replace("Fine.", "Fine after all.")), vec![true, true]),
+            (None, vec![true, false]),
+        ] {
+            let case = format!("own {own}, then {then:?}");
+            let l = lost_review(true).await;
+            // The pass is recorded while the reviewer gets more to do, so it isn't marked done.
+            l.st.store.add_item(&l.t.id, "review", "Review", "Fine.", Some(&json!({"passed": true, "branch": l.t.branch, "commit": l.head, "expected_sha": l.head,
+                "by_thread": l.id, "by_account": l.reviewer().account_id, "answer": "earlier"})), Some("passed"), None).unwrap();
+            assert!(l.gate().await.is_ok(), "{case}");
+            l.ends_incomplete(own, "FAIL").await;
+            l.touch("finished");
+            match &then { Some(text) => l.replies(text), None => l.touch("drop") }
+            l.touch("hold");
+            autopilot::advance(&l.st, &l.sink, &l.id).await;
+            eventually("the question", || l.asked().len() == 1).await;
+            autopilot::advance(&l.st, &l.sink, &l.t.id).await;
+            assert!(l.verdicts() == [true] && l.reviewer().status != "done", "{case}");
+            assert!(l.st.store.thread(&l.t.id).unwrap().status != "done" && l.gate().await.is_err(), "{case}");
+            fs::remove_file(l.d.path().join("hold")).unwrap();
+            if then.is_none() {
+                eventually("the stream to be lost", || l.reviewer().cloud_monitor.is_some_and(|m| m.disconnected)).await;
+            } else {
+                eventually("the answer", || l.reviewer().status == "idle" && l.waiting().is_none()).await;
+            }
+            for _ in 0..40 {
+                if l.verdicts().len() == 2 { break; }
+                if then.is_none() {
+                    l.quiet(50);
+                    l.st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-3000000 WHERE thread_id=?1", [&l.t.id]).unwrap();
+                }
+                l.passes(1).await;
+            }
+            l.passes(2).await;
+            assert_eq!((l.verdicts(), l.asked().iter().filter(|a| !a.starts_with("Council lost")).count()), (all.clone(), 1), "{case}: {:?}", l.asked());
+            assert_eq!(l.gate().await.is_ok(), all[1], "{case}");
+            if own && then.is_some() { assert_eq!(l.reviewer().status, "done", "{case}"); }
+            assert_eq!(reviewers(&l.st, &l.t).len(), usize::from(own), "{case}: nobody takes its place");
+        }
+    }
+}
+
+/// The user marks the reviewer done before it completes its failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_failure_outlives_a_reviewer_that_is_marked_done() {
+    for own in [true, false] {
+        let l = lost_review(true).await;
+        l.ends_incomplete(own, "FAIL").await;
+        l.touch("finished");
+        l.touch("hold");
+        autopilot::advance(&l.st, &l.sink, &l.id).await;
+        eventually("the question", || l.asked().len() == 1).await;
+        crate::projects::mark_done(&l.st, &l.sink, &l.id).await.unwrap();
+        l.passes(3).await;
+        assert_eq!(l.verdicts(), [false], "own: {own}");
+    }
+}
+
+/// No pass counts while somebody's message to the reviewer waits or is on its way, whenever it was written.
+/// A failure does. The answer to the message decides once it is delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_from_before_an_undelivered_message_does_not_count() {
+    for status in ["cloud_pending", "cloud_queued", "cloud_retry", "cloud_sending", "cloud_rejected", "cloud_uncertain"] {
+        for word in ["PASS", "FAIL"] {
+            let l = lost_review(false).await;
+            l.by_coordinator();
+            let _ = crate::projects::stop(&l.st, &l.id).await;
+            launch_settled(&l.st, &l.reviewer()).await;
+            let m = l.message(status);
+            l.ends(&format!("Read it all.\nCOUNCIL_VERDICT: {word} @")).await;
+            l.st.store.conn().execute("UPDATE thread_items SET status=?2 WHERE id=?1", [&m, status]).unwrap();
+            for _ in 0..3 { autopilot::advance(&l.st, &l.sink, &l.id).await; }
+            if word == "FAIL" {
+                assert_eq!(l.verdicts(), [false], "{status}");
+                continue;
+            }
+            assert!(l.verdicts().is_empty(), "{status}");
+            let resting = matches!(status, "cloud_pending" | "cloud_rejected" | "cloud_uncertain");
+            assert_eq!(l.told("settle that message"), usize::from(resting), "{status}");
+            l.st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE id=?1", [&m]).unwrap();
+            l.ends("The migration deletes data.\nCOUNCIL_VERDICT: FAIL @").await;
+            autopilot::advance(&l.st, &l.sink, &l.id).await;
+            assert_eq!(l.verdicts(), [false], "{status}");
+        }
+    }
+}
+
+/// The same through Council's own ways: the message is written during the review's turn and held by a pause.
+/// After the pause it goes out, and its answer decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_held_by_a_pause_keeps_the_pass_from_counting() {
+    for own in [true, false] {
+        for (form, answer) in [
+            ("complete", "No.\nCOUNCIL_FINDING: {\"problem\":\"It deletes data\",\"steps\":\"run\",\"acceptance\":\"kept\"}\nCOUNCIL_VERDICT: FAIL @"),
+            ("bare", "The migration deletes data.\nCOUNCIL_VERDICT: FAIL @"),
+        ] {
+            let case = format!("own {own}, {form}");
+            let l = lost_review(true).await;
+            crate::projects::delivery::enrol(&l.st.store, &l.t, &json!({"enrol": true})).unwrap();
+            if !own { l.by_coordinator(); }
+            l.replies(&format!("Fine.\n{CHECKED}\nCOUNCIL_VERDICT: PASS @"));
+            crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, "Look at the migration too before you decide", "Coordinator").await.unwrap();
+            crate::projects::pause::pause(&l.st, &l.sink, &l.t.project_id, None).await.unwrap();
+            l.touch("finished");
+            l.touch("go");
+            eventually("the turn to end", || l.reviewer().status == "idle").await;
+            for _ in 0..4 { autopilot::advance(&l.st, &l.sink, &l.id).await; }
+            assert_eq!((l.verdicts(), l.waiting().as_deref(), l.asked().len()), (vec![], Some("cloud_pending"), 0), "{case}");
+            l.touch("hold");
+            crate::projects::pause::resume(&l.st, &l.sink, &l.t.project_id).await.unwrap();
+            if let Some(m) = l.st.store.cloud_head(&l.id).unwrap().filter(|m| m.status.as_deref() == Some("cloud_pending")) {
+                crate::projects::recover_cloud(&l.st, &l.sink, &l.id, l.reviewer().generation, &m.id, "cloud_pending").await.unwrap();
+            }
+            eventually("the message to go out", || l.asked().len() == 1).await;
+            autopilot::advance(&l.st, &l.sink, &l.id).await;
+            assert!(l.verdicts().is_empty(), "{case}: it is on its way");
+            l.replies(answer);
+            fs::remove_file(l.d.path().join("hold")).unwrap();
+            eventually("the failure", || l.st.store.items(&l.id, None).unwrap().iter().any(|i| i.kind == "assistant" && i.text.contains("FAIL"))).await;
+            l.replies("I already said so.");
+            for _ in 0..40 {
+                if !l.verdicts().is_empty() { break; }
+                l.passes(1).await;
+            }
+            assert_eq!(l.verdicts(), [false], "{case}");
+            assert!(l.gate().await.is_err(), "{case}");
+        }
+    }
+}
+
+/// GitHub goes away after Council has seen that a cloud owner's commit only takes in main. The correction goes
+/// out for that reason all the same, and so does one that an exit cut off after that look. While nobody can
+/// look at all, it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_only_correction_survives_github_going_away() {
+    use std::os::unix::fs::PermissionsExt;
+    // Council's first and last look that succeeds before GitHub is back for good, and what an exit left.
+    for (from, to, cut) in [(1, 1, None), (1, 0, Some(Some("base: "))), (3, 99, None), (3, 99, Some(None))] {
+        let case = format!("looks {from} to {to}, cut off: {cut:?}");
+        let l = lost_review(false).await;
+        crate::projects::delivery::enrol(&l.st.store, &l.t, &json!({"enrol": true})).unwrap();
+        let (root, first, main) = (l.d.path(), "a".repeat(40), "e".repeat(40));
+        assert!(autopilot::claim(&l.st, &l.t.id, &first, "correct", Some("finding: F9")).unwrap());
+        autopilot::complete(&l.st, &l.t.id, &first, "correct");
+        let gh = root.join("one-look");
+        fs::write(&gh, format!(r#"#!/bin/sh
+dir=$(dirname "$0")
+case "$2" in
+  */commits/{head}) echo x >> "$dir/looks"; n=$(wc -l < "$dir/looks"); [ "$n" -ge 8 ] || {{ [ "$n" -ge {from} ] && [ "$n" -le {to} ]; }} || {{ echo 'error connecting to api.github.com' >&2; exit 1; }}; echo "{first} {main}" ;;
+  */compare/*...{main}) echo 0 ;;
+  *) exec "$dir/fake" "$@" ;;
+esac
+"#, head = l.head)).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        l.st.settings.write().unwrap().gh_path = gh.display().to_string();
+        if let Some(detail) = cut {
+            l.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'correct',?3,?4,0)",
+                rusqlite::params![l.t.id, l.head, detail, now_ms() - 6 * 60_000]).unwrap();
+        }
+        l.touch("finished");
+        l.ends("No.\nCOUNCIL_FINDING: {\"problem\":\"It deletes data\",\"steps\":\"run\",\"acceptance\":\"kept\"}\nCOUNCIL_VERDICT: FAIL @").await;
+        let correction = || autopilot::history(&l.st, &l.t.id).unwrap().into_iter().find(|c| c.action == "correct" && c.sha == l.head && c.completed);
+        for _ in 0..40 {
+            if correction().is_some() { break; }
+            l.passes(1).await;
+        }
+        assert_eq!(correction().and_then(|c| c.detail).as_deref(), Some("base: F1"), "{case}, {:?}", l.st.store.items(&l.t.id, None).unwrap());
+        // Only the first one counts towards the limit.
+        let causes: Vec<_> = autopilot::history(&l.st, &l.t.id).unwrap().iter().filter(|c| c.action == "correct").map(crate::projects::corrections::Cause::of).collect();
+        assert_eq!(causes.iter().filter(|c| **c == crate::projects::corrections::Cause::Finding).count(), 1, "{case}");
+    }
 }

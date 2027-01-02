@@ -20,8 +20,9 @@ fn a_cloud_verdict_is_read_whole_and_never_lost_over_its_form() {
     let r = Report::from_text("Looks bad.\n- `COUNCIL_FINDING: {\"problem\":\"Panics\",\"steps\":\"run\",\"acceptance\":\"test\"}`\nCOUNCIL_FINDING: not JSON at all\nCOUNCIL_RESOLVED: F1, F3\nCOUNCIL_STILL_OPEN: F2\nCOUNCIL_UNRELATED: {\"title\":\"Typo\"}\nCOUNCIL_VERDICT: FAIL abc");
     assert_eq!(r.findings.iter().map(|f| f.problem.as_str()).collect::<Vec<_>>(), ["Panics", "not JSON at all"]);
     assert_eq!((r.resolved, r.still_open, r.unrelated), (vec![1, 3], vec![2], vec![("Typo".into(), String::new())]));
-    // A bare failure is still a finding.
-    let c = judge(&[], false, "r", "s", false, "It panics", &Report::default()).unwrap();
+    // A bare failure is asked about once. After that it is still a finding.
+    assert!(judge(&[], false, "r", "s", false, "It panics", &Report::default()).is_err());
+    let c = judge(&[], false, "r", "s", false, "It panics", &Report { asked: true, ..Default::default() }).unwrap();
     assert_eq!(c.add[0].problem, "It panics");
 }
 
@@ -49,6 +50,10 @@ fn a_recheck_fails_only_for_what_belongs_to_it() {
     };
     assert!(fail("review", "").is_err() && fail("", "").is_err() && fail("gate", "").is_err());
     assert_eq!(fail("regression", "").unwrap().add.len(), 1);
+    // A defect that the earlier review missed is no regression, and needs the same as any finding.
+    assert_eq!(fail("missed", "").unwrap().add[0].kind, "missed");
+    let bare = New { problem: "p".into(), kind: "missed".into(), ..Default::default() };
+    assert!(judge(&known, true, "me", "now", false, "no", &Report { findings: vec![bare], resolved: vec![1], ..Default::default() }).is_err());
     assert_eq!(fail("gate", "Anybody can read the token").unwrap().add[0].evidence, "Anybody can read the token");
 }
 
@@ -103,7 +108,12 @@ fn reviewer(store: &Store, t: &Thread, n: u32) -> Thread {
     store.create_thread(&t.project_id, &format!("R{n}"), "x", "claude", t.account_id.as_deref().unwrap(), None, "read_only", "coordinator").unwrap()
 }
 
-fn say(store: &Store, t: &Thread, r: &Thread, sha: &str, passed: bool, rep: Report) -> Result<(String, Vec<String>)> {
+fn checked() -> Vec<Checked> {
+    vec![Checked { requirement: "It rounds".into(), how: "Read round.rs".into(), evidence: "round.rs:3".into() }]
+}
+
+fn say(store: &Store, t: &Thread, r: &Thread, sha: &str, passed: bool, mut rep: Report) -> Result<(String, Vec<String>)> {
+    if passed { rep.checked = checked(); }
     record(store, t, r, "R", passed, "summary", json!({"passed": passed, "commit": sha, "by_thread": r.id, "by_account": r.id}), &rep)
 }
 
@@ -180,13 +190,46 @@ fn prose_in_a_failed_recheck_reaches_the_owner() {
     say(&store, &t, &a, &s1, false, Report { findings: vec![f], strict: true, ..Default::default() }).unwrap();
     enrol(&store, &b, &json!({"review": {"target": t.id, "sha": s2, "mode": "focused", "since": s1}})).unwrap();
     let text = "F1 is fixed, but the correction deletes the user's data on save.\nCOUNCIL_VERDICT: FAIL";
-    record(&store, &t, &b, "R", false, text, json!({"passed": false, "commit": s2, "by_thread": b.id, "by_account": b.id}), &Report::from_text(text)).unwrap();
+    record(&store, &t, &b, "R", false, text, json!({"passed": false, "commit": s2, "by_thread": b.id, "by_account": b.id}), &Report { asked: true, ..Report::from_text(text) }).unwrap();
     let open: Vec<String> = findings(&store, &t.id).unwrap().iter().filter(|f| f.open()).map(Finding::text).collect();
     assert!(open.iter().any(|p| p.contains("deletes the user's data")), "the owner is sent only: {open:?}");
     // One with Council's tools is asked for what it left out.
     let c = reviewer(&store, &t, 3);
     let e = say(&store, &t, &c, &"3".repeat(40), false, Report { strict: true, ..Default::default() }).unwrap_err();
     assert!(e.is::<Incomplete>() && format!("{e}").contains("still_open"), "{e:#}");
+}
+
+/// One rule for a defect that the earlier review missed, whoever reports it and however.
+#[test]
+fn a_missed_defect_fails_a_recheck_in_every_form() {
+    let whole = r#"{"problem":"It crashes on start","steps":"Start it","acceptance":"It starts"}"#;
+    let with_kind = whole.replace('}', r#","kind":"missed"}"#);
+    let forms = [
+        ("a local report", None, false),
+        ("a cloud finding with its kind", Some(format!("COUNCIL_FINDING: {with_kind}\nCOUNCIL_RESOLVED: F1")), false),
+        ("a cloud finding without its kind", Some(format!("COUNCIL_FINDING: {whole}\nCOUNCIL_RESOLVED: F1")), true),
+        ("a cloud finding without steps", Some("COUNCIL_FINDING: {\"problem\":\"It crashes on start\"}\nCOUNCIL_RESOLVED: F1".to_string()), true),
+        ("prose", Some("F1 is fixed, but It crashes on start.\nCOUNCIL_VERDICT: FAIL".to_string()), true),
+    ];
+    for (form, text, asked_first) in forms {
+        let (_d, _db, store, t) = worker();
+        let (s1, s2) = ("1".repeat(40), "2".repeat(40));
+        let (a, b) = (reviewer(&store, &t, 1), reviewer(&store, &t, 2));
+        let f = |p: &str, kind: &str| New { problem: p.into(), steps: "s".into(), acceptance: "a".into(), kind: kind.into(), ..Default::default() };
+        say(&store, &t, &a, &s1, false, Report { findings: vec![f("Rounds down", "")], strict: true, ..Default::default() }).unwrap();
+        enrol(&store, &b, &json!({"review": {"target": t.id, "sha": s2, "mode": "focused", "since": s1}})).unwrap();
+        let report = match &text {
+            None => Report { findings: vec![f("It crashes on start", "missed")], resolved: vec![1], strict: true, ..Default::default() },
+            Some(text) => Report::from_text(text),
+        };
+        let fail = |r: &Report| record(&store, &t, &b, "R", false, text.as_deref().unwrap_or("no"), json!({"passed": false, "commit": s2, "by_thread": b.id, "by_account": b.id}), r);
+        if asked_first {
+            assert!(fail(&report).unwrap_err().is::<Incomplete>(), "{form} is asked about once");
+        }
+        fail(&Report { asked: asked_first, ..report }).unwrap();
+        let found: Vec<_> = findings(&store, &t.id).unwrap().into_iter().filter(|f| f.open() && f.problem.contains("crashes")).map(|f| f.origin).collect();
+        assert_eq!(found, ["missed"], "{form}");
+    }
 }
 
 #[test]
@@ -211,4 +254,24 @@ fn a_cloud_launch_cut_off_by_a_restart_is_the_same_request() {
     store.mark_threads_interrupted().unwrap();
     let now = store.thread(&t.id).unwrap();
     assert_eq!(request(&store, &t.project_id, "k", false).unwrap(), Request::Existing(t.id.clone()), "{} {:?}", now.status, now.error);
+}
+
+#[test]
+fn a_full_pass_says_what_was_checked() {
+    let pass = |focused: bool, checked: Vec<Checked>| judge(&[], focused, "me", "now", true, "ok", &Report { checked, asked: true, ..Default::default() });
+    assert!(pass(false, vec![]).unwrap_err().0.contains("COUNCIL_CHECKED"), "asked before or not");
+    let half = Checked { evidence: String::new(), ..checked().remove(0) };
+    assert!(pass(false, vec![checked().remove(0), half]).is_err());
+    assert!(pass(false, checked()).is_ok() && pass(true, vec![]).is_ok(), "a recheck answers the findings");
+    let read = |text: &str| pass(false, Report::from_text(text).checked).is_ok();
+    assert!(read("COUNCIL_CHECKED: {\"requirement\":\"a\",\"how\":\"b\",\"evidence\":\"c\"}"));
+    assert!(!read("COUNCIL_CHECKED: everything") && !read("I read it all"));
+}
+
+#[test]
+fn a_cloud_finding_needs_steps_and_acceptance_or_one_question() {
+    let bare = Report::from_text("COUNCIL_FINDING: {\"problem\":\"Panics\"}");
+    let fail = |r: &Report| judge(&[], false, "me", "now", false, "no", r);
+    assert!(fail(&bare).is_err());
+    assert_eq!(fail(&Report { asked: true, ..bare }).unwrap().add[0].problem, "Panics");
 }

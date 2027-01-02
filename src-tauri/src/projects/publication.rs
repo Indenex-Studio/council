@@ -79,6 +79,9 @@ fn settled(st: &AppState, t: &Thread, head: &str, review: &Item) -> Result<()> {
     ensure!(items.iter().rev().find(|i| i.kind == "review").is_none_or(|i| i.id == review.id),
         "Review or visual sign-off changed during publication. Confirm again.");
     standing(&items, head)?;
+    if let Some(r) = super::autopilot::open_failures(st, t, head)?.first() {
+        return Err(Failed(format!("Thread {} failed this commit in a report that isn't complete yet. That stands until the same reviewer passes it or a new commit is reviewed", r.number)).into());
+    }
     if crate::orchestration::dispatch::critical(&st.store, t)? && super::delivery::enrolled(&st.store, &t.id)? {
         ensure!(super::delivery::whole_readers(&items) >= 2, "Critical work has to be read in full by two accounts, and so far only one did");
     }
@@ -92,9 +95,21 @@ fn settled(st: &AppState, t: &Thread, head: &str, review: &Item) -> Result<()> {
     Ok(())
 }
 
+/// A reviewer failed this commit, and that stands.
+#[derive(Debug)]
+pub(crate) struct Failed(String);
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Failed {}
+
 /// A failure stands until the reviewer who gave it passes the same commit, or a new commit is
 /// reviewed. Somebody else's pass doesn't answer it.
-fn standing(items: &[Item], head: &str) -> Result<()> {
+pub(crate) fn standing(items: &[Item], head: &str) -> Result<()> {
     let mut latest = std::collections::HashMap::new();
     for i in items.iter().filter(|i| i.kind == "review") {
         if let Some(d) = i.data.as_ref().filter(|d| d["commit"] == head) {
@@ -102,7 +117,7 @@ fn standing(items: &[Item], head: &str) -> Result<()> {
         }
     }
     if let Some((_, i)) = latest.values().find(|(passed, _)| !passed) {
-        bail!("{} failed this commit, and another reviewer's pass doesn't settle that. Correct the work, or have the same reviewer check it again: {}", i.label, i.text);
+        return Err(Failed(format!("{} failed this commit, and another reviewer's pass doesn't settle that. Correct the work, or have the same reviewer check it again: {}", i.label, i.text)).into());
     }
     Ok(())
 }

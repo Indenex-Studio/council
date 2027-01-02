@@ -256,6 +256,9 @@ async fn coordinator_runs_workers_through_mcp() {
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass."}));
     assert!(err && out.contains("F1"), "{out}");
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass.", "resolved": ["F1"]}));
+    assert!(err && out.contains("what was checked"), "{out}");
+    let checked = json!([{"requirement": "The login path works", "how": "Ran the tests", "evidence": "3 passed"}]);
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass.", "resolved": ["F1"], "checked": checked}));
     assert!(!err, "{out}");
     let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();
     assert_eq!((rev.status.as_deref(), rev.label.as_str()), (Some("passed"), "Reviewer"));
@@ -273,7 +276,7 @@ async fn coordinator_runs_workers_through_mcp() {
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Stale"}));
     assert!(err && out.contains("branch moved"), "{out}");
     let current = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": current, "passed": true, "summary": "Re-reviewed."}));
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": current, "passed": true, "summary": "Re-reviewed.", "checked": checked}));
     assert!(!err, "{out}");
     st.store.set_thread_visual(&w1id, true).unwrap();
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));

@@ -315,7 +315,9 @@ pub fn list(owner: Owner) -> Vec<Value> {
             json!({"id": id, "expected_sha": {"type":"string","pattern":"^[a-f0-9]{40}$","description":"Full SHA captured before review"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found. For a fail, what must change"},
                 "findings": {"type": "array", "description": "For a fail: every blocking problem, all at once. Later rounds only check these.", "items": {"type": "object", "properties": {
                     "problem": {"type": "string"}, "steps": {"type": "string", "description": "How to reproduce it"}, "acceptance": {"type": "string", "description": "The test that shows it is fixed"}, "evidence": {"type": "string", "description": "File, line, output"},
-                    "kind": {"type": "string", "enum": ["review", "regression", "gate"], "description": "In a recheck: regression when a correction caused it, gate when it must not ship for security, permissions, data integrity or publication"}, "why": {"type": "string", "description": "For a gate: why it must not ship"}}, "required": ["problem", "steps", "acceptance"]}},
+                    "kind": {"type": "string", "enum": ["review", "regression", "gate", "missed"], "description": "In a recheck: regression when a correction caused it, gate when it must not ship for security, permissions, data integrity or publication, missed for another defect of this change that blocks it and the earlier review didn't see"}, "why": {"type": "string", "description": "For a gate: why it must not ship"}}, "required": ["problem", "steps", "acceptance"]}},
+                "checked": {"type": "array", "description": "What you checked, one entry per requirement of the task. A full review can't pass without it.", "items": {"type": "object", "properties": {
+                    "requirement": {"type": "string"}, "how": {"type": "string", "description": "What you read or ran"}, "evidence": {"type": "string", "description": "File, line, output"}}, "required": ["requirement", "how", "evidence"]}},
                 "resolved": ids, "still_open": ids,
                 "unrelated": {"type": "array", "description": "Problems this change neither causes nor needs. They become separate work and don't hold it up.", "items": {"type": "object", "properties": {"title": {"type": "string"}, "detail": {"type": "string"}}, "required": ["title"]}}}),
             &["id", "expected_sha", "passed", "summary"],
@@ -509,6 +511,8 @@ async fn keep_late_findings(st: &Arc<AppState>, reviewer: &Thread, t: &Thread, s
     if head == expected {
         return Ok(None);
     }
+    // Nobody waits for a better report about a commit that is gone.
+    let report = &projects::delivery::Report { asked: true, ..report.clone() };
     let settled = projects::autopilot::fully_passed(st, t, &head)?;
     let text = if settled {
         format!("[Council] {by} failed thread {} \"{}\" at {}, after a newer commit had already passed review: {summary} Check whether it still applies, and start separate work if it does.", t.number, t.title, &expected[..8])
@@ -563,12 +567,13 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         if !passed {
             projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
             if let Some(kept) = keep_late_findings(st, reviewer, t, summary, expected, backend, by, report).await? {
+                projects::corrections::report_after_done(st, &sink);
                 return Ok(kept);
             }
         }
         return Err(e);
     }
-    let data = json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch});
+    let mut data = json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch});
     let mut open = vec![];
     let it = if delivery::enrolled(&st.store, &t.id)? {
         let (id, left) = delivery::record(&st.store, t, reviewer, by, passed, summary, data, report)?;
@@ -576,7 +581,8 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         crate::parking::changed(st, &t.project_id);
         st.store.item(&id)?
     } else {
-        st.store.add_item(&t.id, "review", by, summary, Some(&data), Some(if passed { "passed" } else { "failed" }), None)?
+        if let Some(answer) = &report.answer { data["answer"] = json!(answer.item); }
+        st.store.add_review(t, by, summary, &data, passed, report.answer.as_ref())?
     };
     emit(&sink, &t.id, "item", json!({"item": it}));
     if !passed {
@@ -585,6 +591,7 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
     crate::knowledge::review_recorded(st, t, by, passed, summary, expected);
     let next = projects::split_review::due(st, t, expected).filter(|_| passed).map(|why| format!(" {why}.")).unwrap_or_default();
     projects::coordinator::note(st, &sink, &t.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary) + &next).await;
+    projects::corrections::report_after_done(st, &sink);
     if projects::autopilot::enabled(st) {
         // The reviewer is still in its turn: hand the verdict on without waiting for it.
         projects::autopilot::spawn_advance(st.clone(), sink.clone(), t.id.clone());
@@ -1423,8 +1430,19 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let summary = s(args, "summary")?;
             let expected = s(args, "expected_sha")?;
             let (backend, by) = author(st, g);
-            let report = projects::delivery::Report::from_args(args);
-            record_verdict(st, &reviewer, &mut t, passed, summary, expected, &backend, &by, &report).await
+            let mut report = projects::delivery::Report::from_args(args);
+            report.asked = projects::autopilot::report_refused(st, &reviewer.id, expected);
+            let said = record_verdict(st, &reviewer, &mut t, passed, summary, expected, &backend, &by, &report).await;
+            match &said {
+                Ok(_) => projects::autopilot::report_settled(st, &reviewer.id, expected),
+                // The reviewer is asked by this answer. If its turn ends without another one, its failure counts.
+                Err(e) if e.is::<projects::delivery::Incomplete>() => {
+                    let failure = (!passed).then(|| json!({"target": t.id, "summary": summary, "backend": backend, "by": by, "args": args}));
+                    projects::autopilot::refuse_report(st, &reviewer.id, expected, failure.as_ref())?;
+                }
+                Err(_) => {}
+            }
+            said
         }
         "settle_part" => {
             let t = worker_of(st, g, s(args, "id")?)?;
