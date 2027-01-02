@@ -443,9 +443,12 @@ pub(crate) async fn pulls(st: &AppState, repo: &str, state: &str, limit: usize) 
 }
 
 /// The claim protocol: labels `claimed` + `lane: <backend>`, assignee @me, and a CLAIM comment.
-pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
+/// `instead_of`: the lane of an earlier claim that this one takes the place of.
+#[allow(clippy::too_many_arguments)]
+pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str, instead_of: Option<&str>, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     let ch = IssueChange {
         add_labels: vec!["claimed".into(), lane_label(backend)],
+        remove_labels: instead_of.map(lane_label).into_iter().collect(),
         add_assignees: vec!["@me".into()],
         comment: Some(format!("CLAIM lane:{backend} branch:{branch} next:{}", one_line(next))),
         ..Default::default()
@@ -765,7 +768,7 @@ pub(crate) mod fake_gh_tests {
         let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
         let t = tempfile::tempdir().unwrap();
         let (st, log) = state_with_fake_gh(t.path());
-        claim(&st, "X/H", 5671, "claude", "claude/hw-5671-grip", "Fix the grip", || Ok(())).await.unwrap();
+        claim(&st, "X/H", 5671, "claude", "claude/hw-5671-grip", "Fix the grip", None, || Ok(())).await.unwrap();
         release(&st, "X/H", 5671, "claude", "Stopped halfway; branch claude/hw-5671-grip", || Ok(())).await.unwrap();
         let b = board::fetch(&st, "p1", "X/1").await.unwrap();
         board::set_status(&st, &b, "PVTI_a", "In Progress").await.unwrap();

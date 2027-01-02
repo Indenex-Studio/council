@@ -4,6 +4,9 @@
 //! was replaced before its turn, left an issue that looked taken with nothing behind it. Now the
 //! claim goes out once the worker has started, and is taken back when the worker is removed, or
 //! marked as not needed, without a pull request.
+//!
+//! An issue has one claim at a time. One that somebody else holds, or another worker that is still
+//! at it, stays as it is. When that worker goes first, its claim passes to the one that goes on.
 use super::{note, AppState, Sink, Thread};
 use crate::github;
 use crate::store::{now_ms, Item};
@@ -19,6 +22,8 @@ const FAILED: &str = "Couldn't claim issue #";
 const BY_USER: &str = "Released issue #";
 /// Unlike the user's release, this one ends when the worker starts again.
 const BY_COUNCIL: &str = "Council released issue #";
+/// Somebody else had it when the worker started. Looked at again at its next start.
+const LEFT: &str = "Somebody else has issue #";
 
 /// Goes with a thread that may be gone already, so it is kept apart from the thread.
 const LEAVING: &str = "issue-release";
@@ -43,7 +48,7 @@ struct Leaving {
 /// The newest of those notes.
 fn standing(st: &AppState, thread: &str) -> Result<Option<Item>> {
     Ok(st.store.items_of(thread, "system")?.into_iter().rev()
-        .find(|i| [CLAIMED, FAILED, BY_USER, BY_COUNCIL].iter().any(|p| i.text.starts_with(p))))
+        .find(|i| [CLAIMED, FAILED, BY_USER, BY_COUNCIL, LEFT].iter().any(|p| i.text.starts_with(p))))
 }
 
 fn says(at: &Option<Item>, what: &str) -> bool {
@@ -73,16 +78,72 @@ async fn claim(st: &Arc<AppState>, sink: &Sink, id: &str, issue: i64) -> Result<
     }
     let Some(repo) = st.store.project(&t.project_id)?.github_repo else { return Ok(()) };
     let branch = t.branch.as_deref().context("Missing branch")?;
-    let done = github::claim(st, &repo, issue, &t.backend, branch, &t.title, || st.store.check_worker_target(&t, Some(&repo))).await;
+    let now = match github::issue(st, &repo, issue).await {
+        Ok(now) => now,
+        // Nothing was written, so this isn't a claim that broke off.
+        Err(e) => {
+            note(st, sink, id, &format!("Council couldn't read issue #{issue} on GitHub, so it isn't claimed: {e:#}"));
+            return Ok(());
+        }
+    };
+    let marked = has(&now, "claimed");
+    match claimant(&now).filter(|_| marked) {
+        // An earlier claim arrived, and its answer was lost.
+        Some(holder) if holder == branch => {
+            note(st, sink, id, &claimed(issue, &t.backend));
+            return Ok(());
+        }
+        Some(holder) if !finished(st, &repo, issue, holder)? => return left(st, sink, id, &before, &format!("{LEFT}{issue} on GitHub: it is claimed for branch {holder}. Council left that as it is.")),
+        None if marked && !says(&before, FAILED) => return left(st, sink, id, &before, &format!("{LEFT}{issue} on GitHub: it is labelled as claimed. Council left that as it is.")),
+        _ => {}
+    }
+    let done = github::claim(st, &repo, issue, &t.backend, branch, &t.title, stale_lane(&now, &t.backend), || st.store.check_worker_target(&t, Some(&repo))).await;
     if done.is_err() && st.store.thread(id).is_err() {
         // Removed in the middle of it, which its removal couldn't know.
         return leave(st, &t, &repo, issue, "Its worker was removed.", true);
     }
     note(st, sink, id, &match done {
-        Ok(()) => format!("{CLAIMED}{issue} on GitHub (labels claimed and lane: {}, assigned to you, CLAIM comment).", t.backend),
+        Ok(()) => claimed(issue, &t.backend),
         Err(e) => format!("{FAILED}{issue} on GitHub: {e:#}"),
     });
     Ok(())
+}
+
+fn claimed(issue: i64, backend: &str) -> String {
+    format!("{CLAIMED}{issue} on GitHub (labels claimed and lane: {backend}, assigned to you, CLAIM comment).")
+}
+
+fn left(st: &AppState, sink: &Sink, id: &str, before: &Option<Item>, text: &str) -> Result<()> {
+    // Once, not at every start.
+    if before.as_ref().is_none_or(|i| i.text != text) {
+        note(st, sink, id, text);
+    }
+    Ok(())
+}
+
+fn has(issue: &github::Issue, label: &str) -> bool {
+    issue.labels.iter().any(|l| l.eq_ignore_ascii_case(label))
+}
+
+/// The lane of the claim that a new one takes the place of, if it is another one.
+fn stale_lane(issue: &github::Issue, backend: &str) -> Option<&'static str> {
+    ["claude", "codex"].into_iter().find(|other| *other != backend && has(issue, &github::lane_label(other)))
+}
+
+/// Council's workers on this issue, whichever project they belong to.
+fn workers_on(st: &AppState, repo: &str, issue: i64) -> Result<Vec<Thread>> {
+    Ok(st.store.threads(None)?.into_iter()
+        .filter(|t| t.kind == "worker" && t.issue == Some(issue))
+        .filter(|t| st.store.project(&t.project_id).is_ok_and(|p| p.github_repo.is_some_and(|r| r.eq_ignore_ascii_case(repo))))
+        .collect())
+}
+
+/// Whether the claim for this branch has outlived its worker: one of Council's that is done without
+/// a pull request, or whose release is still on its way. A branch Council doesn't know is somebody else's.
+fn finished(st: &AppState, repo: &str, issue: i64, branch: &str) -> Result<bool> {
+    let known = |t: &Thread| t.branch.as_deref() == Some(branch);
+    Ok(workers_on(st, repo, issue)?.iter().any(|t| known(t) && t.status == "done" && t.pr_url.is_none())
+        || leaving(st)?.iter().any(|(_, l, _)| l.branch == branch && l.issue == issue && l.repo.eq_ignore_ascii_case(repo)))
 }
 
 /// What [`released`] needs to know, read while the worker's record and checkout still exist.
@@ -159,7 +220,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
         if !leaving(st).is_ok_and(|l| l.iter().any(|(other, _, when)| *other == id && *when == at)) {
             continue;
         }
-        match take_back(st, &left).await {
+        match take_back(st, sink, &id, &left).await {
             Ok(done) => {
                 if done && st.store.thread(&id).is_ok() {
                     note(st, sink, &id, &format!("{BY_COUNCIL}{} on GitHub. {}", left.issue, left.why));
@@ -177,19 +238,48 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     }
 }
 
-/// Whether there was a claim of this worker to take back. Anybody else's stays.
-async fn take_back(st: &AppState, left: &Leaving) -> Result<bool> {
+/// Another worker that is at this issue, which the user hasn't released from it.
+fn successor(st: &AppState, gone: &str, left: &Leaving) -> Result<Option<Thread>> {
+    for t in workers_on(st, &left.repo, left.issue)? {
+        let at_it = t.id != gone && !matches!(t.status.as_str(), "done" | "queued") && t.branch.is_some();
+        if at_it && !says(&standing(st, &t.id)?, BY_USER) && !leaving(st)?.iter().any(|(id, ..)| *id == t.id) {
+            return Ok(Some(t));
+        }
+    }
+    Ok(None)
+}
+
+/// Release the issue, or pass its claim to the worker that goes on with it. False when this worker
+/// had no claim to take back: anybody else's stays.
+async fn take_back(st: &AppState, sink: &Sink, id: &str, left: &Leaving) -> Result<bool> {
     let issue = github::issue(st, &left.repo, left.issue).await?;
     if !issue.state.eq_ignore_ascii_case("open") {
         return Ok(false);
     }
-    let has = |label: &str| issue.labels.iter().any(|l| l.eq_ignore_ascii_case(label));
-    let own = match claimant(&issue) {
+    let next = successor(st, id, left)?;
+    let holder = claimant(&issue);
+    let passed = |next: &Thread| -> Result<()> {
+        if !says(&standing(st, &next.id)?, CLAIMED) {
+            note(st, sink, &next.id, &claimed(left.issue, &next.backend));
+        }
+        Ok(())
+    };
+    let own = match holder {
         Some(branch) => branch == left.branch,
-        None => left.partly && has("claimed") && has(&github::lane_label(&left.backend)),
+        None => left.partly && has(&issue, "claimed") && has(&issue, &github::lane_label(&left.backend)),
     };
     if !own {
+        // Passed on before, and the answer was lost.
+        if let Some(next) = next.filter(|n| holder.is_some() && n.branch.as_deref() == holder) {
+            passed(&next)?;
+        }
         return Ok(false);
+    }
+    if let Some(next) = next {
+        github::claim(st, &left.repo, left.issue, &next.backend, next.branch.as_deref().unwrap_or_default(), &next.title, stale_lane(&issue, &next.backend),
+            || st.store.check_worker_target(&next, Some(&left.repo))).await?;
+        passed(&next)?;
+        return Ok(true);
     }
     github::release(st, &left.repo, left.issue, &left.backend, &left.why, || github::enabled(st)).await?;
     Ok(true)

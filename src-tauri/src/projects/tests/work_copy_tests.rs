@@ -90,7 +90,7 @@ async fn unapproved_commits_are_copied_out_of_sight() {
 #[tokio::test]
 async fn work_is_not_copied_where_it_should_stay_here() {
     type Change = fn(&Here);
-    let cases: [(&str, Change, &str); 12] = [
+    let cases: [(&str, Change, &str); 13] = [
         ("public", |h| fs::write(h.d.path().join("visibility"), "public").unwrap(), "isn't a private repository"),
         ("internal", |h| fs::write(h.d.path().join("visibility"), "internal").unwrap(), "isn't a private repository"),
         ("asks first", |h| h.st.settings.write().unwrap().github_confirm_writes = true, ""),
@@ -118,6 +118,7 @@ async fn work_is_not_copied_where_it_should_stay_here() {
             git::git(&repo, &["reflog", "expire", "--expire=now", "--expire-unreachable=now", "refs/heads/main"]).unwrap();
             h.commit("work");
         }, "aren't on GitHub"),
+        ("base renamed", |h| { git::git(&h.d.path().join("repo"), &["branch", "-m", "main", "trunk"]).unwrap(); }, "aren't on GitHub"),
         ("other origin", |h| { git::git(&h.wt, &["remote", "set-url", "--push", "origin", "https://github.com/org/other.git"]).unwrap(); }, "differs from the approved"),
         ("read only", |h| { h.st.store.conn().execute("UPDATE threads SET profile='read_only' WHERE id=?1", [&h.t.id]).unwrap(); }, ""),
         ("done", |h| h.st.store.set_thread_status(&h.t.id, "done", None).unwrap(), ""),
@@ -145,4 +146,5 @@ async fn a_repository_made_public_gets_no_more_copies() {
     h.commit("more");
     h.pass().await;
     assert_eq!(h.refs(), copied);
+    assert_eq!((h.said(&format!("git push origin --delete {}", copied[0].0)), h.said("This worker's commits are only")), (1, 0));
 }

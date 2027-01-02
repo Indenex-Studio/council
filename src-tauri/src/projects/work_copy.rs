@@ -66,15 +66,17 @@ fn work(t: &Thread) -> Result<Work> {
     let branch = format!("refs/heads/{}", t.branch.as_deref().context("Missing branch")?);
     let Some(mut began) = lines(&["rev-list", "-g", &branch, "--"])?.pop().map(|first| vec![first]) else { return Ok(Work::OnLocalBase) };
     let base = format!("refs/heads/{}", t.base.as_deref().context("Missing base")?);
-    if !lines(&["for-each-ref", "--format=%(refname)", &base])?.is_empty() {
-        // All of them, for histories that were merged more than once.
-        began.extend(lines(&["merge-base", "--all", &base, &head])?);
-        // And wherever the base has been: the user may have taken commits off it since, which the
-        // worker had started from or merged.
-        let own: std::collections::HashSet<String> = lines(&["rev-list", &head, "--not", "--remotes=origin"])?.into_iter().collect();
-        if lines(&["rev-list", "-g", &base, "--"])?.iter().any(|tip| own.contains(tip)) {
-            return Ok(Work::OnLocalBase);
-        }
+    // It was there when the worker started. Renamed or deleted, it can't say any more what was the user's.
+    if lines(&["for-each-ref", "--format=%(refname)", &base])?.is_empty() {
+        return Ok(Work::OnLocalBase);
+    }
+    // All of them, for histories that were merged more than once.
+    began.extend(lines(&["merge-base", "--all", &base, &head])?);
+    // And wherever the base has been: the user may have taken commits off it since, which the
+    // worker had started from or merged.
+    let own: std::collections::HashSet<String> = lines(&["rev-list", &head, "--not", "--remotes=origin"])?.into_iter().collect();
+    if lines(&["rev-list", "-g", &base, "--"])?.iter().any(|tip| own.contains(tip)) {
+        return Ok(Work::OnLocalBase);
     }
     for start in began {
         if missing(&start)? > 0 {
@@ -127,7 +129,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
         let (head, commits) = match looked {
             Ok(Ok(Work::Here { head, commits })) => (head, commits),
             Ok(Ok(Work::OnLocalBase)) => {
-                explain(st, sink, &t, "base", &format!("it starts from commits on your own `{}` that aren't on GitHub, and a copy would publish those too. Push that branch, and Council makes the copy", t.base.as_deref().unwrap_or_default()));
+                explain(st, sink, &t, "base", &format!("it seems to contain commits from your own `{}` that aren't on GitHub, and a copy would publish those too. Once those are pushed, Council makes the copy", t.base.as_deref().unwrap_or_default()));
                 continue;
             }
             // A checkout that can't be read now (a rebase, say) is looked at again in the next pass.
@@ -150,7 +152,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
                 eprintln!("council: couldn't copy the work of thread {}: {e:#}", t.number);
                 if let Some(public) = e.downcast_ref::<NotPrivate>() {
                     explain(st, sink, &t, "public", &public.to_string());
-                } else if !autopilot::may_pass(&e) {
+                } else if !autopilot::may_pass(&e) || format!("{e:#}").contains("git push timed out") {
                     explain(st, sink, &t, "failed", &format!("{e:#}. Council tries again every half hour"));
                 }
             }
@@ -162,13 +164,21 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     }
 }
 
-/// Say once in the worker's thread why its commits are only on this computer.
+/// Say once in the worker's thread why its newest commits are only on this computer.
 fn explain(st: &AppState, sink: &Sink, t: &Thread, key: &str, why: &str) {
-    let step = format!("{WHY_NOT}{key}");
-    if autopilot::completed_at(st, &t.id, "", &step).is_none() {
-        autopilot::record(st, &t.id, "", &step);
-        super::note(st, sink, &t.id, &format!("This worker's commits are only on this computer. Council couldn't keep a copy on GitHub: {why}."));
+    let last = latest(st, &t.id).ok().flatten();
+    // Work that had no copy when this was first said may have got one since.
+    let step = format!("{WHY_NOT}{key}{}", if last.is_some() { ":newer" } else { "" });
+    if autopilot::completed_at(st, &t.id, "", &step).is_some() {
+        return;
     }
+    autopilot::record(st, &t.id, "", &step);
+    let text = match last {
+        None => format!("This worker's commits are only on this computer. Council couldn't keep a copy on GitHub: {why}."),
+        Some((sha, place)) if key == "public" => format!("Council stopped copying this worker's work to GitHub: {why} any more. Its earlier copy is still there, so others may be able to see that unapproved work: commit {sha} at `{place}`. To remove it: `git push origin --delete {place}`. Newer commits are only on this computer."),
+        Some((sha, _)) => format!("This worker's commits after {} are only on this computer. Council couldn't add them to the copy on GitHub: {why}.", &sha[..8.min(sha.len())]),
+    };
+    super::note(st, sink, &t.id, &text);
 }
 
 /// Copy `head` and return its address on GitHub.

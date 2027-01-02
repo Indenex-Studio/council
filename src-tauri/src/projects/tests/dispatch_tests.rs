@@ -1237,6 +1237,7 @@ async fn retarget_stops_issue_claim_and_release_at_each_write() {
                         &t.backend,
                         t.branch.as_deref().unwrap(),
                         "task",
+                        None,
                         || st.store.check_worker_target(&t, Some("org/demo")),
                     )
                     .await

@@ -126,7 +126,7 @@ pub struct Settings {
     /// Off by default; a saved choice (on or off) is kept as it is.
     pub github_confirm_writes: bool,
     /// Keep a copy of local workers' unapproved commits in the project's private GitHub repository
-    /// (see projects::work_copy).
+    /// (see projects::work_copy). Per computer: never backed up or synced (see backup::keep_local).
     pub copy_unapproved_work: bool,
     pub notifications: bool,
     /// Branch name pattern per backend. `{ticket}` and `{slug}` are filled in.
