@@ -44,7 +44,7 @@ export type ActivityState =
   | "unconfirmed"
   | "not_running";
 export type ActivityReason =
-  | "process_running" | "live_stream" | "asked_you"
+  | "process_running" | "live_stream" | "web_signs" | "asked_you"
   | "starting" | "process_unknown" | "process_gone" | "web_session" | "monitor_only" | "stream_stale"
   | "busy_at_last_attempt" | "stream_unknown" | "sources_disagree" | "offline" | "unknown_status"
   /** Council stopped only its own monitor. The Codex task may still run. */

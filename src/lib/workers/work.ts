@@ -3,6 +3,8 @@ import { isSavedHistory } from "../codexHistory";
 import { STAGE_LABEL } from "../dashboardLayout";
 import { workerStatus } from "../projects.svelte";
 import { isReviewer, reviewTitle } from "../reviewers";
+import { replyTime } from "../replyTime";
+import { lastSign, webSessionOf, whyStopped } from "../webSession";
 import type { WorkerIconName } from "./icons";
 
 // T615 may land independently. Use its public selector contract whenever bundled.
@@ -43,7 +45,7 @@ export function streamExpiry(t: Thread) {
 }
 
 export const categories = {
-  run: ["Running", "var(--ok)"], pending: ["Pending", "var(--accent)"],
+  run: ["Running", "var(--ok)"], pending: ["Starting", "var(--accent)"],
   unknown: ["Unknown", "var(--warn)"], hold: ["On hold", "var(--accent)"], blocked: ["Blocked", "var(--bad)"],
 } as const;
 type Category = keyof typeof categories;
@@ -57,6 +59,8 @@ export interface WorkItem {
   task?: DashTask; hold: string | null;
   /** Its launch was handed over and never confirmed. It no longer waits for dispatch, and isn't held either. */
   undelivered: boolean;
+  /** The Claude web session that works on it, to open it on claude.ai. */
+  webSession: string | null;
 }
 
 export const fresh = (d: OrchestrationDashboard, now: number) =>
@@ -96,9 +100,25 @@ function state(w: WorkItem, row: WorkerRow | undefined, proof: Evidence | undefi
   if (["working", "starting", "cloud_pending", "waiting_for_you"].includes(w.status) || t?.cloud_monitor?.passive && w.status === "idle") {
     if (!connected) return category("unknown", "No current update");
     if (w.status === "waiting_for_you") return status("Needs you", "warn", "var(--warn)", "Waiting for an answer");
-    if (w.status === "starting") return category("pending", "Starting");
-    if (w.status === "cloud_pending") return category("pending", "Web session unconfirmed");
+    if (w.status === "starting") return category("pending", w.cloud ? "Waiting for the cloud to take the task" : "Waiting for its first response");
     if (!t || t.status !== w.status) return category("unknown", "No current worker record");
+    if (w.status === "cloud_pending") {
+      const s = webSessionOf(t);
+      // Clock times, because this text isn't written again every minute.
+      const at = replyTime(s?.sign_at, new Date(now).toDateString())?.short;
+      const sign = s && at ? `${lastSign(s)} at ${at}` : "";
+      switch (s?.state) {
+        case "starting": return category("pending", "Waiting for its first check-in");
+        case "working": return category("run", sign);
+        case "asked": return status("Waiting", "time", "var(--warn)", "Asked a question" + (at ? ` at ${at}` : ""));
+        case "messaged": return status("Waiting", "time", "var(--muted)", "Hasn't read its last message yet");
+        case "quiet": return { ...category("unknown", sign ? `No sign since ${at}` : "No sign since it was started"), label: "Gone quiet" };
+        case "stopped": return status("Stopped", "warn", "var(--warn)", whyStopped(s));
+        case "finished": break;
+        default: return category("unknown", "Council can't see this web session");
+      }
+      return status(stage && stage !== "running" && stage !== "reviewing" ? STAGE_LABEL[stage] : "Turn finished", "done", "var(--muted)");
+    }
     if (w.cloud) {
       if (t.backend !== "codex") return category("unknown", "Cloud status unknown");
       const info = workerStatus(t, now);
@@ -106,7 +126,7 @@ function state(w: WorkItem, row: WorkerRow | undefined, proof: Evidence | undefi
       if (proof?.activity.reason === "stream_stale" || (streamExpiry(t) ?? Infinity) <= now) return category("unknown", "Stale · status unknown");
       if (info.label === "Live stream") return !proof || proof.activity.state === "running"
         ? category("run", "Live stream") : category("unknown", "Stream unconfirmed");
-      if (info.label === "Connecting") return category("pending", info.label);
+      if (info.label === "Connecting") return category("pending", "Connecting to Codex");
       if (t.cloud_monitor?.state === "completed") return status("Turn finished", "done", "var(--muted)");
       return category("unknown", t.cloud_monitor?.disconnected ? "Stream disconnected" : info.label);
     }
@@ -216,11 +236,12 @@ export function workItems(projectId: string, workers: WorkerRow[], dashboard: Or
       ...category("unknown", ""), id, number: source.number, title: reviewer ? reviewTitle(source.title) : source.title,
       role: reviewer ? "Reviewer" : "Worker", backend, device: device(t, source.cloud, backend, proof), cloud: source.cloud,
       status, conflict, archived: task?.archived ?? !!row?.archived, account: row?.account_name ?? null, branch: proof ? proof.branch : source.branch,
-      eventAt: proof ? time(proof.lastConfirmedEvent?.at) : last || null, activity: source.cloud && source.backend === "codex" ? (time(t?.cloud_monitor?.last_activity) ? t?.cloud_monitor?.activity ?? null : null) : source.last_activity,
+      eventAt: proof ? time(proof.lastConfirmedEvent?.at) : last || time(t && webSessionOf(t)?.sign_at), activity: t && webSessionOf(t) ? webSessionOf(t)!.check_in : source.cloud && source.backend === "codex" ? (time(t?.cloud_monitor?.last_activity) ? t?.cloud_monitor?.activity ?? null : null) : source.last_activity,
       updated: time(Math.max(t?.updated_at ?? 0, task?.updated_at ?? 0)),
       dependencies: proof ? proof.dependencies?.map(d => d.id) ?? null : task ? [...new Set(task.dependencies)] : null,
       reviewOf, blockers: [], cycle: false,
       task: stage && !unresolved ? task : undefined, hold, undelivered: own === "uncertain" && !hold,
+      webSession: t?.cloud && t.backend === "claude" && t.status === "cloud_pending" ? t.session_id : null,
       finished: !unresolved && (["done", "stopped"].includes(status) || stage && task?.stage === "finished" || !!t && t.status === status && isSavedHistory(t)),
     });
   }

@@ -21,7 +21,7 @@
 //! the message they answer, and the new session starts with a new number. Nor can it overwrite
 //! anything: nobody force-pushes, so the later push is refused until it has merged the earlier one.
 use super::{autopilot, claude_cloud, cloud, coordinator, note, web_turns, Sink};
-use crate::{backends::{Account, BackendKind}, github, orchestration::web_refusal, state::AppState, store::{now_ms, Store, Thread}};
+use crate::{backends::{Account, BackendKind}, github, orchestration::web_refusal, state::AppState, store::{now_ms, Store, Thread, WebSession}};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -48,6 +48,8 @@ const CHECKS_IN_MS: i64 = 7 * 24 * 60 * 60_000;
 /// A stopped session is asked this long after its report was read: by then its branch and check-ins
 /// were read again, with everything it pushed before it stopped.
 const STOPPED_MS: i64 = 60_000;
+/// What a session pushed just before its turn ended can be read one look (2 minutes) after that end.
+const LATE_SIGN_MS: i64 = 3 * 60_000;
 /// When Council looks once more for the status branches of finished work.
 #[cfg(not(test))]
 const CLEAN_AGAIN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -160,23 +162,26 @@ fn parse_end(message: &str, t: &Thread) -> Option<TurnEnd> {
     Some(TurnEnd { turn: turn.parse().ok()?, state: state.into(), uncommitted: message.lines().any(|l| l == "Uncommitted: yes") })
 }
 
-/// The end of the newest message's turn, and when Council first saw it. None while that turn runs,
-/// or when nothing reports it. An end from before the message says nothing.
-fn turn_end(store: &Store, thread: &str) -> Result<Option<(i64, TurnEnd)>> {
-    let row: Option<(i64, String)> = {
-        let c = store.conn();
-        autopilot::init(&c)?;
-        c.query_row(
-            "SELECT created_at,detail FROM autopilot_actions WHERE thread_id=?1 AND action='turn-end' AND completed=1 ORDER BY created_at DESC,rowid DESC LIMIT 1",
-            [thread], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?
-    };
-    // A message that never arrived doesn't count.
-    let (_, newest) = web_turns::latest(store, thread)?;
+/// The newest end of a turn, and when Council first saw it.
+fn newest_end(store: &Store, thread: &str) -> Result<Option<(i64, TurnEnd)>> {
+    let c = store.conn();
+    autopilot::init(&c)?;
+    let row: Option<(i64, String)> = c.query_row(
+        "SELECT created_at,detail FROM autopilot_actions WHERE thread_id=?1 AND action='turn-end' AND completed=1 ORDER BY created_at DESC,rowid DESC LIMIT 1",
+        [thread], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
     Ok(row.and_then(|(at, d)| {
         let v: Value = serde_json::from_str(&d).ok()?;
         Some((at, TurnEnd { turn: v["turn"].as_i64()?, state: v["state"].as_str()?.into(), uncommitted: v["uncommitted"].as_bool()? }))
-    }).filter(|(_, e)| e.turn >= newest))
+    }))
+}
+
+/// The end of the newest message's turn, and when Council first saw it. None while that turn runs,
+/// or when nothing reports it. An end from before the message says nothing.
+fn turn_end(store: &Store, thread: &str) -> Result<Option<(i64, TurnEnd)>> {
+    // A message that never arrived doesn't count.
+    let (_, newest) = web_turns::latest(store, thread)?;
+    Ok(newest_end(store, thread)?.filter(|(_, e)| e.turn >= newest))
 }
 
 /// Whether the session ended its turn for the newest message and only another message makes it go
@@ -313,13 +318,78 @@ pub(crate) fn summary(store: &Store, t: &Thread) -> Result<Value> {
     }))
 }
 
+/// Add what Council knows about its web session to a thread that a client reads.
+pub(crate) fn describe(store: &Store, t: &mut Thread) {
+    if claude_cloud::applies(t) && t.status == "cloud_pending" {
+        t.web_session = web_session(store, t, now_ms())
+            .map_err(|e| eprintln!("council: couldn't read the web session of thread {}: {e:#}", t.number)).ok();
+    }
+}
+
+pub(crate) fn web_session(store: &Store, t: &Thread, now: i64) -> Result<WebSession> {
+    let launched = session_since(store, t)?;
+    // What a replaced session showed says nothing about the one that has the work now.
+    let report = last_report(store, &t.id)?.filter(|(at, _)| *at > launched);
+    let pushed = pushed_at(store, &t.id)?.filter(|at| *at > launched);
+    let sign = pushed.max(report.as_ref().map(|(at, _)| *at));
+    let messaged = autopilot::last_message(store, &t.id)?.unwrap_or(0);
+    let recent = |at: i64| now - at < SILENT_MS;
+    let waiting = report.as_ref().is_some_and(|(at, r)| r.waiting && sign == Some(*at));
+    // A turn that ended stays ended until someone writes to the session, whoever that is. One that left
+    // something running goes on by itself.
+    let (_, newest) = web_turns::latest(store, &t.id)?;
+    let ended = newest_end(store, &t.id)?
+        .filter(|(at, e)| *at > launched && e.state != "background" && sign.is_none_or(|s| s <= at + LATE_SIGN_MS))
+        // A later message was already there when that turn ended, so the session went on with it.
+        .filter(|(at, e)| *at < messaged || e.turn >= newest)
+        // A check-in for a later message came after that end, however soon.
+        .filter(|(_, e)| report.as_ref().is_none_or(|(_, r)| r.turn <= e.turn));
+    // Its finish line can still be on its way.
+    let stopped = ended.as_ref().filter(|(at, e)| *at >= messaged && (e.state != "finished" || now - at >= STOPPED_MS));
+    // Its turn was over when it was last sent something. Until its next sign nothing shows that it went on.
+    // One that gets a message in the middle of its work just works on.
+    let resting = ended.as_ref().is_some_and(|(at, _)| *at < messaged)
+        || sign.is_some_and(|at| at < messaged) && (waiting || autopilot::head_marked(store, &t.id)?.is_some());
+    // Council's own question to a silent session doesn't make it less silent.
+    let nudged = event_at(store, &t.id, "nudged")?.is_some_and(|at| at >= messaged);
+    let state = if web_turns::finished(store, t)? {
+        "finished"
+    } else if waiting && sign >= Some(messaged) {
+        "asked"
+    } else if stopped.is_some() {
+        "stopped"
+    } else if given_up(store, t)? {
+        "quiet"
+    } else if resting && recent(messaged) && (!nudged || ended.is_some() || sign.is_some_and(recent)) {
+        "messaged"
+    } else if sign.is_some_and(recent) && !resting {
+        "working"
+    } else if sign.is_none() && recent(launched) {
+        "starting"
+    } else if sign.is_some() && recent(messaged) && !nudged {
+        "messaged"
+    } else {
+        // Council was closed, couldn't reach GitHub, or never followed this session: that is no silence.
+        let looked = event_at(store, &t.id, "read")?.max(event_at(store, &t.id, "heard")?);
+        if looked.is_some_and(|at| recent(at) || at - sign.unwrap_or(launched) >= SILENT_MS) { "quiet" } else { "unread" }
+    };
+    Ok(WebSession {
+        state,
+        sign_at: sign,
+        check_in_at: report.as_ref().map(|(at, _)| *at),
+        check_in: report.map(|(_, r)| r.text),
+        pushed_at: pushed,
+        ended: stopped.filter(|_| state == "stopped").map(|(_, e)| e.state.clone()),
+    })
+}
+
 fn replaced(store: &Store, thread: &str) -> Result<i64> {
     let c = store.conn();
     init(&c)?;
     Ok(c.query_row("SELECT count(*) FROM web_restarts WHERE thread_id=?1 AND outcome='started'", [thread], |r| r.get(0))?)
 }
 
-fn pushed_at(store: &Store, thread: &str) -> Result<Option<i64>> {
+pub(crate) fn pushed_at(store: &Store, thread: &str) -> Result<Option<i64>> {
     let c = store.conn();
     autopilot::init(&c)?;
     Ok(c.query_row("SELECT max(created_at) FROM autopilot_actions WHERE thread_id=?1 AND action='seen' AND completed=1", [thread], |r| r.get(0))?)
@@ -461,14 +531,17 @@ fn check_ins_arrive(store: &Store, t: &Thread) -> Result<bool> {
         params![t.project_id, now_ms() - CHECKS_IN_MS, t.profile == "read_only"], |r| r.get(0))?)
 }
 
+/// When the session that has the work now was launched.
+fn session_since(store: &Store, t: &Thread) -> Result<i64> {
+    let c = store.conn();
+    init(&c)?;
+    let restarted: Option<i64> = c.query_row("SELECT max(at) FROM web_restarts WHERE thread_id=?1 AND outcome<>'unsent'", [&t.id], |r| r.get(0))?;
+    Ok(restarted.or(t.started_at).unwrap_or(0))
+}
+
 /// Whether the session that has the work now ever pushed or checked in.
 fn ever_heard(store: &Store, t: &Thread) -> Result<bool> {
-    let since: Option<i64> = {
-        let c = store.conn();
-        init(&c)?;
-        c.query_row("SELECT max(at) FROM web_restarts WHERE thread_id=?1 AND outcome<>'unsent'", [&t.id], |r| r.get(0))?
-    };
-    let since = since.or(t.started_at).unwrap_or(0);
+    let since = session_since(store, t)?;
     Ok(pushed_at(store, &t.id)?.max(last_report(store, &t.id)?.map(|(at, _)| at)).is_some_and(|at| at > since))
 }
 

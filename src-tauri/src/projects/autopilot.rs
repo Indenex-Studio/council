@@ -868,10 +868,22 @@ pub(crate) fn web_session_active(store: &Store, t: &Thread) -> Result<bool> {
 /// stayed unchanged long enough (see the module docs). A correction sent at this head waits for
 /// the next push.
 async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Facts> {
-    let wait = || facts_at(st, t, false, String::new(), false, false);
     if t.status != "cloud_pending" || !(claude_poll_due(st, &t.id) || held_read_due(st, t)?) {
-        return wait();
+        return facts_at(st, t, false, String::new(), false, false);
     }
+    let facts = read_claude(st, sink, t).await;
+    looked_at(sink, t);
+    facts
+}
+
+/// Council just looked for signs of this web session. A push, and silence, leave no entry of their
+/// own in its conversation, so tell the clients to read its state again.
+fn looked_at(sink: &Sink, t: &Thread) {
+    super::worker::emit(sink, &t.id, "web_session", serde_json::json!({}));
+}
+
+async fn read_claude(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Facts> {
+    let wait = || facts_at(st, t, false, String::new(), false, false);
     let project = st.store.project(&t.project_id)?;
     let began = now_ms();
     let head = match super::claude_cloud::delivery(st, &project, t).await {
@@ -3719,6 +3731,7 @@ async fn web_reviewer(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str)
     if let Err(e) = web_reviewer_step(st, sink, r, target).await {
         eprintln!("council: cloud review by thread {} waits: {e:#}", r.number);
     }
+    looked_at(sink, r);
 }
 
 async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str) -> Result<()> {
