@@ -184,14 +184,21 @@ async fn git(st: &AppState, cwd: &Path, args: &[&str], auth: bool) -> Result<Str
     Ok(String::from_utf8_lossy(&git_bytes(st, cwd, args, auth).await?).into_owned())
 }
 async fn git_bytes(st: &AppState, cwd: &Path, args: &[&str], auth: bool) -> Result<Vec<u8>> {
+    git_from(st, cwd, args, auth, None).await
+}
+/// With `input`, or nothing, to read.
+async fn git_from(st: &AppState, cwd: &Path, args: &[&str], auth: bool, input: Option<fs::File>) -> Result<Vec<u8>> {
     let mut c = tokio::process::Command::new("git");
     c.arg("-C").arg(cwd);
+    if reads(args) {
+        c.args(NO_PACKING);
+    }
     if auth {
         c.args(["-c", "credential.helper=", "-c", &helper(st)?]);
     }
     c.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
+        .stdin(input.map_or_else(std::process::Stdio::null, Into::into))
         .kill_on_drop(true);
     let limit = if auth || args.first() == Some(&"add") { TRANSFER } else { Duration::from_secs(900) };
     let out = tokio::time::timeout(limit, c.output()).await.context("git took too long")??;
@@ -199,6 +206,49 @@ async fn git_bytes(st: &AppState, cwd: &Path, args: &[&str], auth: bool) -> Resu
         bail!("git {}: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(out.stdout)
+}
+
+/// Reading a backup never packs the clone: git would start that again and again, beside the download.
+const NO_PACKING: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+fn reads(args: &[&str]) -> bool {
+    args.contains(&"restore") || args.contains(&"--stdin")
+}
+
+/// The clone has no file contents until they are needed, and `git restore` asks GitHub for each one by
+/// itself: hours for a backup of 18,000 files. So: list what is missing, get it all at once (the way git
+/// does when it gets one), and only then write the files.
+const MISSING: [&str; 4] = ["rev-list", "--objects", "--no-walk", "--missing=print"];
+const GET: [&str; 7] = ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin"];
+fn missing(listed: &str) -> Result<Option<fs::File>> {
+    use std::io::{Seek, Write};
+    let ids: String = listed.lines().filter_map(|l| l.strip_prefix('?')).flat_map(|id| [id, "\n"]).collect();
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let mut f = tempfile::tempfile()?;
+    f.write_all(ids.as_bytes())?;
+    f.rewind()?;
+    Ok(Some(f))
+}
+
+/// Write the files of backup `commit` into `to` (not into the clone's own index or folder).
+async fn check_out(st: &AppState, d: &Path, commit: &str, to: &Path) -> Result<()> {
+    if let Some(ids) = missing(&git(st, d, &[&MISSING[..], &[commit]].concat(), false).await?)? {
+        git_from(st, d, &[&GET[..], &["origin"]].concat(), true, Some(ids)).await?;
+    }
+    let wt = format!("--work-tree={}", to.display());
+    git(st, d, &[&wt, "restore", "--source", commit, "--worktree", "--", ":/"], true).await?;
+    Ok(())
+}
+
+/// The same, before Council has started.
+fn check_out_blocking(d: &Path, helper: Option<&str>, commit: &str, to: &Path) -> Result<()> {
+    if let Some(ids) = missing(&git_blocking(d, None, &[&MISSING[..], &[commit]].concat(), 30)?)? {
+        git_blocking_from(d, helper, &[&GET[..], &["origin"]].concat(), 120, Some(ids))?;
+    }
+    let wt = format!("--work-tree={}", to.display());
+    git_blocking(d, helper, &[&wt, "restore", "--source", commit, "--worktree", "--", ":/"], 120)?;
+    Ok(())
 }
 
 fn url(repo: &str) -> String {
@@ -257,6 +307,35 @@ fn forget_history(git: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Clear what stopped downloads left in the clone. One that has grown out of hand (Council 0.12 and 0.13.0
+/// fetched a backup's files one by one, each into a pack of its own) starts afresh: it only holds what is
+/// on GitHub, and what isn't there yet the next backup makes again. Only while nothing else uses it.
+fn tidy_clone(d: &Path) -> Result<()> {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let git = d.join(".git");
+    let (mut packs, mut bytes) = (0, 0);
+    for e in fs::read_dir(git.join("objects/pack")).into_iter().flatten().flatten() {
+        let (name, Ok(m)) = (e.file_name(), e.metadata()) else { continue };
+        let name = name.to_string_lossy();
+        if (name.starts_with("tmp_") || name.starts_with(".tmp-")) && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|t| t > HOUR)) {
+            let _ = fs::remove_file(e.path());
+            continue;
+        }
+        packs += name.ends_with(".pack") as usize;
+        bytes += m.len();
+    }
+    if packs > MAX_PACKS || bytes > MAX_CLONE {
+        eprintln!("council: the local copy of the backups had grown to {packs} packs, {} MB; starting it afresh", bytes / 1_000_000);
+        forget_history(&git)?;
+        git_blocking(d, None, &["init", "-q", "-b", "main"], 30)?;
+        byte_for_byte(d)?;
+    }
+    Ok(())
+}
+/// git keeps about 50 by itself.
+const MAX_PACKS: usize = 1000;
+const MAX_CLONE: u64 = 20 * 1024 * 1024 * 1024;
+
 /// Files go in and come out byte for byte, whatever .gitattributes a project's files hold.
 fn byte_for_byte(d: &Path) -> Result<()> {
     fs::create_dir_all(d.join(".git/info"))?;
@@ -280,6 +359,7 @@ async fn ensure_clone(st: &AppState, repo: &str, ours: bool) -> Result<PathBuf> 
     };
     if ours {
         clear_locks(&d.join(".git"));
+        tokio::task::block_in_place(|| tidy_clone(&d))?;
     }
     if known != url(repo) {
         if !ours {
@@ -749,9 +829,10 @@ pub async fn prepare_restore(st: &AppState, commit: &str) -> Result<()> {
     let tmp = st.paths.data.join("restore-pending.tmp");
     let _ = fs::remove_dir_all(&tmp);
     crate::paths::private_dir(&tmp)?;
-    let wt = format!("--work-tree={}", tmp.display());
-    // Writes the backup's files into tmp only (not the clone's own index or folder).
-    git(st, &d, &[&wt, "restore", "--source", commit, "--worktree", "--", ":/"], true).await?;
+    if let Err(e) = check_out(st, &d, commit, &tmp).await {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
     let whole = tokio::task::block_in_place(|| archive::assemble(&tmp));
     if whole.is_err() || !tmp.join("council.db").exists() {
         let _ = fs::remove_dir_all(&tmp);
@@ -827,6 +908,8 @@ pub fn startup_settings(paths: &Paths) -> Settings {
         eprintln!("council: settings unreadable ({e}); using defaults");
         Settings::default()
     });
+    // A download that was stopped; the next one starts over.
+    let _ = fs::remove_dir_all(paths.data.join("restore-pending.tmp"));
     match drop_left_pull(paths).and_then(|_| apply_pending(paths)) {
         Ok(Some(kept)) => eprintln!("council: restored a backup; the previous data is in {}", kept.display()),
         Ok(None) => {
@@ -1111,23 +1194,38 @@ pub fn device_name(s: &Settings) -> String {
 
 /// Run git with a time limit, before the app (and its async runtime) has started.
 fn git_blocking(d: &Path, helper: Option<&str>, args: &[&str], secs: u64) -> Result<String> {
+    git_blocking_from(d, helper, args, secs, None)
+}
+fn git_blocking_from(d: &Path, helper: Option<&str>, args: &[&str], secs: u64, input: Option<fs::File>) -> Result<String> {
+    use std::io::{Read, Seek};
+    // Into files: nobody reads a pipe here while git runs, and a full one would stop it.
+    let (mut out, mut err) = (tempfile::tempfile()?, tempfile::tempfile()?);
+    let text = |f: &mut fs::File| -> Result<String> {
+        let mut b = vec![];
+        f.rewind()?;
+        f.read_to_end(&mut b)?;
+        Ok(String::from_utf8_lossy(&b).into_owned())
+    };
     let mut c = std::process::Command::new("git");
     c.arg("-C").arg(d);
+    if reads(args) {
+        c.args(NO_PACKING);
+    }
     if let Some(h) = helper {
         c.args(["-c", "credential.helper=", "-c", h]);
     }
-    let mut child = c.args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    let mut child = c.args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(input.map_or_else(std::process::Stdio::null, Into::into)).stdout(out.try_clone()?).stderr(err.try_clone()?).spawn()?;
     let until = std::time::Instant::now() + Duration::from_secs(secs);
     loop {
         if let Some(status) = child.try_wait()? {
-            let out = child.wait_with_output()?;
             if !status.success() {
-                bail!("git {}: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&out.stderr).trim());
+                bail!("git {}: {}", args.first().copied().unwrap_or(""), text(&mut err)?.trim());
             }
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            return text(&mut out);
         }
         if std::time::Instant::now() > until {
             let _ = child.kill();
+            let _ = child.wait();
             bail!("git {} took too long", args.first().copied().unwrap_or(""));
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1152,6 +1250,7 @@ pub fn sync_on_start(paths: &Paths, settings: &Settings) -> Result<()> {
         return Ok(());
     }
     clear_locks(&d.join(".git"));
+    tidy_clone(&d)?;
     byte_for_byte(&d)?;
     git_blocking(&d, helper.as_deref(), &["fetch", "-q", "--filter=blob:none", "origin", "main"], 8)?;
     let remote = git_blocking(&d, None, &["rev-parse", "origin/main"], 5)?.trim().to_string();
@@ -1176,8 +1275,7 @@ pub fn sync_on_start(paths: &Paths, settings: &Settings) -> Result<()> {
     let tmp = paths.data.join("restore-pending.tmp");
     let _ = fs::remove_dir_all(&tmp);
     crate::paths::private_dir(&tmp)?;
-    let wt = format!("--work-tree={}", tmp.display());
-    if let Err(e) = git_blocking(&d, helper.as_deref(), &[&wt, "restore", "--source", &remote, "--worktree", "--", ":/"], 120) {
+    if let Err(e) = check_out_blocking(&d, helper.as_deref(), &remote, &tmp) {
         // Too much to fetch while the window waits. Taking it from the banner has all the time it needs.
         let _ = fs::remove_dir_all(&tmp);
         s.conflict = Some(SyncConflict::new(remote, message, false, None, Contents::of_file(&paths.db()).ok()));
@@ -1287,7 +1385,15 @@ pub fn start(st: std::sync::Arc<AppState>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;
         let paths = st.paths.clone();
-        let _ = tokio::task::spawn_blocking(move || tidy_kept(&paths)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            tidy_kept(&paths);
+            if let Ok(_ours) = running().try_lock() {
+                if let Err(e) = tidy_clone(&repo_dir(&paths)) {
+                    eprintln!("council: could not tidy the local copy of the backups: {e:#}");
+                }
+            }
+        })
+        .await;
         loop {
             let s = st.settings();
             if s.backup_hours > 0 && !s.backup_repo.trim().is_empty() {
@@ -2010,6 +2116,89 @@ mod tests {
         set.backup_repo = "me/council-backup".into();
         sync_on_start(&p, &set).unwrap();
         assert!(load_state(&p).pulled.is_some());
+    }
+
+    fn packs(p: &Paths) -> usize {
+        fs::read_dir(repo_dir(p).join(".git/objects/pack")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".pack")).count()
+    }
+
+    /// A new computer gets a backup's files in one go, when the user restores it and at start-up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restore_downloads_everything_at_once() {
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let desk = computer(t.path(), "desktop", &bare, false, 5);
+        // More names than a pipe holds.
+        for i in 0..2000 {
+            put(&desk.paths.projects().join(format!("p/files/many/{i}")), format!("file {i}"));
+        }
+        let commit = backup_now(&desk).await.last_commit.unwrap();
+
+        let lap = computer(t.path(), "laptop", &bare, false, 0);
+        prepare_restore(&lap, &commit).await.unwrap();
+        assert!(packs(&lap.paths) <= 3, "{} downloads", packs(&lap.paths));
+        // Again, with everything here.
+        prepare_restore(&lap, &commit).await.unwrap();
+        apply_pending(&lap.paths).unwrap().unwrap();
+        assert_eq!(fs::read(lap.paths.projects().join("p/files/many/1999")).unwrap(), b"file 1999");
+
+        let third = computer(t.path(), "third", &bare, true, 0);
+        let (p, set) = (third.paths.clone(), third.settings());
+        drop(third);
+        save_state(&p, &BackupState { base: Some("aaaaaaaa".into()), ..Default::default() });
+        sync_on_start(&p, &set).unwrap();
+        assert!(packs(&p) <= 3, "{} downloads", packs(&p));
+        assert_eq!(fs::read(p.projects().join("p/files/many/1999")).unwrap(), b"file 1999");
+        assert_eq!(Contents::of_file(&p.db()).unwrap(), Contents::of(&desk.store.conn()).unwrap());
+    }
+
+    /// What the one-by-one downloads left is cleared by itself, and backups and restores go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overgrown_clone_starts_afresh() {
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let desk = computer(t.path(), "desktop", &bare, true, 5);
+        put(&desk.paths.projects().join("p/files/a"), "a");
+        let first = backup_now(&desk).await;
+        assert_eq!(first.last_error, None);
+        let pack = repo_dir(&desk.paths).join(".git/objects/pack");
+        fs::create_dir_all(&pack).unwrap();
+        let old = |name: &str| {
+            let f = fs::File::create(pack.join(name)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(7200)).unwrap();
+        };
+        // Left by a download that was stopped; and one under way.
+        old("tmp_pack_old");
+        old(".tmp-1-pack-old");
+        fs::write(pack.join("tmp_pack_new"), "").unwrap();
+        tidy_clone(&repo_dir(&desk.paths)).unwrap();
+        assert!(!pack.join("tmp_pack_old").exists() && !pack.join(".tmp-1-pack-old").exists() && pack.join("tmp_pack_new").exists());
+        assert!(!sh(&repo_dir(&desk.paths), &["rev-parse", "HEAD"]).is_empty(), "the rest stays");
+
+        for i in 0..=MAX_PACKS {
+            fs::write(pack.join(format!("pack-{i:040}.pack")), "").unwrap();
+        }
+        tidy_clone(&repo_dir(&desk.paths)).unwrap();
+        assert!(!pack.exists() || packs(&desk.paths) == 0);
+        let s = load_state(&desk.paths);
+        assert_eq!((s.base, s.last_commit, s.conflict), (first.base, first.last_commit.clone(), None), "what this computer knows stays");
+        put(&desk.paths.projects().join("p/files/b"), "b");
+        let s = backup_now(&desk).await;
+        assert_eq!((s.last_error, s.conflict), (None, None));
+        assert_eq!(sh(&bare, &["rev-list", "--count", "main"]), "2");
+        assert_eq!(sh(&bare, &["diff", "--name-only", "main~1", "main", "--", "data"]), "data/projects/p/files/b");
+        // At start-up as well.
+        for i in 0..=MAX_PACKS {
+            fs::write(pack.join(format!("pack-{i:040}.pack")), "").unwrap();
+        }
+        put(&desk.paths.data.join("restore-pending.tmp/x"), "");
+        let p = desk.paths.clone();
+        drop(desk);
+        startup_settings(&p);
+        assert!(packs(&p) <= 3 && !p.data.join("restore-pending.tmp").exists());
+        assert!(load_state(&p).conflict.is_none());
     }
 
     /// The first upload to an empty repository is refused: no try counts until the backup is there.
