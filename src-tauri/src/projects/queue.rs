@@ -2,7 +2,7 @@
 //! check. Never reconstruct a task, resume an old run or replay a cloud turn.
 use super::{coordinator, dispatch, overflow, queue_health::{Evidence, Pass}, worker, AppState, Sink, Thread};
 use crate::optimization::{admission, notices};
-use crate::orchestration::{review_host, review_outbox::Launch};
+use crate::orchestration::{review_host, review_outbox::Launch, web_refusal};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -72,6 +72,45 @@ pub(super) fn spent(st: &AppState, account: &str) -> bool {
         || !matches!(crate::orchestration::has_exhausted_window(&st.store, account), Ok(false))
 }
 
+/// Why a web session that waits here won't start on the account it was given.
+pub(super) const REFUSED: &str = "Claude refuses to open web sessions on its account. Council gives it to another account on the next pass, or ends it if none can take it";
+
+fn refused(st: &AppState, t: &Thread) -> bool {
+    t.cloud && t.backend == "claude" && t.session_id.is_none() && t.account_id.as_deref().is_some_and(|a| web_refusal::held(&st.store, a))
+}
+
+/// A web session that waited here while Claude refused its account leaves that account: a worker goes
+/// to another one. Anything else ends with the reason, and a review that Council started is given to
+/// another reviewer. Waiting would only ask Claude again, one launch per hold.
+fn leave_refused(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> anyhow::Result<Option<Thread>> {
+    let own = t.account_id.as_deref().unwrap_or_default();
+    let Err(why) = web_refusal::check(&st.store, own) else { return Ok(None) };
+    if t.profile != "read_only" && !dispatch::critical(&st.store, t)? {
+        let (project, all) = (st.store.project(&t.project_id)?, st.store.accounts()?);
+        let next = all.iter()
+            .filter(|a| a.id != own && a.kind == crate::backends::BackendKind::Claude && !crate::chats::nearly_out(st, &a.id) && !st.gate.is_closed(&a.id))
+            .filter(|a| crate::orchestration::launch(&st.store, &st.settings(), a, Some(&t.project_id), Some(&t.id), t.model.as_deref(), None).is_ok())
+            .min_by_key(|a| coordinator::set_aside(&project, &all, a));
+        if let Some(next) = next {
+            let moved = Thread { account_id: Some(next.id.clone()), ..t.clone() };
+            let facts = dispatch::facts(&st.store, &t.id)?;
+            if st.store.move_unsent_web(t, &next.id, |tx| admission::reassign_in(tx, &moved, &facts))? {
+                super::note(st, sink, &t.id, &format!("Claude refuses to open web sessions on {}, so Council starts this on {} instead.", st.store.account(own)?.name, next.name));
+                worker::emit(sink, &t.id, "status", json!({"status":"queued","generation":t.generation,"project_id":t.project_id,"account_id":next.id}));
+                return Ok(Some(st.store.thread(&t.id)?));
+            }
+            return Ok(None);
+        }
+    }
+    let msg = format!("Not started: {why:#}");
+    if st.store.fail_unsent_web(t, &msg)? {
+        super::reviewer_refused(st, sink, t);
+        super::status_changed(st, &t.id, "queued", "failed");
+        worker::emit(sink, &t.id, "status", json!({"status":"failed","error":msg,"generation":t.generation,"project_id":t.project_id}));
+    }
+    Ok(None)
+}
+
 /// Why every new local worker waits while others run.
 pub(super) const NO_SLOT: &str = "Every local worker slot on this computer is in use";
 
@@ -106,6 +145,9 @@ pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value
     }
     if let Some(until) = super::cloud_capacity::waits_until(st, t) {
         return because(&format!("Its last launch failed before anything was sent; it tries again in {} min", (until - crate::store::now_ms() + 59_999) / 60_000));
+    }
+    if refused(st, t) {
+        return because(REFUSED);
     }
     // A new Codex cloud task waits for room on its account (see cloud_capacity).
     if let Some(reason) = super::cloud_capacity::hold(st, t) {
@@ -237,6 +279,20 @@ async fn start_ready(st: &Arc<AppState>, sink: &Sink, heartbeat: bool, launch: &
                         Err(_) => continue,
                     }
                 }
+            }
+            // Nothing else holds it, so that a paused project or a sign-in that fixes it is waited for.
+            if refused(st, &t) && waiting_for(st, &t).is_some_and(|w| w["reason"] == REFUSED) {
+                let moved = match leave_refused(st, sink, &t) {
+                    Ok(moved) => moved,
+                    Err(e) => {
+                        eprintln!("council: thread {} stays queued on an account that Claude refuses: {e:#}", t.number);
+                        None
+                    }
+                };
+                let Some(moved) = moved else { continue };
+                let Ok(e) = admission::entry(&st.store, &moved.project_id, &moved.id) else { continue };
+                t = moved;
+                entry = e;
             }
             let selected = entry.as_ref();
             let mut record = |ready: Option<bool>| {

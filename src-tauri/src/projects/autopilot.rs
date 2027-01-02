@@ -302,6 +302,21 @@ pub(super) fn release(st: &AppState, thread: &str, sha: &str, action: &str) {
     );
 }
 
+/// Claude refuses the account of this reviewer, which never began. It gives its place back, so that
+/// another one takes the review and it counts neither as a try nor as a silent reviewer. Returns whose
+/// review it was, or None for anything that isn't one of Council's own reviewers on record.
+pub(super) fn give_place_back(st: &AppState, reviewer: &str) -> Result<Option<String>> {
+    let c = st.store.conn();
+    init(&c)?;
+    let place: Option<(String, String)> = c.query_row(
+        "SELECT thread_id,sha FROM autopilot_actions WHERE detail=?1 AND action LIKE 'review:%' LIMIT 1", [reviewer], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((target, sha)) = place else { return Ok(None) };
+    c.execute("UPDATE autopilot_actions SET action='refused:'||detail WHERE thread_id=?1 AND sha=?2 AND detail=?3 AND action LIKE 'review:%'", params![target, sha, reviewer])?;
+    // The next one is the tester then.
+    c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action=?4 AND detail=?3", params![target, sha, reviewer, split_review::STEP])?;
+    Ok(Some(target))
+}
+
 fn set_detail(st: &AppState, thread: &str, sha: &str, action: &str, detail: &str) {
     let _ = st.store.conn().execute(
         "UPDATE autopilot_actions SET detail=?4 WHERE thread_id=?1 AND sha=?2 AND action=?3",
@@ -1818,7 +1833,7 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
                 }
                 // Claude refuses this account, and it is skipped from now on. So the next one reviews at
                 // once, until none is left that could be refused.
-                if e.is::<crate::orchestration::web_refusal::Refused>() && crate::orchestration::web_refusal::held(&st.store, &account.id) {
+                if crate::orchestration::web_refusal::caused(&e) && crate::orchestration::web_refusal::held(&st.store, &account.id) {
                     // That reviewer never began: it is on record so that it isn't adopted.
                     if let Some(never) = orphan_reviewer(st, t, head)? {
                         let action = format!("refused:{never}");

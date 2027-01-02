@@ -1053,6 +1053,7 @@ async fn run_cloud_launch(st: &Arc<AppState>, sink: &Sink, claimed: CloudClaim) 
     let result = launch_cloud_queue(st.clone(), sink.clone(), &thread).await;
     if let Err(e) = &result {
         if cloud_capacity::try_later(st, sink, &thread, e).await { return Ok(()); }
+        if crate::orchestration::web_refusal::caused(e) { reviewer_refused(st, sink, &thread); }
         let msg = format!("Cloud launch failed: {e:#}");
         if st.store.fail_cloud_start(&thread, &msg)? {
             emit(sink,id,"status",json!({"status":"failed","error":msg,"generation":thread.generation,"project_id":thread.project_id}));
@@ -1063,6 +1064,16 @@ async fn run_cloud_launch(st: &Arc<AppState>, sink: &Sink, claimed: CloudClaim) 
         cloud_capacity::launched(st, id);
     }
     result
+}
+
+/// Claude refuses this thread's account. If it is a review that Council started, another reviewer
+/// takes over at once.
+pub(crate) fn reviewer_refused(st: &Arc<AppState>, sink: &Sink, t: &Thread) {
+    match autopilot::give_place_back(st, &t.id) {
+        Ok(Some(target)) => autopilot::spawn_advance(st.clone(), sink.clone(), target),
+        Ok(None) => {}
+        Err(e) => eprintln!("council: couldn't give the review of thread {} to another account: {e:#}", t.number),
+    }
 }
 
 async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread) -> Result<()> {
@@ -1087,7 +1098,9 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread) -> R
         crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
         let result = claude_cloud::create(&st, &project, thread, &account, &brief).await;
         if let Err(e) = &result {
-            claude_cloud::note_refusal(&st, &sink, thread, &account, e).await;
+            if claude_cloud::note_refusal(&st, &sink, thread, &account, e).await {
+                reviewer_refused(&st, &sink, thread);
+            }
         }
         // Nothing was asked of Claude yet and the cause can pass: `run_cloud_launch` decides.
         if result.as_ref().is_err_and(|e| autopilot::may_pass(e) || pause::caused(e) || crate::account_gate::caused(e)) && st.store.cloud_unsent(&thread.id)? {

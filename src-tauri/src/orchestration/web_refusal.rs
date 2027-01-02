@@ -105,7 +105,12 @@ pub(crate) fn held(store: &Store, account: &str) -> bool {
     }).is_some()
 }
 
-pub(super) fn check(store: &Store, account: &str) -> Result<()> {
+/// Whether `e` says that Claude refuses the account, now or a while ago. Nothing was started.
+pub(crate) fn caused(e: &anyhow::Error) -> bool {
+    e.is::<Refused>() || e.is::<Held>()
+}
+
+pub(crate) fn check(store: &Store, account: &str) -> Result<()> {
     let Some(until) = until(store, account)? else { return Ok(()) };
     let name = store.account(account)?.name;
     let minutes = (until - now_ms() + 59_999) / 60_000;
