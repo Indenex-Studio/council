@@ -34,8 +34,8 @@
     <div class="looks" data-pictures>
       {#each looks as l, i (l.name)}
         <section class="look" aria-label={l.name}>
-          <div class="shots">{#each l.images as v, n (v)}<SharedMedia id={v} caption={l.name} size={n ? 84 : 300} />{/each}</div>
-          <div class="name">{l.name}{#if d.recommended === i}<span class="rec"> · recommended</span>{/if}</div>
+          <div class="shots">{#each l.images as v, n (v)}<SharedMedia id={v} caption={l.name} size={n ? 84 : 340} />{/each}</div>
+          <div class="name">{l.name}{#if d.recommended === i}{" "}<span class="rec">· recommended</span>{/if}</div>
           {#if l.note}<div class="small muted">{l.note}</div>{/if}
           {#if !d.answer}<button class:primary={d.recommended === i} disabled={busy || held} aria-label={`Pick ${l.name}`} onclick={() => pick(l.name)}>{other.trim() ? "Pick with your change" : "Pick this one"}</button>{/if}
         </section>
@@ -85,7 +85,9 @@
   .look { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
   .look > button { margin-top: auto; }
   .shots { display: flex; flex-wrap: wrap; gap: 5px; }
-  .shots :global(.thumb) { max-width: 100%; }
+  /* The whole picture, however narrow the card is: the user judges by it. */
+  .shots > :global(.thumb:first-child) { width: 100%; height: auto; aspect-ratio: 16 / 10; }
+  .shots > :global(.thumb:first-child img) { object-fit: contain; }
   .name { font-weight: 600; overflow-wrap: anywhere; }
   .said { white-space: pre-wrap; }
   .imgs { display: flex; flex-wrap: wrap; gap: 6px; }

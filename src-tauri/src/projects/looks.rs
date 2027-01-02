@@ -121,7 +121,7 @@ pub(crate) fn request(st: &AppState, project: &str, args: &Value) -> Result<Opti
 }
 
 /// Refuse a quote that the user never wrote: a summary is how a request gets narrowed.
-fn quoted(store: &Store, project: &str, words: &[String]) -> Result<()> {
+pub(crate) fn quoted(store: &Store, project: &str, words: &[String]) -> Result<()> {
     ensure!(words.len() <= 10 && words.iter().all(|w| w.chars().count() <= 8_000), "user_words takes at most 10 quotes of 8,000 characters");
     let plain = |s: &str| s.replace(['“', '”'], "\"").replace(['‘', '’'], "'").split_whitespace().collect::<Vec<_>>().join(" ");
     let mut left: Vec<(usize, String)> = words.iter().enumerate().map(|(i, w)| (i, plain(w))).collect();
@@ -144,7 +144,7 @@ fn quoted(store: &Store, project: &str, words: &[String]) -> Result<()> {
             return Ok(());
         }
     }
-    bail!("Nothing was started: the user never wrote {:?}. Copy their message into user_words exactly, without summing it up", words[left[0].0].chars().take(200).collect::<String>())
+    bail!("Nothing was done: the user never wrote {:?}. Copy their message into user_words exactly, without summing it up", words[left[0].0].chars().take(200).collect::<String>())
 }
 
 /// Recorded with the thread, before anything starts. `asked` comes from [`request`]. A worker that the

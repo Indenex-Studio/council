@@ -7,7 +7,8 @@ the request in a special way.
 1. **The user's own words.** `spawn_worker` needs `visual` for work like this, and `user_words` with it: the user's
    messages, word for word. Council looks them up and refuses a quote the user never wrote. The worker and its reviewer
    get them, and the worker may replace the old approach. When the task sounds like it is about looks and nobody said
-   whether it is, nothing starts until the coordinator does.
+   whether it is, nothing starts until the coordinator does. A request that the assistant passes on carries them too, with the
+   same check, because the coordinator can't read the assistant's chat.
 2. **A few looks.** The worker finds the fault, then makes at least three really different looks in a quick demo under
    `.council/looks/`, apart from the real project. Council refuses to ask the user while the branch changes anything else.
    Each look needs a still picture, and may have a video too.

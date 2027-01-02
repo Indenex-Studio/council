@@ -172,6 +172,20 @@ async fn an_idle_coordinator_gets_a_request_at_once() {
 }
 
 #[tokio::test]
+async fn a_request_carries_the_users_own_words_and_no_others() {
+    let f = fixture();
+    let (c, _rx) = f.live("Game", "working").await;
+    let mine = f.st.store.seat_thread(ID, "coordinator").unwrap().unwrap();
+    f.says(&mine, "user", "The rain is all white streaks. Make it softer");
+    let ask = |words: &str| json!({"project": "Game", "text": "Improve the rain", "user_words": [words]});
+    let e = f.call("message_coordinator", ask("Please restyle the rain")).await.unwrap_err().to_string();
+    assert!(e.contains("never wrote"), "{e}");
+    f.call("message_coordinator", ask("The rain is all white streaks.")).await.unwrap();
+    let taken = coordinator::take_for_tool(&f.st, &f.st.sink(), &c.id).unwrap();
+    assert!(taken.contains("own words:\n\"The rain is all white streaks.\"") && !taken.contains("restyle"), "{taken}");
+}
+
+#[tokio::test]
 async fn a_busy_coordinator_gets_it_with_its_next_tool_result() {
     let f = fixture();
     let (c, mut rx) = f.live("Game", "working").await;
