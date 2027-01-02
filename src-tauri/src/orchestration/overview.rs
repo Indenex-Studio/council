@@ -116,7 +116,8 @@ pub struct Account {
     pub usage_read_at: Option<i64>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// What a worker is doing now, as far as Council knows.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Now {
     Running,
     NeedsYou,
@@ -125,6 +126,7 @@ pub(crate) enum Now {
     Over,
 }
 
+/// For a Claude web session, `web_watch::web_session` says more: when it last gave a sign, and what it said.
 pub(crate) fn now_of(st: &AppState, t: &Thread, now: i64) -> Now {
     match t.status.as_str() {
         "queued" => Now::Queued,
