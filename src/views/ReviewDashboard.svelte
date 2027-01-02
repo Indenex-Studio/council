@@ -194,7 +194,7 @@
             <strong class:bad={reviewFailed}>{reviewFailed ? "Failed" : e.passed && !outdated ? "Recorded pass" : "Unconfirmed"}</strong>
           </div>
           <div>Visual sign-off
-            <strong class:wait={e.pending.length > 0}>{e.pending.length ? "Pending" : e.signoff?.status === "changes" ? "Changes requested" : "Unconfirmed"}</strong>
+            <strong class:wait={e.pending.length > 0}>{e.pending.length ? "Waiting for you" : e.signoff?.status === "changes" ? "Changes requested" : "Unconfirmed"}</strong>
           </div>
         </div>
         {#if !task}<p class="meta">Dependency details unavailable.</p>{/if}

@@ -114,7 +114,10 @@ function recent(minutes: number): Recent {
       completed: c.lane === "done" ? { at: c.updated_at, why: c.reason } : null,
       pushed: pr ? { at: c.updated_at, times: 1 + (c.number ?? 0) % 3, merged: c.lane === "done" ? Number(pr.split("/").at(-1)) : null } : null };
   }).sort((a, b) => b.at - a.at);
-  return { since, until, items, problem: null };
+  const unfinished = [["Tune how long the float stays down", 498, 6], ["Cloud recovery test", 503, 9]].map(([title, n, days]) => ({
+    card: null, thread: "t" + n, number: null, title: String(title), at: until - Number(days) * 1440 * min,
+    worked: { at: until - Number(days) * 1440 * min, workers: [Number(n)], said: "Running the long test again." }, completed: null, pushed: null }));
+  return { since, until, items, unfinished, problem: null };
 }
 const SUMMARY = `Fishing works for the first time: the float dips and the line can break. One question about the herons waits for you.
 

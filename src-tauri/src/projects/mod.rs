@@ -2079,7 +2079,8 @@ pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, kno
     if message_ids.is_some_and(|ids| ids.len() > 16) {
         bail!("Too many assistant messages requested");
     }
-    let thread = st.store.thread(thread_id)?;
+    let mut thread = st.store.thread(thread_id)?;
+    web_watch::describe(&st.store, &mut thread);
     // A positive limit requests the fast timeline. Zero asks for Git metadata only.
     let revision = serde_json::to_string(&(thread_id, &thread.session_id, limit, st.store.thread_revision(thread_id)?))?;
     let unchanged = message_ids.is_none() && known == Some(revision.as_str());
@@ -2165,7 +2166,8 @@ pub struct WorkerRow {
 pub async fn workers(st: &AppState) -> Result<Vec<WorkerRow>> {
     let projects = st.store.projects()?;
     let accounts = st.store.accounts()?;
-    let threads = st.store.threads(None)?;
+    let mut threads = st.store.threads(None)?;
+    threads.iter_mut().for_each(|t| web_watch::describe(&st.store, t));
     let archived = crate::orchestration::archive::archived(&st.store.conn(), None)?;
     let mut review_of = st.store.review_targets()?;
     let running = st.workers.lock().await;

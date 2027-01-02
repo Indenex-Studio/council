@@ -52,6 +52,8 @@ pub struct Recent {
     pub since: i64,
     pub until: i64,
     pub items: Vec<Item>,
+    /// Work that was started, isn't finished and had nothing happen in this time, however long ago that was.
+    pub unfinished: Vec<Item>,
     /// What GitHub couldn't say, in words for the person. The rest still holds.
     pub problem: Option<String>,
 }
@@ -233,6 +235,31 @@ pub async fn get(st: &AppState, project: &str, minutes: i64) -> Result<Recent> {
         items.entry(c.id.clone()).or_insert_with(|| of_card(c)).completed = Some(Completed { at: *at, why: "Its issue was closed on GitHub".into() });
     }
 
+    let archived = crate::orchestration::archive::archived(&st.store.conn(), Some(project))?;
+    let mut unfinished: HashMap<String, Item> = HashMap::new();
+    for t in &threads {
+        if matches!(t.status.as_str(), "done" | "queued") || archived.contains(&t.id) || targets.contains_key(&t.id) || t.codex_history_only() {
+            continue;
+        }
+        let Some((key, blank)) = place(&t.id) else { continue };
+        if items.contains_key(&key) || plan.cards.iter().any(|c| c.id == key && c.lane == Some(lanes::DONE)) {
+            continue;
+        }
+        let (at, said) = worked(st, t, 0)?.unwrap_or_default();
+        let pushed = crate::projects::web_watch::pushed_at(&st.store, &t.id)?.unwrap_or(0);
+        let at = at.max(pushed).max(t.started_at.unwrap_or(0));
+        let item = unfinished.entry(key).or_insert(blank);
+        let w = item.worked.get_or_insert(Worked { at: 0, workers: vec![], said: String::new() });
+        if at >= w.at {
+            (w.at, w.said) = (at, said);
+        }
+        w.workers.push(t.number);
+        item.at = w.at;
+    }
+    // One that was only just launched has done nothing yet, and isn't quiet either.
+    let mut unfinished: Vec<Item> = unfinished.into_values().filter(|i| i.at < since).collect();
+    unfinished.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.title.cmp(&b.title)));
+
     let mut items: Vec<Item> = items.into_values().collect();
     for i in &mut items {
         i.at = [i.worked.as_ref().map(|w| w.at), i.completed.as_ref().map(|c| c.at), i.pushed.as_ref().map(|p| p.at)].into_iter().flatten().max().unwrap_or(0);
@@ -241,7 +268,7 @@ pub async fn get(st: &AppState, project: &str, minutes: i64) -> Result<Recent> {
         }
     }
     items.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.title.cmp(&b.title)));
-    Ok(Recent { since, until, items, problem })
+    Ok(Recent { since, until, items, unfinished, problem })
 }
 
 fn of_card(c: &PlanCard) -> Item {
