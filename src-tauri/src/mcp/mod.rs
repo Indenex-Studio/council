@@ -28,6 +28,8 @@ pub enum Owner {
     Lead,
     /// The Council assistant, which reads every project (`assistant`).
     Assistant,
+    /// The coordinator's regular check, a short session of its own (`projects::rounds`).
+    Check,
 }
 
 #[derive(Debug, Clone)]
@@ -49,13 +51,18 @@ impl Grants {
     pub fn get(&self, token: &str) -> Option<Grant> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).get(token).cloned()
     }
+    /// Revoke one session's token.
+    pub fn revoke(&self, token: &str) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(token);
+    }
     #[cfg(test)]
     pub fn has_thread(&self, id: &str) -> bool {
         self.0.lock().unwrap().values().any(|g| g.thread_id == id)
     }
     /// Revoke every token of a session that ended.
+    /// A regular check acts in the coordinator's name, but doesn't end with its process.
     pub fn revoke_thread(&self, thread_id: &str) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, g| g.thread_id != thread_id);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, g| g.thread_id != thread_id || g.owner == Owner::Check);
     }
 }
 

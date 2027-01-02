@@ -2797,6 +2797,13 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
     sent
 }
 
+/// Is this push news? Once for each commit, also after a restart.
+pub(super) fn announce(store: &Store, thread: &str, sha: &str) -> Result<bool> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.execute("INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'announced',?3,1)", params![thread, sha, now_ms()])? > 0)
+}
+
 /// Record a step together with its notes for the thread and the coordinator, in one transaction: an
 /// exit at any point leaves either all of them or none, so nothing is ever said twice or lost.
 /// False when the step was recorded before. The coordinator takes its note when its turn ends or

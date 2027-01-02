@@ -58,7 +58,12 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         // Project group chat: read the repo, nothing else, never asks.
         a.extend(["--tools".into(), "Read,Grep,Glob".into(), "--allowedTools".into(), "Read,Grep,Glob".into(), "--permission-prompts".into(), "none".into()]);
     } else if spec.role == Role::ChatSeat {
-        a.extend(["--tools".into(), String::new(), "--permission-prompts".into(), "none".into()]);
+        a.extend(["--tools".into(), String::new()]);
+        // A seat of Council's own that acts only through its tools.
+        if spec.mcp.is_some() {
+            a.extend(["--allowedTools".into(), "mcp__council__*".into()]);
+        }
+        a.extend(["--permission-prompts".into(), "none".into()]);
     } else {
         let (mut tools, mut allowed, mut denied) = rules(spec);
         // Web pages: only the allowed websites go through without asking; any other site asks the user.
@@ -104,8 +109,10 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     for d in &spec.extra_dirs {
         a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
     }
-    if spec.role != Role::ChatSeat && (spec.mcp.is_some() || !spec.mcp_servers.is_empty()) {
-        a.extend(["--mcp-config".into(), mcp_config_json(spec.mcp.as_ref(), &spec.mcp_servers)]);
+    // Chat seats never get the user's own servers.
+    let servers: &[_] = if spec.role == Role::ChatSeat { &[] } else { &spec.mcp_servers };
+    if spec.mcp.is_some() || !servers.is_empty() {
+        a.extend(["--mcp-config".into(), mcp_config_json(spec.mcp.as_ref(), servers)]);
     }
     if let Some(s) = &spec.system_append {
         a.extend(["--append-system-prompt".into(), s.clone()]);
@@ -375,6 +382,18 @@ mod tests {
         assert_eq!(after(&a, "--permission-prompts"), Some("none"));
         assert_eq!(after(&a, "--setting-sources"), Some(""));
         assert!(!a.iter().any(|x| x.contains("Bash") || x.contains("Edit") || x == "--mcp-config"));
+    }
+
+    /// A check of Council's own acts only through Council's tools, never the user's servers.
+    #[test]
+    fn a_chat_seat_with_council_tools_has_no_others() {
+        let mut s = spec(BackendKind::Claude, None, Role::ChatSeat, PermissionProfile::ReadOnly);
+        s.mcp = Some(McpLaunch { command: "/bin/council".into(), args: vec!["mcp".into()], env: vec![] });
+        let a = args(&plan(&s));
+        assert_eq!(after(&a, "--tools"), Some(""));
+        assert_eq!(after(&a, "--allowedTools"), Some("mcp__council__*"));
+        assert!(a.contains(&"--strict-mcp-config".to_string()));
+        assert!(after(&a, "--mcp-config").unwrap().contains("/bin/council"));
     }
 
     #[test]

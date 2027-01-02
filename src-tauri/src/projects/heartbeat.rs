@@ -47,6 +47,8 @@ pub fn start(st: Arc<AppState>) {
             tokio::spawn(async move {
                 steps::run(&watched, &told, "stall".into(), PART, |st, sink| Box::pin(async move { super::stall::check(&st, &sink, crate::store::now_ms()).await })).await;
             });
+            // So is the coordinator's look at all work.
+            super::rounds::tick(&st, &sink, crate::store::now_ms()).await;
             let Ok(running) = busy.clone().try_lock_owned() else {
                 deliver_due(&st, &sink, crate::store::now_ms()).await;
                 continue;
@@ -211,7 +213,7 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
             for (t, _) in &workers {
                 if s.github_enabled && t.status == "cloud_pending" && super::claude_cloud::applies(t) {
                     if let Ok(Some(head)) = super::claude_cloud::delivery(st, &p, t).await {
-                        if first_time(&t.id, &head) {
+                        if super::autopilot::announce(&st.store, &t.id, &head).unwrap_or(false) {
                             let text = format!("[Council] Claude web thread {} pushed {} at {head}. {}", t.number, t.branch.as_deref().unwrap_or_default(), super::autopilot::claude_push_note(st));
                             super::note(st, sink, &t.id, &text);
                             // Only news. A lead's workers don't wake the coordinator for it.

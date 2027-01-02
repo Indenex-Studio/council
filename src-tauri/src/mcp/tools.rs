@@ -24,6 +24,9 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner == Owner::Assistant {
         return crate::assistant::list();
     }
+    if owner == Owner::Check {
+        return projects::rounds::list();
+    }
     let id = json!({"type": "string", "description": "Worker thread id, or its number (e.g. \"3\")"});
     let mut t = vec![];
     if owner == Owner::Coordinator {
@@ -472,7 +475,7 @@ fn s<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
 
 /// A worker of the caller's project, by id or number.
 pub(super) fn worker_of(st: &AppState, g: &Grant, id: &str) -> Result<Thread> {
-    let t = match id.trim().trim_start_matches('#').parse::<i64>() {
+    let t = match id.trim().trim_start_matches(['#', 'T', 't']).parse::<i64>() {
         Ok(n) => st.store.threads(Some(&g.project_id))?.into_iter().find(|t| t.number == n && t.kind == "worker"),
         Err(_) => st.store.thread(id).ok(),
     };
@@ -646,6 +649,22 @@ pub(crate) fn spawn_failed(e: anyhow::Error, left_behind: bool) -> anyhow::Error
 }
 
 pub fn call<'a>(st: &'a Arc<AppState>, g: &'a Grant, name: &'a str, args: &'a Value) -> projects::Boxed<'a, Result<String>> {
+    if g.owner == Owner::Check {
+        return Box::pin(projects::rounds::call(st, g, name, args));
+    }
+    // The chat and its regular check don't start workers at the same time, and each sees what the other started.
+    if g.owner == Owner::Coordinator && name == "spawn_worker" {
+        return Box::pin(async move {
+            let _one = projects::rounds::chat_starts(&g.project_id).await;
+            projects::rounds::may_start(st, &g.project_id)?;
+            call_as(st, g, name, args).await
+        });
+    }
+    call_as(st, g, name, args)
+}
+
+/// For the regular check, which has made sure of that itself.
+pub(crate) fn call_as<'a>(st: &'a Arc<AppState>, g: &'a Grant, name: &'a str, args: &'a Value) -> projects::Boxed<'a, Result<String>> {
     Box::pin(call_now(st, g, name, args))
 }
 
@@ -1131,6 +1150,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 return Ok(format!("Released the files of thread {}. Council had already lost its Codex task, which may still be running. Check its branch before another worker continues.", t.number));
             }
             projects::stop(st, &t.id).await?;
+            projects::rounds::stopping(&st.store, &t.id, "coordinator");
             if t.cloud && t.backend == "codex" {
                 return Ok(format!("Requested local monitor stop for thread {}. Its files are released. Council can't stop the task itself: it may finish its turn and push to its own branch.", t.number));
             }

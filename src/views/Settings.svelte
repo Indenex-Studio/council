@@ -311,10 +311,10 @@
     <div class="grid">
       <label for="mw">Workers at once</label>
       <input id="mw" type="number" min="1" max="64" bind:value={draft.max_workers} class="narrow" />
-      <label for="hb">Check on workers every</label>
+      <label for="hb">Check on all work every</label>
       <div class="col">
         <div class="row small wrap"><input id="hb" type="number" min="0" max="1440" bind:value={draft.heartbeat_minutes} class="narrow" /> minutes (0 = off) · stalled after <input type="number" min="5" max="1440" bind:value={draft.stall_minutes} class="narrow" aria-label="Stalled after, in minutes" /> minutes without progress</div>
-        {@render more("Council itself looks for stalled workers, work that isn't on GitHub, and follow-ups the coordinator scheduled, and wakes the coordinator only when there's something to act on.")}
+        {@render more("The coordinator looks over the phases, cards, workers and your latest messages in a short session of its own, and starts or restarts what should be moving. It uses a little of an account's usage, and is skipped when nothing changed and all work is moving. Council itself looks for stalled workers and work that isn't on GitHub.")}
       </div>
     </div>
     {@render toggle("resume_after_restart", "Resume workers after a restart", "Otherwise they wait for you to press Resume.")}

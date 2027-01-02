@@ -254,7 +254,7 @@ async fn codex_cloud_worker_is_reviewed_corrected_and_completed() {
 
 /// A delivered Claude cloud worker with handoffs and cloud first on, a Codex account to review it
 /// in the cloud through the fake launcher, and a pushed head on the fake GitHub.
-pub(super) async fn claude_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread) {
+pub(in crate::projects) async fn claude_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread) {
     let (d, mut st, sink, t) = delivered_cloud_fixture(BackendKind::Claude).await;
     Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
     let p = st.store.project(&t.project_id).unwrap();
