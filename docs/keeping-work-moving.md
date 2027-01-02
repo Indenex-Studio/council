@@ -19,6 +19,7 @@ because nothing but running workers was ever looked at, and the long chat had lo
 - **Facts from Council, judgment from the model.** Council builds a page of a few KB from its records: room for
   workers, the plan's phases and steps, cards, workers, the user's latest messages, the project's rules. What to
   start, how many and what can go side by side is up to the session. No rule in the code fills slots.
+  An account on which Claude refuses new web sessions (see [cloud-first.md](cloud-first.md)) is no room for cloud work, and the page says so.
 - **Every item needs an outcome.** `settle_items` takes one for each item and checks it against the real state: a
   started worker has to exist and move, a wait for a worker or card holds only while somebody
   is on that, a hold needs the user's own words. Any other reason to wait is taken as given, but judged again soon. What is

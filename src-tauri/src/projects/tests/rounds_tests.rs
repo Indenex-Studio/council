@@ -311,3 +311,20 @@ fn phases_are_told_from_other_parts() {
 mod replay;
 #[path = "rounds_review.rs"]
 mod review;
+
+/// Claude refuses web sessions on the only Claude account: that is no room for cloud work, and the page says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_that_claude_refuses_is_no_room() {
+    let w = world().await;
+    let account = w.web.account_id.clone().unwrap();
+    w.st.settings.write().unwrap().max_workers = 0;
+    w.st.settings.write().unwrap().cloud_first = true;
+    w.st.store.conn().execute("DELETE FROM accounts WHERE id<>?1", [&account]).unwrap();
+    let seen = || { let (room, lines) = rooms(&w.st, &w.p, &[]).unwrap(); (room, lines.concat().contains("CLAUDE REFUSES")) };
+    assert_eq!(seen(), (true, false));
+    web_refusal::record(&w.st.store, &account, 403).unwrap();
+    assert_eq!(seen(), (false, true));
+    // The hold is over.
+    w.st.store.conn().execute("UPDATE web_refusals SET until=1", []).unwrap();
+    assert_eq!(seen(), (true, false));
+}
