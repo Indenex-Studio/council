@@ -295,7 +295,11 @@ async fn deliverable(st: &AppState, t: &Thread, i: &Instruction, start: bool) ->
         return Err("The worker is done".into());
     }
     if let (Some(pin), Some(wt)) = (&i.for_commit, &t.worktree_path) {
-        match super::git::git(std::path::Path::new(wt), &["rev-parse", "HEAD"]) {
+        let head = match super::worktree_cleanup::removed(st, t) {
+            Ok(Some(head)) => Ok(head),
+            _ => super::git::git(std::path::Path::new(wt), &["rev-parse", "HEAD"]),
+        };
+        match head {
             Ok(head) if head.trim() != pin => return Err(format!("Stale: the worker's branch moved from {} to {}", &pin[..12], &head.trim()[..12.min(head.trim().len())])),
             Ok(_) => {}
             Err(_) => return Ok(false),

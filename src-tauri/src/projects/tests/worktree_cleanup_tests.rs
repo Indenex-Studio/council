@@ -232,7 +232,7 @@ async fn what_may_be_missed_stays() {
         set(&t, &wt);
         stays.push((t, wt, want));
     };
-    for status in ["idle", "stopped", "failed", "usage_limit", "waiting_for_you", "queued"] {
+    for status in ["starting", "working", "waiting_for_you", "queued"] {
         case(&format!("s/{status}"), "unfinished", &|t, _| d.rest(t, status));
     }
     case("recent", "recent", &|t, _| d.sql("UPDATE threads SET updated_at=strftime('%s','now')*1000 WHERE id=?1", &t.id));
@@ -517,4 +517,44 @@ async fn a_folder_that_cannot_go_back_is_pointed_out() {
     fs::remove_dir_all(&wt).unwrap();
     d.prepare(&t, &wt).await.unwrap();
     assert!(wt.join("a.txt").exists());
+}
+
+/// Workers that ended without being marked done: only the user removes their folders, after the same checks.
+#[tokio::test]
+async fn folders_of_workers_not_marked_done_go_only_by_hand() {
+    let d = desk();
+    let mut went = vec![];
+    for status in ["idle", "stopped", "failed", "usage_limit"] {
+        let (t, wt) = d.worker(&format!("go/{status}"));
+        d.rest(&t, status);
+        went.push((t, wt));
+    }
+    let (written, written_wt) = d.worker("claude/written");
+    fs::write(written_wt.join("notes.md"), "only copy").unwrap();
+    let (committed, committed_wt) = d.worker("claude/committed");
+    d.commit(&committed_wt, "mine.txt");
+    let (recent, recent_wt) = d.worker("claude/recent");
+    for t in [&written, &committed, &recent] { d.rest(t, "idle") }
+    d.st.store.conn().execute("UPDATE threads SET updated_at=?2 WHERE id=?1", rusqlite::params![recent.id, crate::store::now_ms() - 2 * 24 * 60 * 60_000]).unwrap();
+    d.pass().await;
+    assert!(went.iter().all(|(_, wt)| wt.exists()), "not by itself");
+
+    let s = d.survey().await;
+    let why = |t: &Thread| s.rows.iter().find(|r| r.id == t.id).unwrap().keep.as_ref().map(|k| k.key);
+    assert_eq!((why(&written), why(&committed), why(&recent)), (Some("uncommitted"), Some("unmerged"), Some("recent")));
+    assert!(went.iter().all(|(t, _)| why(t).is_none()) && s.rows.iter().all(|r| !r.done));
+    // One goes on between the look and the yes.
+    d.rest(&went[1].0, "queued");
+    cleanup::remove_picked(&d.st, &went.iter().map(|(t, _)| t.id.clone()).collect::<Vec<_>>()).unwrap();
+    assert_eq!(d.until("removed").await.removed, 3);
+    assert!(went[1].1.exists() && written_wt.exists() && committed_wt.exists() && recent_wt.exists());
+
+    // Nothing takes the missing folder for a fault, and the worker goes on in a new one.
+    let (t, wt) = &went[0];
+    assert!(!wt.exists());
+    let v = thread_view(&d.st, &t.id, Some(0), None, None).await.unwrap();
+    assert_eq!((v.git_error, v.dirty, v.thread.status.as_str()), (None, Some(false), "idle"));
+    d.pass().await;
+    d.prepare(t, wt).await.unwrap();
+    assert!(wt.join("a.txt").is_file());
 }

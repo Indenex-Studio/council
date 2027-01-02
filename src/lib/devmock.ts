@@ -400,7 +400,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "runners_rule": return { rule: "// rule", path: "/etc/polkit-1/rules.d/50-council-runners.rules" };
       case "runners_patterns": return null;
       case "worktrees_look": {
-        const row = (id: string, number: number, title: string, bytes: number, keep: WorktreeSurvey["rows"][number]["keep"] = null) => ({ id, number, title, project: "Hearthwood", bytes, keep });
+        const row = (id: string, number: number, title: string, bytes: number, keep: WorktreeSurvey["rows"][number]["keep"] = null) => ({ id, number, title, project: "Hearthwood", done: id !== "w3", bytes, keep });
         mockWorktrees = { phase: "looked", done: 5, total: 5, unknown: 1, removed: 0, freed: 0, error: null, rows: [
           row("w1", 1201, "Terrain streaming: load distant chunks first", 3_420_000_000), row("w2", 1188, "Review: Terrain streaming", 910_000_000), row("w3", 1164, "Fix the torch flicker in caves", 264_000_000),
           row("w4", 1313, "Rain concept", 0, { key: "waiting", why: "something of it still waits for your answer" }),

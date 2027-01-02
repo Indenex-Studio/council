@@ -8,7 +8,8 @@
 //! `refs/council/`) is no approval, so it never makes a folder removable.
 //!
 //! By itself Council does this only for folders made since this computer learned to. Those that
-//! were there before ([`Line`]) go only when the user picks them in Settings → Workers.
+//! were there before ([`Line`]) go only when the user picks them in Settings → Workers. There the user
+//! can also pick folders of workers that stopped without being marked done, if they hold nothing either.
 //!
 //! A folder is first renamed, then checked once more where nobody finds it, and only then taken out
 //! of Git and deleted. So it is either all there or gone, whatever stops Council in between.
@@ -181,7 +182,7 @@ pub(super) fn restore(st: &AppState, t: &Thread, repo: &Path, cwd: &Path) -> Res
     let Some(head) = removed(st, t)? else { return Ok(()) };
     let branch = t.branch.as_deref().context("Missing branch")?;
     output_aside(cwd)?;
-    workspace::restore_local(repo, cwd, branch, &head).with_context(|| format!("Council removed this worker's folder when its work was merged, and couldn't make it again from its branch {branch}"))?;
+    workspace::restore_local(repo, cwd, branch, &head).with_context(|| format!("Council removed this worker's folder, which held no work of its own any more, and couldn't make it again from its branch {branch}"))?;
     st.store.conn().execute("DELETE FROM removed_worktrees WHERE thread_id=?1", [&t.id])?;
     Ok(())
 }
@@ -218,11 +219,34 @@ fn needed(st: &AppState, threads: &[Thread]) -> Result<HashSet<String>> {
     Ok(out)
 }
 
-/// What Council's own records say.
-fn settled(st: &AppState, t: &Thread, needed: &HashSet<String>, rest_ms: i64) -> Result<Result<(), Keep>> {
-    if t.status != "done" {
-        return Ok(Err(keep("unfinished", "its worker isn't marked done")));
+/// Who wants a folder gone.
+#[derive(Clone, Copy)]
+enum By {
+    /// Council itself: only of workers marked done, this long ago.
+    Itself(i64),
+    /// The user, in Settings → Workers.
+    Hand,
+}
+
+impl By {
+    /// How long this worker must have rested. None: its folder stays.
+    fn rest_ms(self, t: &Thread) -> Option<i64> {
+        match (self, t.status.as_str()) {
+            (By::Itself(ms), "done") => Some(ms),
+            // So that nothing goes from under work that has just ended.
+            (By::Hand, "done") => Some(DAY_MS),
+            // Nobody said that these have ended. Going on with one makes its folder again.
+            (By::Hand, "idle" | "stopped" | "failed" | "usage_limit") => Some(3 * DAY_MS),
+            _ => None,
+        }
     }
+}
+
+/// What Council's own records say.
+fn settled(st: &AppState, t: &Thread, needed: &HashSet<String>, by: By) -> Result<Result<(), Keep>> {
+    let Some(rest_ms) = by.rest_ms(t) else {
+        return Ok(Err(keep("unfinished", "its worker hasn't ended")));
+    };
     let waits = {
         let c = st.store.conn();
         let asks = |sql: &str| c.query_row(sql, [&t.id], |r| r.get::<_, bool>(0));
@@ -242,7 +266,7 @@ fn settled(st: &AppState, t: &Thread, needed: &HashSet<String>, rest_ms: i64) ->
         return Ok(Err(keep("needed", "other work still needs it")));
     }
     if now_ms() - t.updated_at.or(t.started_at).unwrap_or(i64::MAX) < rest_ms {
-        return Ok(Err(keep("recent", "it finished only recently")));
+        return Ok(Err(keep("recent", "its worker ended only recently")));
     }
     Ok(Ok(()))
 }
@@ -387,8 +411,8 @@ fn place(st: &AppState, t: &Thread) -> Result<(PathBuf, PathBuf)> {
 }
 
 /// Everything that has to hold before a folder may go. `proven`: a head already known to be merged.
-async fn check(st: &AppState, t: &Thread, needed: &HashSet<String>, rest_ms: i64, proven: Option<&str>) -> Result<Looked, Keep> {
-    settled(st, t, needed, rest_ms).map_err(unclear)??;
+async fn check(st: &AppState, t: &Thread, needed: &HashSet<String>, by: By, proven: Option<&str>) -> Result<Looked, Keep> {
+    settled(st, t, needed, by).map_err(unclear)??;
     if super::is_running(st, &t.id).await {
         return Err(keep("unfinished", "its worker is running"));
     }
@@ -486,14 +510,14 @@ async fn finish_cut_off(st: &AppState, sink: &Sink) -> Result<()> {
 }
 
 /// Remove one folder after checking everything again, while the worker can't start. Returns what that freed.
-async fn remove(st: &AppState, sink: &Sink, id: &str, rest_ms: i64, proven: Option<&str>) -> Result<i64, Keep> {
+async fn remove(st: &AppState, sink: &Sink, id: &str, by: By, proven: Option<&str>) -> Result<i64, Keep> {
     let _removal = worker::claim_removal(st, id).await.map_err(unclear)?;
     let t = st.store.thread(id).map_err(unclear)?;
     if !has_folder(&t) {
         return Err(keep("unclear", "its folder is already gone"));
     }
     let needed = st.store.threads(None).and_then(|all| needed(st, &all)).map_err(unclear)?;
-    let found = check(st, &t, &needed, rest_ms, proven).await?;
+    let found = check(st, &t, &needed, by, proven).await?;
     let _moving = MOVING.lock().await;
     let (bytes, head) = (found.bytes, found.head.clone());
     let (cwd, repo) = (found.checkout.cwd.clone(), found.checkout.repo.clone());
@@ -556,7 +580,7 @@ async fn remove(st: &AppState, sink: &Sink, id: &str, rest_ms: i64, proven: Opti
         eprintln!("council: couldn't delete all of {} yet: {e}", gone.display());
     }
     note(st, sink, &t.id, &format!(
-        "Council removed this worker's folder to free {}. Its work is merged, and its branch `{}` stays. If the worker is resumed, Council makes the folder again.",
+        "Council removed this worker's folder to free {}. It held no work that isn't in the project already, and its branch `{}` stays. If the worker is resumed, Council makes the folder again.",
         human(bytes), t.branch.as_deref().unwrap_or_default(),
     ));
     Ok(bytes)
@@ -591,11 +615,11 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     let (mut looked, mut gone) = (0, 0);
     for t in threads.iter().filter(|t| t.status == "done" && has_folder(t)) {
         if line.older(t) || pause::is(st, &t.project_id)
-            || !matches!(settled(st, t, &needed, days * DAY_MS), Ok(Ok(())))
+            || !matches!(settled(st, t, &needed, By::Itself(days * DAY_MS)), Ok(Ok(())))
             || !clear_sweep::due_every(st, format!("worktree:{}", t.id), AGAIN_MS) {
             continue;
         }
-        match remove(st, sink, &t.id, days * DAY_MS, None).await {
+        match remove(st, sink, &t.id, By::Itself(days * DAY_MS), None).await {
             Ok(_) => gone += 1,
             Err(why) if why.key == "unclear" => eprintln!("council: kept the folder of thread {}: {}", t.number, why.why),
             Err(_) => {}
@@ -614,6 +638,8 @@ pub struct Row {
     pub number: i64,
     pub title: String,
     pub project: String,
+    /// Whether the worker is marked done.
+    pub done: bool,
     /// Measured only for those that can go.
     pub bytes: i64,
     /// Why it stays. None: it can go.
@@ -643,9 +669,6 @@ fn survey(st: &AppState) -> std::sync::MutexGuard<'_, Survey> {
 pub fn current(st: &AppState) -> Survey {
     survey(st).clone()
 }
-
-/// For folders the user removes by hand: one day, so that nothing goes from under work that has just ended.
-const REST_BY_HAND_MS: i64 = DAY_MS;
 
 /// Look at every worker's folder, in the background. Changes nothing.
 pub fn start_survey(st: &Arc<AppState>) -> Result<Survey> {
@@ -682,11 +705,11 @@ async fn look_at_all(st: &AppState) -> Result<()> {
         s.unknown = unknown;
     }
     for t in here {
-        let (head, bytes, keep) = match check(st, t, &needed, REST_BY_HAND_MS, None).await {
+        let (head, bytes, keep) = match check(st, t, &needed, By::Hand, None).await {
             Ok(found) => (found.head, found.bytes, None),
             Err(why) => (String::new(), 0, Some(why)),
         };
-        let row = Row { id: t.id.clone(), number: t.number, title: t.title.clone(), project: names.get(&t.project_id).cloned().unwrap_or_default(), bytes, keep, head };
+        let row = Row { id: t.id.clone(), number: t.number, title: t.title.clone(), project: names.get(&t.project_id).cloned().unwrap_or_default(), done: t.status == "done", bytes, keep, head };
         let mut s = survey(st);
         s.rows.push(row);
         s.done += 1;
@@ -709,7 +732,7 @@ pub fn remove_picked(st: &Arc<AppState>, ids: &[String]) -> Result<Survey> {
         let st = st2;
         let sink = st.sink();
         for (id, head) in picked {
-            let result = remove(&st, &sink, &id, REST_BY_HAND_MS, Some(&head)).await;
+            let result = remove(&st, &sink, &id, By::Hand, Some(&head)).await;
             let mut s = survey(&st);
             s.done += 1;
             match result {

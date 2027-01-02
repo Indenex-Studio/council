@@ -9,7 +9,7 @@ let view: ReturnType<typeof mount>;
 const settle = async () => { await new Promise(done => setTimeout(done, 0)); flushSync(); await tick(); };
 const button = (name: RegExp, within: Element = root) => [...within.querySelectorAll("button")].find(b => name.test(b.textContent.trim()))!;
 const none: WorktreeSurvey = { phase: "", done: 0, total: 0, rows: [], unknown: 0, removed: 0, freed: 0, error: null };
-const row = (id: string, bytes: number, keep: WorktreeSurvey["rows"][number]["keep"] = null) => ({ id, number: 1, title: id, project: "P", bytes, keep });
+const row = (id: string, bytes: number, keep: WorktreeSurvey["rows"][number]["keep"] = null) => ({ id, number: 1, title: id, project: "P", done: id !== "small", bytes, keep });
 
 beforeEach(async () => {
   document.body.append(root);
@@ -30,6 +30,8 @@ it("removes only what was left ticked, and only after a yes", async () => {
   await settle();
   expect(root.querySelectorAll("input[type=checkbox]")).toHaveLength(2);
   expect(root.textContent).toContain("Waiting for your answer: 1");
+  expect(root.textContent).toContain("One worker isn't marked done");
+  expect(root.textContent).toContain("P, not done");
   root.querySelectorAll<HTMLInputElement>("input[type=checkbox]")[1].click();
   await settle();
 

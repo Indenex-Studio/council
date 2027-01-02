@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Settings → Workers: the folders that finished workers left on this computer, and removing them.
+  // Settings → Workers: the folders that ended workers left on this computer, and removing them.
   import { onDestroy, onMount } from "svelte";
   import { ask } from "./ask";
   import { api, isRemote, type WorktreeRow, type WorktreeSurvey } from "./api.svelte";
@@ -18,16 +18,18 @@
   const folders = (n: number) => `${n} ${n === 1 ? "folder" : "folders"}`;
   const size = (n: number) => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.ceil(n / 1e6)} MB`;
   const GROUPS: [string, string][] = [
-    ["unfinished", "Worker not done"],
+    ["unfinished", "Worker at work or waiting its turn"],
     ["waiting", "Waiting for your answer"],
     ["needed", "Still needed by other work, or open in a program"],
-    ["recent", "Finished less than a day ago"],
+    ["recent", "Ended too recently"],
     ["uncommitted", "Uncommitted changes"],
     ["ignored", "Files that may be the only copy"],
     ["unmerged", "Work that isn't merged"],
     ["unclear", "Couldn't be checked"],
   ];
   const groups = $derived(GROUPS.map(([key, label]) => ({ key, label, rows: kept.filter(r => r.keep!.key === key) })).filter(g => g.rows.length));
+
+  const open = $derived(free.filter(r => !r.done).length);
 
   async function follow(call: () => Promise<WorktreeSurvey>) {
     clearTimeout(timer);
@@ -49,7 +51,7 @@
     const ids = picked.map(r => r.id);
     if (!await ask(`Remove ${folders(ids.length)}?`, {
       ok: "Remove", danger: true,
-      detail: `This frees about ${size(sum(picked))}. Their work is merged, and their branches and history stay. Build files and caches in them are deleted for good. Council checks each folder once more first.`,
+      detail: `This frees about ${size(sum(picked))}. They hold no work that isn't in the project already. Workers, branches and history stay, and a worker that goes on gets its folder back. Build files and caches in them are deleted for good. Council checks each folder once more first.`,
     })) return;
     await follow(() => api.worktreesRemove(ids));
   }
@@ -70,11 +72,11 @@
   {#if err || found?.error}<div class="error-box small" role="alert">{err ?? found?.error}</div>{/if}
   {#if found?.phase === "looked"}
     {#if free.length}
-      <p class="small"><b>{folders(free.length)}</b> can go, about {size(sum(free))}. Each worker is done and its work is merged.</p>
+      <p class="small"><b>{folders(free.length)}</b> can go, about {size(sum(free))}. None holds work that isn't in the project already.{#if open} {open === 1 ? "One worker isn't" : `${open} workers aren't`} marked done: if you go on with {open === 1 ? "it" : "one"}, Council makes the folder again.{/if}</p>
       <ul class="free small">
         {#each free as r (r.id)}
           <li><label><input type="checkbox" checked={!off[r.id]} onchange={e => (off[r.id] = !e.currentTarget.checked)} />
-            <span class="name">T{r.number} {r.title}</span><span class="muted">{r.project}</span><span class="size">{size(r.bytes)}</span></label></li>
+            <span class="name">T{r.number} {r.title}</span><span class="muted">{r.project}{r.done ? "" : ", not done"}</span><span class="size">{size(r.bytes)}</span></label></li>
         {/each}
       </ul>
       <button class="danger" onclick={remove} disabled={!picked.length}>Remove {folders(picked.length)} ({size(sum(picked))})…</button>
