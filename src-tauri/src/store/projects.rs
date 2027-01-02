@@ -2073,6 +2073,33 @@ impl Store {
         Ok(true)
     }
 
+    /// Give a web session that waits in the queue, and was never asked for, to another Claude account.
+    /// `requeue` updates its queue entry in the same step.
+    pub(crate) fn move_unsent_web(&self, t: &Thread, account: &str, requeue: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            &format!("UPDATE threads SET account_id=?3, updated_at=?4
+             WHERE id=?1 AND account_id=?2 AND cloud=1 AND backend='claude' AND status='queued' AND cloud_phase='pending' AND {UNSENT_LAUNCH}"),
+            params![t.id, t.account_id, account, now_ms()],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        requeue(&tx)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// End a web session that waits in the queue and was never asked for.
+    pub(crate) fn fail_unsent_web(&self, t: &Thread, message: &str) -> Result<bool> {
+        Ok(self.status_write(&t.id, None, |c| c.execute(
+            &format!("UPDATE threads SET status='failed', error=?3, updated_at=?4
+             WHERE id=?1 AND account_id=?2 AND cloud=1 AND backend='claude' AND status='queued' AND cloud_phase='pending' AND {UNSENT_LAUNCH}"),
+            params![t.id, t.account_id, message, now_ms()],
+        ))? == 1)
+    }
+
     /// A second supervisor (including another SQLite connection) cannot
     /// dispatch or report failure against the winner's launch.
     pub(crate) fn claim_cloud_queue(&self, id: &str) -> Result<Option<Thread>> {

@@ -23,7 +23,7 @@ pub fn overview(st: &AppState, p: &Project) -> Value {
         .accounts()
         .unwrap_or_default()
         .iter()
-        .map(|a| json!({"name": a.name, "backend": a.kind.as_str(), "at_usage_limit": crate::chats::exhausted(st, &a.id)}))
+        .map(|a| json!({"name": a.name, "backend": a.kind.as_str(), "at_usage_limit": crate::chats::exhausted(st, &a.id), "web_sessions_refused": crate::orchestration::web_refusal::held(&st.store, &a.id)}))
         .collect();
     let repo_files: Vec<&str> = p.repo_path.as_deref().map(|r| ["AGENTS.md", "CLAUDE.md", "COORDINATION.md", ".claude/skills", ".claude/settings.json"].into_iter().filter(|f| Path::new(r).join(f).exists()).collect()).unwrap_or_default();
     let mut todo: Vec<String> = vec![];

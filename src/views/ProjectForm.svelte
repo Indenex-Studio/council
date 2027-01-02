@@ -152,7 +152,7 @@
       {#each boards as b (b.number)}<button class="ghost small brow" onclick={() => { f.board = `${b.owner}/${b.number}`; boards = []; }}>{b.owner}/{b.number} · {b.title} · {b.items} items</button>{/each}
       {#if boardErr}<div class="small bad-text">{boardErr}</div>{/if}
     </div>
-    <span>Default worker accounts</span>
+    <span>Default worker accounts<span class="small muted block">New workers, reviews and fresh sessions use these first. Another account of the same provider steps in only when none of these can take the work, for example without usage left.</span></span>
     <div class="accts">
       {#each app.accounts as a (a.id)}
         <label class="check"><input type="checkbox" checked={f.default_worker_accounts.includes(a.id)} onchange={() => toggleWorker(a.id)} /><BackendMark kind={a.kind} size={14} /> {a.name}</label>

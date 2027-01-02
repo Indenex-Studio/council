@@ -27,6 +27,7 @@ pub mod planner;
 pub mod policy;
 pub mod shadow;
 pub(crate) mod track_record;
+pub(crate) mod web_refusal;
 
 pub fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS orchestration_policy (scope TEXT PRIMARY KEY, body TEXT NOT NULL);
