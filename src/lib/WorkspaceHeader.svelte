@@ -300,12 +300,14 @@
     .category > button { padding-right: 6px; }
     .category svg { margin-left: 2px; }
   }
+  @media(max-width:600px) {
+    /* The project's name takes what the buttons leave, so a long one is cut instead of starting a second row. */
+    details { flex: 1 1 0; min-width: 64px; }
+    summary { width: fit-content; max-width: 100%; }
+  }
   /* A phone keeps the buttons in one row. */
   @media(max-width:480px) {
     .tools > button { padding: 0 5px; }
     .tools .brand { margin-right: 0; }
-    /* The project's name takes what the buttons leave, so a long one is cut instead of starting a second row. */
-    details { flex: 1 1 0; min-width: 64px; }
-    summary { width: fit-content; max-width: 100%; }
   }
 </style>
