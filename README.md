@@ -168,6 +168,7 @@ Small tweaks skip the demo. See [Graphical work](docs/graphical-work.md).
 
 To comment on a shared picture or video, open it under Studio, press Add note, point at the spot and press Send to coordinator.
 Notes you only keep as drafts stay on that device, and the Studio page says how many were never sent.
+In the Design Studio, notes and decisions about a picture have the same button.
 
 ## The project chat and coordinator
 

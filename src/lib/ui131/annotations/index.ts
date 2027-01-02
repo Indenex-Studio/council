@@ -391,7 +391,11 @@ class AnnotationDraft {
     const now = Date.now();
     const same = (a: Pick<Note, "text" | "shape">, b: Pick<Note, "text" | "shape">) => a.text === b.text && JSON.stringify(a.shape) === JSON.stringify(b.shape);
     const notes = this.notes.map(n => sent.some(s => s.id === n.id && same(s, n)) ? Object.freeze({ ...n, sent_at: now }) : n);
-    if (notes.some((n, i) => n !== this.notes[i])) this.change(notes);
+    const marked = new Set(notes.filter((n, i) => n !== this.notes[i]).map(n => n.id));
+    if (!marked.size) return;
+    // What the coordinator got before is out of date now, so undo must not bring it back as sent.
+    this.undoSteps = this.undoSteps.map(s => s.note?.sent_at !== undefined && marked.has(s.id) ? { ...s, note: Object.freeze({ ...s.note, sent_at: undefined }) } : s);
+    this.change(notes);
   }
 
   /** Delete one note. Undo brings it back. */

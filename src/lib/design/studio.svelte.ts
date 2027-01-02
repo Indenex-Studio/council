@@ -34,6 +34,8 @@ export class Studio {
   recent = $state.raw<Place[]>([]);
   /** Per-tab filters, scroll positions and the like. JSON values only. Survives reopening the project. */
   private memory: Record<string, unknown> = {};
+  /** Decisions sent to the coordinator from this device. A decision itself can't be changed to say so. */
+  sent = $state.raw<readonly string[]>([]);
   private run = 0;
   /** The snapshot has to be read again, even by a later load that overtakes the one that asked for it. */
   private outdated = false;
@@ -50,6 +52,7 @@ export class Studio {
       const saved = JSON.parse(localStorage.getItem(memoryKey(projectId)) ?? "{}");
       this.memory = saved.memory ?? {};
       this.recent = saved.recent ?? [];
+      this.sent = this.recall<string[]>("decisions.sent", []);
       if (TABS.some(([t]) => t === saved.place?.tab)) this.place = saved.place;
     } catch { /* A damaged or blocked store only loses the last position. */ }
   }
@@ -116,6 +119,7 @@ export class Studio {
   }
   recall<T>(key: string, fallback: T): T { return key in this.memory ? this.memory[key] as T : fallback; }
   remember(key: string, value: unknown) { this.memory[key] = $state.snapshot(value); this.persist(); }
+  markSent(id: string) { this.sent = [...new Set([...this.sent, id])].slice(-2000); this.remember("decisions.sent", this.sent); }
   private persist() {
     try { localStorage.setItem(memoryKey(this.projectId), JSON.stringify({ place: this.place, recent: this.recent, memory: this.memory })); } catch { /* Private mode. */ }
   }

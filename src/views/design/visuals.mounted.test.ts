@@ -82,6 +82,53 @@ it("approves one exact version of a concept, and asks again when its bytes chang
   expect(text()).not.toContain("Concept: ch");
 });
 
+it("sends a decision about a picture to the coordinator, and offers to send the ones that never were", async () => {
+  const base = ipc.getMockImplementation()!;
+  const sent: Record<string, unknown>[] = [];
+  let down = false;
+  const onCard = () => [...target.querySelectorAll<HTMLButtonElement>("article button")].find(b => b.textContent === "Send to coordinator");
+  ipc.mockImplementation(async (cmd, args, o) => {
+    if (cmd === "design_media") return "data:image/png;base64,AA==";
+    if (cmd === "chat_image_add") return "copy";
+    if (cmd === "project_chat_send") { if (down) throw Error("connection lost"); sent.push(args as never); return; }
+    return base(cmd, args, o);
+  });
+  Object.assign(project, { coordinator_account_id: "lead", reviewer_account_id: null });
+  try {
+    await open(Gallery, sample, "m-fang");
+    radio("revise");
+    write("Too long.");
+    await save();
+    expect(saved).toHaveLength(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ projectId: "p", images: ["copy"] });
+    expect(sent[0].text).toMatch(/^My design decision on the picture ".+" in the Design Studio \(.+, version .+\)\. A copy is attached\.\n\nConcept: Changes wanted\.\nWhy: Too long\.$/);
+    expect(text()).toContain("Saved. Sent to the coordinator.");
+    expect(onCard()).toBeUndefined();
+
+    // Saved but not delivered: it says so, and the card still offers it, also after the page was opened again.
+    down = true;
+    radio("approve");
+    write("Fine after all.");
+    await save();
+    expect(saved).toHaveLength(2);
+    expect(target.querySelector("form [role=alert]")!.textContent).toContain("saved, but it wasn't sent");
+    down = false;
+    await close();
+    await open(Gallery, sample, "m-fang");
+    onCard()!.click();
+    await settle();
+    expect(sent[1].text).toContain("Concept: Approved.\nWhy: Fine after all.");
+    expect(onCard()).toBeUndefined();
+
+    radio("defer");
+    write("For me.");
+    await click("Only save");
+    expect(saved).toHaveLength(3);
+    expect(sent).toHaveLength(2);
+  } finally { project.coordinator_account_id = null; }
+});
+
 it("doesn't let anyone judge a picture that can't be shown", async () => {
   unreadable = true;
   await open(Gallery, sample, "m-iron");
