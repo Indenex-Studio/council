@@ -5,6 +5,7 @@
   import WorkersPane from "./WorkersPane.svelte";
   import FilePreview from "./FilePreview.svelte";
   import { projects } from "./projects.svelte";
+  import Assistant from "../views/Assistant.svelte";
 
   const DEFAULT = 288;
   const MIN = 260, MAX = 900;
@@ -41,12 +42,17 @@
   // A preview gets its tab once there is something in it.
   const tabs = $derived<{ id: RightTab; label: string }[]>([
     { id: "workers", label: "Workers" },
+    // Its own page shows the same chat.
+    ...(app.view.kind !== "assistant" ? [{ id: "assistant", label: "Assistant" } as const] : []),
     ...(artifacts.openId || app.rightTab === "artifact" ? [{ id: "artifact", label: "Artifact" } as const] : []),
     ...(projects.openFile || app.rightTab === "file" ? [{ id: "file", label: "File" } as const] : []),
   ]);
+  const shown = $derived(app.rightTab === "assistant" && app.view.kind === "assistant" ? "workers" : app.rightTab);
+  // A chat needs more room than a list.
+  const wide = $derived(shown === "assistant" ? Math.max(width, 400) : width);
 </script>
 
-<aside aria-label="Activity" class="pane" style="width:{width}px">
+<aside aria-label="Activity" class="pane" style="width:{wide}px">
   <!-- A focusable separator is an interactive widget in ARIA; keyboard arrows resize it. -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
   <div
@@ -54,7 +60,7 @@
     role="separator"
     aria-orientation="vertical"
     aria-label="Resize side pane"
-    aria-valuenow={width}
+    aria-valuenow={wide}
     tabindex="0"
     onpointerdown={startDrag}
     onpointermove={onDrag}
@@ -62,17 +68,19 @@
     onkeydown={onKey}></div>
   <div class="tabs row" role="tablist">
     {#each tabs as t (t.id)}
-      <button role="tab" class="tab ghost" aria-selected={app.rightTab === t.id} class:on={app.rightTab === t.id} onclick={() => (app.rightTab = t.id)}>
+      <button role="tab" class="tab ghost" aria-selected={shown === t.id} class:on={shown === t.id} onclick={() => (app.rightTab = t.id)}>
         {t.label}
       </button>
     {/each}
     <span class="grow"></span>
     <button class="ghost close" title="Hide pane" aria-label="Hide pane" onclick={() => (app.rightOpen = false)}>×</button>
   </div>
-  <div class="body">
-    {#if app.rightTab === "workers"}
+  <div class="body" class:chat={shown === "assistant"}>
+    {#if shown === "workers"}
       <WorkersPane />
-    {:else if app.rightTab === "artifact"}
+    {:else if shown === "assistant"}
+      <Assistant />
+    {:else if shown === "artifact"}
       {#if artifacts.openId}
         <ArtifactPreview id={artifacts.openId} />
       {:else}
@@ -95,4 +103,5 @@
   .tab.on { border-bottom-color: var(--accent); font-weight: 600; }
   .close { font-size: 18px; padding: 0 8px; }
   .body { padding: 12px 14px; overflow: auto; flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  .body.chat { padding: 0; overflow: hidden; }
 </style>

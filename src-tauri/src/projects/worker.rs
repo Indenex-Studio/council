@@ -799,8 +799,9 @@ impl Ctx {
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
                     let thread = self.st.store.thread(&self.thread_id).ok();
-                    // A lead only delegates, whatever the settings say.
-                    let lead = super::leads::is_lead(&self.st.store, &self.thread_id).unwrap_or(true);
+                    // A lead and the assistant only delegate, whatever the settings say.
+                    let assistant = thread.as_ref().is_some_and(|t| crate::assistant::is(&t.project_id));
+                    let lead = thread.as_ref().is_none_or(|t| crate::assistant::only_delegates(&self.st, t));
                     let coordinator = lead || thread.as_ref().is_some_and(|t| t.kind == "coordinator");
                     let folder = thread.as_ref().and_then(super::folder_of);
                     let s = self.st.settings();
@@ -818,7 +819,7 @@ impl Ctx {
                         tokio::spawn(async move {
                             let _ = super::answer(&st, &tid, &iid, false, false).await;
                         });
-                        self.activity(&format!("Asked to change something itself; Council declined it ({} delegates to workers)", if lead { "a lead" } else { "the coordinator" }));
+                        self.activity(&format!("Asked to change something itself; Council declined it ({} delegates to workers)", if assistant { "the assistant" } else if lead { "a lead" } else { "the coordinator" }));
                     } else {
                         self.activity(&format!("Waiting for you: {summary}"));
                         super::request_opened(&self.st, super::coordinator::WaitingRequest {

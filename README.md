@@ -142,6 +142,23 @@ switches for Codex's built-in browser (on), Codex computer use (off) and account
 claude.ai's Slack/Docs and ChatGPT's GitHub/Spotify/wallet apps, which can post, spend or merge). Ask
 and group-chat seats never get tools.
 
+## The assistant
+
+**Assistant**, at the top of the left rail, is one chat beside all projects. Ask it there when a project's coordinator is
+in a long turn and doesn't answer. It reads every project: the chats, workers, board, Knowledge, files and GitHub, which
+of your messages have no reply yet, and which questions wait for you. It can also keep reminders, and remember how you
+like to work.
+
+The diamond at the top right opens the same chat beside any page. The assistant then knows which page you are on, down to
+the open card, so "split this" works. It builds what belongs on a project's pages itself: cards, the design tree, design docs,
+artifacts, parked ideas, Knowledge and issues, signed "Assistant". When you let Council ask before it changes GitHub, its
+card comes in the assistant's chat and names the project.
+
+The coordinator keeps managing the project, and can still change those pages. Only it starts workers, reviews and pull requests, so
+the assistant asks it for those, and can ask it questions. Both chats show that. A coordinator can't write to the assistant by itself:
+it can only answer, once for each question. Your approvals and decision cards stay yours. The assistant runs on
+one of your accounts (Claude first, change it in its Seats) and uses that account's usage.
+
 ## The project chat and coordinator
 
 Pick the coordinator's account at the top of a project's chat and tell it what you want. It splits the

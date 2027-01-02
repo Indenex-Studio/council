@@ -42,7 +42,7 @@ A board without a column for Testing keeps those cards in its column for work in
 
 The coordinator is told to plan each request as cards with a kind and tags, to pass the card's number to its workers, to
 keep the tree in order and to write the design docs. Its tools are `plan_board`, `plan_feature`, `tag_card`, `design_part`
-and `write_design_doc`. A worker has only `tag_card`, for its own card, and `write_design_doc`.
+and `write_design_doc`. The assistant has the same ones for every project, and it is who you ask on the Design page. A worker has only `tag_card`, for its own card, and `write_design_doc`.
 Labels that steer Council or the repository's merging (`claimed`, `cleared`, `hold`, `lane:…`) can't be set as tags.
 
 ## One request, several cards

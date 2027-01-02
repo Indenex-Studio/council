@@ -7,6 +7,7 @@
   import AccountUsage, { DOT, HEALTH } from "./AccountUsage.svelte";
   import { trail } from "./back.svelte";
   import { openLayer } from "./layers";
+  import { assistant } from "./assistant.svelte";
   import { designEnabled } from "./design/enabled.svelte";
 
   let { projectId, focused, changeFocus, conversation }: {
@@ -143,6 +144,14 @@
     app.rightOpen = !hide;
     if (layout.narrow && !hide) void tick().then(() => document.querySelector<HTMLElement>(".pane .close")?.focus());
   }
+  const beside = $derived(app.rightOpen && !focused && app.rightTab === "assistant" && app.view.kind !== "assistant");
+  function toggleAssistant() {
+    if (focused) changeFocus(false);
+    layout.navOpen = false;
+    if (beside) { app.rightOpen = false; return; }
+    assistant.show();
+    void tick().then(() => document.querySelector<HTMLElement>(".pane textarea, .pane .close")?.focus());
+  }
   /** The button that shows and hides a rail. */
   export function railButton(side: "left" | "right") {
     return side === "left" ? menu : activity;
@@ -224,6 +233,9 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20c4 0-1-7 4-7 9 0 7-13-4-13Z"/><path stroke-width="3" d="M7 11h.1M11 7h.1M16 8h.1"/></svg>
     </button>
     <button aria-label="Typography" title="Typography" onclick={() => appearance("type")}>Aa</button>
+    {#if app.view.kind !== "assistant"}<button aria-label={assistant.waiting ? "Assistant, waits for your answer" : "Assistant"} title="Ask the assistant about this page" aria-expanded={beside} onclick={toggleAssistant}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 9-9 9-9-9Zm0 5l4 4-4 4-4-4Z"/></svg>{#if assistant.waiting}<span class="dot warn"></span>{/if}
+    </button>{/if}
     <button bind:this={activity} aria-label="Activity" title="Activity" aria-expanded={app.rightOpen && !focused && app.rightTab === "workers"} onclick={toggleActivity}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
     </button>

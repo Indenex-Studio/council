@@ -7,6 +7,7 @@
   import { byPart, plannedOn, SECTIONS, type Feature } from "./features";
   import { features, openBoard, openFeature, openPart, planShown, sayOf } from "./features.svelte";
   import { openLayer } from "./layers";
+  import { assistant } from "./assistant.svelte";
 
   const openProject = $derived(app.view.kind === "project" ? app.view.id : app.view.kind === "thread" ? app.view.projectId : null);
   const sec = $derived(app.view.kind === "project" ? app.view.section : app.view.kind === "thread" ? "thread" : null);
@@ -67,6 +68,10 @@
 <svelte:window onpointerdown={dismiss} onfocusin={dismiss} />
 
 <nav class="sidebar" aria-label="Main">
+  <button class="assistant" class:active={app.view.kind === "assistant"} aria-current={app.view.kind === "assistant" ? "page" : undefined}
+    title="Ask about any project, also while its coordinator is busy" onclick={() => (app.view = { kind: "assistant" })}>
+    <span class="icon" aria-hidden="true">◈</span> Assistant{#if assistant.waiting} <span class="dot warn" title="It waits for your answer"></span>{/if}
+  </button>
   <div class="bar">
     <button class:active={app.view.kind === "ask" && !chat.view} onclick={() => openChat(null)}>✦ Ask</button>
     <button class:active={app.view.kind === "index"} onclick={() => (app.view = { kind: "index" })}>☰ Index</button>
@@ -183,6 +188,7 @@
   .icon { width: 15px; text-align: center; flex: none; color: var(--muted); }
   .active .icon { color: var(--accent); }
   .chat { margin-top: 5px; font-weight: 600; }
+  .assistant { margin-bottom: 5px; font-weight: 600; }
   .sidebar .threads, .sidebar .spacer { flex: 1; }
   .threads { min-height: 75px; }
   .threads button, .menu button { width: 100%; }

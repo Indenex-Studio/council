@@ -1119,6 +1119,8 @@ export const api = {
   panePopout: (id: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("pane_popout", { id }),
   projectsList: () => invoke<Project[]>("projects_list"),
   projectGet: (id: string) => invoke<Project>("project_get", { id }),
+  /** The Council assistant's own project, made on first use. `projectsList` leaves it out. */
+  assistantProject: () => invoke<Project>("assistant_project"),
   projectCreate: (project: ProjectInput) => invoke<Project>("project_create", { project }),
   projectUpdate: (id: string, project: ProjectInput) => invoke<Project>("project_update", { id, project }),
   projectDelete: async (id: string) => {
@@ -1129,7 +1131,7 @@ export const api = {
   },
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
-  projectChatSend: (projectId: string, text: string, images: string[] = [], expectedSeats?: [string, string | null, boolean], sendId?: string, replyTo?: string, files?: { name: string; text: string }[]) => invoke<void>("project_chat_send", { projectId, text, images, expectedSeats, sendId, replyTo, files }),
+  projectChatSend: (projectId: string, text: string, images: string[] = [], expectedSeats?: [string, string | null, boolean], sendId?: string, replyTo?: string, files?: { name: string; text: string }[], page?: string) => invoke<void>("project_chat_send", { projectId, text, images, expectedSeats, sendId, replyTo, files, page }),
   clipboardImage: inTauri ? () => invoke<string | null>("clipboard_image") : undefined,
   /** Desktop only: the bytes of a file from the latest drop on the window. */
   droppedFile: (drop: number, index: number) => invoke<ArrayBuffer>("dropped_file", { drop, index }),

@@ -9,6 +9,7 @@ import { isDesign, mockDesign } from "./design/mock";
 const policies = new Map<string, OrchestrationPolicy>();
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, claude_cloud_default: false, codex_cloud_env: "", knowledge_paths: [], player_reports: { enabled: false, title_prefix: "", label: "", at_once: 2, per_day: 10, merge_without_asking: false } }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
+const mockAssistant: Project = { ...mockProjects[0], id: "assistant", name: "Assistant", short: "assistant", instructions: "", repo_path: null, base_branch: null, github_repo: null, default_worker_accounts: [], reviewer_account_id: null, board: null };
 const baseThread = { generation: 0, kind: "worker" as const, visual: false, cloud: false, cloud_env: null, cloud_monitor: null, cloud_status: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
   { ...baseThread, id: "cloud", number: 3, title: "Cloud build", task: "Check the build", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "cloud_pending", cloud: true, session_id: "session_mock1234", worktree_path: null, branch: "claude/hw-t3-cloud-build", started_at: Date.now(), last_activity: "Check the web session", plan: null },
@@ -193,6 +194,16 @@ const chatItems = () => [
   { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
   { ...item("c4i", "image", "Coordinator", "The docs page with the new sidebar.", { data: { visual: "8a1c0000-0000-4000-8000-000000000003", kind: "final", mime: "image/png", before: null, worker: null } }), thread_id: "c1" },
   { ...item("c4p", "image", "Coordinator", "Bridge railing: cracked stone instead of plain.", { data: { visual: "8a1c0000-0000-4000-8000-000000000002", kind: "progress", mime: "image/png", before: "8a1c0000-0000-4000-8000-000000000001", worker: 2 } }), thread_id: "c1" },
+];
+const assistantItems = () => [
+  { ...item("as0", "user", "You", "Why is Hearthwood ignoring my question about the bridge?", { created_at: Date.now() - 240_000 }), thread_id: "as" },
+  { ...item("as1", "tool", "mcp", "council.council_overview", { status: "ok", created_at: Date.now() - 230_000 }), thread_id: "as" },
+  { ...item("as2", "tool", "mcp", "council.list_workers", { status: "ok", created_at: Date.now() - 225_000 }), thread_id: "as" },
+  { ...item("as3", "assistant", "Claude", "Hearthwood's coordinator has been in one long turn for 14 minutes, so it hasn't read your question yet.\n\nThe answer: the bridge isn't done. **Write save-system docs (T2)** is running, and no worker has started on the bridge.\n\nThe login fix (T1) in Hearthwood is waiting for your answer on a permission card. Shall I ask the coordinator to start the bridge next?", { created_at: Date.now() - 210_000 }), thread_id: "as" },
+  { ...item("as4", "user", "You", "Yes, and remind me in an hour to look at it.", { created_at: Date.now() - 90_000 }), thread_id: "as" },
+  { ...item("as5", "tool", "mcp", "council.message_coordinator", { status: "ok", created_at: Date.now() - 80_000 }), thread_id: "as" },
+  { ...item("as6", "tool", "mcp", "council.schedule_followup", { status: "ok", created_at: Date.now() - 75_000 }), thread_id: "as" },
+  { ...item("as7", "assistant", "Claude", "I passed it on. Hearthwood's coordinator gets it with its next step, or when its turn ends. I'll remind you about the bridge in an hour.", { created_at: Date.now() - 70_000 }), thread_id: "as" },
 ];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -451,12 +462,16 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "artifact_export": case "artifact_open_external": case "artifact_rename": case "pane_popout": return null;
       case "selftest_mode": return null;
       case "projects_list": return mockProjects;
+      case "assistant_project": return mockAssistant;
       case "project_create": { const pr = { id: crypto.randomUUID(), ...(args.project as object), coordinator_backend: "claude", created_at: Date.now(), updated_at: Date.now() } as unknown as Project; mockProjects.push(pr); return pr; }
       case "project_update": return mockProjects[0];
       case "mcp_import_candidates": return [{ name: "blender", command: "/home/user/Apps/blender/uv", args: ["run", "blender-mcp"], env: {}, url: null, enabled: true }, { name: "cascadeur", command: null, args: [], env: {}, url: "http://127.0.0.1:8765/mcp", enabled: true }];
       case "decisions_open": return mockDecisions.filter((d) => !d.answer);
       case "decision_answer": { const d = mockDecisions.find((x) => x.id === args.id)!; d.answer = String(args.answer); fire("decision", { decision: d }); return null; }
-      case "project_chat": return args.projectId !== "p1" ? {
+      case "project_chat": return args.projectId === mockAssistant.id ? {
+        coordinator: { ...mockThreads[0], project_id: mockAssistant.id, id: "as", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
+        reviewer: null, coordinator_running: true, reviewer_running: false, ...timeline(assistantItems()), decisions: [],
+      } : args.projectId !== "p1" ? {
         coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, ...timeline([]), decisions: [],
       } : {
         coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
