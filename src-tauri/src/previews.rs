@@ -8,7 +8,7 @@ use crate::visuals;
 use image::codecs::{jpeg::JpegEncoder, png::PngEncoder};
 use image::{imageops, ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
 use std::io::{BufReader, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tauri::http::Response;
 use tokio::sync::Semaphore;
@@ -23,10 +23,6 @@ const WORTH: f64 = 0.75;
 const DECODE_BYTES: u64 = 256 * 1024 * 1024;
 /// Pictures read at once, so that the first visit to a long list takes neither all memory nor every core.
 static MAKING: Semaphore = Semaphore::const_new(2);
-
-pub fn dir(data: &Path, project_id: &str) -> PathBuf {
-    data.join("projects").join(project_id).join("previews")
-}
 
 /// A response for one request, as [`visuals::respond`] gives it. An address that ends in `/preview` gets the small
 /// copy, or the original when there is none: an animation, a small picture, or one that can't be read.
@@ -55,7 +51,7 @@ async fn preview(st: Arc<AppState>, id: String) -> Option<Vec<u8>> {
     if !matches!(visual.mime.as_str(), "image/png" | "image/jpeg" | "image/webp") {
         return None;
     }
-    let folder = dir(&st.paths.data, &visual.project_id);
+    let folder = visuals::preview_dir(&st.paths.data, &visual.project_id);
     let kept = folder.join(&visual.id);
     if let Ok(bytes) = std::fs::read(&kept) {
         return Some(bytes);
@@ -85,10 +81,6 @@ fn keep(folder: &Path, kept: &Path, bytes: &[u8]) {
         Ok(())
     };
     let _ = save();
-}
-
-pub fn remove(data: &Path, project_id: &str, id: &str) {
-    let _ = std::fs::remove_file(dir(data, project_id).join(id));
 }
 
 /// The picture made small, or None when it should be shown as it is.
@@ -181,8 +173,8 @@ mod tests {
             (r.headers()["content-type"].to_str().unwrap().into(), r.into_body())
         }
 
-        fn kept(&self, id: &str) -> PathBuf {
-            dir(&self.st.paths.data, &self.project).join(id)
+        fn kept(&self, id: &str) -> std::path::PathBuf {
+            visuals::preview_dir(&self.st.paths.data, &self.project).join(id)
         }
     }
 

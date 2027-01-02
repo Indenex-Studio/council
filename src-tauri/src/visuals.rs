@@ -13,6 +13,11 @@ pub fn dir(data: &Path, project_id: &str) -> PathBuf {
     data.join("projects").join(project_id).join("visuals")
 }
 
+/// Small copies of the pictures, which the app makes when a list shows them (`previews.rs`).
+pub fn preview_dir(data: &Path, project_id: &str) -> PathBuf {
+    data.join("projects").join(project_id).join("previews")
+}
+
 /// Largest file Council takes, by type.
 pub fn max_bytes(mime: &str) -> u64 {
     match mime.split('/').next() {
@@ -272,7 +277,7 @@ pub fn remove(st: &AppState, id: &str) -> Result<()> {
     let v = st.store.visual(id)?;
     let _ = std::fs::remove_file(dir(&st.paths.data, &v.project_id).join(&v.file));
     st.store.delete_visual(id)?;
-    crate::previews::remove(&st.paths.data, &v.project_id, id);
+    let _ = std::fs::remove_file(preview_dir(&st.paths.data, &v.project_id).join(id));
     Ok(())
 }
 
