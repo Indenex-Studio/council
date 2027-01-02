@@ -533,6 +533,9 @@ export interface Decision {
   signoff_for: string | null;
   signoff_sha: string | null;
   concept_only: boolean;
+  /** Looks of a graphical worker to pick from, and that worker. Missing from an older Council. */
+  looks?: { name: string; note: string; images: string[] }[] | null;
+  looks_for?: string | null;
 }
 
 export interface Visual {
@@ -1180,7 +1183,7 @@ export const api = {
   fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
   fileDelete: (projectId: string, name: string) => invoke<void>("file_delete", { projectId, name }),
   fileOpenExternal: (projectId: string, name: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("file_open_external", { projectId, name }),
-  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; orchestration_task?: OrchestrationTask & { review_head?: string }; effort?: string; speed?: "standard"; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
+  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; orchestration_task?: OrchestrationTask & { review_head?: string }; effort?: string; speed?: "standard"; issue?: number | null; visual?: boolean; small_tweak?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   // Header reads may target a reserved assistant ID. Page reads validate a revision.

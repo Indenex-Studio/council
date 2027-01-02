@@ -171,5 +171,6 @@ pub(crate) fn row(st: &AppState, t: &Thread, open: &auto_publish::Open, git: Opt
         "deliverable": if projects::delivery::enrolled(&st.store, &t.id).unwrap_or(false) { projects::delivery::overview_of(st, t, crate::store::now_ms()).unwrap_or_default() } else { Value::Null },
         "leads": projects::leads::is_lead(&st.store, &t.id).unwrap_or(false).then(|| projects::leads::led(&st.store, &t.id).unwrap_or_default().iter().map(|w| w.number).collect::<Vec<_>>()),
         "led_by": projects::leads::lead_of(&st.store, &t.id).ok().flatten().map(|l| l.number),
+        "look": projects::looks::summary(st, t),
         "delivery": delivery}))
 }

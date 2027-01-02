@@ -234,7 +234,7 @@ pub(super) fn brief_from(project: &Project, thread: &Thread, rules: &str, takeov
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }
     if thread.visual {
-        s.push_str("- This is graphical work that the user signs off. Capture what it looks like headlessly in your environment (for example Playwright screenshots, or CPU rendering), and commit the images (PNG or JPEG, under 20 MB each) under `.council/visuals/` on your branch, then push. Start with concept images only, push them, and stop so the user can approve the concept before you build. List each image's path in your summary. Before and after: never join them into one image. Capture the same view at the same size twice, as two files named like `menu-before.png` and `menu-after.png`, so the user can compare them in Council.\n");
+        s.push_str("- This is graphical work that the user signs off. Capture what it looks like headlessly in your environment (for example Playwright screenshots, or CPU rendering), and commit the images (PNG or JPEG, under 20 MB each) under `.council/visuals/` on your branch, then push. List each image's path in your summary. Before and after: never join them into one image. Capture the same view at the same size twice, as two files named like `menu-before.png` and `menu-after.png`, so the user can compare them in Council.\n");
     }
     s.push_str(if thread.backend == "claude" {
         "- If you need a decision from the user, check in as `waiting:` with one short question and end your turn. A question asked only in this session reaches nobody.\n"

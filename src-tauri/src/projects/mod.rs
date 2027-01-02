@@ -34,6 +34,7 @@ pub mod heartbeat;
 pub mod net;
 pub mod instructions;
 pub(crate) mod leads;
+pub(crate) mod looks;
 pub(crate) mod queue;
 pub(crate) mod recovery;
 pub(crate) mod reopen;
@@ -371,7 +372,7 @@ pub fn house_rules(s: &crate::settings::Settings, thread: &Thread) -> String {
 
 /// [`house_rules`], and for the owner of a deliverable what that means and where the work stands.
 pub(crate) fn worker_rules(st: &AppState, thread: &Thread) -> String {
-    house_rules(&st.settings(), thread) + &delivery::brief(st, thread)
+    house_rules(&st.settings(), thread) + &delivery::brief(st, thread) + &looks::brief(st, thread)
 }
 
 /// Everything a worker is told before its task, as Council would send it now.
@@ -440,11 +441,11 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }
     if thread.visual {
-        s.push_str("- This is graphical work, and the user wants to see it as it goes. Use Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption):\n  1. Concept first: before building anything, make concept art (in Tripo when the project uses it; follow the repository's asset docs), share it as kind \"concept\", then call `request_visual_signoff` and wait. Build only from an approved concept; if the user asks for changes, revise and ask again.\n  2. Progress: at each milestone, share a screenshot, render, short video or the model itself (GLB/FBX, with its animations) as kind \"progress\" with a caption saying what changed. Before and after: never join them into one image. Capture the same view at the same size twice, as two files, and share them in one `share_media` call with the earlier one as `before`, so the user can compare them.\n");
+        s.push_str("- This is graphical work, and the user wants to see it as it goes. Show it with Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption): kind \"concept\" for demos and concept art (made in Tripo when the project uses it; follow the repository's asset docs), \"progress\" at each milestone with a caption saying what changed, \"final\" for the finished look. Before and after: never join them into one image. Capture the same view at the same size twice, as two files, and share them in one `share_media` call with the earlier one as `before`, so the user can compare them.\n");
         if scratch {
-            s.push_str("  3. Share the finished look as kind \"final\". In this scratch workspace only concept images can receive sign-off.\n");
+            s.push_str("- In this scratch workspace only concept images can receive sign-off.\n");
         } else {
-            s.push_str("  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
+            s.push_str("- When the finished work has its code review, call `request_visual_signoff`. Your PR can only open after both.\n");
         }
     }
     s.push_str("- Build, test and lint with Council's `verify` tool (e.g. command \"cargo test --lib\", dir \"src-tauri\") rather than running them in the shell: Council runs compilers one at a time on this computer, joins an identical run already in progress and reuses a passing result for the same files, so nobody waits behind duplicate builds.\n");
@@ -704,7 +705,7 @@ pub struct NewThread {
     pub model: Option<String>,
     pub created_by: String,
     pub issue: Option<i64>,
-    /// Graphical work: concept art first, and the user's visual sign-off before its PR.
+    /// Graphical work: the user picks a look first, and signs off the result before its PR (`looks`).
     pub visual: bool,
     /// Run as a cloud task instead of on this computer.
     pub cloud: bool,
@@ -806,6 +807,7 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     // Recorded before anything can go wrong with the launch, which may leave the thread behind.
     let hold = options.as_object_mut().and_then(|o| o.remove("hold_pr"));
     let record = options.as_object_mut().and_then(|o| o.remove("delivery"));
+    let asked_looks = options.as_object_mut().and_then(|o| o.remove("looks"));
     let thread = {
         let round = record.as_ref().map(|r| &r["review"]).filter(|r| r.is_object());
         // Nothing in here waits for anything outside Council.
@@ -839,6 +841,12 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     }
     if n.visual {
         st.store.set_thread_visual(&thread.id, true)?;
+        if n.profile != "read_only" {
+            if let Err(e) = looks::enrol(&st.store, &thread, asked_looks.as_ref(), n.created_by == "user") {
+                st.store.delete_thread(&thread.id)?;
+                return Err(e);
+            }
+        }
     }
     let thread = st.store.thread(&thread.id)?;
     if n.cloud {
@@ -2198,6 +2206,7 @@ mod tests {
     mod dispatch_tests;
     mod overflow_tests;
     mod leads_tests;
+    mod looks_tests;
     mod reopen_tests;
     mod worker_list_tests;
     #[path = "player_reports_tests.rs"]

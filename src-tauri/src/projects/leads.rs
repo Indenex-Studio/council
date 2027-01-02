@@ -138,6 +138,7 @@ pub(crate) fn cloud(st: &AppState, project: &Project, provider: &str) -> bool {
 /// Check `spawn_worker` with `lead`, and make it the one kind of start a lead has: read-only, here.
 pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value, Value)> {
     can_start(st, &st.store.project(project)?)?;
+    ensure!(args["visual"] != true, "Leave out visual for a lead: it can't look after graphical work, because the user picks a look with the worker that makes it. Start that worker itself, with visual=true and without lead");
     for key in ["review_of", "part_of", "output", "why_parallel", "files", "scope", "visual", "cloud", "start_from_branch", "permission_profile", "device"] {
         ensure!(args.get(key).is_none(), "Leave out {key} for a lead. It writes nothing: put what its cloud workers need in the task");
     }

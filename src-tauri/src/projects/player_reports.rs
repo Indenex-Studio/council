@@ -500,6 +500,9 @@ async fn start(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, seat: &
     if r.brief["visual"] == true {
         // Graphical work runs on Codex cloud only.
         args["visual"] = json!(true);
+        // Somebody else's words, and a fix of what was already there.
+        args["user_words"] = json!([]);
+        args["small_tweak"] = json!("It fixes a player's bug report and changes nothing else about the look.");
         args["provider"] = json!("codex");
     }
     // The coordinator's own way to start a worker, with its account, cloud and usage rules.

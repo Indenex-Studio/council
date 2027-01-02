@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mount, tick, unmount } from "svelte";
 import { invoke } from "@tauri-apps/api/core";
 import ProjectChat from "../views/ProjectChat.svelte";
-import { api, type Item, type Project, type ProjectChat as Snapshot, type Thread, type ThreadEvent } from "./api.svelte";
+import { api, type Item, type Project, type ProjectChat as Snapshot, type Thread, type ThreadEvent, type Visual } from "./api.svelte";
 import { closeTopLayer } from "./layers";
 import { forgetHistory, historyCache, PAGE } from "./historyCache";
 import { projectDraft } from "./projectDrafts.svelte";
@@ -207,6 +207,40 @@ it("folds long decisions without clearing feedback or permitting a revisionless 
   button("Request changes")!.click();
   await settle();
   expect(answer).toHaveBeenCalledExactlyOnceWith("missing", "Check the credits too");
+});
+
+it("picks a look with what should change about it, or none of them", async () => {
+  const view = snapshot();
+  const looks = [{ name: "Drizzle", note: "Cheap", images: ["a"] }, { name: "Mist", note: "", images: ["b", "c"] }];
+  view.decisions.push({
+    id: "rain", project_id: project.id, thread_id: "coord", asked_by: "Coordinator", question: "Which rain?", options: ["Drizzle", "Mist"],
+    recommended: 1, answer: null, ts: 42, images: ["a", "b", "c"], signoff_for: null, signoff_sha: null, concept_only: false, looks, looks_for: "w",
+  });
+  vi.spyOn(api, "projectChat").mockResolvedValue(view);
+  const answer = vi.spyOn(api, "decisionAnswer").mockResolvedValue(undefined);
+  vi.spyOn(api, "visualGet").mockImplementation(async id => ({ id, mime: "image/png", before_id: null }) as Visual);
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const card = target.querySelector<HTMLElement>(".decision")!;
+  expect([...card.querySelectorAll(".look")].map(l => l.querySelectorAll(".thumb").length)).toEqual([1, 2]);
+  const pick = (name: string) => card.querySelector<HTMLButtonElement>(`[aria-label="Pick ${name}"]`)!;
+  pick("Drizzle").click();
+  await settle();
+  expect(answer).toHaveBeenLastCalledWith("rain", "Drizzle");
+  button("None of these")!.click();
+  await settle();
+  expect(answer).toHaveBeenLastCalledWith("rain", "None of these.");
+  const change = card.querySelector("input")!;
+  change.value = " darker ";
+  change.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  pick("Mist").click();
+  await settle();
+  // `CHANGE` in projects/looks.rs reads this form.
+  expect(answer).toHaveBeenLastCalledWith("rain", "Mist\nChange: darker");
+  button("None of these")!.click();
+  await settle();
+  expect(answer).toHaveBeenLastCalledWith("rain", "darker");
 });
 
 it("limits an in-flight permission to the first explicit answer", async () => {

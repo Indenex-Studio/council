@@ -31,6 +31,14 @@ const mockBoard = {
 };
 const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs (T2) go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now(), images: [] as string[], signoff_for: null as string | null, signoff_sha: null as string | null, concept_only: false },
   { id: "d2", project_id: "p1", thread_id: "t6", asked_by: "Thread 6", question: "Is the status page of the check runner ready to publish?", options: ["Approve", "Ask for changes"], recommended: null, answer: null as string | null, ts: Date.now() - 120_000, images: ["8a1c0000-0000-4000-8000-000000000004"], signoff_for: "t6", signoff_sha: CORRECTED, concept_only: false }];
+// `?looks` adds a card with looks to pick from.
+if (typeof location !== "undefined" && new URLSearchParams(location.search).has("looks")) {
+  const look = (n: number, name: string, note: string, more: string[] = []) => ({ name, note, images: [`8a1c0000-0000-4000-8000-00000000001${n}`, ...more] });
+  const looks = [look(1, "Fine drizzle, wet ground", "Closest to real rain. The ground does most of the work, and it costs the least."),
+    look(5, "Heavy downpour", "Dramatic, with splashes and grey sheets in the distance. Costs the most.", ["8a1c0000-0000-4000-8000-000000000018"]),
+    look(7, "Soft mist", "Calm and cheap, but it hides the far hills.")];
+  mockDecisions.splice(0, mockDecisions.length, Object.assign({ id: "d3", project_id: "p1", thread_id: "t2", asked_by: "Coordinator", question: "Which rain should go in the game?", options: looks.map(l => l.name), recommended: 0, answer: null, ts: Date.now(), images: looks.flatMap(l => l.images), signoff_for: null, signoff_sha: null, concept_only: false }, { looks, looks_for: "t2" }));
+}
 const item = (id: string, kind: string, label: string, text: string, extra: object = {}) => ({ id, thread_id: "t1", kind, label, text, data: null, status: null, ref: null, created_at: Date.now(), ...extra }) as Item;
 const mockItems: Item[] = [
   item("i0", "system", "Council", "Started Claude on Claude on branch `claude/hw-t1-fix-login-bug`, profile: edit in worktree."),

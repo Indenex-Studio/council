@@ -215,7 +215,7 @@ async fn cloud_first_keeps_local_work_local() {
         (json!({"title": "Train", "task": "Benchmark the CUDA build."}), "local: it needs a GPU"),
         (json!({"title": "Terrain", "task": "Export the heightmap from Gaea."}), "local: it uses artwork"),
         // A GPU test the coordinator also asked to keep here.
-        (json!({"title": "Shaders", "task": "Run the CUDA kernel tests.", "cloud": false, "device": "this"}), "local: it needs a GPU"),
+        (json!({"title": "Shaders", "visual": false, "task": "Run the CUDA kernel tests.", "cloud": false, "device": "this"}), "local: it needs a GPU"),
     ] {
         let (t, row) = spawn(&st, &p, args.clone()).await;
         assert!(row["placement"].as_str().unwrap().starts_with(why), "{args}: {row}");
@@ -338,8 +338,8 @@ async fn graphical_work_runs_on_codex_cloud_when_claude_workers_run_on_the_web()
         s.max_workers = 8;
     }
     for args in [
-        json!({"title": "Reply times", "task": "Do the thing. Show the time on replies.", "visual": true, "backend": "claude", "account": "Claude", "speed": "standard"}),
-        json!({"title": "Menu", "task": "Do the thing. Restyle the menu.", "visual": true}),
+        json!({"title": "Reply times", "task": "Do the thing. Show the time on replies.", "visual": true, "user_words": [], "backend": "claude", "account": "Claude", "speed": "standard"}),
+        json!({"title": "Menu", "task": "Do the thing. Restyle the menu.", "visual": true, "user_words": []}),
     ] {
         let (t, row) = spawn(&st, &p, args.clone()).await;
         let placement = row["placement"].as_str().unwrap();
@@ -362,7 +362,7 @@ async fn graphical_work_runs_on_codex_cloud_when_claude_workers_run_on_the_web()
         async move { crate::mcp::tools::call(&st, &grant, "spawn_worker", &args).await.unwrap_err().to_string() }
     };
     let base = |extra: serde_json::Value| {
-        let mut v = json!({"title": "No", "task": "Restyle the menu.", "visual": true, "backend": "claude"});
+        let mut v = json!({"title": "No", "task": "Restyle the menu.", "visual": true, "user_words": [], "backend": "claude"});
         v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         v
     };
