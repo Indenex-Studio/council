@@ -16,7 +16,7 @@ node scripts/ui-baseline/run.mjs                                  # is this tree
 node scripts/ui-baseline/run.mjs --only keyboard                  # some of the scenarios
 node scripts/ui-baseline/run.mjs --slice command                  # with what that slice may change
 node scripts/ui-baseline/run.mjs --shots                          # also save a picture of each size
-node scripts/ui-baseline/run.mjs --faults                         # do the checks still catch 45 planted faults? 4 min
+node scripts/ui-baseline/run.mjs --faults                         # do the checks still catch 46 planted faults? 4 min
 node scripts/ui-baseline/run.mjs --measure --against origin/main  # is it slower or heavier? 2 min, with nothing else running
 ```
 

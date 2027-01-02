@@ -79,6 +79,15 @@ it("opens the original conversation and says when it is gone", async () => {
   expect(app.view).toEqual({ kind: "thread", id: "t", projectId: "p" });
 });
 
+it("leads back to the assistant, whose chat belongs to no project", async () => {
+  await unmount(view);
+  cards = [idea("helped", { by_label: "Assistant", source_kind: "thread", source_id: "elsewhere" })];
+  view = mount(ParkingLot, { target: root, props: { project } });
+  await settle();
+  await click("Original conversation", card("helped"));
+  expect(app.view).toEqual({ kind: "assistant" });
+});
+
 it("moves by keyboard, keeps focus on the moved card and closes a menu with one Escape", async () => {
   await click("Move", card("mine"));
   expect([...card("mine").querySelectorAll(".list button")].map(b => b.textContent)).toEqual(["Next", "Doing", "Done"]);
