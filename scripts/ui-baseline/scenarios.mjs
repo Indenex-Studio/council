@@ -527,6 +527,11 @@ async function layout(t, name) {
     t.check(`${view}: at least 120px of conversation is readable`, found.reading >= 120, found.reading, { "pixels short": 120 - (found.reading ?? 0) });
     if (t.shots) await w.page.screenshot({ path: `${t.shots}/${name} ${view}.png`.replaceAll(/[ %]+/g, "-") });
   }
+  if (name === "phone 390") {
+    // The project's name gives way, so one more button or a long name starts no second row.
+    const rows = await w.page.evaluate(() => new Set([...document.querySelectorAll("header .tools > :not(nav)")].map(e => e.getBoundingClientRect()).map(r => Math.round(r.top + r.height / 2))).size);
+    t.check("the buttons at the top share one row", rows === 1, rows);
+  }
   await w.quiet("looking at each size");
 }
 

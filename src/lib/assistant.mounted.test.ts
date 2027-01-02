@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import Assistant from "../views/Assistant.svelte";
 import ProjectTimeline from "../views/ProjectTimeline.svelte";
+import Knowledge from "../views/Knowledge.svelte";
 import Sidebar from "./Sidebar.svelte";
 import { assistant } from "./assistant.svelte";
 import { api, type Item, type Project, type ProjectChat, type Thread } from "./api.svelte";
@@ -171,4 +172,19 @@ it("leaves Find to the page beside it until the focus is in its chat", async () 
   expect([open(main), open(target)]).toEqual(["false", "true"]);
   await unmount(other);
   main.remove();
+});
+
+it("is where a Knowledge entry it made came from", async () => {
+  const entry = { id: "k", project_id: "g", kind: "note", title: "Rain", body: "Often.", tags: [], source_kind: "thread", source_id: "seat", source_url: null, by_label: "Assistant", pinned: false, created_at: 1, updated_at: 1 };
+  vi.spyOn(api, "knowledgeOverview").mockResolvedValue({ counts: [["note", 1]], recent: [entry], docs: [] } as never);
+  vi.spyOn(api, "knowledgeList").mockResolvedValue([entry] as never);
+  app.view = { kind: "project", id: "g", section: "knowledge" };
+  shown = mount(Knowledge, { target, props: { project: { ...own, id: "g", name: "Game" } } });
+  await settle();
+  const button = (text: string) => [...target.querySelectorAll("button")].find(b => b.textContent?.includes(text))!;
+  button("Rain").click();
+  await settle();
+  button("Open where it came from").click();
+  await settle();
+  expect(app.view).toEqual({ kind: "assistant" });
 });
