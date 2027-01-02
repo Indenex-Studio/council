@@ -32,6 +32,23 @@ struct Receipts {
     shown: Vec<String>,
 }
 
+/// The launcher ended by itself with a failure code, and no session link was read. This alone doesn't
+/// show that there is no session: `printed` holds all that it printed, perhaps without spaces, because
+/// the terminal moves the cursor in their place.
+#[derive(Debug)]
+pub struct NoSession {
+    text: String,
+    pub printed: String,
+}
+
+impl std::fmt::Display for NoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for NoSession {}
+
 /// The longest excerpt of unrecognised Claude output an error repeats.
 const SHOWN_LIMIT: usize = 400;
 
@@ -476,14 +493,14 @@ impl Client<'_> {
         let mut shown = String::new();
         let result = timeout(limit, async {
             let mut receipts = Receipts::default();
-            let mut total = 0;
+            let mut printed: Vec<u8> = vec![];
             let mut buf = [0; 4096];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        total += n;
-                        ensure!(total < 256 * 1024, "Unexpected Claude terminal output");
+                        printed.extend_from_slice(&buf[..n]);
+                        ensure!(printed.len() < 256 * 1024, "Unexpected Claude terminal output");
                         receipts.push(&buf[..n], &remember)?;
                         stage = if receipts.first.is_some() {
                             shown.clear();
@@ -500,7 +517,20 @@ impl Client<'_> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let id = receipts.finish()?;
+            let unnamed = receipts.views == 0;
+            let id = match receipts.finish() {
+                Ok(id) => id,
+                Err(e) => {
+                    // The terminal can close a moment before the launcher exits.
+                    let exit = timeout(Duration::from_secs(2), child.wait()).await;
+                    let failed = matches!(exit, Ok(Ok(s)) if s.code().is_some_and(|c| c != 0));
+                    return Err(if unnamed && failed {
+                        NoSession { text: format!("{e:#}"), printed: readable(&printed) }.into()
+                    } else {
+                        e
+                    });
+                }
+            };
             // PTY EOF alone is insufficient: the process can close its output
             // before exiting. Only a natural, successful exit confirms creation.
             stage = "terminal EOF after receipt, awaiting launcher exit";
