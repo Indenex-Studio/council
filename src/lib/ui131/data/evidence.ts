@@ -116,7 +116,8 @@ function observedActivity(t: ActivityThread, running: boolean | null, now: numbe
     case "cloud_pending": {
       const s = webSessionOf(t);
       return s?.state === "working" ? { state: "running", reason: "web_signs" }
-        : s?.state === "finished" ? { state: "not_running", reason: "turn_finished" } : unconfirmed("web_session");
+        : s?.state === "finished" ? { state: "not_running", reason: "turn_finished" }
+        : s?.state === "stopped" ? { state: "not_running", reason: "ended" } : unconfirmed("web_session");
     }
     case "starting": return unconfirmed("starting");
     case "working": case "waiting_for_you": break;

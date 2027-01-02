@@ -20,7 +20,7 @@
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
-  import { webSessionOf } from "../lib/webSession";
+  import { webSessionOf, whyStopped } from "../lib/webSession";
   import { projects, workerStatus, cloudProgressAge, cloudTime, profileLabel, elapsed } from "../lib/projects.svelte";
   import { api, type FileChange, type Item, type WebSession } from "../lib/api.svelte";
   import { openGithub } from "../lib/openOutside";
@@ -306,6 +306,7 @@
         <div class="small muted">
           {#if web.check_in_at}Last check-in <span title={cloudTime(web.check_in_at, chat.now)}>{elapsed(web.check_in_at, chat.now)} ago</span>{#if web.check_in}: “{web.check_in}”{/if}{:else}No check-in yet{/if}
           · {#if web.pushed_at}Last push seen <span title={cloudTime(web.pushed_at, chat.now)}>{elapsed(web.pushed_at, chat.now)} ago</span>{:else}No push yet{/if}
+          {#if web.state === "stopped"}<div class="warn-text">{whyStopped(web)}. It goes on only when it gets a message.</div>{/if}
           {#if webNote[web.state]}<div class:warn-text={web.state === "quiet" || web.state === "asked"}>{webNote[web.state]}</div>{/if}
         </div>
       {/if}

@@ -1,6 +1,6 @@
 // What a project is building: one feature per card on its plan board, or per piece of work that has no card.
 // The board says what a card is and which part of the design it belongs to. The threads say what happens now.
-import { webFinished } from "./webSession";
+import { webOver } from "./webSession";
 import type { Decision, Deliverable, Thread } from "./api.svelte";
 import { isSavedHistory } from "./codexHistory";
 import { flat, treeOf, type Part, type Plan, type PlanCard, type PlanDoc } from "./design/plan";
@@ -37,7 +37,7 @@ const RECENT = 7 * 86_400_000, RECENT_MAX = 8;
 const RUNNING = ["starting", "working", "cloud_pending"];
 const busy = (t: Thread) => !isSavedHistory(t) && (RUNNING.includes(t.status) || t.status === "queued" || t.status === "waiting_for_you");
 /** Running, or handed over to run. */
-export const isRunning = (t: Thread) => !isSavedHistory(t) && RUNNING.includes(t.status) && !webFinished(t);
+export const isRunning = (t: Thread) => !isSavedHistory(t) && RUNNING.includes(t.status) && !webOver(t);
 const rank = (t: Thread) => isSavedHistory(t) ? 5 : t.status === "waiting_for_you" ? 0 : RUNNING.includes(t.status) ? 1 : t.status === "queued" ? 2 : t.status === "done" ? 4 : 3;
 const newest = (a: Thread, b: Thread) => b.number - a.number;
 

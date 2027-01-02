@@ -990,6 +990,7 @@ const webInfo: Record<WebSession["state"], { label: string; dot: string }> = {
   asked: { label: "Waiting for an answer", dot: "warn" },
   messaged: { label: "Hasn't read its last message yet", dot: "unknown" },
   quiet: { label: "Gone quiet", dot: "warn" },
+  stopped: { label: "Stopped", dot: "warn" },
   finished: { label: "Turn finished", dot: "ok" },
   unread: statusInfo.cloud_pending,
 };

@@ -96,6 +96,7 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
   push or check-in in the last 45 minutes. Before the first one the worker is *Starting*, and after 45 minutes without one it has
   *Gone quiet*: it may still be working, but Council can't tell. *Waiting* means that it asked something, or hasn't shown a
   sign since its last message. When Council hasn't read its branches since, for example while it was closed, the state is *Unknown*.
+  Where the repository's hook reports the end of a turn without a finish line, the worker is *Stopped* and says why, for example a usage limit.
   The worker's page shows the words and time of its last check-in, its last push and a button to open the session.
 - **No double work.** The new session starts at a new message number, so a finish line or check-in of
   the old one doesn't count. The old one is told to stop. Nobody force-pushes, so neither can overwrite

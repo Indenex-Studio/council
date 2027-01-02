@@ -30,7 +30,7 @@
   /** The tile that counts it. One that has gone quiet counts as Unknown. */
   const tile = (w: WorkItem) => w.icon in categories ? categories[w.icon as keyof typeof categories][0] : null;
   const states = $derived([...new Set(rows.map(w => w.label).concat(stateFilter ? [stateFilter] : []))].sort());
-  const priorities = ["Needs you", "Failed", "Blocked", "On hold", "Unknown", "Gone quiet", "Waiting", "Starting", "Running"];
+  const priorities = ["Needs you", "Failed", "Stopped", "Blocked", "On hold", "Unknown", "Gone quiet", "Waiting", "Starting", "Running"];
   const rank = (w: WorkItem) => {
     if (monitor && w.icon === "unknown") return -1;
     const at = priorities.indexOf(w.label);

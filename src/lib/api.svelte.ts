@@ -469,11 +469,13 @@ export interface CloudStatus {
 
 /** A Claude web session as far as its check-ins and pushes show it (`WebSession` in Rust). Times are when Council first saw them. */
 export interface WebSession {
-  state: "starting" | "working" | "asked" | "messaged" | "quiet" | "finished" | "unread";
+  state: "starting" | "working" | "asked" | "messaged" | "quiet" | "finished" | "stopped" | "unread";
   sign_at: number | null;
   check_in_at: number | null;
   check_in: string | null;
   pushed_at: number | null;
+  /** Only when it is stopped: "finished", or "failed" and the kind of error. */
+  ended: string | null;
 }
 
 export interface Thread {

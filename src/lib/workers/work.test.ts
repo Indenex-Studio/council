@@ -81,7 +81,7 @@ it("does not route a dependency when its dashboard ID belongs to another project
 
 it("says what a Claude web session last showed, and calls it running only after a recent sign", () => {
   const web = (state: WebSession["state"], over: Partial<WebSession> = {}, online = true) => workItems("p1", [worker({ status: "cloud_pending", cloud: true, backend: "claude", session_id: "session_1",
-    web_session: { state, sign_at: now - 1000, check_in_at: now - 1000, check_in: "reading the service", pushed_at: null, ...over } })], null, now, online)[0];
+    web_session: { state, sign_at: now - 1000, check_in_at: now - 1000, check_in: "reading the service", pushed_at: null, ended: null, ...over } })], null, now, online)[0];
   expect(web("working")).toMatchObject({ label: "Running", icon: "run", activity: "reading the service", eventAt: now - 1000, webSession: "session_1" });
   expect(web("working").detail).toMatch(/^Checked in at /);
   expect(web("working", { check_in_at: null, check_in: null, pushed_at: now - 1000 }).detail).toMatch(/^Pushed at /);
@@ -92,6 +92,8 @@ it("says what a Claude web session last showed, and calls it running only after 
   expect(web("asked").label).toBe("Waiting");
   expect(web("messaged").label).toBe("Waiting");
   expect(web("finished").label).toBe("Turn finished");
+  expect(web("stopped", { ended: "failed rate_limit" })).toMatchObject({ label: "Stopped", detail: "It reached a usage limit" });
+  expect(web("stopped", { ended: "finished" }).detail).toBe("Its turn ended without finishing the work");
   expect(web("unread").label).toBe("Unknown");
   expect(web("working", {}, false).label).toBe("Unknown");
 });

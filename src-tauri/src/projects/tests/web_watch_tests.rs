@@ -579,3 +579,40 @@ async fn a_web_session_shows_as_working_only_while_it_gives_signs() {
     let s = shown().await;
     assert_eq!((s.state, s.sign_at), ("working", s.pushed_at));
 }
+
+/// A turn that Council knows has ended is not shown as work, and what an earlier session said isn't shown
+/// as the new one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_session_that_stopped_says_so_and_why() {
+    for how in ["failed rate_limit", "failed authentication_failed", "finished", "background"] {
+        let f = started().await;
+        let (st, t) = (&f.1, &f.3);
+        let shown = || web_watch::web_session(&st.store, &st.store.thread(&t.id).unwrap(), crate::store::now_ms()).unwrap();
+        check_in(&f, 0, "working: on it");
+        after(&f, 3).await;
+        turn_ended(&f, 0, how);
+        after(&f, 1).await;
+        minutes_pass(st, t, 2);
+        let s = shown();
+        if how == "background" {
+            assert_eq!((s.state, s.ended), ("working", None));
+            continue;
+        }
+        assert_eq!((s.state, s.ended.as_deref()), ("stopped", Some(how)));
+        minutes_pass(st, t, 30);
+        assert_eq!(shown().state, "stopped", "{how}");
+        send(st.clone(), f.2.clone(), &t.id, "Go on", "Coordinator").await.unwrap();
+        assert_eq!((shown().state, shown().ended), ("messaged", None), "{how}");
+        check_in(&f, 1, "working: going on");
+        after(&f, 3).await;
+        assert_eq!(shown().state, "working", "{how}");
+    }
+    let f = started().await;
+    check_in(&f, 0, "working: on it");
+    for minutes in [3, 30, 14, 5, 30, 10] {
+        after(&f, minutes).await;
+    }
+    assert_eq!(lines(f.0.path(), "launches"), 2);
+    let s = web_watch::web_session(&f.1.store, &f.1.store.thread(&f.3.id).unwrap(), crate::store::now_ms()).unwrap();
+    assert_eq!((s.state, s.check_in, s.check_in_at), ("starting", None, None));
+}

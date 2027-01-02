@@ -4,7 +4,7 @@ import { STAGE_LABEL } from "../dashboardLayout";
 import { workerStatus } from "../projects.svelte";
 import { isReviewer, reviewTitle } from "../reviewers";
 import { replyTime } from "../replyTime";
-import { lastSign, webSessionOf } from "../webSession";
+import { lastSign, webSessionOf, whyStopped } from "../webSession";
 import type { WorkerIconName } from "./icons";
 
 // T615 may land independently. Use its public selector contract whenever bundled.
@@ -113,6 +113,7 @@ function state(w: WorkItem, row: WorkerRow | undefined, proof: Evidence | undefi
         case "asked": return status("Waiting", "time", "var(--warn)", "Asked a question" + (at ? ` at ${at}` : ""));
         case "messaged": return status("Waiting", "time", "var(--muted)", "Hasn't read its last message yet");
         case "quiet": return { ...category("unknown", sign ? `No sign since ${at}` : "No sign since it was started"), label: "Gone quiet" };
+        case "stopped": return status("Stopped", "warn", "var(--warn)", whyStopped(s));
         case "finished": break;
         default: return category("unknown", "Council can't see this web session");
       }

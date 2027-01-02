@@ -68,7 +68,7 @@ it("shows only what runs, and folds the rest away, each with its number", async 
 it("keeps a web worker that gave no sign for long, and one that finished, out of what runs now", async () => {
   const web = (n: number, state: string, text: string | null) => row(n, "W" + n, "cloud_pending", { cloud: true, session_id: "s" + n,
     web_session: { state, sign_at: 1, check_in_at: 1, check_in: text, pushed_at: null } as Thread["web_session"] });
-  vi.spyOn(api, "workersList").mockResolvedValue([web(1, "working", "reading the service"), web(2, "quiet", "long ago"), web(3, "finished", "all done")]);
+  vi.spyOn(api, "workersList").mockResolvedValue([web(1, "working", "reading the service"), web(2, "quiet", "long ago"), web(3, "finished", "all done"), web(4, "stopped", "half way")]);
   await projects.loadWorkers();
   shown = mount(WorkersPane, { target });
   flushSync();
@@ -78,7 +78,7 @@ it("keeps a web worker that gave no sign for long, and one that finished, out of
   expect(cards()).toEqual(["T1", "T2"]);
   expect(text(all(".wrow")[1])).toMatch(/Gone quiet · No sign since/);
   press("▸ Not running");
-  expect(cards()).toEqual(["T1", "T2", "T3"]);
+  expect(cards()).toEqual(["T1", "T2", "T4", "T3"]);
 });
 
 it("says what each row is, and which worker a reviewer looks at", () => {

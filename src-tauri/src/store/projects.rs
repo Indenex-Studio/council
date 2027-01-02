@@ -272,13 +272,15 @@ pub struct CloudRecovery {
 pub struct WebSession {
     /// "starting": launched, no sign yet. "working": a recent sign. "asked": it waits for an answer.
     /// "messaged": sent something, no sign since. "quiet": no sign for too long. "finished": it marked
-    /// its latest message finished. "unread": no recent sign, and Council hasn't looked since either.
+    /// its latest message finished. "stopped": its turn ended without that, and only a message makes it go on. "unread": no recent sign, and Council hasn't looked since either.
     pub state: &'static str,
     /// The newest sign of the session that has the work now.
     pub sign_at: Option<i64>,
     pub check_in_at: Option<i64>,
     pub check_in: Option<String>,
     pub pushed_at: Option<i64>,
+    /// How its turn ended, when it is "stopped": "finished", or "failed" and the kind of error.
+    pub ended: Option<String>,
 }
 
 /// Derived on read. Never persist a relative age or a connectivity verdict.

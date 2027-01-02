@@ -1,13 +1,13 @@
 <!-- Why the chat is quiet: no account can take the coordinator's next turn. Says when that ends and that work goes on. -->
 <script lang="ts">
   import { projects } from "../../lib/projects.svelte";
-  import { webFinished, webSessionOf } from "../../lib/webSession";
+  import { webOver, webSessionOf } from "../../lib/webSession";
 
   let { projectId, until, paused, now, assistant = false }: { projectId: string; assistant?: boolean; until: number | null; paused: boolean; now: number } = $props();
 
   const workers = $derived(projects.listed(projectId).filter(t => t.kind === "worker"));
   const quiet = $derived(workers.filter(t => webSessionOf(t)?.state === "quiet").length);
-  const count = (...status: string[]) => workers.filter(t => status.includes(t.status) && !webFinished(t)).length;
+  const count = (...status: string[]) => workers.filter(t => status.includes(t.status) && !webOver(t)).length;
   const counts = $derived([
     [count("starting", "working", "cloud_pending") - quiet, "running"],
     [quiet, "gone quiet"],

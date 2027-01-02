@@ -137,7 +137,7 @@ pub(crate) fn now_of(st: &AppState, t: &Thread, now: i64) -> Now {
         // A Claude web session keeps this status until it is marked done. One that said it finished
         // waits for its review or for the user, like any other worker whose turn is over.
         "cloud_pending" => match projects::web_watch::web_session(&st.store, t, now).map(|s| s.state) {
-            Ok("finished") => Now::Over,
+            Ok("finished" | "stopped") => Now::Over,
             Ok("quiet") => Now::Quiet,
             Ok("unread") if !projects::autopilot::web_session_active(&st.store, t).unwrap_or(true) => Now::Quiet,
             _ => Now::Running,
