@@ -127,6 +127,17 @@ pub(crate) fn removed(st: &AppState, t: &Thread) -> Result<Option<String>> {
     Ok(st.store.conn().query_row("SELECT head FROM removed_worktrees WHERE thread_id=?1", [&t.id], |r| r.get(0)).optional()?)
 }
 
+/// For a worker whose folder Council removed: the commit that its branch is at, as when the folder went. An
+/// error if the branch is gone or has moved. None: it has its folder, or somebody else removed that.
+pub(crate) fn head_without_folder(st: &AppState, t: &Thread) -> Result<Option<String>> {
+    let Some(head) = removed(st, t)? else { return Ok(None) };
+    let repo = st.store.project(&t.project_id)?.repo_path.context("Missing project repository")?;
+    let branch = format!("refs/heads/{}^{{commit}}", t.branch.as_deref().context("Missing branch")?);
+    let now = workspace::git(Path::new(&repo), &["rev-parse", "--verify", "--end-of-options", &branch])?;
+    ensure!(now == head, "The worker's branch has moved since Council removed its folder");
+    Ok(Some(head))
+}
+
 /// The name `dir` gets while it is put aside.
 fn beside(dir: &Path, mark: &str) -> Result<PathBuf> {
     Ok(dir.with_file_name(format!("{mark}{}", dir.file_name().and_then(|n| n.to_str()).context("Unusual folder name")?)))
@@ -258,6 +269,10 @@ fn settled(st: &AppState, t: &Thread, needed: &HashSet<String>, by: By) -> Resul
     };
     if waits {
         return Ok(Err(keep("waiting", "something of it still waits for your answer")));
+    }
+    // As soon as the connection is back, or its project isn't paused any more.
+    if autopilot::reconnects(st, t) {
+        return Ok(Err(keep("needed", "Council is about to go on with its worker")));
     }
     if needed.contains(&t.id) || instructions::waiting(&st.store, &t.id)? || reopen::under_way(st, &t.id)?
         || st.publishing.lock().unwrap_or_else(|p| p.into_inner()).contains(&t.id)

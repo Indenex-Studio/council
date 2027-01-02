@@ -20,7 +20,7 @@
   const GROUPS: [string, string][] = [
     ["unfinished", "Worker at work or waiting its turn"],
     ["waiting", "Waiting for your answer"],
-    ["needed", "Still needed by other work, or open in a program"],
+    ["needed", "Still needed, or open in a program"],
     ["recent", "Ended too recently"],
     ["uncommitted", "Uncommitted changes"],
     ["ignored", "Files that may be the only copy"],

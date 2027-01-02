@@ -558,3 +558,35 @@ async fn folders_of_workers_not_marked_done_go_only_by_hand() {
     d.prepare(t, wt).await.unwrap();
     assert!(wt.join("a.txt").is_file());
 }
+
+/// A lost connection cut it off. Council goes on with it by itself, however long that has to wait.
+#[tokio::test]
+async fn a_worker_that_council_will_continue_keeps_its_folder() {
+    let d = desk();
+    let (t, wt) = d.worker("claude/cut");
+    d.st.store.conn().execute("UPDATE threads SET session_id='s', started_at=?2 WHERE id=?1", rusqlite::params![t.id, crate::store::now_ms() + 60_000]).unwrap();
+    d.st.store.add_item(&t.id, "error", "claude", "API Error: Unable to connect to API (ECONNRESET)", None, None, None).unwrap();
+    d.rest(&t, "failed");
+    assert_eq!(d.reason(&t).await, Some("needed"));
+    // Should the folder be gone all the same, the worker still goes on.
+    let head = run(&wt, &["rev-parse", "HEAD"]);
+    d.st.store.conn().execute("INSERT INTO removed_worktrees VALUES(?1,?2,0,0)", [&t.id, &head]).unwrap();
+    run(&d.repo, &["worktree", "remove", wt.to_str().unwrap()]);
+    assert!(autopilot::continues_after_drop(&d.st, &d.st.store.thread(&t.id).unwrap()));
+}
+
+#[tokio::test]
+async fn stopping_a_worker_without_a_folder_says_that_it_isnt_running() {
+    let d = desk();
+    let (t, wt) = d.worker("claude/stop");
+    d.rest(&t, "idle");
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: t.project_id.clone(), thread_id: "seat".into() };
+    let args = json!({"id": t.id});
+    let stop = || crate::mcp::tools::call(&d.st, &grant, "stop_worker", &args);
+    let head = run(&wt, &["rev-parse", "HEAD"]);
+    run(&d.repo, &["worktree", "remove", wt.to_str().unwrap()]);
+    // Somebody else removed it, so nobody knows what it held.
+    assert!(stop().await.unwrap_err().to_string().contains("couldn't check"));
+    d.st.store.conn().execute("INSERT INTO removed_worktrees VALUES(?1,?2,0,0)", [&t.id, &head]).unwrap();
+    assert!(stop().await.unwrap_err().to_string().contains("isn't running"));
+}

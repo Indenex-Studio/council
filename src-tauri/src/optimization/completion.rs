@@ -46,7 +46,7 @@ pub(crate) async fn verify(st: &AppState, t: &Thread) -> Option<Verified> {
             return None;
         }
         st.store.require_cloud_session(t).ok()?;
-    } else {
+    } else if projects::worktree_cleanup::head_without_folder(st, t).ok()?.is_none() {
         let wt = Path::new(t.worktree_path.as_deref()?);
         let repo = Path::new(state.0.repo_path.as_deref()?);
         let common = |path: &Path| {

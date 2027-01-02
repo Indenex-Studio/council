@@ -1156,7 +1156,10 @@ pub async fn current_head(st: &AppState, t: &Thread) -> Result<String> {
         let project = st.store.project(&t.project_id)?;
         return cloud::remote_head(st, &project, t).await?.context("The worker's branch isn't on GitHub yet");
     }
-    publication::local_head(t)
+    match worktree_cleanup::head_without_folder(st, t)? {
+        Some(head) => Ok(head),
+        None => publication::local_head(t),
+    }
 }
 
 pub(crate) fn note(st: &AppState, sink: &Sink, thread_id: &str, text: &str) {

@@ -295,9 +295,10 @@ async fn deliverable(st: &AppState, t: &Thread, i: &Instruction, start: bool) ->
         return Err("The worker is done".into());
     }
     if let (Some(pin), Some(wt)) = (&i.for_commit, &t.worktree_path) {
-        let head = match super::worktree_cleanup::removed(st, t) {
+        let head = match super::worktree_cleanup::head_without_folder(st, t) {
+            Ok(None) => super::git::git(std::path::Path::new(wt), &["rev-parse", "HEAD"]),
             Ok(Some(head)) => Ok(head),
-            _ => super::git::git(std::path::Path::new(wt), &["rev-parse", "HEAD"]),
+            Err(e) => Err(e),
         };
         match head {
             Ok(head) if head.trim() != pin => return Err(format!("Stale: the worker's branch moved from {} to {}", &pin[..12], &head.trim()[..12.min(head.trim().len())])),
@@ -719,6 +720,31 @@ mod tests {
         st.store.set_thread_status(&t.id, "done", None).unwrap();
         pump(&st, &sink, &t.id, false).await;
         assert_eq!(phase_of(&st, &late.id), "cancelled");
+    }
+
+    /// The same for a worker whose folder Council removed: its branch says where it is.
+    #[tokio::test]
+    async fn a_pinned_instruction_reaches_a_worker_without_a_folder() {
+        let (home, st, sink, _, proj) = crate::projects::tests::setup(true);
+        let repo = home.path().join("repo");
+        let git = |args: &[&str]| super::super::git::git(&repo, args).unwrap().trim().to_string();
+        let old = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "next"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&["branch", "task"]);
+        let t = st.store.create_thread(&proj.id, "T", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        st.store.reserve_branch(&t.id, &proj, "task", "main").unwrap();
+        st.store.set_thread_worktree(&t.id, home.path().join("gone").to_str().unwrap(), Some("task"), Some("main")).unwrap();
+        st.store.set_thread_status(&t.id, "stopped", None).unwrap();
+        st.store.conn().execute("INSERT INTO removed_worktrees VALUES(?1,?2,0,0)", [&t.id, &head]).unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        let pinned = |text: &'static str, sha: &str| {
+            issue_in(&mut st.store.conn(), &t, &Request { sender: "Council", text, for_commit: Some(sha), ..Default::default() }, 0).unwrap().instruction
+        };
+        let stale = pinned("findings for an older commit", &old);
+        pump(&st, &sink, &t.id, false).await;
+        assert_eq!(phase_of(&st, &stale.id), "superseded");
+        assert_eq!(deliverable(&st, &t, &pinned("findings for this commit", &head), true).await, Ok(true));
     }
 
     /// A message is judged by its own instruction, not by an older one with some of the same words.

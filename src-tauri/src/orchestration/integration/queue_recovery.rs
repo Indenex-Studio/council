@@ -1300,3 +1300,35 @@ async fn claude_checkout_receipt_does_not_replace_the_input_digest() {
         .unwrap()
         .is_some());
 }
+
+/// Marked done after the user had its folder removed: work that depends on it can start, unless its branch moved.
+#[tokio::test]
+async fn a_worker_without_its_folder_completes() {
+    for (gone, moved) in [(false, false), (true, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let (st, projects, account) = host(root.path());
+        repository(&st, root.path(), &projects[0]);
+        let first = worker_row(&st, &projects[0], &account);
+        let id = dependent(&st, &first).await;
+        st.store.mark_worker_done(&first.id, 0).unwrap();
+        assert!(admission::claim(&st, &st.store.thread(&id).unwrap()).unwrap());
+        st.store.begin_prepared_run(&id, &account.id, 0, None, true).unwrap();
+        st.store.set_run_status(&id, 1, "idle", None).unwrap();
+        let t = st.store.thread(&id).unwrap();
+        let repo = st.store.project(&t.project_id).unwrap().repo_path.unwrap();
+        if gone {
+            let wt = Path::new(t.worktree_path.as_deref().unwrap());
+            let head = projects::git::git(wt, &["rev-parse", "HEAD"]).unwrap();
+            st.store.conn().execute("INSERT INTO removed_worktrees VALUES(?1,?2,0,0)", [id.as_str(), head.trim()]).unwrap();
+            projects::git::remove_worktree(Path::new(&repo), wt, true).unwrap();
+        }
+        if moved {
+            commit_fixture(Path::new(&repo));
+            projects::git::git(Path::new(&repo), &["branch", "-f", t.branch.as_deref().unwrap(), "main"]).unwrap();
+        }
+        let proof = completion::verify(&st, &t).await;
+        st.store.finish_worker(&id, 1, proof.as_ref()).unwrap();
+        let t = st.store.thread(&id).unwrap();
+        assert_eq!((t.status.as_str(), completion::satisfied(&st.store, &t).unwrap()), ("done", !moved), "gone={gone}");
+    }
+}
