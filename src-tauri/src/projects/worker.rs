@@ -315,6 +315,7 @@ async fn spawn_local(st: Arc<AppState>, sink: Sink, thread_id: String, expected_
         super::attach_worker_tools(&st, &thread, &mut spec);
     }
     let generation = thread.generation;
+    super::issue_claim::started(&st, &sink, &thread);
     let sink = run_sink(sink, &thread);
     if let Some(m) = first {
         let _ = tx.send(Cmd::Send(m));

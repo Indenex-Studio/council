@@ -183,7 +183,17 @@ Find boards).
   "Give to the coordinator" and "Start a worker on it". Cards show the Council worker on that issue. It
   opens from a local cache and refreshes from GitHub every 2 minutes while open.
 * **Claims**: a worker started for an issue claims it (labels `claimed` and `lane: claude|codex`, assigned
-  to you, a `CLAIM lane:… branch:… next:…` comment). **Release issue** undoes that with a `RELEASE` comment.
+  to you, a `CLAIM lane:… branch:… next:…` comment) once it starts, not while it waits in the queue. **Release issue**
+  undoes that with a `RELEASE` comment. Council does the same when you remove the worker, or the coordinator marks its
+  work as not needed, without a pull request. It leaves a claim alone that somebody else has made since.
+* **Copies of unapproved work**: a local worker's commits stay on this computer until their review or pull request needs
+  them, which can be days when they wait for your answer. So Council copies them to the project's GitHub repository within a
+  minute or so. The worker's thread links the copy. It is not a branch: GitHub doesn't list it, no workflow runs for it, and nothing
+  reviews or merges it. Council does this only while the repository is private, with "Ask me before the coordinator
+  changes anything on GitHub" off, and never for work that starts from commits you haven't pushed yourself. It never deletes
+  a copy, so before you make such a repository public, look at `git ls-remote origin 'refs/council/*'`. Not copied:
+  uncommitted changes, and workers on your other computers. To get the copies back:
+  `git fetch origin 'refs/council/unapproved/*:refs/heads/recovered/*'`. Turn it off in Settings → GitHub and backup.
 * **PRs**: with automatic handoffs on and "Ask me before the coordinator changes anything on GitHub" off, Council opens a
   worker's PR by itself once its review (and your visual sign-off, for graphical work) passed on its latest commit, and
   pushes later reviewed commits to it. Tell the coordinator to hold a piece of work and it stays unpublished until you let

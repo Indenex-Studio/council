@@ -1141,6 +1141,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if let Err(e) = projects::auto_publish::set_not_needed(&st.store, &t.id) {
                     return format!(" {e:#}");
                 }
+                if let Err(e) = projects::issue_claim::not_needed(st, &t) {
+                    eprintln!("council: couldn't plan the release of thread {}'s issue: {e:#}", t.number);
+                }
                 match projects::auto_publish::hold(st, &t, &reason).await {
                     Ok(text) => format!(" {text}"),
                     Err(e) => format!(" {e:#}"),
