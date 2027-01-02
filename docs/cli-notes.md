@@ -409,9 +409,9 @@ clone holds only the files in the top folder. Claude uploads the local checkout 
 the repository lacks its GitHub App. That needs every file and allows at most 100 MB, so smaller
 repositories are still cloned whole at depth 1.
 
-If Claude turns the light clone down and says so, no session exists, and Council downloads the repository
-whole and asks once more in the same launch. If a launch from a light clone ends without naming a session
-and without a reason, a session may exist, so that launch isn't repeated. In both cases launches of that
+If Claude Code fails with its documented "Not uploading this working tree" and nothing else speaks of a
+session, none exists, and Council downloads the repository whole and asks once more in the same launch. After
+any other launch from a light clone that names no session, one may exist, so that launch isn't repeated. In both cases launches of that
 repository use whole clones for a day. Refusals of an account and lost connections don't count.
 
 **Manual folder setup.** If Claude requests trust, first inspect claude.ai/code and any

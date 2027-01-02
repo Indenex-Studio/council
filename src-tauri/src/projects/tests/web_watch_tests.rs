@@ -660,3 +660,21 @@ async fn an_ended_turn_says_nothing_about_a_later_message() {
     minutes_pass(st, t, 20);
     assert_eq!(shown(), "working");
 }
+
+/// Claude turns down the checkout of a large repository while a fresh session takes the work over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_keeps_its_pin_when_claude_wants_the_whole_repository() {
+    let f = started().await;
+    let (root, st, t) = (f.0.path().to_path_buf(), f.1.clone(), f.3.clone());
+    after(&f, 1).await;
+    let before = st.store.thread(&t.id).unwrap();
+    let launches = lines(&root, "launches");
+    fs::write(root.join("size"), "2500000").unwrap();
+    fs::write(root.join("refuse-light"), "Not uploading this working tree\n").unwrap();
+    web_watch::restart_now(&st, &f.2, &before).await.unwrap();
+    let now = st.store.thread(&t.id).unwrap();
+    assert_ne!(now.session_id, before.session_id);
+    assert_eq!(now.cloud_env, before.cloud_env);
+    assert_eq!(lines(&root, "launches"), launches + 1, "one new session");
+    assert_eq!(fs::read_to_string(root.join("checkouts-asked")).unwrap(), "whole\nlight\nwhole\n");
+}

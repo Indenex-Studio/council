@@ -350,20 +350,31 @@ enum Light {
     Innocent,
 }
 
+/// What Claude Code says when it won't upload a checkout (docs, "Send local repositories without GitHub").
+/// It starts no session then. A launch is asked again only after these words.
+const TURNED_DOWN: &str = "notuploadingthisworkingtree";
+
 fn judge(e: &anyhow::Error) -> Light {
     let squeeze = |s: &str| s.split_whitespace().collect::<String>().to_lowercase();
+    let has = |text: &str, words: &[&str]| words.iter().any(|w| text.contains(w));
     let text = squeeze(&format!("{e:#}"));
     // Claude's service answered, so the launcher was done with the checkout. This is also how a
     // refused account looks.
-    if text.contains("statuscode") || text.contains("cloudsessioncreatefailed") {
+    if has(&text, &["statuscode", "cloudsessioncreatefailed"]) {
         return Light::Innocent;
     }
-    let Some(none) = e.downcast_ref::<NoSession>() else { return Light::Suspect };
-    let shown = squeeze(&none.shown);
-    if ["notuploading", "workingtree", "sparse", "partialclone", "promisor", "missingblob", "bundle"].iter().any(|w| shown.contains(w)) {
+    let Some(ended) = e.downcast_ref::<NoSession>() else { return Light::Suspect };
+    let printed = squeeze(&ended.printed);
+    let network = super::autopilot::may_pass(&anyhow::anyhow!("{}", ended.printed))
+        || has(&printed, &["timedout", "timeout", "tooktoolong", "connection", "temporarily", "ratelimit", "couldnotresolve", "unreachable", "earlyeof", "econn", "enotfound"]);
+    // `readable` puts "[link removed]" where a session was named.
+    let session = has(&printed, &["created", "view:", "--teleport", "linkremoved", "uploaded"]);
+    if printed.contains(TURNED_DOWN) && !network && !session {
         return Light::Refused;
     }
-    if super::autopilot::may_pass(&anyhow::anyhow!("{}", none.shown)) { Light::Innocent } else { Light::Suspect }
+    // Fetching or uploading files that the checkout lacks can look like a lost connection.
+    let files = has(&printed, &["bundle", "upload", "workingtree", "promisor", "fetch", "blob"]);
+    if network && !session && !files { Light::Innocent } else { Light::Suspect }
 }
 
 /// Download the newest commit of `base` into `dir`. `light` leaves out every file below the top folder.
@@ -453,6 +464,8 @@ pub(super) async fn launch(
         }
         download_whole_for_a_while(st, repo);
         if verdict == Light::Suspect {
+            let text = format!("If Claude started no session, the small checkout of {repo} may be why. Council downloads the whole repository for its launches in the next 24 hours.");
+            st.store.add_item(&t.id, "system", "Council", &text, None, None, None)?;
             return result;
         }
         st.store.take_back_cloud_dispatch(&t.id, takeover.is_some())?;

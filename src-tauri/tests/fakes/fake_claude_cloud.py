@@ -249,10 +249,14 @@ elif '--cloud' in a and '-p' in a:
     print('{"ok":true,"session_id":"'+a[-1]+'"}')
 elif '--cloud' in a:
     light = subprocess.run(['git','config','--bool','core.sparseCheckout'],capture_output=True,text=True).stdout.strip()=='true'
-    with open(root/'asked','a') as f: print('light' if light else 'whole',file=f)
+    with open(root/'checkouts-asked','a') as f: print('light' if light else 'whole',file=f)
     # "refuse-light": what Claude prints when it turns down a checkout that lacks files. May be nothing.
     if light and (root/'refuse-light').exists():
-        print((root/'refuse-light').read_text(), end='', flush=True); sys.exit(1)
+        # "made-anyway": there is a session all the same.
+        if (root/'made-anyway').exists():
+            with open(root/'launches','a') as f: print('session_unnamed1',file=f)
+        print((root/'refuse-light').read_text(), end='', flush=True)
+        sys.exit(int((root/'refuse-exit').read_text()) if (root/'refuse-exit').exists() else 1)
     assert git('status','--porcelain')=='' and 'Council requires org/demo' in a[-1]
     assert 'private-file' not in os.listdir()
     # The files of the launcher checkout, and how many of the repository's it didn't download.

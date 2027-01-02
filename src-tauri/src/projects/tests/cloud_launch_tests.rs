@@ -344,7 +344,7 @@ async fn launch_web(st: &Arc<AppState>, sink: &Sink, proj: &Project, title: &str
 
 /// "light" or "whole" for each checkout that Claude was asked from.
 fn asked(d: &tempfile::TempDir) -> Vec<String> {
-    fs::read_to_string(d.path().join("asked")).unwrap().lines().map(String::from).collect()
+    fs::read_to_string(d.path().join("checkouts-asked")).unwrap().lines().map(String::from).collect()
 }
 
 fn sessions(d: &tempfile::TempDir) -> usize {
@@ -406,22 +406,46 @@ async fn a_launch_that_ends_without_a_reason_is_not_repeated_but_the_next_is_who
     assert_eq!((asked(&d)[1..].to_vec(), sessions(&d)), (vec!["whole".to_string()], 1));
 }
 
+/// A session that Council doesn't know of would work on the same branch as the second one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_is_repeated_only_when_claude_surely_made_no_session() {
+    let (d, st, sink, proj) = large_repository();
+    fs::write(d.path().join("made-anyway"), "").unwrap();
+    let refusal = "Not uploading this working tree: tracked files are missing\n";
+    let long = format!("{}\n{refusal}View: https://claude.ai/code/session_12345678?odd query\n", "x".repeat(600));
+    for (said, exit) in [
+        ("Uploading bundle…\nError: connection reset by peer\n", 1),
+        ("Bundle uploaded.\nError: Request timed out\n", 1),
+        ("The working tree has 3 files\n", 0),
+        (refusal, 0),
+        (&format!("{refusal}Error:Requesttimedout\n"), 1),
+        (&format!("Created cloud session: Task\n{refusal}"), 1),
+        (&long, 1),
+    ] {
+        st.store.set_whole_checkout("org/demo", 0).unwrap();
+        fs::write(d.path().join("refuse-light"), said).unwrap();
+        fs::write(d.path().join("refuse-exit"), exit.to_string()).unwrap();
+        let (before, made) = (asked_count(&d), sessions(&d));
+        assert!(launch_web(&st, &sink, &proj, "x").await.is_err());
+        assert_eq!((asked(&d)[before..].to_vec(), sessions(&d) - made), (vec!["light".to_string()], 1), "{said}");
+        assert!(st.store.whole_checkout("org/demo").unwrap(), "{said}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_account_or_a_lost_connection_says_nothing_about_the_checkout() {
     let (d, st, sink, proj) = large_repository();
-    for said in ["Error:Cloudsessioncreatefailed:Requestfailedwithstatuscode403\n", "Error: connection reset\n",
-        // It speaks of the checkout, but also of a session, so this launch must not be repeated.
-        "Created cloud session: Task\nError: bundle upload failed\n"] {
+    for said in ["Error:Cloudsessioncreatefailed:Requestfailedwithstatuscode403\n", "Error: connection reset\n"] {
         fs::write(d.path().join("refuse-light"), said).unwrap();
         let before = asked_count(&d);
         assert!(launch_web(&st, &sink, &proj, "x").await.is_err());
         assert_eq!(asked(&d)[before..], ["light"], "{said}");
+        assert!(!st.store.whole_checkout("org/demo").unwrap(), "{said}");
     }
-    assert!(st.store.whole_checkout("org/demo").unwrap(), "only the last one may be about the checkout");
 }
 
 fn asked_count(d: &tempfile::TempDir) -> usize {
-    fs::read_to_string(d.path().join("asked")).map_or(0, |s| s.lines().count())
+    fs::read_to_string(d.path().join("checkouts-asked")).map_or(0, |s| s.lines().count())
 }
 
 #[tokio::test(flavor = "multi_thread")]

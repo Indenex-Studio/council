@@ -26,20 +26,19 @@ struct Receipts {
     first: Option<String>,
     views: usize,
     created: bool,
-    /// A line said that a session was made.
-    banner: bool,
     unexpected: bool,
     resume: Option<String>,
     /// What Claude printed that Council didn't recognise, cleaned for display.
     shown: Vec<String>,
 }
 
-/// The launcher ended by itself without naming a session or saying that it made one. What it printed
-/// instead is in `shown`, perhaps without spaces: the terminal moves the cursor in their place.
+/// The launcher ended by itself with a failure code, and no session link was read. This alone doesn't
+/// show that there is no session: `printed` holds all that it printed, perhaps without spaces, because
+/// the terminal moves the cursor in their place.
 #[derive(Debug)]
 pub struct NoSession {
     text: String,
-    pub shown: String,
+    pub printed: String,
 }
 
 impl std::fmt::Display for NoSession {
@@ -187,15 +186,6 @@ impl Receipts {
         (!text.is_empty()).then(|| format!(" Claude printed: \"{}\".", text.chars().take(SHOWN_LIMIT).collect::<String>()))
     }
 
-    /// What was printed, if nothing in it speaks of a session.
-    fn names_none(&self) -> Option<String> {
-        let shown = self.excerpt().unwrap_or_default();
-        let text: String = shown.split_whitespace().collect::<String>().to_lowercase();
-        let made = self.banner || self.views > 0 || self.resume.is_some()
-            || ["view:", "--teleport", "createdcloudsession", "linkremoved"].iter().any(|w| text.contains(w));
-        (!made).then_some(shown)
-    }
-
     fn push(&mut self, chunk: &[u8], remember: &impl Fn(&str) -> Result<()>) -> Result<()> {
         for part in chunk.split_inclusive(|b| *b == b'\n') {
             self.partial.extend_from_slice(part);
@@ -236,7 +226,6 @@ impl Receipts {
                     self.show(line.as_bytes());
                 }
                 self.created = true;
-                self.banner |= banner;
             }
         }
         Ok(())
@@ -504,14 +493,14 @@ impl Client<'_> {
         let mut shown = String::new();
         let result = timeout(limit, async {
             let mut receipts = Receipts::default();
-            let mut total = 0;
+            let mut printed: Vec<u8> = vec![];
             let mut buf = [0; 4096];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        total += n;
-                        ensure!(total < 256 * 1024, "Unexpected Claude terminal output");
+                        printed.extend_from_slice(&buf[..n]);
+                        ensure!(printed.len() < 256 * 1024, "Unexpected Claude terminal output");
                         receipts.push(&buf[..n], &remember)?;
                         stage = if receipts.first.is_some() {
                             shown.clear();
@@ -528,11 +517,20 @@ impl Client<'_> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let none = receipts.names_none();
-            let id = receipts.finish().map_err(|e| match none {
-                Some(shown) => NoSession { text: format!("{e:#}"), shown }.into(),
-                None => e,
-            })?;
+            let unnamed = receipts.views == 0;
+            let id = match receipts.finish() {
+                Ok(id) => id,
+                Err(e) => {
+                    // The terminal can close a moment before the launcher exits.
+                    let exit = timeout(Duration::from_secs(2), child.wait()).await;
+                    let failed = matches!(exit, Ok(Ok(s)) if s.code().is_some_and(|c| c != 0));
+                    return Err(if unnamed && failed {
+                        NoSession { text: format!("{e:#}"), printed: readable(&printed) }.into()
+                    } else {
+                        e
+                    });
+                }
+            };
             // PTY EOF alone is insufficient: the process can close its output
             // before exiting. Only a natural, successful exit confirms creation.
             stage = "terminal EOF after receipt, awaiting launcher exit";
