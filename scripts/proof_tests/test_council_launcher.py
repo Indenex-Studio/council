@@ -1,7 +1,11 @@
 """The bounded launcher (docs/startup-launcher.md) against stand-in Podman, Distrobox and Council programs.
 
 Everything runs in a temporary folder with a PATH that holds only the stand-ins: no container, desktop,
-journal or account is touched. The launcher runs as a real process, with shortened time limits.
+journal or account is touched. The launcher runs as a real process.
+
+No test may depend on how fast the computer is. So a limit is either far longer than anything here takes, and the test
+moves the launcher's clock past it once what has to come before has been seen (`after` and pass_time()). Or it is short,
+and then nothing has to happen before it ends.
 """
 
 import importlib.util
@@ -13,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -40,6 +45,12 @@ m.__file__ = sys.argv[2]
 m.CONTAINER_MARK = sys.argv[2] + ".inside"
 limits = json.loads(sys.argv[3])
 
+# The launcher's clock: the real one, and what the test has added to it since.
+added = limits.pop("clock")
+def monotonic():
+    with open(added) as f: return time.monotonic() + float(f.read())
+m.time = types.SimpleNamespace(**{**vars(time), "monotonic": monotonic})
+
 # Faults of the computer itself, only in this process.
 writes = limits.pop("writes", None)   # how many writes to the lock file work before the disk is full
 account = limits.pop("lookup", None) # "slow", "missing", or either with "once"
@@ -56,16 +67,18 @@ if account:
     def getpwuid(uid):
         kind = faults[0]
         if "once" in kind: faults[0] = ""
-        if "slow" in kind: time.sleep(60)
+        if "slow" in kind: time.sleep(600)
         if "missing" in kind: raise KeyError(uid)
         return pwd.getpwuid(uid)
     m.pwd = types.SimpleNamespace(getpwuid=getpwuid)
 vars(m.T).update(limits)
 sys.exit(m.main(sys.argv[4:]))
 """
-# Generous where a slow computer could decide the result. Tests that wait for a limit set it shorter.
-FAST = dict(ready=20, account=1, launch=8, stable=0.3, open=8, late=0.6, stall=10, query=4, start=4, poll=0.05,
-            poll_max=0.2, settle=0.2, term=0.5, kill=0.5, write=0.5, watch=0.1, linger=1)
+# LONG never runs out by itself. The short ones always run out, or only say how often to look.
+LONG = 1000
+FAST = dict(ready=LONG, launch=LONG, open=LONG, query=LONG, start=LONG, stall=LONG, account=20, kill=20, write=20,
+            stable=0.3, late=0.6, poll=0.05, poll_max=0.2, settle=0.2, term=0.5, watch=0.1, linger=1)
+PATIENCE = 240  # how long a test waits before it calls something stuck. Stand-ins that hang do so for longer.
 
 # The box's main process: resting in Distrobox's loop, or under the name of an init system of its own.
 BOX = """
@@ -91,7 +104,7 @@ def called(name):
     with open(root + "/calls", "a") as f: f.write(json.dumps([name] + sys.argv[1:]) + "\\n")
 def hang():
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    time.sleep(60)
+    time.sleep(600)
 """
 
 PODMAN = COMMON + """
@@ -141,14 +154,14 @@ assert sys.argv[1:] == ["enter", "claude", "--", app], sys.argv
 json.dump(dict(os.environ), open(root + "/env.json", "w"))
 print({secret!r}, file=sys.stderr)
 p = plan()
-if p["enter"] == "hang": time.sleep(60)
+if p["enter"] == "hang": time.sleep(600)
 if p["enter"] == "stubborn":  # ends when told to, but what it started doesn't
     if os.fork() == 0: hang()
-    time.sleep(60)
+    time.sleep(600)
 if p["enter"] in ("lost", "stuck"):  # the start goes on in the box without its client, or beside one that hangs
     subprocess.Popen([sys.executable, root + "/inside.py", app], start_new_session=True)
     if p["enter"] == "lost": sys.exit(125)
-    time.sleep(60)
+    time.sleep(600)
 if p["enter"] == "refuse": sys.exit(126)
 if p["enter"] == "slow": time.sleep(1)
 if p["enter"].startswith("wrapped"):
@@ -160,7 +173,7 @@ if p["enter"].startswith("wrapped"):
         os.execve(sys.executable, [sys.executable, root + "/wrapper.py"],
                   {{**keep, "XDG_RUNTIME_DIR": os.environ["XDG_RUNTIME_DIR"]}})
     os.wait()
-    if "hang" in p["enter"]: time.sleep(60)
+    if "hang" in p["enter"]: time.sleep(600)
     sys.exit(0 if "fine" in p["enter"] else 125)
 code = subprocess.Popen([app, root + "/app.py"], executable=sys.executable, start_new_session=True).wait()
 if p["enter"] == "outlives": hang()
@@ -186,7 +199,7 @@ root = {root!r}
 p = json.load(open(root + "/plan.json"))
 with open(root + "/apps", "a") as f: f.write(str(os.getpid()) + "\\n")
 if p["app"] == "crash": time.sleep(0.25); raise SystemExit(1)
-if p["app"] == "no_socket": time.sleep(60)
+if p["app"] == "no_socket": time.sleep(600)
 while p["app"] == "late_socket" and not os.path.exists(root + "/go"): time.sleep(0.05)
 if p.get("leave"):
     import subprocess
@@ -195,7 +208,7 @@ path = os.environ["XDG_RUNTIME_DIR"] + "/council/mcp.sock"
 os.makedirs(os.path.dirname(path), exist_ok=True)
 if os.path.exists(path): os.unlink(path)
 s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen()
-until = time.time() + 60
+until = time.time() + 600
 while time.time() < until and not os.path.exists(root + "/quit"): time.sleep(0.05)
 """
 
@@ -215,6 +228,15 @@ if p["retries"] > 0:
     save(**p["on_retry"]); sys.exit(10)
 sys.exit(0)
 """
+
+
+def ignores_sigterm(pid):
+    """A stand-in that has come to hang()."""
+    try:
+        found = re.search(r"^SigIgn:\s*(\w+)", Path(f"/proc/{pid}/status").read_text(), re.M)
+    except OSError:
+        return False
+    return bool(found and int(found[1], 16) >> (signal.SIGTERM - 1) & 1)
 
 
 class Fixture(unittest.TestCase):
@@ -282,15 +304,40 @@ class Fixture(unittest.TestCase):
              "XDG_CURRENT_DESKTOP": "KDE", "SECRET_TOKEN": SECRET, **(env or {})}
         out = open(self.root / "stderr", "ab")
         self.addCleanup(out.close)
+        clock = self.root / f"clock-{len(self.children)}"
+        clock.write_text("0")
         child = subprocess.Popen(
             [sys.executable, str(self.root / "driver.py"), str(LAUNCHER), str(self.root / "installed/council-launcher.py"),
-             json.dumps({**FAST, **limits}), *(args or ("--box", "claude", "--app", self.app))],
+             json.dumps({**FAST, **limits, "clock": str(clock)}), *(args or ("--box", "claude", "--app", self.app))],
             env={k: v for k, v in e.items() if v is not None}, stdin=subprocess.DEVNULL, stdout=stdout or out,
             stderr=stderr or out, start_new_session=True)
         self.children.append(child)
+        child.clock = clock
         return child
 
-    def wait_for(self, what, seconds=30):
+    @staticmethod
+    def pass_time(child, seconds=LONG + 1):
+        """Move this launcher's clock on. A limit that has begun is over after it, one that begins later isn't."""
+        child.clock.with_suffix(".new").write_text(str(float(child.clock.read_text()) + seconds))
+        child.clock.with_suffix(".new").replace(child.clock)
+
+    def new(self, stage, **fields):
+        """Has this been logged since now?"""
+        def found():
+            return [e for e in self.reached(stage)() if fields.items() <= e.items()]
+        before = found()  # not their number: old logs are cleared away
+        return lambda: [e for e in found() if e not in before]
+
+    def called(self, name, *start, times=1):
+        """Has this stand-in been started so many times since now?"""
+        before = len(self.calls(name, *start))
+        return lambda: len(self.calls(name, *start)) >= before + times
+
+    def in_the_box(self, name):
+        """Is this stand-in on its way to Council, with Distrobox's own process gone or hanging?"""
+        return lambda: [pid for pid in self.left_over() if str(self.root / name) in launcher.arguments(pid)]
+
+    def wait_for(self, what, seconds=PATIENCE):
         until = time.time() + seconds
         while time.time() < until:
             if found := what():
@@ -324,7 +371,7 @@ class Fixture(unittest.TestCase):
 
     def quit_app(self, child):
         (self.root / "quit").touch()
-        self.assertEqual(child.wait(30), 0)
+        self.assertEqual(child.wait(PATIENCE), 0)
 
     def opens(self, **limits):
         child = self.launch(**limits)
@@ -333,17 +380,19 @@ class Fixture(unittest.TestCase):
         self.assertEqual(len(self.apps()), 1)
         return child
 
-    def fails(self, reason, *args, code=1, **limits):
-        begin = time.time()
+    def fails(self, reason, *args, code=1, after=(), **limits):
+        """It ends and reports this reason: by itself, or once its time is up after the last of these was seen."""
         child = self.launch(*args, **limits)
-        self.assertEqual(child.wait(60), code)
-        took = time.time() - begin
+        for seen in after:
+            self.wait_for(seen)
+            self.assertIsNone(child.poll())  # not before its time
+            self.pass_time(child)
+        self.assertEqual(child.wait(PATIENCE), code)
         self.assertEqual(self.entries()[-1]["stage"], "dialog")
         self.assertEqual(self.reached("result")()[-1]["reason"], reason)
         self.assertEqual(self.calls("dialog")[-1][3:], ["--reason", reason])
         self.never_touched_the_box()
         self.assertEqual(self.left_over(), [])
-        return took
 
     def left_over(self):
         """Stand-ins for Podman and Distrobox that still run, and anything on its way to Council."""
@@ -389,7 +438,12 @@ class Opening(Fixture):
 
     def test_a_start_that_hangs_after_working_counts_and_is_not_repeated(self):
         self.plan(states=["exited"], start=["hang_but_works"])
-        self.quit_app(self.opens())
+        child = self.launch(start=LONG / 2, ready=LONG * 10)
+        self.wait_for(lambda: [p for p in self.left_over() if ignores_sigterm(p)])
+        self.pass_time(child)
+        self.wait_for(self.reached("opened"))
+        self.assertEqual(len(self.apps()), 1)
+        self.quit_app(child)
         self.assertEqual(len(self.calls("podman", "start")), 1)
 
     def test_a_start_lost_to_someone_else_counts(self):
@@ -410,11 +464,13 @@ class Opening(Fixture):
         self.quit_app(self.opens())
         self.assertEqual(self.reached("ready_check")()[0]["evidence"], "init_system")
         self.plan(systemctl="starting")
-        self.fails("container_init_timeout", ready=2)
+        self.fails("container_init_timeout", after=[self.new("init_system")])
 
     def test_council_that_never_answers_is_not_called_open_and_is_left_alone(self):
         self.plan(app="no_socket")
-        child = self.launch(open=1.5)
+        child = self.launch()
+        self.wait_for(self.reached("handed_over"))
+        self.pass_time(child)
         self.wait_for(self.reached("dialog"))
         self.assertEqual(self.reached("result")()[0]["reason"], "app_not_ready")
         self.assertNotIn("opened", self.stages())
@@ -422,11 +478,13 @@ class Opening(Fixture):
         self.assertEqual(launcher.app_processes(self.app), self.apps())
         self.assertIsNone(child.poll())  # The desktop may end what is left of an entry once this one ends.
         self.kill(self.apps()[0])
-        self.assertEqual(child.wait(30), 1)
+        self.assertEqual(child.wait(PATIENCE), 1)
 
     def test_retry_with_a_council_that_is_not_ready_yet_waits_for_that_one(self):
         self.plan(app="late_socket", retries=1)
-        child = self.launch(open=2)
+        child = self.launch()
+        self.wait_for(self.reached("handed_over"))
+        self.pass_time(child)
         self.wait_for(lambda: self.calls("dialog"))
         (self.root / "go").touch()
         self.wait_for(lambda: [e for e in self.entries() if e.get("result") == "already_open"])
@@ -440,7 +498,9 @@ class Opening(Fixture):
             old.bind(str(self.root / "run/council/mcp.sock"))
             old.listen()
             self.plan(app="no_socket")
-            self.launch(open=1)
+            child = self.launch()
+            self.wait_for(self.reached("handed_over"))
+            self.pass_time(child)
             self.wait_for(self.reached("dialog"))
         self.assertNotIn("opened", self.stages())
 
@@ -468,7 +528,8 @@ class Refusing(Fixture):
             with self.subTest(how):
                 (self.root / "calls").unlink(missing_ok=True)
                 self.plan(states=["exited"], start=[how])
-                self.assertLess(self.fails("container_start_timeout", ready=3, start=1), 15)
+                # First the start's own limit, then the one for everything.
+                self.fails("container_start_timeout", after=[self.called("podman", "start"), self.new("start", timed_out=True)], start=LONG / 2)
                 self.assertEqual(len(self.calls("podman", "start")), 1)
 
     def test_changing_states_in_between_do_not_allow_more_starts(self):
@@ -487,60 +548,84 @@ class Refusing(Fixture):
 
     def test_a_box_that_turns_unhealthy_during_the_checks_is_refused(self):
         self.plan(states=["running", "running/unhealthy"])
-        self.fails("container_unhealthy", ready=3)
+        # The fourth question comes after the third one's answer was taken in: that one decides.
+        self.fails("container_unhealthy", after=[self.called("podman", "container", "inspect", times=4)])
         self.assertEqual(self.calls("distrobox"), [])
 
     def test_the_time_limit_does_not_hide_the_reason(self):
-        self.plan(states=["running/unhealthy"], inspect="slow")
-        self.fails("container_unhealthy", ready=1.6)
+        # It runs out during a later question to Podman, which then has no answer.
+        self.plan(states=["running/unhealthy"])
+        seen = self.new("container", health="unhealthy")
 
-    def test_states(self):
-        for change, reason in (
-            (dict(there=False), "container_missing"),
-            (dict(states=["paused"]), "container_paused"),
-            (dict(states=["removing"]), "container_removing"),
-            (dict(states=["stopping"]), "container_transition_timeout"),
-            (dict(states=["exited"], after_start=["exited"]), "container_exited"),
-            (dict(states=["surprise"]), "container_state_unknown"),
-            (dict(states=["running/unhealthy"]), "container_unhealthy"),
-            (dict(states=["running/odd"]), "container_state_unknown"),
-            (dict(inspect="hang"), "podman_unresponsive"),
-            (dict(inspect="error"), "podman_error"),
-        ):
+        def asked_again():
+            if not seen():
+                return False
+            self.plan(inspect="hang")
+            return [p for p in self.left_over() if "inspect" in launcher.arguments(p) and ignores_sigterm(p)]
+        self.fails("container_unhealthy", after=[asked_again])
+
+    def refused(self, cases):
+        """Each of these: what differs, the reason, and for one that could still pass, what was seen before the time was up."""
+        for change, reason, *seen in cases:
             with self.subTest(change):
                 before = json.loads((self.root / "plan.json").read_text())
                 self.plan(**change)
-                hangs = {"query": 0.8} if "hang" in change.values() else {}
-                self.assertLess(self.fails(reason, ready=4, **hangs), 20)
+                self.fails(reason, after=[self.new(stage, **fields) for stage, fields in seen])
                 self.plan(**before)
         self.assertEqual(self.calls("distrobox"), [])
 
+    def test_states(self):
+        self.refused((
+            (dict(there=False), "container_missing"),
+            (dict(states=["paused"]), "container_paused"),
+            (dict(states=["removing"]), "container_removing", ("container", dict(state="removing"))),
+            (dict(states=["stopping"]), "container_transition_timeout", ("container", dict(state="stopping"))),
+            (dict(states=["exited"], after_start=["exited"]), "container_exited"),
+            (dict(states=["surprise"]), "container_state_unknown"),
+            (dict(states=["running/unhealthy"]), "container_unhealthy", ("container", dict(health="unhealthy"))),
+            (dict(states=["running/odd"]), "container_state_unknown"),
+            (dict(inspect="error"), "podman_error"),
+        ))
+
     def test_running_is_not_enough(self):
-        for change, reason in (
+        self.refused((
             (dict(app_test=1), "app_missing"),
             (dict(ldd="libwebkit.so => not found"), "app_dependency_missing"),
             (dict(uid=12345), "container_user_missing"),
             (dict(exec="no_user"), "container_user_missing"),
             (dict(id_code=1), "app_check_failed"),
-            (dict(exec="broken"), "podman_error"),
+            (dict(exec="broken"), "podman_error", ("ready_check", dict(problem="podman_error"))),
             (dict(app_test=126), "app_check_failed"),
             (dict(ldd="", ldd_code=1), "app_check_failed"),
             (dict(ldd="", ldd_code=127), "app_check_failed"),
-            (dict(exec="hang"), "podman_unresponsive"),
             # Setup not finished, however long ago the box started: its process isn't resting in the loop.
-            (dict(pid=os.getpid()), "container_init_timeout"),
-        ):
-            with self.subTest(change):
-                before = json.loads((self.root / "plan.json").read_text())
-                self.plan(**change)
-                hangs = {"query": 0.8} if "hang" in change.values() else {}
-                self.assertLess(self.fails(reason, ready=4, **hangs), 20)
-                self.plan(**before)
+            (dict(pid=os.getpid()), "container_init_timeout", ("container", dict(state="running"))),
+        ))
+
+    def test_podman_that_hangs_is_ended_each_time_and_reported(self):
+        # A question's own limit, half of the one for everything, which begins anew with each question.
+        self.plan(inspect="hang")
+        child = self.launch(query=LONG / 2, ready=LONG * 10)
+        for n in (1, 2, 3):  # the third is the last
+            self.wait_for(lambda: len(self.calls("podman", "container", "inspect")) == n)
+            self.assertIsNone(child.poll())
+            self.pass_time(child)
+        self.assertEqual(child.wait(PATIENCE), 1)
+        self.assertEqual(self.reached("result")()[-1]["reason"], "podman_unresponsive")
+        self.assertEqual(self.left_over(), [])
+        self.plan(inspect="ok", exec="hang")
+        self.fails("podman_unresponsive", after=[self.called("podman", "exec"), self.new("ready_check", problem="podman_unresponsive")], query=LONG / 2, ready=LONG * 1.5)
         self.assertEqual(self.calls("distrobox"), [])
+
+    def test_the_time_limit_is_reached_without_help(self):
+        self.plan(pid=os.getpid())
+        begin = time.monotonic()
+        self.fails("container_init_timeout", ready=2)
+        self.assertGreater(time.monotonic() - begin, 2)
 
     def test_no_way_to_the_desktop(self):
         self.plan(display_test=1)
-        self.fails("display_unavailable", ready=1.5, env={"DISPLAY": None})
+        self.fails("display_unavailable", after=[self.new("ready_check", problem="display_unavailable")], env={"DISPLAY": None})
         self.fails("no_graphical_session", env={"DISPLAY": None, "WAYLAND_DISPLAY": None})
 
     def test_missing_programs(self):
@@ -568,7 +653,9 @@ class Refusing(Fixture):
         self.addCleanup(vars(launcher.T).update, old)
         vars(launcher.T).update(ready=0, launch=0, stable=0, open=0, late=0, stall=0.2)
         attempt = launcher.Attempt("claude", self.app, launcher.Log(None))
-        attempt.run = lambda: time.sleep(3)
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+        attempt.run = stuck.wait
         with self.assertRaises(launcher.Failed) as e:
             launcher.supervise(attempt)
         self.assertEqual(e.exception.reason, "launcher_stalled")
@@ -584,19 +671,19 @@ class Refusing(Fixture):
 class HandingOver(Fixture):
     def test_enter_that_hangs_is_ended_and_reported(self):
         self.plan(enter="hang")
-        self.assertLess(self.fails("handoff_timeout", launch=2), 15)
+        self.fails("handoff_timeout", after=[self.called("distrobox")])
         self.assertEqual(self.apps(), [])
 
     def test_what_a_hanging_enter_started_is_ended_too(self):
         self.plan(enter="stubborn")
-        self.fails("handoff_timeout", launch=2)
+        self.fails("handoff_timeout", after=[lambda: [p for p in self.left_over() if ignores_sigterm(p)]])
         self.assertEqual(self.apps(), [])
 
     def test_a_start_that_goes_on_in_the_box_without_its_client_counts(self):
         self.plan(enter="lost")
         child = self.launch()
-        self.wait_for(lambda: self.calls("distrobox"))
-        time.sleep(1.5)
+        self.wait_for(lambda: self.in_the_box("inside.py")() == self.left_over() != [])  # its client is gone
+        time.sleep(1)
         self.assertEqual(self.calls("dialog"), [])
         (self.root / "go").touch()
         self.wait_for(self.reached("opened"))
@@ -605,14 +692,18 @@ class HandingOver(Fixture):
 
     def test_retry_never_adds_a_launch_to_one_that_may_still_open(self):
         self.plan(enter="stuck", retries=2)
-        child = self.launch(launch=1.5)
+        child = self.launch()
+        self.wait_for(self.in_the_box("inside.py"))
+        self.pass_time(child)
+        self.wait_for(self.reached("earlier_launch"))
+        self.pass_time(child)
         self.wait_for(lambda: len(self.calls("dialog")) == 2)
         self.assertEqual([e["reason"] for e in self.reached("result")()], ["handoff_uncertain"] * 2)
         self.assertEqual(len(self.calls("distrobox")), 1)
         # The client on this side is gone. What runs in the box isn't touched.
         self.assertEqual([launcher.arguments(p)[1:] for p in self.left_over()], [[str(self.root / "inside.py"), self.app]])
         (self.root / "go").touch()
-        self.assertEqual(child.wait(30), 0)
+        self.assertEqual(child.wait(PATIENCE), 0)
         self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
 
     def test_a_wrapper_that_opens_council_later_is_still_the_same_launch(self):
@@ -622,17 +713,20 @@ class HandingOver(Fixture):
                 for name in ("calls", "apps", "go", "quit"):
                     (self.root / name).unlink(missing_ok=True)
                 self.plan(enter=enter)
-                first = self.launch(launch=1.5)
-                self.assertEqual(first.wait(30), 1)
+                first = self.launch()
+                self.wait_for(self.in_the_box("wrapper.py"))
+                self.pass_time(first)
+                self.assertEqual(first.wait(PATIENCE), 1)
                 self.assertEqual(self.entries()[-2]["reason"], "handoff_uncertain")
                 self.assertEqual(len(self.left_over()), 1)
                 # A second click while it is under way, and a third that sees it come up.
-                self.assertEqual(self.launch(launch=1).wait(30), 1)
+                self.assertEqual(self.launch(launch=1).wait(PATIENCE), 1)
                 self.assertEqual(self.entries()[-2]["reason"], "handoff_uncertain")
+                again = self.new("earlier_launch")
                 third = self.launch()
-                time.sleep(0.5)
+                self.wait_for(again)
                 (self.root / "go").touch()
-                self.assertEqual(third.wait(30), 0)
+                self.assertEqual(third.wait(PATIENCE), 0)
                 self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
                 (self.root / "quit").touch()
                 self.wait_for(lambda: not self.left_over())
@@ -646,13 +740,13 @@ class HandingOver(Fixture):
         (self.root / "go").touch()
         self.wait_for(self.reached("opened"))
         self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
-        self.assertEqual(clicks[1].wait(30), 0)
+        self.assertEqual(clicks[1].wait(PATIENCE), 0)
 
     def test_a_helper_that_outlives_council_is_ended(self):
         self.plan(enter="outlives")
         child = self.opens()
         (self.root / "quit").touch()
-        self.assertEqual(child.wait(30), 0)
+        self.assertEqual(child.wait(PATIENCE), 0)
         self.assertEqual(self.left_over(), [])
 
     def test_a_helper_that_outlives_council_and_its_launcher_is_ended_by_the_next(self):
@@ -672,17 +766,17 @@ class HandingOver(Fixture):
 
     def test_a_council_that_restarts_itself_keeps_its_launcher(self):
         self.plan(enter="outlives")
-        child = self.opens(linger=2)
+        child = self.opens(linger=5)
         self.kill(self.apps()[0])
-        time.sleep(0.5)
+        time.sleep(0.3)
         again = subprocess.Popen([self.app, str(self.root / "rest.py"), "60"], executable=sys.executable)
         self.children.append(again)
-        time.sleep(3)
+        time.sleep(6)
         self.assertIsNone(child.poll())
         self.assertIsNone(again.poll())
         again.kill()
         again.wait()
-        self.assertEqual(child.wait(30), 0)
+        self.assertEqual(child.wait(PATIENCE), 0)
         self.assertEqual(self.left_over(), [])
 
     def test_what_council_leaves_running_does_not_stop_a_new_launch(self):
@@ -707,11 +801,14 @@ class HandingOver(Fixture):
 
     def test_a_new_click_never_adds_a_launch_to_one_that_may_still_open(self):
         self.plan(enter="stuck")
-        self.assertEqual(self.launch(launch=1.5).wait(30), 1)
+        first = self.launch()
+        self.wait_for(self.in_the_box("inside.py"))
+        self.pass_time(first)
+        self.assertEqual(first.wait(PATIENCE), 1)
         second = self.launch()
         self.wait_for(self.reached("earlier_launch"))
         (self.root / "go").touch()
-        self.assertEqual(second.wait(30), 0)
+        self.assertEqual(second.wait(PATIENCE), 0)
         self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
 
     def test_enter_that_refuses(self):
@@ -732,7 +829,7 @@ class HandingOver(Fixture):
 
     def test_council_that_is_open_is_left_alone(self):
         self.opens()
-        self.assertEqual(self.launch().wait(30), 0)
+        self.assertEqual(self.launch().wait(PATIENCE), 0)
         self.assertEqual(self.entries()[-1]["result"], "already_open")
         self.assertEqual(len(self.calls("distrobox")), 1)
         self.assertEqual(launcher.app_processes(self.app), self.apps())
@@ -742,13 +839,13 @@ class HandingOver(Fixture):
         new = self.root / "app/new"
         new.write_text("new version")
         new.replace(self.app)
-        self.assertEqual(self.launch().wait(30), 0)
+        self.assertEqual(self.launch().wait(PATIENCE), 0)
         self.assertEqual(len(self.apps()), 1)
 
     def test_helpers_of_council_are_not_council(self):
         # As main.rs tells them apart: the same program with one of these words first.
         for word in ("mcp", "node", "shortcut"):
-            (self.root / word).write_text("import time\ntime.sleep(60)\n")
+            (self.root / word).write_text("import time\ntime.sleep(600)\n")
             child = subprocess.Popen([self.app, word], executable=sys.executable, cwd=self.root, start_new_session=True)
             self.children.append(child)
             self.wait_for(lambda: launcher.arguments(child.pid) == [self.app, word])
@@ -769,7 +866,7 @@ class HandingOver(Fixture):
         self.wait_for(self.reached("launch"))
         first.kill()
         first.wait()
-        self.assertEqual(self.launch().wait(30), 0)
+        self.assertEqual(self.launch().wait(PATIENCE), 0)
         self.assertEqual(self.entries()[-1]["result"], "already_open")
         self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
 
@@ -780,7 +877,9 @@ class HandingOver(Fixture):
         first.kill()
         first.wait()
         self.plan(retries=1, on_retry={"enter": "ok"})
-        child = self.launch(launch=2)
+        child = self.launch()
+        self.wait_for(self.reached("earlier_launch"))
+        self.pass_time(child)
         self.wait_for(self.reached("opened"))
         self.assertEqual(self.reached("result")()[0]["reason"], "previous_launch_stuck")
         self.assertEqual(len(self.left_over()), 1)
@@ -802,13 +901,13 @@ class HandingOver(Fixture):
             with self.subTest(enter=enter, signals=signals):
                 (self.root / "calls").unlink(missing_ok=True)
                 self.plan(enter=enter)
-                child = self.launch(launch=20)
+                child = self.launch()
                 self.wait_for(lambda: self.calls("distrobox"))
                 time.sleep(0.2)
                 for sig in signals:
                     child.send_signal(sig)
                     time.sleep(0.1)
-                self.assertEqual(child.wait(30), 128 + signals[0])
+                self.assertEqual(child.wait(PATIENCE), 128 + signals[0])
                 self.assertEqual(self.left_over(), [])
 
     def test_being_ended_during_a_question_to_podman_leaves_nothing_behind(self):
@@ -816,18 +915,18 @@ class HandingOver(Fixture):
             with self.subTest(change):
                 (self.root / "calls").unlink(missing_ok=True)
                 self.plan(**change)
-                child = self.launch(query=20, start=20)
+                child = self.launch()
                 self.wait_for(lambda: self.calls("podman", "start" if "start" in change else "container"))
                 time.sleep(0.2)
                 child.terminate()
-                self.assertEqual(child.wait(30), 128 + signal.SIGTERM)
+                self.assertEqual(child.wait(PATIENCE), 128 + signal.SIGTERM)
                 self.assertEqual(self.left_over(), [])
                 self.plan(inspect="ok")
 
     def test_ending_the_launcher_later_does_not_end_council(self):
         child = self.opens()
         child.terminate()
-        child.wait(30)
+        child.wait(PATIENCE)
         time.sleep(0.3)
         self.assertEqual(launcher.app_processes(self.app), self.apps())
 
@@ -853,23 +952,29 @@ class FailingComputer(Fixture):
                     for name in ("calls", "apps", "go", "quit", "answer"):
                         (self.root / name).unlink(missing_ok=True)
                     self.plan(enter=enter, dialog="ok", retries=1, on_retry={"dialog": "wait"})
-                    first = self.launch(launch=1, writes=writes)
+                    again = self.new("earlier_launch")
+                    first = self.launch(writes=writes)
+                    if writes:
+                        self.wait_for(self.in_the_box("wrapper.py"))
+                        self.pass_time(first)
+                        self.wait_for(again)
+                        self.pass_time(first)
                     self.wait_for(lambda: len(self.calls("dialog")) == 2)
                     launches = len(self.calls("distrobox"))
                     self.assertEqual(launches, 1 if writes else 0)
                     # Two more clicks while the message is open, and two after it was closed.
                     self.plan(dialog="ok")
                     clicks = [self.launch(launch=1, writes=0) for _ in range(2)]
-                    self.assertTrue(all(c.wait(30) in (0, 1) for c in clicks))
+                    self.assertTrue(all(c.wait(PATIENCE) in (0, 1) for c in clicks))
                     (self.root / "answer").touch()
                     time.sleep(0.5)
                     clicks = [self.launch(launch=1, writes=0) for _ in range(2)]
-                    self.assertTrue(all(c.wait(30) in (0, 1) for c in clicks))
+                    self.assertTrue(all(c.wait(PATIENCE) in (0, 1) for c in clicks))
                     self.assertEqual(len(self.calls("distrobox")), launches)
                     (self.root / "go").touch()
                     if launches:
                         self.wait_for(self.apps)
-                    self.assertEqual(first.wait(30), 1)
+                    self.assertEqual(first.wait(PATIENCE), 1)
                     self.assertEqual(len(self.apps()), launches)
                     (self.root / "quit").touch()
                     self.wait_for(lambda: not self.left_over() and not launcher.app_processes(self.app))
@@ -877,19 +982,19 @@ class FailingComputer(Fixture):
 
     def test_a_note_that_only_says_that_a_launch_began_is_never_built_on(self):
         self.plan(enter="wrapped bare")
-        first = self.launch(launch=20, writes=1)
-        self.wait_for(lambda: self.calls("distrobox"))
+        first = self.launch(writes=1)
+        self.wait_for(self.in_the_box("wrapper.py"))
         time.sleep(0.5)
         first.kill()
         first.wait()
         # Nothing shows that the wrapper belongs to it, and nothing shows that there is none.
-        self.assertEqual(self.launch(launch=1).wait(30), 1)
+        self.assertEqual(self.launch(launch=1).wait(PATIENCE), 1)
         self.assertEqual(self.reasons(), ["handoff_uncertain"])
         self.assertEqual(len(self.calls("distrobox")), 1)
         # Its Council settles it.
         (self.root / "go").touch()
         self.wait_for(self.apps)
-        self.assertEqual(self.launch().wait(30), 0)
+        self.assertEqual(self.launch().wait(PATIENCE), 0)
         (self.root / "quit").touch()
         self.wait_for(lambda: not self.left_over())
         (self.root / "quit").unlink()
@@ -908,24 +1013,24 @@ class FailingComputer(Fixture):
                 for name in ("calls", "apps", "go", "quit"):
                     (self.root / name).unlink(missing_ok=True)
                 self.plan(enter="wrapped bare hang")
-                first = self.launch(launch=20, writes=writes)
-                self.wait_for(lambda: self.calls("distrobox"))
+                first = self.launch(writes=writes)
+                self.wait_for(self.in_the_box("wrapper.py"))
                 time.sleep(0.5)
                 first.terminate()
-                self.assertEqual(first.wait(30), 128 + signal.SIGTERM)
-                self.assertEqual(self.launch(launch=1).wait(30), 1)
+                self.assertEqual(first.wait(PATIENCE), 128 + signal.SIGTERM)
+                self.assertEqual(self.launch(launch=1).wait(PATIENCE), 1)
                 self.assertEqual(self.reasons()[-1], "handoff_uncertain")
                 self.assertEqual(self.calls("dialog")[-1][3:], ["--reason", "handoff_uncertain"])
                 self.assertEqual(len(self.calls("distrobox")), 1)
                 (self.root / "go").touch()
                 self.wait_for(self.apps)
-                self.assertEqual(self.launch().wait(30), 0)
+                self.assertEqual(self.launch().wait(PATIENCE), 0)
                 (self.root / "quit").touch()
                 self.wait_for(lambda: not self.left_over())
 
     def test_a_click_while_council_is_open_says_so_with_a_full_disk_too(self):
         first = self.opens(writes=1)
-        self.assertEqual(self.launch(writes=0).wait(30), 0)
+        self.assertEqual(self.launch(writes=0).wait(PATIENCE), 0)
         self.assertEqual(self.entries()[-1]["result"], "already_open")
         self.assertIsNone(first.poll())
         self.quit_app(first)
@@ -954,10 +1059,8 @@ class FailingComputer(Fixture):
         for account in ("slow", "missing"):
             for home in (str(self.root), None):
                 with self.subTest(lookup=account, home=home):
-                    begin = time.time()
-                    child = self.launch(env={"HOME": home, "XDG_STATE_HOME": None}, lookup=account, ready=4)
-                    self.assertEqual(child.wait(30), 1)
-                    self.assertLess(time.time() - begin, 8)
+                    child = self.launch(env={"HOME": home, "XDG_STATE_HOME": None}, lookup=account, account=1)
+                    self.assertEqual(child.wait(PATIENCE), 1)  # a slow lookup takes longer than that
                     self.assertEqual(self.calls("dialog")[-1][3:], ["--reason", "account_lookup_failed"])
                     self.assertTrue(Path(self.calls("dialog")[-1][2]).exists())
         self.assertEqual(self.calls("distrobox"), [])
@@ -969,7 +1072,7 @@ class FailingComputer(Fixture):
                 for name in ("calls", "apps", "quit"):
                     (self.root / name).unlink(missing_ok=True)
                 self.plan(retries=1)
-                child = self.launch(lookup=account)
+                child = self.launch(lookup=account, account=5)
                 self.wait_for(self.apps)
                 self.wait_for(lambda: self.entries()[-1].get("result") == "opened")
                 self.assertEqual(len(self.calls("dialog")), 1)
@@ -978,16 +1081,16 @@ class FailingComputer(Fixture):
     def test_an_open_council_is_found_and_left_alone_without_the_account(self):
         first = self.opens()
         for account in ("slow", "missing"):
-            self.assertEqual(self.launch(lookup=account).wait(30), 0)
+            self.assertEqual(self.launch(lookup=account).wait(PATIENCE), 0)
             self.assertEqual(self.entries()[-1]["result"], "already_open")
         self.assertEqual(launcher.app_processes(self.app), self.apps())
         self.assertIsNone(first.poll())
 
     def test_being_ended_during_the_account_lookup_leaves_nothing_behind(self):
-        child = self.launch(lookup="slow", ready=20)
+        child = self.launch(lookup="slow", account=1)
         self.wait_for(self.reached("account"))
         child.terminate()
-        self.assertEqual(child.wait(5), 128 + signal.SIGTERM)
+        self.assertEqual(child.wait(PATIENCE), 128 + signal.SIGTERM)
         self.assertEqual(self.left_over(), [])
 
 
@@ -996,8 +1099,9 @@ class OneLockAndOneDeadline(Fixture):
 
     def pending(self, **limits):
         """A click whose launch stays under way: something in the box may still open Council."""
-        child = self.launch(launch=1, **limits)
-        self.wait_for(lambda: self.calls("distrobox"))
+        child = self.launch(**limits)
+        self.wait_for(self.in_the_box("wrapper.py"))
+        self.pass_time(child)
         return child
 
     def test_the_lock_does_not_move_with_the_log_folder(self):
@@ -1010,21 +1114,23 @@ class OneLockAndOneDeadline(Fixture):
                         (self.root / name).unlink(missing_ok=True)
                     self.plan(enter="wrapped bare hang", dialog="ok")
                     self.block(away, first_away)
-                    first = self.launch(launch=20 if running else 1)
-                    self.wait_for(lambda: self.calls("distrobox"))
+                    first = self.launch()
+                    self.wait_for(self.in_the_box("wrapper.py"))
                     if not running:
-                        self.assertEqual(first.wait(30), 1)
+                        self.pass_time(first)
+                        self.assertEqual(first.wait(PATIENCE), 1)
                     self.block(away, not first_away)
                     second = self.launch(launch=1)
-                    self.assertEqual(second.wait(30), 0 if running else 1)
+                    self.assertEqual(second.wait(PATIENCE), 0 if running else 1)
                     self.assertEqual(len(self.calls("distrobox")), 1)
                     (self.root / "go").touch()
                     self.wait_for(self.apps)
                     third = self.launch(env={"XDG_STATE_HOME": str(self.root / "other")})
-                    self.assertEqual(third.wait(30), 0)
+                    self.assertEqual(third.wait(PATIENCE), 0)
                     self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
                     (self.root / "quit").touch()
-                    first.wait(30)
+                    self.pass_time(first)  # it may not have seen Council yet, and then waits for it
+                    first.wait(PATIENCE)
                     self.wait_for(lambda: not self.left_over() and not launcher.app_processes(self.app))
 
     @staticmethod
@@ -1049,7 +1155,7 @@ class OneLockAndOneDeadline(Fixture):
         first = self.opens()
         (self.root / "run/council-startup").rename(self.root / "run/kept")
         (self.root / "run/council-startup").write_text("a file in the way")
-        self.assertEqual(self.launch().wait(30), 0)
+        self.assertEqual(self.launch().wait(PATIENCE), 0)
         self.assertEqual(self.entries()[-1]["result"], "already_open")
         self.quit_app(first)
 
@@ -1061,11 +1167,15 @@ class OneLockAndOneDeadline(Fixture):
         for pid in self.left_over():
             if str(self.root / "wrapper.py") in launcher.arguments(pid):
                 self.kill(pid)
+        self.wait_for(lambda: not self.left_over())
         self.plan(dialog="ok", retries=0)
-        self.assertEqual(self.launch(launch=1).wait(30), 1)
+        self.assertEqual(self.pending().wait(PATIENCE), 1)
         self.assertEqual(len(self.calls("distrobox")), 2)
+        again = self.new("earlier_launch")
         (self.root / "answer").touch()
-        self.assertEqual(first.wait(30), 1)
+        self.wait_for(again)
+        self.pass_time(first)
+        self.assertEqual(first.wait(PATIENCE), 1)
         self.assertEqual(self.entries()[-2]["reason"], "handoff_uncertain")
         self.assertEqual(len(self.calls("distrobox")), 2)
         (self.root / "go").touch()
@@ -1076,7 +1186,9 @@ class OneLockAndOneDeadline(Fixture):
     def test_retry_with_an_open_council_leaves_the_note_of_another_launch(self):
         # The first launcher stays with its own helper, and clears only its own note when that ends.
         self.plan(app="no_socket", enter="outlives", dialog="wait", retries=1, on_retry={"dialog": "ok"})
-        first = self.launch(open=1, linger=60)
+        first = self.launch(linger=LONG)
+        self.wait_for(self.reached("handed_over"))
+        self.pass_time(first)
         self.wait_for(lambda: self.calls("dialog"))
         self.kill(self.apps()[0])
         self.plan(app="ok", enter="outlives")
@@ -1087,7 +1199,7 @@ class OneLockAndOneDeadline(Fixture):
         (self.root / "answer").touch()
         self.wait_for(lambda: [e for e in self.reached("result")() if e.get("result") == "already_open"])
         first.terminate()
-        first.wait(30)
+        first.wait(PATIENCE)
         self.assertEqual(note.read_text(), text)
         self.assertEqual(len(self.apps()), 2)
         second.terminate()
@@ -1121,13 +1233,15 @@ class OneLockAndOneDeadline(Fixture):
                 before = len(self.reached("start")())
                 self.plan(states=["exited"], after_failure=["exited"], start=[HICCUP], inspect="slow")
                 child = self.launch(ready=ready)
-                self.assertEqual(child.wait(30), 1)
+                self.assertEqual(child.wait(PATIENCE), 1)
                 starts = self.reached("start")()[before:]
                 asked = [e for e in starts if "took_ms" in e]
                 for e in asked:
                     self.assertLessEqual(e["elapsed_ms"] - e["took_ms"], ready * 1000)
                 if asked:
-                    self.assertEqual(self.reached("result")()[-1]["reason"], "storage_mount_failure")
+                    # The limit can also come while Podman is still at it. Then nobody knows what became of that start.
+                    self.assertEqual(self.reached("result")()[-1]["reason"],
+                                     "container_start_timeout" if asked[-1]["timed_out"] else "storage_mount_failure")
 
     def test_a_dialog_that_writes_to_a_full_error_output_does_not_block_the_message(self):
         self.program("bin/kdialog", COMMON.format(python=sys.executable, root=str(self.root), app=self.app)
@@ -1135,9 +1249,9 @@ class OneLockAndOneDeadline(Fixture):
         self.plan(there=False, dialog="noisy")
         out, into = Telling.full_pipe()
         self.addCleanup(os.close, out)
-        child = self.launch(stderr=into, stdout=into)
+        child = self.launch(stderr=into, stdout=into, write=0.5)
         os.close(into)
-        self.assertEqual(child.wait(15), 1)
+        self.assertEqual(child.wait(PATIENCE), 1)
         self.assertEqual(len(self.calls("kdialog", "--title", "Council", "--error")), 1)
 
 
@@ -1161,23 +1275,23 @@ class Telling(Fixture):
         self.launch()
         self.wait_for(self.reached("opened"))
         (self.root / "answer").touch()
-        self.assertEqual(first.wait(30), 0)
+        self.assertEqual(first.wait(PATIENCE), 0)
         self.assertEqual(len(self.apps()), 1)
 
     def test_without_the_dialog_a_desktop_message_is_used(self):
         self.program("bin/kdialog", COMMON.format(python=sys.executable, root=str(self.root), app=self.app)
                      + "called('kdialog')\n")
         self.plan(there=False, dialog="broken")
-        self.assertEqual(self.launch().wait(30), 1)
+        self.assertEqual(self.launch().wait(PATIENCE), 1)
         (self.root / "installed/council-startup-dialog.py").unlink()
-        self.assertEqual(self.launch().wait(30), 1)
+        self.assertEqual(self.launch().wait(PATIENCE), 1)
         shown = self.calls("kdialog", "--title", "Council", "--error")
         self.assertEqual(len(shown), 2)
         self.assertIn("doesn't exist", shown[0][-1])
 
     def test_with_nothing_to_show_a_message_it_still_ends_and_says_so(self):
         self.plan(there=False, dialog="broken")
-        self.assertEqual(self.launch().wait(30), 1)
+        self.assertEqual(self.launch().wait(PATIENCE), 1)
         self.assertIn("container_missing", (self.root / "stderr").read_text())
 
     def test_the_log_is_private_and_holds_no_output_names_or_paths(self):
@@ -1255,25 +1369,27 @@ class Telling(Fixture):
     def test_a_long_wait_shows_its_count_before_it_ends(self):
         before = launcher.SUMMARY
         self.addCleanup(setattr, launcher, "SUMMARY", before)
-        launcher.SUMMARY = 0.2
+        launcher.SUMMARY = LONG
         log, lines = self.probes()
         log("inspect", exit_code=0)
         log("inspect", exit_code=0)
         self.assertEqual(len(lines()), 1)
-        time.sleep(0.3)
+        launcher.SUMMARY = 0
         log("inspect", exit_code=0)
         self.assertEqual([e.get("repeated") for e in lines()], [None, 2])
 
     def test_a_wait_writes_few_lines_and_loses_no_answer(self):
         """A box that never finishes its setup: many looks, and the window still gets its facts."""
         self.plan(pid=os.getpid())
-        self.fails("container_init_timeout", ready=3)
-        asked = len([c for c in self.calls("podman", "container", "inspect")])
-        self.assertGreater(asked, 3)
+        self.fails("container_init_timeout", after=[self.called("podman", "container", "inspect", times=6)])
+        asked = len(self.calls("podman", "container", "inspect"))
+        answers = {}
         for stage in ("inspect", "container"):
-            told = self.reached(stage)()
+            told = [e for e in self.reached(stage)() if not e.get("timed_out")]
             self.assertLessEqual(len(told), 2)
-            self.assertEqual(sum(e.get("repeated", 1) for e in told), asked)
+            answers[stage] = sum(e.get("repeated", 1) for e in told)
+        self.assertEqual(answers["inspect"], answers["container"])
+        self.assertIn(asked - answers["inspect"], (0, 1))  # the last question can run out of time
 
     def test_a_log_that_is_being_shown_is_never_rotated_away(self):
         self.plan(there=False, dialog="wait")
@@ -1286,7 +1402,7 @@ class Telling(Fixture):
         launcher.Log(str(folder))
         self.assertTrue(shown.exists())
         (self.root / "answer").touch()
-        child.wait(30)
+        child.wait(PATIENCE)
         for i in range(15, 30):
             (folder / f"startup-29990101T0000{i:02}-1.log").write_text("{}\n")
         launcher.Log(str(folder))
@@ -1314,13 +1430,15 @@ class Telling(Fixture):
         self.addCleanup(os.close, out)
         log.file = into
         attempt = launcher.Attempt("claude", self.app, log)
-        attempt.run = lambda: (log("inspect", exit_code=0), time.sleep(2))
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+        attempt.run = lambda: (log("inspect", exit_code=0), stuck.wait())
         begin = time.monotonic()
         with self.assertRaises(launcher.Failed):
             launcher.supervise(attempt)
         log("result", result="failed", reason="launcher_stalled")
         log.flush()
-        self.assertLess(time.monotonic() - begin, 1.5)
+        self.assertLess(time.monotonic() - begin, PATIENCE)  # the pipe and the run are blocked for good
 
     def test_an_error_output_that_blocks_does_not_keep_the_message_away(self):
         self.program("bin/kdialog", COMMON.format(python=sys.executable, root=str(self.root), app=self.app)
@@ -1328,9 +1446,9 @@ class Telling(Fixture):
         self.plan(there=False, dialog="broken")
         out, into = self.full_pipe()
         self.addCleanup(os.close, out)
-        child = self.launch(stderr=into)
+        child = self.launch(stderr=into, write=0.5)
         os.close(into)
-        self.assertEqual(child.wait(30), 1)
+        self.assertEqual(child.wait(PATIENCE), 1)
         self.assertEqual(len(self.calls("kdialog", "--title", "Council", "--error")), 1)
 
     def test_without_a_state_folder_set_the_log_goes_below_home(self):
@@ -1341,7 +1459,7 @@ class Telling(Fixture):
         before = sorted(theirs.iterdir()) if theirs.exists() else None
         self.plan(there=False)
         for unset in (None, "", "relative/state"):
-            self.assertEqual(self.launch(env={"XDG_STATE_HOME": unset}).wait(30), 1)
+            self.assertEqual(self.launch(env={"XDG_STATE_HOME": unset}).wait(PATIENCE), 1)
         folder = self.root / ".local/state/council/startup"
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         logs = list(folder.glob("startup-*.log"))

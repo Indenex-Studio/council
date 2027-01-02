@@ -18,6 +18,9 @@ import time
 import uuid
 from pathlib import Path
 
+# Seconds for something that has to happen and takes a moment: the limit is for a machine under load, and only a failure
+# ever waits that long. How soon the launcher has to open Council or tell the user is another matter: run.py's limits.
+SOON = 30
 HERE = Path(__file__).resolve().parent
 BOX = "claude"
 PREFIX = "csr-"
@@ -310,7 +313,7 @@ class Host:
             s.settimeout(1)
             return s.connect_ex(str(self.fix / "run/council/mcp.sock")) == 0
 
-    def all_ended(self, seconds=5, keep_box=True):
+    def all_ended(self, seconds=SOON, keep_box=True):
         """Before the next launch: every process of the last one is gone and its socket is dead, three looks in a row."""
         end, quiet = time.time() + seconds, 0
         while True:
@@ -360,10 +363,8 @@ class Host:
             return False
         try:
             os.readlink(f"/proc/{pid}/exe")  # not for the kernel's own threads
-            for _ in range(20):
-                given = Path(f"/proc/{pid}/environ").read_bytes()
-                if given:
-                    break
+            until = time.time() + 2
+            while not (given := Path(f"/proc/{pid}/environ").read_bytes()) and alive(pid) and time.time() < until:
                 time.sleep(.005)  # empty for a moment while a process turns into another program
             return f"COUNCIL_FIXTURE_OWNER={self.token}".encode() in given.split(b"\0")
         except OSError:
@@ -400,12 +401,12 @@ class Host:
                 continue
         return found
 
-    def finish(self, quit_app=True, grace=6):
+    def finish(self, quit_app=True, grace=SOON):
         """Close Council the ordinary way, then check everything that must hold in every scenario."""
         if self.live() and not (self.fix / "no-socket").exists():
             # Closing Council in its first seconds is another matter than opening it.
             began = self.events("start")[-1]["t"]  # the one that is open, not one from before an update
-            self.wait(lambda: self.events("ready") and began < self.events("ready")[-1]["t"] < time.time() - 3, 10)
+            self.wait(lambda: self.events("ready") and began < self.events("ready")[-1]["t"] < time.time() - 3, SOON)
         live = self.live()
         started = {e["pid"] for e in self.events("start")}
         ended = {e["pid"] for e in self.events("exit")}
@@ -422,7 +423,7 @@ class Host:
         for p in self.procs:
             if p.pid not in self.expected and self.ended(p, grace) is None:
                 self.check(False, "launcher ends", f"still running {grace} s after Council closed: {p.args}")
-        self.check(self.wait(lambda: not self.leftovers(), 4), "no leftover processes", self.leftovers())
+        self.check(self.wait(lambda: not self.leftovers(), SOON), "no leftover processes", self.leftovers())
 
         after = self.events("start", "fault", "second", "refused")[starts:]
         self.check(not after, "closing Council opens no other", after)  # from a launch that only waited its turn
@@ -502,9 +503,9 @@ class Host:
             if not self.check(len(self.dialogs()) > i, "tells the user", f"{len(self.dialogs())} dialogs instead of {dialogs}"):
                 break
             self.notes.append(f"told after {self.dialogs()[i]['t'] - began:.1f} s")
-            self.check(self.wait(lambda: self.dialogs()[i]["answered"], 30), "the window is answered")
-        code = self.ended(p, 10 if self.dialogs() else max(0, p.began + seconds - time.time()))
-        self.check(code is not None, "ends in time", f"still there {seconds} s after the start, or 10 s after the answer")
+            self.check(self.wait(lambda: self.dialogs()[i]["answered"], SOON), "the window is answered")
+        code = self.ended(p, SOON if self.dialogs() else max(0, p.began + seconds - time.time()))
+        self.check(code is not None, "ends in time", f"still there {seconds} s after the start, or {SOON} s after the answer")
         shown = self.dialogs()
         self.check(len(shown) == dialogs, "tells the user", f"{len(shown)} dialogs instead of {dialogs}")
         for d in shown:

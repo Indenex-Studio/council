@@ -345,7 +345,7 @@ print(len(ways), "ways")
 """)
             before = inside.read_bytes()
             done = subprocess.run([sys.executable, str(h.fix / "try.py"), str(other), str(inside), str(os.getppid())], env=h.env(), cwd=h.home,
-                                  capture_output=True, text=True, timeout=20)
+                                  capture_output=True, text=True, timeout=120)
             out = done.stdout.splitlines()
             self.assertEqual((done.stderr, out[-1], [x for x in out[:-1] if not x.startswith("refused")]), ("", "34 ways", []))
             self.assertEqual((inside.read_bytes(), (h.home / "copy").exists()), (before, False))

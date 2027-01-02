@@ -9,7 +9,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from fakehost import FAILURE, MESSAGES, SECRETS, alive, key, signature, specific
+from fakehost import FAILURE, MESSAGES, SECRETS, SOON, alive, key, signature, specific
 
 ALL = {}
 
@@ -53,6 +53,13 @@ def opens(h, b, extra=0):
     h.check(took is not None, "Council opens", f"not within {b.open + extra} s")
     h.notes.append(f"opened after {took} s")
     return p
+
+
+def no_second(h, p):
+    """A click that has nothing to open: once its launcher ended, or had long enough to, there's still one start."""
+    h.ended(p, SOON)
+    time.sleep(1)
+    h.check(len(h.events("start")) == 1 and not h.events("second"), "one start", h.read("app.jsonl"))
 
 
 # Opening
@@ -154,7 +161,7 @@ def passwd_125_until_the_user_retries(new, b):
     p = h.launch()
     h.wait(h.dialogs, b.fail)
     h.check(h.dialogs() and h.dialogs()[0]["t"] - p.began <= b.fail, "tells the user in time")
-    h.wait(lambda: h.dialogs() and h.dialogs()[0]["answered"], 30)
+    h.wait(lambda: h.dialogs() and h.dialogs()[0]["answered"], SOON)
     for d in h.dialogs():
         h.names(STORAGE, d)
     return after_retry(h, b, 4)
@@ -307,11 +314,10 @@ def six_launches_marker_missing(new, b):
 def launch_while_open(new, b):
     h = new(status="running")
     opens(h, b)
-    h.wait(lambda: h.events("ready"), 5)
+    h.wait(lambda: h.events("ready"), SOON)
     time.sleep(1)  # open for the first launcher too, which is no longer "opening"
     second = h.launch()
-    time.sleep(4)
-    h.check(len(h.events("start")) == 1 and not h.events("second"), "one start", h.read("app.jsonl"))
+    no_second(h, second)
     h.notes.append("second launch " + ("ended" if second.poll() is not None else "waits with the first"))
     return h.finish()
 
@@ -430,7 +436,7 @@ def end(h, pid):
     h.killed.add(pid)
     # One that ended by itself since it was listed, because its parent did, is as good. While it is ending it has no
     # environment any more, so it can't be told whose it was, and still counts as alive for a moment.
-    h.check(h.kill(pid) or h.wait(lambda: not alive(pid), 2), "scenario ends only its own process", pid)
+    h.check(h.kill(pid) or h.wait(lambda: not alive(pid), SOON), "scenario ends only its own process", pid)
 
 
 @scenario
@@ -451,23 +457,21 @@ def after_only_the_launcher_was_killed(new, b):
     h = new(status="running")
     p = opens(h, b)
     end(h, p.pid)
-    h.check(h.ended(p, 5) is not None and h.wait(h.answers, 5), "only Council is left, and answers", h.read("app.jsonl"))
-    h.launch()
-    time.sleep(5)
-    h.check(len(h.events("start")) == 1 and not h.events("second"), "one start", h.read("app.jsonl"))
+    h.check(h.ended(p, SOON) is not None and h.wait(h.answers, SOON), "only Council is left, and answers", h.read("app.jsonl"))
+    no_second(h, h.launch())
     return h.finish()
 
 
 @scenario
 def after_a_launcher_killed_during_setup(new, b):
-    h = new(init=5, marker="missing")
+    h = new(init=15, marker="missing")  # long enough that the launcher is surely killed before its end
     p = h.launch()
     h.wait(lambda: h.calls("podman", "start"), b.open)
     time.sleep(1)
     end(h, p.pid)
     h.all_ended()
     h.launch()
-    h.check(h.opened(b.open + 10) is not None, "Council opens")
+    h.check(h.opened(b.open + 15) is not None, "Council opens")
     return h.finish()
 
 
@@ -478,7 +482,7 @@ def after_a_crash_left_its_runtime_files(new, b):
     h = new(status="running")
     p = opens(h, b)
     for count in (2, 3):
-        h.check(h.wait(lambda: len(h.events("ready")) == count - 1 and h.answers(), 5), "Council answers", h.read("app.jsonl"))
+        h.check(h.wait(lambda: len(h.events("ready")) == count - 1 and h.answers(), SOON), "Council answers", h.read("app.jsonl"))
         end(h, p.pid)
         for pid in h.live():
             end(h, pid)
@@ -490,7 +494,7 @@ def after_a_crash_left_its_runtime_files(new, b):
         p = h.launch()
         h.wait(lambda: len(h.events("start")) >= count, b.open + 2)
         h.check(len(h.events("start")) == count, "Council opens again", h.read("app.jsonl"))
-    h.check(h.wait(lambda: len(h.events("ready")) == 3, 5), "Council answers", h.read("app.jsonl"))
+    h.check(h.wait(lambda: len(h.events("ready")) == 3, SOON), "Council answers", h.read("app.jsonl"))
     return h.finish()
 
 
@@ -517,18 +521,18 @@ def many_workers_and_helpers(new, b):
     built.parent.mkdir(parents=True)
     shutil.copy2(h.app, built)
     workers.append((h.helper(program=built, cwd=tree), tree))
-    h.wait(lambda: len(h.events("mcp", "node", "worker")) == 26, 10)
-    h.check(len(h.events("mcp", "node", "worker")) == 26, "the scenario's workers are there", h.read("app.jsonl"))
 
     def beats():
-        return {e["pid"]: int((h.fix / f"beat-{e['pid']}").read_text().split()[0]) for e in h.events("worker")}
+        counts = {e["pid"]: h.fix / f"beat-{e['pid']}" for e in h.events("worker")}
+        return {pid: int(f.read_text().split()[0]) for pid, f in counts.items() if f.exists() and f.read_text()}
+    h.wait(lambda: len(h.events("mcp", "node", "worker")) == 26 and len(beats()) == 13, SOON)
+    h.check(len(h.events("mcp", "node", "worker")) == 26, "the scenario's workers are there", h.read("app.jsonl"))
     h.before = h.snapshot()
     opens(h, b)
     during = beats()
     h.finish()
-    time.sleep(.5)
-    after = beats()
-    h.check(len(after) == 13 and all(after[pid] > n for pid, n in during.items()), "every worker works on", (during, after))
+    after = h.wait(lambda: (now := beats()) and len(now) == len(during) == 13 and all(now[pid] > n for pid, n in during.items()) and now, SOON)
+    h.check(after, "every worker works on", (during, beats()))
     where = {p.pid: os.readlink(f"/proc/{p.pid}/cwd") for p, _ in workers if p.poll() is None}
     h.check(where == {p.pid: str(tree) for p, tree in workers}, "every worker is still in its own worktree", where)
     h.notes.append(f"{len(h.expected)} worker processes, {len(set(where.values()))} worktrees")
@@ -545,7 +549,8 @@ def council_runs_but_never_gets_ready(new, b):
     p = h.launch()
     h.check(h.opened(b.open) is not None, "Council opens")
     h.wait(lambda: p.poll() is not None or h.messages() or h.dialogs(), b.fail)
-    time.sleep(1)
+    # The window is recorded when it's called. What it shows, and its diagnostics, come after that.
+    h.check(h.wait(lambda: all(d["answered"] for d in h.dialogs()), SOON), "the window is answered", h.dialogs())
     h.check(len(h.live()) == 1, "Council keeps running", h.read("app.jsonl"))
     shown = h.messages() + ["the dialog"] * len(h.dialogs())
     h.check(shown, "warns the user visibly", "nothing on the screen")
@@ -560,7 +565,7 @@ def council_runs_but_never_gets_ready(new, b):
 
 def update(h, b):
     """updater.rs replaces the file, ends the old copy, and the old copy starts the new one in the container."""
-    h.wait(lambda: h.events("ready"), 5)
+    h.wait(lambda: h.events("ready"), SOON)
     time.sleep(1)  # the updater first looks some time after the start
     (h.fix / "update.bin").write_bytes(h.binary("9.9.9"))
     os.chmod(h.fix / "update.bin", 0o755)
@@ -573,7 +578,7 @@ def update(h, b):
 def closed(h):
     """The user closes Council, and all of it ends."""
     (h.fix / "quit").touch()
-    h.wait(lambda: not h.live(), 5)
+    h.wait(lambda: not h.live(), SOON)
     h.all_ended()
     (h.fix / "quit").unlink()
 
@@ -593,8 +598,8 @@ def update_restarts_council(new, b):
     if not h.check(argv == agreed(h), "menu entry follows the contract", argv):
         return h.finish()
     h.before = h.snapshot()
-    h.launch(argv=argv)
-    time.sleep(4)
+    h.ended(h.launch(argv=argv), SOON)
+    time.sleep(1)
     h.check(len(h.events("start")) == 2 and not h.events("second"), "one start after the update", h.read("app.jsonl"))
     h.notes.append("first launcher " + ("ended" if p.poll() is not None else "still waits"))
     closed(h)
@@ -852,7 +857,7 @@ def old_program_is_replaced_while_it_is_open(new, b):
     old, was = h.app.read_bytes(), h.app.stat().st_ino
     h.launch(argv=[str(h.fix / "bin/distrobox"), "enter", "claude", "--", str(h.app)])
     h.check(h.opened(b.open) is not None, "0.1.69 opens")
-    h.wait(lambda: h.events("ready"), 5)
+    h.wait(lambda: h.events("ready"), SOON)
     running = h.live()
     install(h)
     argv = installed(h)
