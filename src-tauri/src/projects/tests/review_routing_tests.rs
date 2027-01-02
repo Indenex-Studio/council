@@ -1263,3 +1263,149 @@ async fn a_reminded_reviewer_that_answered_is_not_retired_after_half_an_hour() {
     after(2).await;
     assert_eq!(status(), "cloud_pending", "retired 31 minutes after a check-in");
 }
+
+/// An account the user left unchecked for the project reviews only when no checked one can. The
+/// Codex pick looks at usage first too.
+#[tokio::test(flavor = "multi_thread")]
+async fn reviews_go_to_the_checked_accounts_with_usage_first() {
+    let (d, st, t, _head) = pushed().await;
+    let (claude, codex) = (account(&st, BackendKind::Claude), account(&st, BackendKind::Codex));
+    let add = |kind, name: &str| {
+        let folder = d.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        st.store.add_account(kind, name, Some(&folder)).unwrap()
+    };
+    let (claude2, codex2) = (add(BackendKind::Claude, "Claude2"), add(BackendKind::Codex, "Codex2"));
+    let check = |ids: &[&crate::backends::Account]| {
+        let mut input = project_input(&st.store.project(&t.project_id).unwrap());
+        input.default_worker_accounts = ids.iter().map(|a| a.id.clone()).collect();
+        st.store.update_project(&t.project_id, &input).unwrap();
+    };
+    let mut author = t.clone();
+    author.account_id = Some("somebody-else".into());
+    let web = || autopilot::web_reviewer_accounts(&st, &st.store.project(&t.project_id).unwrap(), &author, 1, &[]).unwrap()[0].id.clone();
+    let cloud = || autopilot::cloud_reviewer_accounts(&st, &st.store.project(&t.project_id).unwrap(), &author, 1, &[]).unwrap()[0].id.clone();
+    assert_eq!((web(), cloud()), (claude.id.clone(), codex.id.clone()));
+    check(&[&claude2, &codex2]);
+    assert_eq!((web(), cloud()), (claude2.id.clone(), codex2.id.clone()));
+    // Only Claude accounts are checked: that says nothing about which Codex account.
+    check(&[&claude2]);
+    assert_eq!((web(), cloud()), (claude2.id.clone(), codex.id.clone()));
+    // Without usage the next one takes it, also when it is unchecked.
+    weekly_left(&st, &claude2, 0.);
+    weekly_left(&st, &codex, 0.);
+    assert_eq!((web(), cloud()), (claude.id.clone(), codex2.id.clone()));
+}
+
+/// The six refusals of Jan 2 2027: a review that Claude refuses goes to another account next time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_refused_by_claude_goes_to_another_account() {
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    let folder = d.path().join("second");
+    fs::create_dir(&folder).unwrap();
+    let second = st.store.add_account(BackendKind::Claude, "Second", Some(&folder)).unwrap();
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    fs::write(d.path().join("refuse-accounts"), "default").unwrap();
+    let project = st.store.project(&t.project_id).unwrap();
+    let next = || autopilot::cloud_reviewer_accounts(&st, &project, &t, 1, &[]).unwrap().remove(0);
+    let first = next();
+    assert_ne!(first.id, second.id);
+    let e = autopilot::start_reviewer(&st, &st.sink(), &project, &t, &head, &first, &autopilot::Place::Cloud, None).await.unwrap_err();
+    assert!(format!("{e:#}").contains("error 403"), "{e:#}");
+    assert_eq!(next().id, second.id);
+    let (r, row) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    assert!(r.cloud && r.account_id.as_deref() == Some(&second.id) && r.status == "cloud_pending", "{row} {:?}", r.error);
+}
+
+fn second_claude(d: &tempfile::TempDir, st: &AppState) -> Account {
+    let folder = d.path().join("two");
+    fs::create_dir(&folder).unwrap();
+    st.store.add_account(BackendKind::Claude, "two", Some(&folder)).unwrap()
+}
+
+/// A reviewer that waits in the queue, when Claude refuses its account before its launch or at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_reviewer_leaves_a_refused_account() {
+    for (steps, before) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("steps={steps} before={before}");
+        let (d, st, t, head) = two_steps().await;
+        if !steps {
+            st.store.conn().execute("DELETE FROM orchestration_usage", []).unwrap();
+            weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+        }
+        let (first, two) = (account(&st, BackendKind::Claude), second_claude(&d, &st));
+        let busy = st.cloud_start.clone().lock_owned().await;
+        autopilot::advance(&st, &st.sink(), &t.id).await;
+        let r = council_reviewers(&st, &t).remove(0);
+        assert_eq!((r.status.as_str(), r.account_id.as_deref()), ("queued", Some(first.id.as_str())), "{case}");
+        if before {
+            crate::orchestration::web_refusal::record(&st.store, &first.id, 403).unwrap();
+            assert!(queue::waiting_for(&st, &r).unwrap()["reason"].as_str().unwrap().contains("Claude refuses"), "{case}");
+        } else {
+            fs::write(d.path().join("refuse-accounts"), "default").unwrap();
+        }
+        drop(busy);
+        let on_two = || council_reviewers(&st, &t).into_iter().filter(|r| r.account_id.as_deref() == Some(&two.id) && r.status == "cloud_pending").count();
+        for _ in 0..40 {
+            queue::catch_up(&st, &st.sink()).await;
+            if on_two() > 0 { break; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        for _ in 0..2 { autopilot::advance(&st, &st.sink(), &t.id).await; }
+        let all = council_reviewers(&st, &t);
+        let shown: Vec<_> = all.iter().map(|r| (&r.status, &r.error)).collect();
+        assert_eq!((on_two(), all.len()), (1, 2), "{case} {shown:?} {:?}", autopilot::history(&st, &t.id));
+        assert_eq!(st.store.thread(&r.id).unwrap().status, "failed", "{case}");
+        assert_eq!(split_review::active(&st, &t.id, &head), steps, "{case}: {:?}", texts(&st, &t.id));
+    }
+}
+
+/// Three workers at once on one account that Claude refuses. The first is refused. Those behind it go
+/// to the other account, or end with the reason when there is none. Nobody waits out the hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_workers_leave_a_refused_account() {
+    for other in [true, false] {
+        let (d, st, t, _head) = two_steps().await;
+        let two = other.then(|| second_claude(&d, &st));
+        let busy = st.cloud_start.clone().lock_owned().await;
+        let mut ids = vec![];
+        for n in 0..3 {
+            let (w, row) = spawn(&st, &t, json!({"title":format!("W{n}"),"task":"Do it","backend":"claude","cloud":true,"files":[format!("f{n}")]})).await.unwrap();
+            assert_eq!(w.status, "queued", "{row}");
+            ids.push(w.id);
+        }
+        fs::write(d.path().join("refuse-accounts"), "default").unwrap();
+        drop(busy);
+        let all = || ids.iter().map(|id| st.store.thread(id).unwrap()).collect::<Vec<_>>();
+        for _ in 0..40 {
+            queue::catch_up(&st, &st.sink()).await;
+            if all().iter().all(|w| !matches!(w.status.as_str(), "queued" | "starting")) { break; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let shown: Vec<_> = all().into_iter().map(|w| (w.status, w.error)).collect();
+        assert_eq!(all()[0].status, "failed", "{shown:?}");
+        for w in &all()[1..] {
+            match &two {
+                Some(two) => assert_eq!((w.status.as_str(), w.account_id.as_deref()), ("cloud_pending", Some(two.id.as_str())), "{shown:?}"),
+                None => assert!(w.status == "failed" && w.error.as_deref().is_some_and(|e| e.contains("Claude refused to open a web session on")), "{shown:?}"),
+            }
+        }
+        assert_eq!(st.store.conn().query_row("SELECT strikes FROM web_refusals", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), if other { 3 } else { 1 });
+    }
+}
+
+/// A worker that waits for other work couldn't start yet, so a refusal meanwhile doesn't end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_does_not_end_a_worker_that_waits_for_other_work() {
+    let (_d, st, t, _head) = two_steps().await;
+    let first = account(&st, BackendKind::Claude);
+    let (w, _) = spawn(&st, &t, json!({"title":"Later","task":"Do it after","backend":"claude","cloud":true,"files":["zz"],"dependencies":[t.id]})).await.unwrap();
+    crate::orchestration::web_refusal::record(&st.store, &first.id, 429).unwrap();
+    for _ in 0..2 { queue::catch_up(&st, &st.sink()).await; }
+    let now = st.store.thread(&w.id).unwrap();
+    assert_eq!((now.status.as_str(), now.error), ("queued", None));
+    let why = queue::waiting_for(&st, &w).unwrap();
+    assert!(!why["reason"].as_str().unwrap().contains("refuses"), "{why}");
+}

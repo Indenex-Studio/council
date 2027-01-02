@@ -302,6 +302,21 @@ pub(super) fn release(st: &AppState, thread: &str, sha: &str, action: &str) {
     );
 }
 
+/// Claude refuses the account of this reviewer, which never began. It gives its place back, so that
+/// another one takes the review and it counts neither as a try nor as a silent reviewer. Returns whose
+/// review it was, or None for anything that isn't one of Council's own reviewers on record.
+pub(super) fn give_place_back(st: &AppState, reviewer: &str) -> Result<Option<String>> {
+    let c = st.store.conn();
+    init(&c)?;
+    let place: Option<(String, String)> = c.query_row(
+        "SELECT thread_id,sha FROM autopilot_actions WHERE detail=?1 AND action LIKE 'review:%' LIMIT 1", [reviewer], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((target, sha)) = place else { return Ok(None) };
+    c.execute("UPDATE autopilot_actions SET action='refused:'||detail WHERE thread_id=?1 AND sha=?2 AND detail=?3 AND action LIKE 'review:%'", params![target, sha, reviewer])?;
+    // The next one is the tester then.
+    c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action=?4 AND detail=?3", params![target, sha, reviewer, split_review::STEP])?;
+    Ok(Some(target))
+}
+
 fn set_detail(st: &AppState, thread: &str, sha: &str, action: &str, detail: &str) {
     let _ = st.store.conn().execute(
         "UPDATE autopilot_actions SET detail=?4 WHERE thread_id=?1 AND sha=?2 AND action=?3",
@@ -1729,6 +1744,11 @@ pub(super) async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, h
     start_each(st, sink, &project, t, head, accounts, place, live, asked).await
 }
 
+/// [`start_reviews`] from within itself.
+fn review_again<'a>(st: &'a Arc<AppState>, sink: &'a Sink, t: &'a Thread, head: &'a str, count: usize, live: usize, asked: bool) -> super::Boxed<'a, Result<()>> {
+    Box::pin(start_reviews(st, sink, t, head, count, live, asked))
+}
+
 /// Where a reviewer runs, and what it has to know about that.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Place {
@@ -1766,7 +1786,8 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
     let need = if place == Place::CloudBeforeCodex { 2 } else { required(st, t, head) };
     let picked: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
     let mut rounds = if owned { delivery::plan_rounds(&st.store, t, head, need, &picked)?.into_iter() } else { vec![].into_iter() };
-    for account in accounts {
+    let wanted = accounts.len();
+    for (begun, account) in accounts.into_iter().enumerate() {
         let round = rounds.next();
         let action = slots.next().context("No review slot")?;
         if !claim(st, &t.id, head, &action, None)? {
@@ -1821,6 +1842,18 @@ async fn start_each(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Pro
                 }
                 if e.is::<NotOwed>() {
                     return Ok(());
+                }
+                // Claude refuses this account, and it is skipped from now on. So the next one reviews at
+                // once, until none is left that could be refused.
+                if crate::orchestration::web_refusal::caused(&e) && crate::orchestration::web_refusal::held(&st.store, &account.id) {
+                    // That reviewer never began: it is on record so that it isn't adopted.
+                    if let Some(never) = orphan_reviewer(st, t, head)? {
+                        let action = format!("refused:{never}");
+                        if claim(st, &t.id, head, &action, Some(&never))? {
+                            complete(st, &t.id, head, &action);
+                        }
+                    }
+                    return review_again(st, sink, t, head, wanted - begun, live + begun, asked).await;
                 }
                 if matches!(place, Place::CloudBeforeCodex | Place::AfterTests(_)) {
                     // A lost connection to GitHub: the next heartbeats try again for a while. After
@@ -2354,7 +2387,8 @@ fn limit_fallback(st: &AppState, t: &Thread, account: &str) -> Result<Option<Acc
         // A route the policies, a pinned account or routing refuse for this work is no way out.
         .filter(|a| crate::orchestration::launch(&st.store, &st.settings(), a, Some(&t.project_id), Some(&t.id), t.model.as_deref(), None).is_ok())
         .collect();
-    others.sort_by_key(|a| a.kind.as_str() != t.backend);
+    let (project, all) = (st.store.project(&t.project_id)?, st.store.accounts()?);
+    others.sort_by_key(|a| (a.kind.as_str() != t.backend, coordinator::set_aside(&project, &all, a)));
     Ok(others.into_iter().next())
 }
 
@@ -3034,21 +3068,28 @@ pub(crate) fn reviewer_accounts(st: &AppState, project: &crate::store::Project, 
     let accounts = permitted(st, &project.id, st.store.accounts()?)?;
     let having = |held: &dyn Fn(&str) -> bool| accounts.iter().filter(|a| held(&a.id)).map(|a| a.id.clone()).collect::<Vec<_>>();
     let limited = having(&|id| crate::chats::exhausted(st, id));
-    let low = having(&|id| crate::chats::nearly_out(st, id));
+    // Nor one that Claude refuses on the web, where this review may end up.
+    let low = having(&|id| crate::chats::nearly_out(st, id) || (st.settings().cloud_first && crate::orchestration::web_refusal::held(&st.store, id)));
+    let aside = aside(project, &accounts);
     let require = crate::orchestration::dispatch::review_mode(&st.store, author)? == "require";
     let critical = crate::orchestration::dispatch::critical(&st.store, author)?;
     let author_account = author.account_id.clone().unwrap_or_default();
     // An account that is nearly out may stop mid-review: only when no other but the author's can do
     // it. One with nothing left can't review at all.
-    let pick = |limited: &[String]| pick_reviewers(&accounts, limited, project.reviewer_account_id.as_deref(), &author.backend, &author_account, require, critical, count, used);
+    let pick = |limited: &[String]| pick_reviewers(&accounts, limited, &aside, project.reviewer_account_id.as_deref(), &author.backend, &author_account, require, critical, count, used);
     match pick(&low) {
         Ok(picked) if picked.iter().all(|a| a.id != author_account) => Ok(picked),
         _ => pick(&limited),
     }
 }
 
+/// The accounts that the user left unchecked for this project. They review only when no checked one can.
+pub(super) fn aside(project: &crate::store::Project, accounts: &[Account]) -> Vec<String> {
+    accounts.iter().filter(|a| project.reviewer_account_id.as_deref() != Some(a.id.as_str()) && coordinator::set_aside(project, accounts, a)).map(|a| a.id.clone()).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pick_reviewers(accounts: &[Account], limited: &[String], preferred: Option<&str>, author_backend: &str, author_account: &str,
+pub(crate) fn pick_reviewers(accounts: &[Account], limited: &[String], aside: &[String], preferred: Option<&str>, author_backend: &str, author_account: &str,
     require_other_provider: bool, critical: bool, count: usize, used: &[String]) -> Result<Vec<Account>> {
     let rank = |a: &Account| -> (u8, u8) {
         (if Some(a.id.as_str()) == preferred { 0 } else { 1 }, if a.kind.as_str() != author_backend { 0 } else { 1 })
@@ -3058,7 +3099,7 @@ pub(crate) fn pick_reviewers(accounts: &[Account], limited: &[String], preferred
         .filter(|a| !limited.contains(&a.id) && !used.contains(&a.id))
         .filter(|a| !require_other_provider || a.kind.as_str() != author_backend)
         .collect();
-    pool.sort_by_key(|a| (a.id == author_account, rank(a)));
+    pool.sort_by_key(|a| (a.id == author_account, aside.contains(&a.id), rank(a)));
     if critical || require_other_provider {
         pool.retain(|a| a.id != author_account);
     }
@@ -3183,7 +3224,7 @@ pub(super) fn web_reviewer_accounts(st: &AppState, project: &crate::store::Proje
     let allowed = |a: &Account| crate::orchestration::launch(&st.store, &st.settings(), a, Some(&project.id), None, None, Some(&options)).is_ok();
     let claude: Vec<Account> = permitted(st, &project.id, st.store.accounts()?)?.into_iter()
         .filter(|a| a.kind == crate::backends::BackendKind::Claude && !crate::chats::nearly_out(st, &a.id) && allowed(a)).collect();
-    pick_reviewers(&claude, &[], project.reviewer_account_id.as_deref(), &author.backend, author.account_id.as_deref().unwrap_or_default(), require, false, count, used)
+    pick_reviewers(&claude, &[], &aside(project, &st.store.accounts()?), project.reviewer_account_id.as_deref(), &author.backend, author.account_id.as_deref().unwrap_or_default(), require, false, count, used)
 }
 
 /// Accounts for `count` cloud reviewers of `author`, or why the review can't run in the cloud:
@@ -3232,10 +3273,16 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
     }
     let critical = crate::orchestration::dispatch::critical(&st.store, author).unwrap_or(false);
     let author_account = author.account_id.clone().unwrap_or_default();
-    // A usage-limited account still reviews in the cloud: the task waits there for it.
     let preferred = project.reviewer_account_id.as_deref();
-    pick_reviewers(&codex, &[], preferred, "", &author_account, false, critical, count, used)
-        .or_else(|_| pick_reviewers(&codex, &limited, preferred, "", &author_account, false, critical, count, &[]))
+    let aside = aside(project, &codex);
+    let low: Vec<String> = codex.iter().filter(|a| crate::chats::nearly_out(st, &a.id)).map(|a| a.id.clone()).collect();
+    if let Some(picked) = pick_reviewers(&codex, &low, &aside, preferred, "", &author_account, false, critical, count, used).ok()
+        .filter(|picked| picked.iter().all(|a| a.id != author_account)) {
+        return Ok(picked);
+    }
+    // With no other account, a usage-limited one still reviews in the cloud: the task waits there for it.
+    pick_reviewers(&codex, &[], &aside, preferred, "", &author_account, false, critical, count, used)
+        .or_else(|_| pick_reviewers(&codex, &limited, &aside, preferred, "", &author_account, false, critical, count, &[]))
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -4243,19 +4290,19 @@ mod tests {
     #[test]
     fn reviewers_prefer_another_provider_and_avoid_the_author() {
         let all = vec![account("c1", BackendKind::Claude), account("c2", BackendKind::Claude), account("x1", BackendKind::Codex)];
-        let one = pick_reviewers(&all, &[], None, "claude", "c1", false, false, 1, &[]).unwrap();
+        let one = pick_reviewers(&all, &[], &[], None, "claude", "c1", false, false, 1, &[]).unwrap();
         assert_eq!(one[0].id, "x1");
-        let limited = pick_reviewers(&all, &["x1".into()], None, "claude", "c1", false, false, 1, &[]).unwrap();
+        let limited = pick_reviewers(&all, &["x1".into()], &[], None, "claude", "c1", false, false, 1, &[]).unwrap();
         assert_eq!(limited[0].id, "c2");
-        let preferred = pick_reviewers(&all, &[], Some("c2"), "claude", "c1", false, false, 1, &[]).unwrap();
+        let preferred = pick_reviewers(&all, &[], &[], Some("c2"), "claude", "c1", false, false, 1, &[]).unwrap();
         assert_eq!(preferred[0].id, "c2");
-        let crit = pick_reviewers(&all, &[], None, "claude", "c1", false, true, 2, &[]).unwrap();
+        let crit = pick_reviewers(&all, &[], &[], None, "claude", "c1", false, true, 2, &[]).unwrap();
         assert_eq!(crit.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["x1", "c2"]);
-        assert!(pick_reviewers(&all, &[], None, "claude", "c1", true, false, 2, &[]).is_err());
+        assert!(pick_reviewers(&all, &[], &[], None, "claude", "c1", true, false, 2, &[]).is_err());
         // Only the author's account: allowed for ordinary review, never for required independence.
         let solo = vec![account("c1", BackendKind::Claude)];
-        assert_eq!(pick_reviewers(&solo, &[], None, "claude", "c1", false, false, 1, &[]).unwrap()[0].id, "c1");
-        assert!(pick_reviewers(&solo, &[], None, "claude", "c1", false, true, 1, &[]).is_err());
+        assert_eq!(pick_reviewers(&solo, &[], &[], None, "claude", "c1", false, false, 1, &[]).unwrap()[0].id, "c1");
+        assert!(pick_reviewers(&solo, &[], &[], None, "claude", "c1", false, true, 1, &[]).is_err());
     }
 }
 

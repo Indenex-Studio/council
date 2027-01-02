@@ -6,6 +6,7 @@ use crate::{
         Account, BackendKind,
     },
     github,
+    orchestration::web_refusal,
 };
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -16,7 +17,7 @@ use std::{
         unix::fs::{DirBuilderExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::SeqCst},
+    sync::{atomic::{AtomicBool, Ordering::SeqCst}, Arc},
     time::Duration,
 };
 
@@ -542,14 +543,45 @@ async fn attempt(
         |id| st.store.save_cloud_receipt(&t.id, id),
     )
     .await;
-    if let Err(e) = &launched {
-        if asked.load(SeqCst) && !named.load(SeqCst) {
-            *verdict = judge(e);
+    match &launched {
+        Ok(_) => {
+            if let Err(e) = web_refusal::clear(&st.store, &account.id) {
+                eprintln!("council: couldn't note that {} starts web sessions again: {e:#}", account.name);
+            }
         }
+        Err(e) if !named.load(SeqCst) => {
+            if asked.load(SeqCst) {
+                *verdict = judge(e);
+            }
+            if let Some(status) = web_refusal::status(&format!("{e:#}")) {
+                return Err(web_refusal::Refused::new(status, &account.name).into());
+            }
+        }
+        Err(_) => {}
     }
     launched
     // A pause is no trouble with the folder, and the caller has to recognize it.
     .map_err(|e| if super::pause::caused(&e) || crate::account_gate::caused(&e) { e } else { anyhow::anyhow!("{e:#} For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()) })
+}
+
+/// If `e` says that Claude refused this account, keep every new web session off it for a while (see
+/// `web_refusal`) and tell the coordinator and the user, once.
+pub(super) async fn note_refusal(st: &Arc<AppState>, sink: &Sink, t: &Thread, account: &Account, e: &anyhow::Error) -> bool {
+    let Some(refused) = e.downcast_ref::<web_refusal::Refused>() else { return false };
+    match web_refusal::record(&st.store, &account.id, refused.status) {
+        Ok(true) => {
+            let text = format!(
+                "Claude refuses to open web sessions on {} (error {}). Council uses other accounts for web work and tries this one again after a while, or after a new sign-in to it in Settings. \
+                 Check that it is signed in, that its plan is active, and that it can start a session on claude.ai/code.",
+                account.name, refused.status
+            );
+            super::coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
+            super::coordinator::notify_desktop(st, "Claude refuses an account", &text);
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("council: couldn't note that Claude refuses {}: {e:#}", account.name),
+    }
+    true
 }
 
 /// Nothing is sent to this session while the guard lives.

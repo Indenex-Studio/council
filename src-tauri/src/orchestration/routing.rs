@@ -297,6 +297,12 @@ pub(super) fn select(
         .as_ref()
         .map_or_else(|| options.is_some_and(|o| o["cloud"] == true), |t| t.cloud);
 
+    // A new web session, not a message to an open one.
+    let opens = thread.as_ref().is_none_or(|t| t.session_id.is_none() || t.account_id.as_deref() != account);
+    if let (true, true, BackendKind::Claude, Some(a)) = (cloud, opens, kind, account) {
+        web_refusal::check(store, a)?;
+    }
+
     // Codex resume cannot change models. Feed the retained request into
     // the same exact-model checks as a new explicit selection, before the
     // legacy fast path. A provider-reported model alone is not a request.
@@ -555,6 +561,17 @@ pub fn delegate(
         Ok(a) => return Ok(a),
         Err(e) => e,
     };
+    // Claude refuses the named account a web session. Another Claude account does the same work.
+    if e.is::<web_refusal::Held>() && args["account"].is_string() {
+        let mut alt = args.clone();
+        if let Some(o) = alt.as_object_mut() {
+            o.remove("account");
+            o.insert("backend".into(), json!("claude"));
+        }
+        if let Ok(a) = delegate_once(st, project, &alt, options, &mut None) {
+            return Ok(a);
+        }
+    }
     // Only a request held to one provider by its own words (backend, account) or by the legacy
     // Claude default reroutes. Ranked requests already skip held accounts; a policy's provider or
     // account pin is the user's rule and stays.
@@ -607,7 +624,8 @@ pub fn delegate_or_default(
         // The author's own account only when the picked one has nothing left at all.
         .filter(|a| author.as_deref() != Some(a.id.as_str()) || (!critical && crate::chats::exhausted(st, &picked.id)))
         .collect();
-    others.sort_by_key(|a| (author.as_deref() == Some(a.id.as_str()), a.kind != picked.kind));
+    let all = st.store.accounts()?;
+    others.sort_by_key(|a| (author.as_deref() == Some(a.id.as_str()), a.kind != picked.kind, crate::projects::coordinator::set_aside(project, &all, a)));
     for other in others {
         let mut alt = args.clone();
         let mut opts = options.clone();
@@ -855,6 +873,9 @@ fn delegate_once(
     let mut usage = vec![];
     let mut last_error = None;
     let limits = crate::chats::limits(st);
+    // Claude's part of this may end up on the web, also when that is decided only later
+    // (`projects::placement`). An account it refuses there comes last.
+    let web = args["cloud"] == true || st.settings().cloud_first || project.worker_tools.claude_cloud_default;
     for provider in ["claude", "codex"] {
         if fixed.is_some_and(|p| p != provider) {
             continue;
@@ -865,7 +886,11 @@ fn delegate_once(
             .iter()
             .filter(|a| a.kind.as_str() == provider && named.is_none_or(|n| a.id == n.id))
             .collect();
-        candidates.sort_by_key(|a| first.as_ref().is_none_or(|f| f.id != a.id));
+        candidates.sort_by_key(|a| (
+            web && web_refusal::held(&st.store, &a.id),
+            first.as_ref().is_none_or(|f| f.id != a.id),
+            crate::projects::coordinator::set_aside(project, &all, a),
+        ));
         for account in candidates {
             if limits
                 .iter()

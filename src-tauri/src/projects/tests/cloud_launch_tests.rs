@@ -441,7 +441,28 @@ async fn a_refused_account_or_a_lost_connection_says_nothing_about_the_checkout(
         assert!(launch_web(&st, &sink, &proj, "x").await.is_err());
         assert_eq!(asked(&d)[before..], ["light"], "{said}");
         assert!(!st.store.whole_checkout("org/demo").unwrap(), "{said}");
+        // Or the account isn't asked again for an hour.
+        st.store.conn().execute("DELETE FROM web_refusals", []).unwrap();
     }
+}
+
+/// The second request of one launch, with the whole checkout, can meet a refused account. That counts
+/// once, and not at all when Claude had named a session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_counts_once_and_only_without_a_session() {
+    let (d, st, sink, proj) = large_repository();
+    let strikes = || st.store.conn().query_row("SELECT coalesce(sum(strikes),0) FROM web_refusals", [], |r| r.get::<_, i64>(0)).unwrap();
+    let refused = "Error:Cloudsessioncreatefailed:Requestfailedwithstatuscode403\n";
+    fs::write(d.path().join("refuse-light"), format!("View: https://claude.ai/code/session_12345678\n{refused}")).unwrap();
+    assert!(launch_web(&st, &sink, &proj, "named").await.is_err());
+    assert_eq!((asked(&d), strikes()), (vec!["light".to_string()], 0));
+
+    fs::write(d.path().join("refuse-light"), "Not uploading this working tree: tracked files are missing\n").unwrap();
+    fs::write(d.path().join("refuse-accounts"), "default").unwrap();
+    assert!(launch_web(&st, &sink, &proj, "refused").await.is_err());
+    assert_eq!((asked(&d)[1..].to_vec(), strikes()), (vec!["light".to_string(), "whole".to_string()], 1));
+    assert!(launch_web(&st, &sink, &proj, "held").await.is_err());
+    assert_eq!((asked_count(&d), strikes()), (3, 1), "a refused account was asked again");
 }
 
 fn asked_count(d: &tempfile::TempDir) -> usize {

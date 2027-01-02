@@ -75,6 +75,24 @@ every Codex account is that low and a Claude account isn't:
 
 If Claude is low too, the work waits in the Codex queue as before.
 
+**When Claude refuses an account, web work skips it.** Council reads an account's usage only from work
+that runs on it, so after a reset, or when a plan has ended, it can't know that an account is no good
+until Claude answers a launch with error 401, 402, 403 or 429. From then on no worker, review or fresh
+session starts on the web with that account (`orchestration/web_refusal.rs`, which every launch and
+picker asks). Nothing was started, so a review or a fresh session goes to the next account at once. A
+new worker's launch fails with the reason, and the next one gets another account. Work that still waited in
+the queue for that account moves too: a worker to another Claude account, or it fails with the reason when none
+can take it, and a review that Council started to another reviewer. After an hour one
+launch may try the account again, and each further refusal doubles the wait, up to a day. A session that
+starts, or a new sign-in to the account in Settings, ends it. The coordinator and the desktop say so
+once. Messages to open sessions and work on this computer go on.
+
+**The project's checked worker accounts come first**, for new workers, reviews and fresh sessions.
+Another account of the same provider steps in only when none of the checked ones can take the work. A
+second seat counts as checked for reviews. With none checked for a provider, all its accounts are equal.
+The boxes choose between accounts of one provider, after the provider is chosen: a cloud review goes to an unchecked
+Codex account with usage before a checked Claude account.
+
 The reply's `placement` says where the work went and why (`cloud: cloud first`,
 `cloud: cloud first (Codex is busy, so it waits in the cloud queue)`,
 `local: it needs a GPU ("cuda")`, …), and the worker's thread gets a one-line note.
