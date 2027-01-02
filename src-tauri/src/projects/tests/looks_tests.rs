@@ -434,3 +434,67 @@ async fn a_quote_survives_copying_but_is_no_fragment() {
         assert!(!ok(q), "{q}");
     }
 }
+
+/// Started from a branch while main changed another part of the same file: a clean merge of the two.
+#[tokio::test]
+async fn a_clean_merge_of_main_and_the_source_is_not_the_workers_change() {
+    let mut words = asked();
+    words["source"] = json!("codex/earlier");
+    let r = rig(words);
+    let origin = r.st.paths.data.join("origin.git");
+    git::git(&r.wt(), &["init", "--quiet", "--bare", origin.to_str().unwrap()]).unwrap();
+    let run = |args: &[&str]| git::git(&r.wt(), &[&["-c", "user.name=T", "-c", "user.email=t@example.com"], args].concat()).unwrap();
+    run(&["config", "remote.origin.url", origin.to_str().unwrap()]);
+    let lines = |a: &str, b: &str| fs::write(r.wt().join("rain.txt"), format!("{a}\n{}{b}\n", "x\n".repeat(20))).unwrap();
+    // main has the file; the earlier branch changes its start, main then its end.
+    run(&["checkout", "-q", "--detach"]);
+    lines("a", "b"); run(&["add", "-A"]); run(&["commit", "-qm", "file"]);
+    let start = run(&["rev-parse", "HEAD"]).trim().to_string();
+    lines("source", "b"); run(&["commit", "-qam", "source"]);
+    run(&["push", "-q", "origin", "HEAD:refs/heads/codex/earlier"]);
+    let source = run(&["rev-parse", "HEAD"]).trim().to_string();
+    run(&["reset", "-q", "--hard", &start]);
+    lines("a", "main"); run(&["commit", "-qam", "main"]);
+    let main = run(&["rev-parse", "HEAD"]).trim().to_string();
+    git::git(&r._d.path().join("repo"), &["reset", "-q", "--hard", &main]).unwrap();
+    run(&["checkout", "-q", "codex/rain"]);
+    run(&["reset", "-q", "--hard", &main]);
+    // What Council tells a cloud worker to do first.
+    run(&["merge", "-q", "--squash", &source]); run(&["commit", "-qm", "take in"]);
+    fs::create_dir_all(r.wt().join(".council/looks")).unwrap();
+    fs::write(r.wt().join(".council/looks/a.html"), "demo").unwrap();
+    run(&["add", "-A"]); run(&["commit", "-qm", "demo"]);
+    let said = r.call(Owner::Worker, "request_look_pick", r.three()).await;
+    assert!(said.is_ok());
+}
+
+/// The earlier worker pushed more after this one started.
+#[tokio::test]
+async fn the_source_moved_on_after_the_start() {
+    let mut words = asked();
+    words["source"] = json!("codex/earlier");
+    let r = rig(words);
+    let origin = r.st.paths.data.join("origin.git");
+    git::git(&r.wt(), &["init", "--quiet", "--bare", origin.to_str().unwrap()]).unwrap();
+    let run = |args: &[&str]| git::git(&r.wt(), &[&["-c", "user.name=T", "-c", "user.email=t@example.com"], args].concat()).unwrap();
+    run(&["config", "remote.origin.url", origin.to_str().unwrap()]);
+    fs::write(r.wt().join("rain.txt"), "one").unwrap();
+    run(&["add", "-A"]); run(&["commit", "-qm", "one"]);
+    fs::write(r.wt().join("rain.txt"), "two").unwrap();
+    run(&["commit", "-qam", "two"]);
+    run(&["push", "-q", "origin", "HEAD:refs/heads/codex/earlier"]);
+    run(&["reset", "-q", "--hard", "HEAD~1"]);
+    let said = r.call(Owner::Worker, "request_look_pick", r.three()).await;
+    assert!(said.is_ok());
+}
+
+/// A card of the earlier worker that is still open is no round of this one's.
+#[tokio::test]
+async fn one_look_is_not_enough_beside_an_open_card() {
+    let mut r = rig(asked());
+    r.call(Owner::Worker, "request_look_pick", r.three()).await.unwrap();
+    r.t = next(&r, "Again", json!({"visual": true, "start_from_branch": "codex/rain"}));
+    let one = json!({"question": "This?", "looks": [r.look("Only one")]});
+    let said = r.call(Owner::Worker, "request_look_pick", one).await;
+    assert!(format!("{said:?}").contains("Show 3 to 4 looks"));
+}

@@ -11,7 +11,7 @@ the request in a special way.
    same check, because the coordinator can't read the assistant's chat.
 2. **A few looks.** The worker finds the fault, then makes at least three really different looks in a quick demo under
    `.council/looks/`, apart from the real project. Council refuses to ask the user while the branch
-   changes anything else, apart from what the branch it started from had. Each look needs a still picture, and may have a video too.
+   changes anything else, apart from files that the branch it started from had changed. Each look needs a still picture, and may have a video too.
 3. **The pick.** `request_look_pick` shows the looks on a card. The user picks one, and can write what should be
    different about it, or picks none and says why. Their words go to the worker as they wrote them, added to the
    coordinator's next message if it asked. Until the pick there is no review and no sign-off. Nobody waits in a turn

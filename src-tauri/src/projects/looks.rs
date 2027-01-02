@@ -274,7 +274,7 @@ pub(crate) async fn ask(st: &AppState, requester: &str, label: &str, t: &Thread,
     let p = plan(&st.store, &t.id)?.context("This graphical work began before looks were picked on a card. Use request_visual_signoff")?;
     let last = last_card(&st.store, &t.id)?;
     ensure!(last.as_ref().is_none_or(|d| d.answer.is_some()), "The user still has the last card with this work's looks open. Wait for their answer");
-    let least = if card(&st.store, &t.id, &p)?.is_some() { 1 } else { FIRST_ROUND };
+    let least = if matches!(stage(&st.store, &t.id, &p)?, Stage::Again(_) | Stage::Picked { .. }) { 1 } else { FIRST_ROUND };
     ensure!((least..=MOST).contains(&looks.len()), "Show {least} to {MOST} looks. They have to be really different, not one look with other settings");
     let mut images: Vec<String> = vec![];
     for (i, l) in looks.iter().enumerate() {
@@ -324,8 +324,9 @@ async fn touched(st: &AppState, t: &Thread, source: Option<String>) -> Result<Ve
             if git::git(dir, &["fetch", "--quiet", "--no-tags", "origin", &format!("+refs/heads/{source}:{started}")]).is_err() {
                 return Ok(vec![]);
             }
-            let differs = list(dir, &["diff", "--name-only", "-z", "--no-renames", &started, head])?;
-            files.retain(|f| differs.contains(f));
+            // By file, not by content: main may have changed the same file, and the source may have moved on.
+            let theirs = list(dir, &["diff", "--name-only", "-z", "--no-renames", &format!("{base}...{started}")])?;
+            files.retain(|f| !theirs.contains(f));
         }
         Ok(files)
     };
