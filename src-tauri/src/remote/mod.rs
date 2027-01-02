@@ -222,6 +222,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/api/invoke/{cmd}", post(invoke))
         .route("/api/events", get(events))
         .route("/api/visual/{id}", get(visual))
+        .route("/api/visual/{id}/preview", get(visual_preview))
         .route("/api/upload/visual", post(upload_visual))
         .route("/api/upload/voice", post(upload_voice))
         .route("/api/whoami", get(whoami))
@@ -372,6 +373,10 @@ fn to_axum(r: tauri::http::Response<Vec<u8>>) -> Response {
 async fn visual(State(ctx): State<Ctx>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(String::from);
     to_axum(crate::visuals::respond(&ctx.st, &format!("/{id}"), range.as_deref()))
+}
+
+async fn visual_preview(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    to_axum(crate::previews::respond(&ctx.st, &format!("/{id}/preview"), None).await)
 }
 
 async fn upload_visual(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {

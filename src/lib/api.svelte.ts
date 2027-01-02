@@ -487,6 +487,7 @@ export interface Thread {
   project_id: string;
   number: number;
   title: string;
+  /** Empty in the list of workers. `threadInstructions` has it. */
   task: string;
   backend: BackendKind;
   account_id: string | null;
@@ -589,6 +590,12 @@ export function visualUrl(id: string): string {
     return "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" fill="hsl(${hue},35%,35%)"/><path d="M0 300 L160 180 L300 260 L460 120 L640 280 V400 H0Z" fill="hsl(${hue},40%,22%)"/><circle cx="520" cy="90" r="40" fill="hsl(${hue},60%,75%)"/></svg>`);
   }
   return isRemote ? `/api/visual/${id}` : `council-visual://localhost/${id}`;
+}
+
+/** The same picture made small, for cards and lists: the page keeps every picture it shows decoded at its full size. */
+export function previewUrl(id: string): string {
+  const url = visualUrl(id);
+  return url.startsWith("data:") ? url : url + "/preview";
 }
 
 export interface ProjectChat {

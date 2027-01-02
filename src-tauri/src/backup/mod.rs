@@ -1021,6 +1021,10 @@ fn swap(paths: &Paths, pending: &Path, keep: &Path, moves: &mut Moves) -> Result
     // Both are about the database that goes.
     let _ = fs::remove_file(scan_file(paths));
     let _ = fs::remove_file(items_file(paths));
+    // Small copies of the pictures that go, which may have been deleted on the other computer. The app makes them again.
+    for e in fs::read_dir(paths.projects()).into_iter().flatten().flatten() {
+        let _ = fs::remove_dir_all(e.path().join("previews"));
+    }
     // Defaults when there are none yet (a new computer); None when the file here can't be read.
     let old_settings = Settings::load(&paths.settings_file()).ok();
     if !pending.join(MOVED).exists() {
@@ -1454,6 +1458,8 @@ mod tests {
         fs::create_dir_all(p.projects().join("p1/files")).unwrap();
         fs::write(p.projects().join("p1/files/a.txt"), b"old file").unwrap();
         fs::create_dir_all(p.projects().join("p1/worktrees/x")).unwrap();
+        fs::create_dir_all(p.projects().join("p1/previews")).unwrap();
+        fs::write(p.projects().join("p1/previews/gone"), b"small copy").unwrap();
 
         let pend = pending_dir(&p);
         fs::create_dir_all(pend.join("data/projects/p1/files")).unwrap();
@@ -1470,6 +1476,7 @@ mod tests {
         assert!(!p.projects().join("p1/files/a.txt").exists());
         assert!(keep.join("projects/p1/files/a.txt").exists());
         assert!(p.projects().join("p1/worktrees/x").exists(), "worktrees are left alone");
+        assert!(!p.projects().join("p1/previews").exists(), "a small copy doesn't outlive its picture");
         let s = Settings::load(&p.settings_file()).unwrap();
         assert_eq!(s.user_name, "Restored");
         assert_eq!(s.mcp_servers[0].env["K"], "secret");
