@@ -20,19 +20,25 @@ because nothing but running workers was ever looked at, and the long chat had lo
   workers, the plan's phases and steps, cards, workers, the user's latest messages, the project's rules. What to
   start, how many and what can go side by side is up to the session. No rule in the code fills slots.
 - **Every item needs an outcome.** `settle_items` takes one for each item and checks it against the real state: a
-  started worker has to exist and move, waiting has to name something that moves, a hold needs the user's own
-  words. What is missing or untrue comes back with its age.
+  started worker has to exist and move, a wait for a worker or card holds only while somebody
+  is on that, a hold needs the user's own words. Any other reason to wait is taken as given, but judged again soon. What is
+  missing or untrue comes back.
+- **Holds stay.** The page shows the words that put an item on hold, older messages that may be about an open item, `hold_pr`, and who
+  stopped a worker. A check can't continue a worker that the user stopped.
 - **Skipped without a model** when nothing changed and all work moves. A reason given in words is judged
   again after three hours, or after 30 minutes when there is room for a worker.
 - **One coordinator, two sessions.** The chat starts no worker while the check starts one, and the other way round. What it did reaches the chat
-  before the chat's next tool call, without waking it, and until then the chat can't start a worker.
-- **It can't fail silently.** After three checks that leave an item open, Council tells the user itself. `watch`, which is
+  before the chat's next tool call, without waking it, and until then the chat can't start a worker. A check whose account runs out
+  after it did something ends there: the next one starts from a new page.
+- **It can't fail silently.** After three checks that leave an item open, Council tells the user itself. It also
+  does when nobody has been on an item for a day, whatever reasons the coordinator gave. `watch`, which is
   apart from the heartbeat, does so when checks that are due don't get done. Neither needs a model.
 - **Cost.** It runs on the coordinator's account, or another with usage left, with Sonnet on Claude. `round_runs` has the
   tokens and the result of every check.
 
 `COUNCIL_REPLAY=<empty folder>` and the test `rounds::tests::replay::replay` rebuild a night on which a phase waited and a
-worker's new session was refused (`COUNCIL_REPLAY_CASE=refused`). It writes the prompt, tools and page there,
+worker's new session was refused (`COUNCIL_REPLAY_CASE=refused`), or on which
+the user's hold was long ago and they had stopped a worker (`hold`). It writes the prompt, tools and page there,
 answers tool calls from files, and so lets a real model do the check. See `projects/tests/rounds_replay.rs`.
 
 ## When work stalls

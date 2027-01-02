@@ -309,3 +309,5 @@ fn phases_are_told_from_other_parts() {
 
 #[path = "rounds_replay.rs"]
 mod replay;
+#[path = "rounds_review.rs"]
+mod review;

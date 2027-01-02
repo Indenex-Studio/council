@@ -58,6 +58,10 @@ const MOST: usize = 30;
 const MOST_WORKERS: usize = 12;
 /// After this many checks without an answer that holds, the user is told.
 const TRIES: i64 = 3;
+/// The user hears of something that nobody has been on for this long, whatever reasons were given.
+const IDLE_MS: i64 = 24 * HOUR;
+/// How many of the user's messages are searched for holds.
+const OLDER: usize = 400;
 /// What lasts is told again this often.
 const REPEAT_MS: i64 = 3 * HOUR;
 /// Without a completed check for this long, the user is told.
@@ -81,7 +85,7 @@ pub(crate) fn init(c: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS round_items(
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, item TEXT NOT NULL,
             first_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT '',
-            target TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL DEFAULT 0,
+            target TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', words TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL DEFAULT 0,
             tries INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project_id, item));
         CREATE TABLE IF NOT EXISTS round_runs(
             id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -112,6 +116,10 @@ pub(crate) struct Live {
     newest: i64,
     started: HashSet<i64>,
     did: Vec<String>,
+    /// It changed something, or tried to: nobody else may go on from the same page.
+    acted: bool,
+    /// What all its sessions used, also those that failed.
+    used: Used,
 }
 
 /// By project.
@@ -168,6 +176,8 @@ struct Facts {
     signed: HashMap<String, i64>,
     /// When a worker last ended: a slot may have come free.
     freed: i64,
+    /// The user's latest message in the project chat.
+    said_at: i64,
     parts: Vec<Part>,
     cards: Vec<PlanCard>,
     docs: Vec<Doc>,
@@ -195,6 +205,23 @@ impl Facts {
     fn item(&self, key: &str) -> Option<&Item> {
         self.items.iter().find(|i| i.key == key)
     }
+    /// A worker is at a card's work.
+    fn worked_on(&self, number: i64) -> bool {
+        self.threads.iter().any(|t| t.kind == "worker" && t.issue == Some(number) && self.moving(t))
+            || self.card(number).is_some_and(|c| c.workers.iter().any(|w| self.by_id(&w.id).is_some_and(|t| self.moving(t))))
+    }
+    /// Somebody is on it in the end: a worker that moves, or the user, who was asked or put it on hold.
+    fn on_it(&self, key: &str, depth: usize) -> bool {
+        let Some(a) = self.answers.get(key).filter(|a| !a.outcome.is_empty() && depth < 50) else { return false };
+        if a.outcome == "done" { return true; }
+        match a.target.split_once(':') {
+            Some(("T", id)) => self.by_id(id).is_some_and(|t| self.moving(t)),
+            Some(("C", n)) => n.parse().is_ok_and(|n| self.worked_on(n)) || self.item(&format!("#{n}")).is_some_and(|i| self.on_it(&i.key, depth + 1)),
+            Some(("I", k)) => self.item(k).is_some_and(|i| self.on_it(&i.key, depth + 1)),
+            Some(("D", id)) => self.decisions.iter().any(|d| d.id == id && d.answer.is_none()),
+            _ => a.target == "Q",
+        }
+    }
     /// The items without an answer that holds, and why.
     fn due(&self) -> Vec<(&Item, String)> {
         self.items.iter().filter_map(|i| match standing(self, i) {
@@ -206,12 +233,15 @@ impl Facts {
 
 #[derive(Debug, Clone, Default)]
 struct Answer {
+    /// Since when nobody has been on it (see [`on_it`]).
     first_at: i64,
     state: String,
     outcome: String,
     /// What it rests on: "T:<thread>", "C:<card>", "D:<decision>", "I:<item>", "Q" (the user's own words) or "" (a reason in words).
     target: String,
     note: String,
+    /// The user's own words that put it on hold.
+    words: String,
     at: i64,
     tries: i64,
     told: i64,
@@ -219,9 +249,9 @@ struct Answer {
 
 fn answers(store: &Store, project: &str) -> Result<HashMap<String, Answer>> {
     let c = store.conn();
-    let mut q = c.prepare("SELECT item, first_at, state, outcome, target, note, at, tries, told FROM round_items WHERE project_id=?1")?;
+    let mut q = c.prepare("SELECT item, first_at, state, outcome, target, note, words, at, tries, told FROM round_items WHERE project_id=?1")?;
     let v = q.query_map([project], |r| Ok((r.get(0)?, Answer {
-        first_at: r.get(1)?, state: r.get(2)?, outcome: r.get(3)?, target: r.get(4)?, note: r.get(5)?, at: r.get(6)?, tries: r.get(7)?, told: r.get(8)?,
+        first_at: r.get(1)?, state: r.get(2)?, outcome: r.get(3)?, target: r.get(4)?, note: r.get(5)?, words: r.get(6)?, at: r.get(7)?, tries: r.get(8)?, told: r.get(9)?,
     })))?.collect::<rusqlite::Result<_>>()?;
     Ok(v)
 }
@@ -238,6 +268,30 @@ fn ago(now: i64, at: i64) -> String {
         120..=2879 => format!("{} h", m / 60),
         _ => format!("{} days", m / 1440),
     }
+}
+
+/// Who stopped a worker last: "user" or "coordinator". None for one that went on since, or when Council didn't record it.
+fn stopped_by(store: &Store, t: &Thread) -> Option<&'static str> {
+    if t.status != "stopped" { return None; }
+    let c = store.conn();
+    autopilot::init(&c).ok()?;
+    let (by, at): (String, i64) = c.query_row("SELECT detail, created_at FROM autopilot_actions WHERE thread_id=?1 AND sha='' AND action='stopped-by'", [&t.id], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok()??;
+    let went_on: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='user' AND created_at>?2)", params![t.id, at], |r| r.get(0)).ok()?;
+    if went_on { return None; }
+    Some(if by == "user" { "user" } else { "coordinator" })
+}
+
+/// Somebody asked to stop this worker.
+pub(crate) fn stopping(store: &Store, thread: &str, by: &str) {
+    let c = store.conn();
+    if let Err(e) = autopilot::init(&c).and_then(|_| Ok(c.execute("INSERT OR REPLACE INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,'','stopped-by',?2,?3,1)", params![thread, by, now_ms()])?)) {
+        eprintln!("council: couldn't record who stopped {thread}: {e:#}");
+    }
+}
+
+/// Recorded with hold_pr, by the user's wish or the coordinator's own.
+fn on_hold(st: &AppState, thread: &str) -> Option<String> {
+    super::auto_publish::held(st, thread).map(|why| if why.is_empty() { "ON HOLD".into() } else { format!("ON HOLD: {}", clip(&why, 200)) })
 }
 
 /// Council's last line in a worker's timeline. It holds what went wrong with a launch.
@@ -393,6 +447,11 @@ async fn look(st: &Arc<AppState>, p: &Project, seat: &Thread, now: i64) -> Resul
             if let Some(text) = (n == 0).then(|| plan::docs::read(st, &p.id, &d.id, d.version).ok()).flatten() { let _ = write!(facts, " begins: \"{}\"", clip(&text, 360)); }
         }
         facts.push('.');
+        // Cards that its docs name, and who was on them.
+        let named: Vec<i64> = { let mut v: Vec<i64> = facts.split('#').skip(1).filter_map(|x| x.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect(); v.sort_unstable(); v.dedup(); v };
+        let had: Vec<String> = named.iter().take(5).flat_map(|n| threads.iter().filter(move |t| t.issue == Some(*n) && t.kind == "worker" && t.profile != "read_only"))
+            .map(|t| format!("T{} \"{}\" for #{} ({}{})", t.number, clip(&t.title, 70), t.issue.unwrap_or_default(), if t.status == "done" { "finished" } else { "open" }, if t.pr_url.is_some() { ", with a pull request" } else { "" })).collect();
+        if !had.is_empty() { let _ = write!(facts, " Work so far: {}.", had.iter().rev().take(4).cloned().collect::<Vec<_>>().join("; ")); }
         facts.push_str(" No card is filed under it.");
         items.push(Item { key: step_key(step), kind: Kind::Step, title: clip(&step.title, 110), facts, state: step.updated_at.to_string() });
     }
@@ -403,6 +462,15 @@ async fn look(st: &Arc<AppState>, p: &Project, seat: &Thread, now: i64) -> Resul
     for t in &stuck {
         let Some(Health::Stuck(why)) = health_of.get(&t.id) else { continue };
         let mut facts = format!("{why}.");
+        if t.status == "stopped" {
+            let user = st.settings().user_name;
+            facts.push_str(&match stopped_by(&st.store, t) {
+                Some("user") => format!(" {user} stopped it themself, so only they get it going again: don't restart or replace it."),
+                Some(_) => " You stopped it.".into(),
+                None => format!(" Council doesn't know who stopped it. It may have been the user ({user}): don't get it going without a sign that they want it."),
+            });
+        }
+        if let Some(hold) = on_hold(st, &t.id) { let _ = write!(facts, " {hold}. Leave it so until that is over."); }
         if let Some(n) = t.issue { let _ = write!(facts, " For card #{n}."); }
         if let Some(e) = t.error.as_deref().filter(|e| !e.trim().is_empty()) { let _ = write!(facts, " Error: {}.", clip(e, 220)); }
         if super::claude_cloud::applies(t) {
@@ -428,13 +496,13 @@ async fn look(st: &Arc<AppState>, p: &Project, seat: &Thread, now: i64) -> Resul
         if let Some(part) = part { let _ = write!(facts, " under \"{}\"", clip(&part.title, 70)); }
         if !c.tags.is_empty() { let _ = write!(facts, ", tags {}", clip(&c.tags.join(", "), 80)); }
         facts.push_str(". Nobody is on it.");
-        let had: Vec<String> = c.workers.iter().filter(|w| !w.read_only).map(|w| format!("T{} \"{}\" ({}{})", w.number, clip(&w.title, 70), w.stage, if w.pr_url.is_some() { ", with a pull request" } else { "" })).collect();
+        let had: Vec<String> = c.workers.iter().filter(|w| !w.read_only).map(|w| format!("T{} \"{}\" ({}{})", w.number, clip(&w.title, 70), w.stage, if w.pr_url.is_some() { ", with a pull request" } else { "" }) + &on_hold(st, &w.id).map(|h| format!(" [{h}]")).unwrap_or_default()).collect();
         if !had.is_empty() { let _ = write!(facts, " Earlier on it: {}. The card stayed open, so part of it may be left.", had.iter().rev().take(3).cloned().collect::<Vec<_>>().join("; ")); }
         items.push(Item { key: format!("#{n}"), kind: Kind::Card, title: clip(&c.title, 110), facts, state: format!("{}:{}", c.lane.unwrap_or_default(), c.title) });
     }
 
     let (room, rooms) = rooms(st, p, &threads)?;
-    let mut facts = Facts { now, items, threads, health: health_of, signed, freed: live(st, &p.id, |l| l.freed), parts: plan.parts, cards: plan.cards, docs: plan.docs, problem: plan.problem, decisions: st.store.project_decisions(&p.id, false)?, answers: answers(&st.store, &p.id)?, room, rooms };
+    let mut facts = Facts { now, items, threads, health: health_of, signed, freed: live(st, &p.id, |l| l.freed), said_at: asked(&st.store, &seat.id)?.map_or(0, |(_, at)| at), parts: plan.parts, cards: plan.cards, docs: plan.docs, problem: plan.problem, decisions: st.store.project_decisions(&p.id, false)?, answers: answers(&st.store, &p.id)?, room, rooms };
     // What an item is waiting for has shown that it is under way, so earlier failures no longer count.
     let proven: Vec<String> = facts.items.iter().filter(|i| facts.answers.get(&i.key).is_some_and(|a| a.tries > 0) && matches!(standing(&facts, i), Standing::Holds { proven: true })).map(|i| i.key.clone()).collect();
     for key in proven {
@@ -471,6 +539,11 @@ fn rooms(st: &AppState, p: &Project, mine: &[Thread]) -> Result<(bool, Vec<Strin
 
 // ---- answers and whether they hold ----------------------------------------------------------------------
 
+/// A card that is worth waiting for: a worker is on it, or the checks ask about it too.
+fn moves(f: &Facts, c: &PlanCard) -> bool {
+    c.number.is_some_and(|n| f.worked_on(n) || f.item(&format!("#{n}")).is_some())
+}
+
 enum Standing {
     /// `proven`: what it rests on was seen to be under way.
     Holds { proven: bool },
@@ -499,7 +572,7 @@ fn standing(f: &Facts, i: &Item) -> Standing {
             }
         }
         "C" => match id.parse().ok().and_then(|n| f.card(n)) {
-            Some(c) if c.open && c.lane != Some(lanes::DONE) => Standing::Holds { proven: true },
+            Some(c) if c.open && c.lane != Some(lanes::DONE) => if moves(f, c) { Standing::Holds { proven: true } } else { due(format!("nobody is working on #{id}, which stands in {}", c.lane.map_or("no lane", lanes::name))) },
             _ => due(format!("#{id} is completed now")),
         },
         "D" => match f.decisions.iter().find(|d| d.id == id) {
@@ -513,7 +586,8 @@ fn standing(f: &Facts, i: &Item) -> Standing {
             Some(other) if !f.answers.get(&other.key).is_some_and(|a| a.outcome == "done") => Standing::Holds { proven: true },
             _ => due(format!("{id} is no longer open")),
         },
-        "Q" => if f.now - a.at < 24 * HOUR { Standing::Holds { proven: true } } else { due("that was a day ago: check that the user still wants it".into()) },
+        // Until the user lifts it. Something newer from them may do that, so it is looked at again once a day then.
+        "Q" => if f.now - a.at < 24 * HOUR || f.said_at <= a.at { Standing::Holds { proven: true } } else { due(format!("the user has written since. They put it on hold with: \"{}\". Unless something newer from them lifts that, it stays on hold: give the same words again", clip(&a.words, 400))) },
         _ if a.state != i.state => due("it has changed since".into()),
         _ => {
             if f.room && i.kind != Kind::Worker && a.at < f.freed {
@@ -532,6 +606,7 @@ fn settle(st: &AppState, project: &str, seat: &Thread, f: &mut Facts, key: &str,
     let outcome = a["outcome"].as_str().unwrap_or_default();
     let note = clip(a["note"].as_str().unwrap_or_default(), 500);
     let on = a["on"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let mut words = String::new();
     let target = match outcome {
         "started" => {
             let t = worker_named(f, on.context("`on` has to name the worker, such as T12")?)?;
@@ -543,8 +618,9 @@ fn settle(st: &AppState, project: &str, seat: &Thread, f: &mut Facts, key: &str,
         }
         "waiting" => {
             ensure!(!note.is_empty(), "Say in `note` why it has to wait");
-            if let Some(words) = a["user_words"].as_str().filter(|w| !w.trim().is_empty()) {
-                looks::quoted(&st.store, project, &[words.to_owned()]).context("Those aren't the user's own words from the project chat")?;
+            if let Some(quote) = a["user_words"].as_str().filter(|w| !w.trim().is_empty()) {
+                looks::quoted(&st.store, project, &[quote.to_owned()]).context("Those aren't the user's own words from the project chat")?;
+                words = quote.trim().to_owned();
                 "Q".into()
             } else {
                 match on {
@@ -597,15 +673,18 @@ fn settle(st: &AppState, project: &str, seat: &Thread, f: &mut Facts, key: &str,
     let old = f.answers.get(key).cloned().unwrap_or_default();
     // Started again, and the last start never showed a sign: that was a failure.
     let tries = old.tries + i64::from(old.outcome == "started" && old.target.starts_with("T:") && !f.signed.get(&old.target[2..]).is_some_and(|at| *at > old.at));
-    let new = Answer { first_at: if old.first_at > 0 { old.first_at } else { f.now }, state: item.state.clone(), outcome: outcome.into(), target, note, at: now_ms(), tries, told: old.told };
+    let new = Answer { first_at: if old.first_at > 0 { old.first_at } else { f.now }, state: item.state.clone(), outcome: outcome.into(), target, note, words, at: now_ms(), tries, told: old.told };
     keep(&st.store, project, key, &new)?;
+    if outcome == "done" && item.kind != Kind::Asks {
+        did(st, project, &format!("counted {} \"{}\" as done{}: {}", if item.kind == Kind::Step { "the step" } else { key }, item.title, on.map(|on| format!(", shown by {on}")).unwrap_or_default(), clip(&new.note, 200)));
+    }
     f.answers.insert(key.to_owned(), new);
     Ok(format!("{key}: kept"))
 }
 
 fn keep(store: &Store, project: &str, key: &str, a: &Answer) -> Result<()> {
-    store.conn().execute("INSERT OR REPLACE INTO round_items(project_id,item,first_at,state,outcome,target,note,at,tries,told) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-        params![project, key, a.first_at, a.state, a.outcome, a.target, a.note, a.at, a.tries, a.told])?;
+    store.conn().execute("INSERT OR REPLACE INTO round_items(project_id,item,first_at,state,outcome,target,note,words,at,tries,told) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![project, key, a.first_at, a.state, a.outcome, a.target, a.note, a.words, a.at, a.tries, a.told])?;
     Ok(())
 }
 
@@ -642,6 +721,7 @@ fn waits_on(f: &Facts, item: &Item, on: &str) -> Result<String> {
     }
     if let Some(n) = on.strip_prefix('#').and_then(|n| n.parse::<i64>().ok()) {
         ensure!(f.card(n).is_some_and(|c| c.open && c.lane != Some(lanes::DONE)), "#{n} isn't an open card, so there is nothing to wait for");
+        ensure!(f.card(n).is_some_and(|c| moves(f, c)), "Nobody is working on #{n}, and it isn't ready to be started either, so nothing may ever come of waiting for it. Leave `on` out and say in `note` what has to happen");
         return Ok(format!("C:{n}"));
     }
     bail!("`on` has to be a worker (T12), a card (#34), an open question (D-…) or another item's key. Leave it out for any other reason, which then has to be judged again soon")
@@ -649,7 +729,7 @@ fn waits_on(f: &Facts, item: &Item, on: &str) -> Result<String> {
 
 /// Something the check did: the long chat hears of it at once, and the user's chat when the check ends.
 fn did(st: &AppState, project: &str, what: &str) {
-    live(st, project, |l| l.did.push(what.to_owned()));
+    live(st, project, |l| { l.did.push(what.to_owned()); l.acted = true; });
     coordinator::hold_silent(st, project, format!("{DID} {what}"), KEPT_NOTES);
 }
 
@@ -737,11 +817,15 @@ pub(crate) async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value
             bail!("Nothing was started, because this was started since your page was written: {}. If yours is other work, ask again", others.iter().map(|t| format!("T{} \"{}\"{}", t.number, clip(&t.title, 100), t.issue.map(|n| format!(" for #{n}")).unwrap_or_default())).collect::<Vec<_>>().join("; "));
         }
     }
-    let out = tools::call_as(st, &as_coordinator, name, args).await?;
     let on = args["id"].as_str().map(|id| id.trim_start_matches(['T', 't', '#'])).and_then(|id| match id.parse::<i64>() {
         Ok(n) => st.store.threads(Some(&project.id)).ok()?.into_iter().find(|t| t.kind == "worker" && t.number == n),
         Err(_) => st.store.thread(id).ok(),
     });
+    if let Some(t) = on.as_ref().filter(|t| matches!(name, "message_worker" | "restart_worker") && stopped_by(&st.store, t) == Some("user")) {
+        bail!("Nothing was done: {} stopped T{} themself, so only they get it going again. Settle it with ask_user if it is in the way", st.settings().user_name, t.number);
+    }
+    live(st, &project.id, |l| l.acted = true);
+    let out = tools::call_as(st, &as_coordinator, name, args).await?;
     let named = on.map(|t| format!("T{} \"{}\"", t.number, clip(&t.title, 100))).unwrap_or_default();
     let what = match name {
         "spawn_worker" => {
@@ -774,10 +858,11 @@ Why this check exists: work has stood still for days because nobody noticed that
 
 What to do:
 1. Read the page. Work out what should be happening now: what comes next in the plan and in what {user} asked for, what can go side by side, and what has stopped.
-2. Act with your tools. Start work that is ready, get stopped workers going again or replace them, close what is over. Use read_worker, read_design_doc or github_issue_view when the page isn't enough to judge.
-3. Call settle_items until every item under "Needs an outcome now" has an outcome. Council checks each one against the facts. An item you leave out comes back.
+2. Look for holds first. What {user} said to leave alone, or keeps for themself, stays so until they lift it, also when they said it long ago or in other words than the item's title. Settle such an item as waiting with `user_words`. A worker marked ON HOLD, or that {user} stopped, isn't yours to get going.
+3. Act with your tools. Start work that is ready, get workers going again that got stuck, or replace them, close what is over. Use read_worker, read_design_doc or github_issue_view when the page isn't enough to judge.
+4. Call settle_items until every item under "Needs an outcome now" has an outcome. Council checks each one against the facts. An item you leave out comes back.
 
-How many workers to start, which ones, and in what order is your judgment. Real reasons to wait are: it needs the result of something unfinished, it would change the same files as work that is under way, {user} put it on hold, or the accounts and the computer are full. That another worker is running is not a reason by itself, and neither is that nobody asked again. If a step's description says it can start now with something simpler, it can. If a large item is ready only in part, start that part. For a backlog with more ready work than fits, start what matters most and let the rest wait for a named worker or card.
+How many workers to start, which ones, and in what order is your judgment. Real reasons to wait are: it needs the result of something unfinished, it would change the same files as work that is under way, {user} put it on hold, or the accounts and the computer are full. That another worker is running is not a reason by itself, and neither is that nobody asked again. If a step's description says it can start now with something simpler, it can. If a large item is ready only in part, start that part. When something was worked on before, look at what that delivered, and start only what is missing. If nothing is, it is done. For a backlog with more ready work than fits, start what matters most and let the rest wait for a named worker or card.
 
 Ask {user} (outcome ask_user) only what only they can decide, such as what the product should be or spending money. Never ask whether to go on, and never send them to look after a worker.
 
@@ -836,7 +921,7 @@ fn page(st: &AppState, p: &Project, seat: &Thread, f: &Facts, due: &[(Item, Stri
         let Some(Health::Moving(how)) = f.health.get(&t.id) else { continue };
         under += 1;
         let words = if super::claude_cloud::applies(t) { web_watch::last_words(&st.store, &t.id)?.map(|(_, w)| w) } else { t.last_activity.clone() };
-        let _ = writeln!(o, "- T{} {}{}: {how}{}", t.number, clip(&t.title, 90), t.issue.map(|n| format!(" (#{n})")).unwrap_or_default(), words.map(|w| format!(". \"{}\"", clip(&w, 110))).unwrap_or_default());
+        let _ = writeln!(o, "- T{} {}{}: {how}{}", t.number, clip(&t.title, 90), t.issue.map(|n| format!(" (#{n})")).unwrap_or_default(), words.map(|w| format!(". \"{}\"", clip(&w, 110))).unwrap_or_default() + &on_hold(st, &t.id).map(|h| format!(" [{h}]")).unwrap_or_default());
     }
     if under == 0 { o.push_str("None.\n"); }
 
@@ -865,7 +950,17 @@ fn page(st: &AppState, p: &Project, seat: &Thread, f: &Facts, due: &[(Item, Stri
     if let Some(x) = &f.problem { let _ = writeln!(o, "\nThe board may be out of date: {}", clip(x, 200)); }
 
     let _ = writeln!(o, "\n## {user}'s latest messages in the project chat");
-    for (at, text) in said(&st.store, &seat.id, "user", 10)? { let _ = writeln!(o, "- {} ago: \"{}\"", ago(now, at), clip(&text, 500)); }
+    let all = said(&st.store, &seat.id, "user", OLDER)?;
+    let (older, latest) = all.split_at(all.len().saturating_sub(10));
+    for (at, text) in latest { let _ = writeln!(o, "- {} ago: \"{}\"", ago(now, *at), clip(text, 500)); }
+    // A hold counts until the user lifts it, however much they wrote since.
+    let names: Vec<HashSet<String>> = due.iter().map(|(i, _)| marks(&i.title)).collect();
+    let (recent, rest): (Vec<_>, Vec<_>) = older.iter().enumerate().partition(|(n, _)| older.len() - n <= 30);
+    let about: Vec<_> = rest.into_iter().filter(|(_, (_, text))| { let has = marks(text); names.iter().any(|n| !n.is_empty() && n.intersection(&has).count() >= n.len().min(2)) }).collect();
+    if !older.is_empty() {
+        let _ = writeln!(o, "\n## {user}'s earlier messages, shortened (what they put on hold stays so until they lift it)");
+        for (_, (at, text)) in about.iter().rev().take(20).rev().chain(recent.iter()) { let _ = writeln!(o, "- {} ago: \"{}\"", ago(now, *at), clip(text, 200)); }
+    }
     o.push_str("\n## Your latest messages there\n");
     for (at, text) in said(&st.store, &seat.id, "assistant", 3)? { let _ = writeln!(o, "- {} ago: \"{}\"", ago(now, at), clip(&text, 600)); }
     let _ = writeln!(o, "The chat is {} now.", if matches!(seat.status.as_str(), "working" | "starting") { "in a turn" } else { "idle" });
@@ -891,9 +986,15 @@ fn rests_on(f: &Facts, a: &Answer) -> String {
         Some(("C", n)) => format!(" for #{n}"),
         Some(("I", k)) => format!(" for {k}"),
         Some(("D", id)) => f.decisions.iter().find(|d| d.id == id).map(|d| format!(" for {}", decision_key(d))).unwrap_or_default(),
-        _ if a.target == "Q" => " as the user said".into(),
+        _ if a.target == "Q" => format!(", the user's hold: \"{}\"", clip(&a.words, 200)),
         _ => String::new(),
     }
+}
+
+/// The words that tell a title from others.
+fn marks(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 3).map(str::to_lowercase)
+        .filter(|w| !["with", "from", "that", "this", "when", "have", "into", "them", "they", "your", "look", "make", "more", "also", "then", "what", "phase", "step"].contains(&w.as_str())).collect()
 }
 
 /// The last lines of one side of the project chat, oldest first.
@@ -944,6 +1045,7 @@ pub(super) async fn check(st: &Arc<AppState>, sink: &Sink, p: &Project, why: &st
     let f = look(st, p, &seat, now_ms()).await?;
     let (due, left) = chosen(&f);
     if due.is_empty() {
+        idle(st, sink, p, &seat, &f)?;
         live(st, &p.id, |l| (l.good, l.trouble) = (now_ms(), None));
         return Ok(());
     }
@@ -960,6 +1062,7 @@ fn begin(st: &AppState, project: &str, f: &Facts, due: &[(Item, String)]) {
         l.newest = f.threads.iter().map(|t| t.number).max().unwrap_or(0);
         l.started.clear();
         l.did.clear();
+        (l.acted, l.used) = (false, Used::default());
     });
 }
 
@@ -1012,10 +1115,16 @@ async fn ask(st: &Arc<AppState>, p: &Project, seat: &Thread, prompt: &str) -> Re
         let out = turn::run(&spec, prompt, tokio_util::sync::CancellationToken::new(), LIMIT, |line, _| usage(line, &mut used)).await;
         if let Some(token) = spec.mcp.as_ref().and_then(|m| m.env.iter().find(|(k, _)| k == "COUNCIL_TOKEN")) { st.grants.revoke(&token.1); }
         let _ = std::fs::remove_dir_all(&spec.cwd);
+        live(st, &p.id, |l| {
+            (l.used.account, l.used.model) = (used.account.clone(), used.model.clone());
+            (l.used.input, l.used.cached, l.used.output) = (l.used.input + used.input, l.used.cached + used.cached, l.used.output + used.output);
+        });
+        // Its page is out of date once it has acted, so no other account goes on from there. The next check does.
+        let acted = live(st, &p.id, |l| l.acted);
         match out {
             Err(e) => last = e,
             Ok(o) => match o.status {
-                TurnStatus::Done => return Ok(used),
+                TurnStatus::Done => return Ok(live(st, &p.id, |l| l.used.clone())),
                 TurnStatus::UsageLimit => {
                     crate::chats::set_limit(st, &st.sink(), &account.id, true, o.resets_at);
                     last = anyhow::anyhow!("{} is out of usage", account.name);
@@ -1025,6 +1134,10 @@ async fn ask(st: &Arc<AppState>, p: &Project, seat: &Thread, prompt: &str) -> Re
                 _ => bail!("{}", o.message.unwrap_or_else(|| "the session ended without an answer".into())),
             },
         }
+        if acted {
+            live(st, &p.id, |l| l.wanted = true);
+            return Err(last.context("the session ended before it was through"));
+        }
     }
     Err(last)
 }
@@ -1032,9 +1145,22 @@ async fn ask(st: &Arc<AppState>, p: &Project, seat: &Thread, prompt: &str) -> Re
 /// Compare the page with what is true now, whatever the session said, and tell the user what doesn't get settled.
 #[allow(clippy::too_many_arguments)]
 async fn finish(st: &Arc<AppState>, sink: &Sink, p: &Project, seat: &Thread, due: &[(Item, String)], why: &str, began: i64, ran: Result<Used>) -> Result<()> {
-    let did = live(st, &p.id, |l| { l.page.clear(); std::mem::take(&mut l.did) });
+    let (did, spent) = live(st, &p.id, |l| { l.page.clear(); (std::mem::take(&mut l.did), std::mem::take(&mut l.used)) });
+    if !did.is_empty() {
+        note(st, sink, &seat.id, &format!("The coordinator's regular check {}.", did.join("; ")));
+    }
     let now = now_ms();
-    let f = look(st, p, seat, now).await?;
+    let record = |result: &str, missing: usize| -> Result<()> {
+        let used = ran.as_ref().unwrap_or(&spent);
+        eprintln!("council: regular check of project {}: {result}, {} items, {missing} missing, {} input tokens ({} cached), {} output", p.id, due.len(), used.input, used.cached, used.output);
+        st.store.conn().execute("INSERT INTO round_runs(project_id,at,ms,why,result,items,missing,did,account,model,input,cached,output) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![p.id, began, now - began, why, result, due.len() as i64, missing as i64, did.join("; "), used.account, used.model, used.input, used.cached, used.output])?;
+        Ok(())
+    };
+    let f = match look(st, p, seat, now).await {
+        Ok(f) => f,
+        Err(e) => { record(&format!("couldn't be verified: {}", clip(&format!("{e:#}"), 300)), due.len())?; return Err(e); }
+    };
     let open: Vec<String> = f.due().into_iter().map(|(i, _)| i.key.clone()).collect();
     let missing: Vec<&Item> = due.iter().map(|(i, _)| i).filter(|i| open.contains(&i.key)).collect();
     // A session that never ran says nothing about the items.
@@ -1055,13 +1181,8 @@ async fn finish(st: &Arc<AppState>, sink: &Sink, p: &Project, seat: &Thread, due
         note(st, sink, &seat.id, &text);
         coordinator::notify_desktop(st, "Work isn't getting anywhere", &text);
     }
-    if !did.is_empty() {
-        note(st, sink, &seat.id, &format!("The coordinator's regular check {}.", did.join("; ")));
-    }
-    let (result, used) = match &ran { Ok(u) => (if missing.is_empty() { "complete".into() } else { "items missing".to_owned() }, u.clone()), Err(e) => (format!("failed: {}", clip(&format!("{e:#}"), 300)), Used::default()) };
-    eprintln!("council: regular check of project {}: {result}, {} items, {} missing, {} input tokens ({} cached), {} output", p.id, due.len(), missing.len(), used.input, used.cached, used.output);
-    st.store.conn().execute("INSERT INTO round_runs(project_id,at,ms,why,result,items,missing,did,account,model,input,cached,output) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-        params![p.id, began, now - began, why, result, due.len() as i64, missing.len() as i64, did.join("; "), used.account, used.model, used.input, used.cached, used.output])?;
+    idle(st, sink, p, seat, &f)?;
+    record(&match &ran { Ok(_) if missing.is_empty() => "complete".into(), Ok(_) => "items missing".to_owned(), Err(e) => format!("failed: {}", clip(&format!("{e:#}"), 300)) }, missing.len())?;
     st.store.conn().execute("DELETE FROM round_runs WHERE project_id=?1 AND id<=(SELECT max(id) FROM round_runs WHERE project_id=?1)-3000", [&p.id])?;
     st.store.conn().execute("DELETE FROM round_items WHERE project_id=?1 AND outcome<>'done' AND at<?2 AND first_at<?2", params![p.id, now - 30 * 24 * HOUR])?;
     live(st, &p.id, |l| match &ran {
@@ -1069,6 +1190,36 @@ async fn finish(st: &Arc<AppState>, sink: &Sink, p: &Project, seat: &Thread, due
         Ok(_) => l.trouble = Some(format!("it left {} of {} items without an outcome that holds", missing.len(), due.len())),
         Err(e) => l.trouble = Some(clip(&format!("{e:#}"), 300)),
     });
+    Ok(())
+}
+
+/// Keep count of how long nobody has been on each item, and tell the user after a day. The coordinator's reasons
+/// don't matter here: one that it gives again and again would otherwise hide that nothing happens.
+fn idle(st: &AppState, sink: &Sink, p: &Project, seat: &Thread, f: &Facts) -> Result<()> {
+    let known = answers(&st.store, &p.id)?;
+    for key in known.keys().filter(|k| f.item(k).is_none()) {
+        st.store.conn().execute("UPDATE round_items SET first_at=?3 WHERE project_id=?1 AND item=?2", params![p.id, key, f.now])?;
+    }
+    let awake = live(st, &p.id, |l| f.now - l.since >= HOUR);
+    let mut told = vec![];
+    for i in f.items.iter().filter(|i| i.kind != Kind::Asks) {
+        let mut a = known.get(&i.key).cloned().unwrap_or_default();
+        if a.first_at == 0 || f.on_it(&i.key, 0) {
+            a.first_at = f.now;
+        } else if awake && f.now - a.first_at >= IDLE_MS && f.now - a.told >= IDLE_MS {
+            told.push(format!("{} \"{}\" ({}{})", if i.kind == Kind::Step { "the step" } else { i.key.as_str() }, i.title, ago(f.now, a.first_at), if a.note.is_empty() { String::new() } else { format!(", the coordinator says: {}", clip(&a.note, 160)) }));
+            a.told = f.now;
+        } else {
+            continue;
+        }
+        keep(&st.store, &p.id, &i.key, &a)?;
+    }
+    if told.is_empty() { return Ok(()); }
+    let more = told.len().saturating_sub(8);
+    told.truncate(8);
+    let text = format!("Nobody has worked on this for over a day, and the coordinator's regular checks don't get this going: {}{}. Write to the coordinator if one of them should go on now, or isn't wanted any more.", told.join("; "), if more > 0 { format!("; and {more} more") } else { String::new() });
+    note(st, sink, &seat.id, &text);
+    coordinator::notify_desktop(st, "Work has been waiting for a day", &text);
     Ok(())
 }
 

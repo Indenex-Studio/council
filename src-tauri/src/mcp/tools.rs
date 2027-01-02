@@ -1149,6 +1149,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 return Ok(format!("Released the files of thread {}. Council had already lost its Codex task, which may still be running. Check its branch before another worker continues.", t.number));
             }
             projects::stop(st, &t.id).await?;
+            projects::rounds::stopping(&st.store, &t.id, "coordinator");
             if t.cloud && t.backend == "codex" {
                 return Ok(format!("Requested local monitor stop for thread {}. Its files are released. Council can't stop the task itself: it may finish its turn and push to its own branch.", t.number));
             }

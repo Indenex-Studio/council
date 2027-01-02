@@ -60,8 +60,9 @@ impl Grants {
         self.0.lock().unwrap().values().any(|g| g.thread_id == id)
     }
     /// Revoke every token of a session that ended.
+    /// A regular check acts in the coordinator's name, but doesn't end with its process.
     pub fn revoke_thread(&self, thread_id: &str) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, g| g.thread_id != thread_id);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, g| g.thread_id != thread_id || g.owner == Owner::Check);
     }
 }
 

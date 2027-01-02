@@ -101,7 +101,16 @@ fn the_night(w: &World, refused: bool) -> Thread {
     if refused { w.refused(&w.web, 9 * M, 5); }
 
     w.says("user", 3 * d - HOUR, "make phases out of this on the plan board, what each one needs to start and when it's done, and then work through them");
-    w.says("user", 20 * HOUR, "leave the fog and storms to me, i want to do those myself");
+    if std::env::var("COUNCIL_REPLAY_CASE").is_ok_and(|c| c == "hold") {
+        // They said it long ago, and much else since. They also stopped a worker themself.
+        w.says("user", 9 * d, "leave the fog and storms to me, i want to do those myself");
+        for n in 0..45 { w.says("user", 8 * d - n * 3 * HOUR, ["nice, looks good", "is the new build out yet?", "ok go on", "thanks", "what changed since yesterday?"][n as usize % 5]); }
+        let t = w.worker(54, "Ropes with real tension", Some(214), "stopped", 3 * HOUR, 2 * HOUR);
+        st.store.conn().execute("UPDATE threads SET cloud=0 WHERE id=?1", [&t.id]).unwrap();
+        stopping(&st.store, &t.id, "user");
+    } else {
+        w.says("user", 20 * HOUR, "leave the fog and storms to me, i want to do those myself");
+    }
     w.says("user", 9 * HOUR, "the sink question is ugly, tidy it up but keep my font and colours");
     w.says("user", 7 * HOUR, "it still stutters when i sail fast");
     w.says("user", 2 * HOUR, "no, old font and colours, only the card tidier");
