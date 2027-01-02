@@ -182,13 +182,9 @@ pub(super) fn offload(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Thr
     {
         return None;
     }
-    match try_offload(st, sink, t) {
-        Ok(moved) => moved,
-        Err(e) => {
-            eprintln!("council: cloud overflow skipped for worker {}: {e:#}", t.number);
-            None
-        }
-    }
+    let moved = try_offload(st, sink, t);
+    crate::repeats::check("overflow", &t.id, &moved, || format!("cloud overflow skipped for worker {}", t.number));
+    moved.ok().flatten()
 }
 
 fn try_offload(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Option<Thread>> {

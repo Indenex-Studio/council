@@ -27,6 +27,7 @@ pub mod knowledge;
 pub mod mcp;
 pub mod projects;
 pub mod remote;
+pub mod repeats;
 pub mod paths;
 pub mod settings;
 pub mod settings_patch;

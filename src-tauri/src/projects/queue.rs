@@ -292,9 +292,12 @@ async fn start_ready(st: &Arc<AppState>, sink: &Sink, heartbeat: bool, launch: &
                     }
                     let intent = if review {
                         match review_host::claim(st, &t, || admission::preflight_review(st, &t, selected)) {
-                            Ok(launch) => Some(launch),
+                            Ok(launch) => {
+                                crate::repeats::over("held-review", &t.id);
+                                Some(launch)
+                            }
                             Err(_) => {
-                                eprintln!("council: local review held pending verified authorization or delivery");
+                                crate::repeats::note("held-review", &t.id, "", format!("local review by thread {} held pending verified authorization or delivery", t.number));
                                 record(Some(false));
                                 continue;
                             }
@@ -306,7 +309,7 @@ async fn start_ready(st: &Arc<AppState>, sink: &Sink, heartbeat: bool, launch: &
                             record(verdict(&refused));
                             if let Err(e) = refused {
                                 if e.is::<admission::ContextLimit>() && !reported_limit {
-                                    eprintln!("council: {e}");
+                                    crate::repeats::note("queue-limit", "", "", e.to_string());
                                     reported_limit = true;
                                 }
                             }
