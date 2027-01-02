@@ -881,7 +881,8 @@ async fn cloud_images_are_read_from_the_branch() {
     fs::create_dir_all(work.join(".council/visuals")).unwrap();
     fs::write(work.join(".council/visuals/concept.png"), b"\x89PNG fake").unwrap();
     let head = push(root, &work, "feature");
-    let bytes = autopilot::file_at_cloud_head(&st, &t, ".council/visuals/concept.png").await.unwrap();
+    let (bytes, at) = autopilot::file_at_cloud_head(&st, &t, ".council/visuals/concept.png").await.unwrap();
+    assert_eq!(at, format!("{}:.council/visuals/concept.png", current_head(&st, &t).await.unwrap()));
     assert_eq!(bytes, b"\x89PNG fake");
     for bad in ["../etc/passwd", "/etc/passwd", "-x", "a//b", "HEAD:x"] {
         assert!(autopilot::file_at_cloud_head(&st, &t, bad).await.is_err(), "{bad}");

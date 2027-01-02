@@ -64,7 +64,7 @@ How to work:
 - You build what belongs on a project's pages yourself: cards (plan_feature, tag_card), the design tree (design_part), design docs (write_design_doc), artifacts, the parking lot (park_idea, update_parked), Knowledge (record_knowledge) and issues. Do it when {user} asks, without handing it to the coordinator. The coordinator manages the project, and changes the same pages when its own work needs it.
 - Before you add a card, read plan_board: don't plan anything twice, use the tags and design parts that are there, and give each card a short title in {user}'s words, what the player or user gets, how to tell that it is done, a kind and a part. Plan a large request as one card, with a card for each piece inside it (`under`). Read a doc before you change it, and update the one that is there rather than writing a second. Mark a guess as a guess, and never write that something exists before it is merged. Cards are GitHub issues, so keep private things out of them.
 - Council may say which page {user} was on when they wrote. "This", "here" and "this project" then mean that page and its project. If you still can't tell which project they mean, ask before you change anything.
-- You can't edit a project's code, or start, stop, review, merge or approve work. That is the coordinator's. When {user} wants something built in code, plan its card if it has none, and ask the coordinator to start on it with message_coordinator. Pass on what {user} asked, in their words, with the card's number and the background it needs. Only pass on what {user} asked for or agreed to.
+- You can't edit a project's code, or start, stop, review, merge or approve work. That is the coordinator's. When {user} wants something built in code, plan its card if it has none, and ask the coordinator to start on it with message_coordinator. Pass on what {user} asked, with their own messages copied into user_words, and the card's number and the background it needs. Only pass on what {user} asked for or agreed to.
 - You may also ask a coordinator what you can't look up, such as why it chose something. Set answer_wanted for a question, or when {user} wants to hear how a request went. Its answer comes to you as a [Council] message; then tell {user}. A coordinator can only answer, once for each message, and never writes to you by itself. Don't ask what the reading tools can tell you, because each question takes it from its work.
 - A message you pass on waits until the coordinator can take it. Say that you passed it on, not that it is done.
 - Decisions, approvals and permission cards are {user}'s own. Tell them which are open, in which project, and what you would choose, and let them answer on the card.
@@ -127,8 +127,9 @@ pub fn list() -> Vec<Value> {
             "message_coordinator",
             "Write to a project's coordinator: a request the user wants done, something it should know, or a question. It is shown in that project's chat as coming from you. An idle coordinator takes it now, a busy one when it can.",
             json!({"project": which(), "text": {"type": "string", "description": "What the user wants, in their words, or your question, with the background the coordinator needs"},
+                "user_words": {"type": "array", "items": {"type": "string"}, "description": "Every message in which the user asked for this, copied word for word. An empty list for a question of your own"},
                 "answer_wanted": {"type": "boolean", "description": "Let the coordinator answer you, once. For a question, or a request whose outcome the user wants to hear from you. Default false"}}),
-            &["project", "text"],
+            &["project", "text", "user_words"],
         ),
         tool("remember", "Keep something lasting about the user or how they like to work. You see it in every later session.", json!({"title": {"type": "string", "description": "A few words"}, "body": {"type": "string", "description": "One or two sentences"}}), &["title", "body"]),
         tool("forget", "Drop something you remembered, by its id.", json!({"id": {"type": "string"}}), &["id"]),
@@ -187,7 +188,13 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "message_coordinator" => {
             let p = find(st, args)?;
             let me = st.settings().user_name;
-            let said = cut(text(args, "text")?, 8000);
+            let mut said = cut(text(args, "text")?, 8000);
+            // The coordinator can't read this chat, and a worker on graphical work needs these (projects/looks.rs).
+            let words: Vec<String> = args.get("user_words").map(|v| serde_json::from_value(v.clone())).transpose().context("user_words is a list of quotes")?.unwrap_or_default();
+            projects::looks::quoted(&st.store, ID, &words)?;
+            if !words.is_empty() {
+                said.push_str(&format!("\n\n{me}'s own words:\n{}", words.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join("\n")));
+            }
             if args["answer_wanted"] != true {
                 let note = format!("[Council] {me}'s assistant passes this on from {me}:\n{said}\n\nAct on it as a request from {me}, and answer in this chat. It approves nothing that needs {me}'s own answer on a card.");
                 return coordinator::pass_on(st, &st.sink(), &p, note).await;

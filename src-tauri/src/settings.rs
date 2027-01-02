@@ -125,6 +125,12 @@ pub struct Settings {
     /// synced (see backup::keep_local).
     /// Off by default; a saved choice (on or off) is kept as it is.
     pub github_confirm_writes: bool,
+    /// Days after which a finished local worker's folder is removed, once its work is merged (0 =
+    /// never; see projects::worktree_cleanup). Per computer (see backup::keep_local).
+    pub worktree_keep_days: u32,
+    /// Keep a copy of local workers' unapproved commits in the project's private GitHub repository
+    /// (see projects::work_copy). Per computer: never backed up or synced (see backup::keep_local).
+    pub copy_unapproved_work: bool,
     pub notifications: bool,
     /// Branch name pattern per backend. `{ticket}` and `{slug}` are filled in.
     pub claude_branch_pattern: String,
@@ -279,6 +285,8 @@ impl Default for Settings {
             theme_dark: "navy".into(),
             github_enabled: false,
             github_confirm_writes: false,
+            worktree_keep_days: 3,
+            copy_unapproved_work: true,
             notifications: true,
             claude_branch_pattern: "claude/{ticket}-{slug}".into(),
             codex_branch_pattern: "codex/{ticket}-{slug}".into(),
@@ -472,6 +480,9 @@ impl Settings {
         }
         if self.heartbeat_minutes > 1440 || !(5..=1440).contains(&self.stall_minutes) {
             bail!("Heartbeat must be 0–1440 minutes, and the stall time 5–1440 minutes");
+        }
+        if self.worktree_keep_days > 365 {
+            bail!("Keep finished workers' folders for at most 365 days (0 = always)");
         }
         if !self.backup_repo.is_empty() && crate::github::check_repo(&self.backup_repo).is_err() {
             bail!("The backup repository should look like owner/name");

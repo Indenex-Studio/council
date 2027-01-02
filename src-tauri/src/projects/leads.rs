@@ -138,6 +138,7 @@ pub(crate) fn cloud(st: &AppState, project: &Project, provider: &str) -> bool {
 /// Check `spawn_worker` with `lead`, and make it the one kind of start a lead has: read-only, here.
 pub(crate) fn start(st: &AppState, project: &str, args: &Value) -> Result<(Value, Value)> {
     can_start(st, &st.store.project(project)?)?;
+    ensure!(args["visual"] != true, "Leave out visual for a lead: it can't look after graphical work, because the user picks a look with the worker that makes it. Start that worker itself, with visual=true and without lead");
     for key in ["review_of", "part_of", "output", "why_parallel", "files", "scope", "visual", "cloud", "start_from_branch", "permission_profile", "device"] {
         ensure!(args.get(key).is_none(), "Leave out {key} for a lead. It writes nothing: put what its cloud workers need in the task");
     }
@@ -591,4 +592,4 @@ How to work:
 /// Added to the coordinator's instructions while leads are on.
 pub(crate) const COORDINATOR: &str = r#"
 
-Leads: for a deliverable that will need steering over several turns, you can start a lead with spawn_worker and lead=true: a read-only session on this computer that starts the cloud worker which owns the work, answers its questions and reports to you. Give it the goal, the limits, the acceptance criteria and every decision the user made, and leave out files, cloud and permission_profile. If the user wants the work held, give hold_pr: it goes to the worker that owns the work. A lead costs its own usage, so start ordinary work directly. While a lead runs, don't message its workers (list_workers shows led_by): send what they need to know to the lead. Council still tells you about a worker's failed launch, a silent session and anything else that only you can settle."#;
+Leads: for a deliverable that will need steering over several turns, you can start a lead with spawn_worker and lead=true: a read-only session on this computer that starts the cloud worker which owns the work, answers its questions and reports to you. Give it the goal, the limits, the acceptance criteria and every decision the user made, and leave out files, cloud and permission_profile. If the user wants the work held, give hold_pr: it goes to the worker that owns the work. A lead costs its own usage, so start ordinary work directly. Never give one work that the user judges by looking at it: start that worker yourself. While a lead runs, don't message its workers (list_workers shows led_by): send what they need to know to the lead. Council still tells you about a worker's failed launch, a silent session and anything else that only you can settle."#;

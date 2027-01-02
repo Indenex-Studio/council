@@ -588,6 +588,9 @@ pub struct NewThreadReq {
     issue: Option<i64>,
     #[serde(default)]
     visual: bool,
+    /// Graphical work without looks to pick from first.
+    #[serde(default)]
+    small_tweak: bool,
     #[serde(default)]
     cloud: bool,
     /// None = the default computer; "" = this one; else a device name.
@@ -601,6 +604,7 @@ pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThread
     if let Some(task) = req.orchestration_task { options["task"] = task; }
     if let Some(e) = req.effort { options["effort"] = e.into(); }
     if let Some(s) = req.speed { options["speed"] = s.into(); }
+    if req.visual && req.small_tweak { options["looks"] = serde_json::json!({"words": [req.task], "tweak": "The user chose this when they started the worker."}); }
     projects::start_configured(
         st.inner().clone(),
         chats::tauri_sink(app),
@@ -688,6 +692,22 @@ pub async fn thread_mark_done(st: State<'_, Shared>, app: AppHandle, id: String)
 #[tauri::command]
 pub async fn thread_rerun_denied(st: State<'_, Shared>, app: AppHandle, id: String, item_id: String) -> R<()> {
     projects::rerun_denied(st.inner().clone(), chats::tauri_sink(app), &id, &item_id).await.map_err(err)
+}
+
+/// What was last found about finished workers' folders (Settings → Workers).
+#[tauri::command]
+pub fn worktrees_found(st: State<'_, Shared>) -> projects::worktree_cleanup::Survey {
+    projects::worktree_cleanup::current(&st)
+}
+
+#[tauri::command]
+pub async fn worktrees_look(st: State<'_, Shared>) -> R<projects::worktree_cleanup::Survey> {
+    projects::worktree_cleanup::start_survey(st.inner()).map_err(err)
+}
+
+#[tauri::command]
+pub async fn worktrees_remove(st: State<'_, Shared>, ids: Vec<String>) -> R<projects::worktree_cleanup::Survey> {
+    projects::worktree_cleanup::remove_picked(st.inner(), &ids).map_err(err)
 }
 
 #[tauri::command]
@@ -1112,6 +1132,11 @@ pub async fn from_issue(st: State<'_, Shared>, project_id: String, number: i64, 
     let i = github::issue(&st, &repo, number).await.map_err(err)?;
     if i.labels.iter().any(|l| l.eq_ignore_ascii_case("claimed")) {
         return Err(format!("#{number} is already claimed"));
+    }
+    // It claims the issue only once it starts.
+    let threads = st.store.threads(Some(&project_id)).map_err(err)?;
+    if let Some(t) = threads.iter().find(|t| t.kind == "worker" && t.issue == Some(number) && t.status == "queued") {
+        return Err(format!("Thread {} is already waiting to start on #{number}", t.number));
     }
     let body: String = i.body.unwrap_or_default().chars().take(6000).collect();
     let mut msg = format!("Please take on GitHub issue #{number}: {}\n{}\n\n{body}\n\nWhen you start workers for it, pass issue: {number} to spawn_worker.", i.title, i.url);

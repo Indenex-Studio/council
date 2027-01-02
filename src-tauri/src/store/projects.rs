@@ -2493,6 +2493,9 @@ pub struct Decision {
     pub signoff_for: Option<String>,
     pub signoff_sha: Option<String>,
     pub concept_only: bool,
+    /// The looks to pick from (`projects::looks::Look`), and the worker that builds the pick.
+    pub looks: Option<serde_json::Value>,
+    pub looks_for: Option<String>,
 }
 
 impl Store {
@@ -2630,7 +2633,7 @@ impl Store {
 
     pub fn decision(&self, id: &str) -> Result<Decision> {
         self.conn()
-            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE id = ?1", params![id], decision_row)
+            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL, looks, looks_for FROM decisions WHERE id = ?1", params![id], decision_row)
             .optional()?
             .with_context(|| format!("no decision {id}"))
     }
@@ -2642,7 +2645,7 @@ impl Store {
     pub fn project_decisions(&self, project_id: &str, pending: bool) -> Result<Vec<Decision>> {
         let c = self.conn();
         let filter = if pending { "AND answer IS NULL" } else { "" };
-        let mut st = c.prepare(&format!("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE project_id = ?1 {filter} ORDER BY ts"))?;
+        let mut st = c.prepare(&format!("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL, looks, looks_for FROM decisions WHERE project_id = ?1 {filter} ORDER BY ts"))?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -2661,7 +2664,7 @@ impl Store {
     /// Every open question across projects (for the sidebar badge and thread views).
     pub fn open_decisions(&self) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL, looks, looks_for FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
         let rows = st.query_map([], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -2697,6 +2700,8 @@ fn decision_row(r: &Row) -> rusqlite::Result<Decision> {
         signoff_for: r.get(10)?,
         signoff_sha: r.get(11)?,
         concept_only: r.get(12)?,
+        looks: r.get::<_, Option<String>>(13)?.and_then(|l| serde_json::from_str(&l).ok()),
+        looks_for: r.get(14)?,
     })
 }
 

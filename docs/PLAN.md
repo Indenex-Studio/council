@@ -418,8 +418,8 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   a worker's earlier media in project chat by its visual ID. `ask_user` takes visual IDs for its card.
   A before and after are two files in one call (`before`), stored as a pair (`visuals.before_id`) that opens
   in the comparison view. Workers are told never to join them into one image.
-- **Graphical workers** (`visual`, set at start): brief says concept art first (Tripo when the project uses
-  it) → `request_visual_signoff` → build with progress images → final images, review and sign-off.
+- **Graphical workers** (`visual`, set at start): a few looks in a quick demo → the user picks one → build →
+  final images, review and sign-off. See [graphical-work.md](graphical-work.md).
   A sign-off is a decision card with images (Approve / Request changes + what to change); the answer
   marks the images and records a `signoff` item with the commit. `open_pr` for graphical workers also
   needs an approved sign-off of the current commit. Only the user signs off.
@@ -502,7 +502,7 @@ Per-project knowledge base (`knowledge`, `knowledge_files`, FTS5 `knowledge_fts`
 
 ### Backup to GitHub (v0.1.21)
 
-`backup/mod.rs`: the database in parts (`backup/archive.rs`: every table but `thread_items` as a SQLite file cut in parts, `thread_items` as JSON lines in blocks of 2000 row numbers, and of `events` only the lines Council reads back) + redacted settings + project files/visuals/artifacts, mirrored into a local clone (data/backup/repo, partial clone) and pushed as one commit per backup. The repo must be private (checked through `gh api` every time). Restore = checkout into data/restore-pending + restart; `apply_pending` swaps it in before the database opens and keeps the old data. Each swap has its own `before-restore-…` or `before-sync-…` folder; `.keep` and `.moved` in restore-pending let the next start finish one that was cut off, and a failed one is undone. A sync pull still waiting at start-up, with its swap not begun, is dropped (`drop_left_pull`), and `sync_on_start` looks again. `tidy_kept` thins the `before-sync` folders. A backup counts only when `origin/main` is its commit and git's index holds every file it meant to store. Configuration and restore are desktop-only.
+`backup/mod.rs`: the database in parts (`backup/archive.rs`: every table but `thread_items` as a SQLite file cut in parts, `thread_items` as JSON lines in blocks of 2000 row numbers, and of `events` only the lines Council reads back) + redacted settings + project files/visuals/artifacts, mirrored into a local clone (data/backup/repo, partial clone) and pushed as one commit per backup. The repo must be private (checked through `gh api` every time). Restore = one download of every file the clone lacks (`check_out`; `git restore` alone fetches them one by one) + checkout into data/restore-pending + restart; `apply_pending` swaps it in before the database opens and keeps the old data. Each swap has its own `before-restore-…` or `before-sync-…` folder; `.keep` and `.moved` in restore-pending let the next start finish one that was cut off, and a failed one is undone. A sync pull still waiting at start-up, with its swap not begun, is dropped (`drop_left_pull`), and `sync_on_start` looks again. `tidy_kept` thins the `before-sync` folders. `tidy_clone` clears what stopped downloads left in the clone, and starts a clone over 1,000 packs or 20 GB afresh. A backup counts only when `origin/main` is its commit and git's index holds every file it meant to store. Configuration and restore are desktop-only.
 
 ### Clone from GitHub (v0.1.21)
 

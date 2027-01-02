@@ -17,6 +17,7 @@ DESKTOP_ONLY = {
     "orchestration_holds", "orchestration_hold_acknowledge", "orchestration_throughput", "orchestration_dashboard", "orchestration_stale", "orchestration_archive", "orchestration_restore",
     "orchestration_migration_preview",
     "project_pause", "project_resume",
+    "worktrees_found", "worktrees_look", "worktrees_remove",
     "clipboard_image", "dropped_file", "account_add", "account_remove",
     "signin_start", "signin_wait", "signin_cancel", "signin_terminal", "signin_check", "signin_save",
     "artifact_export", "design_export", "artifact_open_external", "pane_popout",

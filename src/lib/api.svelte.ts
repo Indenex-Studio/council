@@ -184,6 +184,7 @@ export interface Settings {
   mcp_servers: McpServer[];
   gh_path: string;
   github_confirm_writes: boolean;
+  copy_unapproved_work: boolean;
   auto_update: boolean;
   allowed_sites: string[];
   remote_enabled: boolean;
@@ -195,6 +196,8 @@ export interface Settings {
   visual_rules: string;
   heartbeat_minutes: number;
   stall_minutes: number;
+  /** Days until a finished, merged local worker's folder is removed (0 = never). */
+  worktree_keep_days: number;
   resume_after_restart: boolean;
   autonomous_handoffs: boolean;
   single_owner: boolean;
@@ -533,6 +536,9 @@ export interface Decision {
   signoff_for: string | null;
   signoff_sha: string | null;
   concept_only: boolean;
+  /** Looks of a graphical worker to pick from, and that worker. Missing from an older Council. */
+  looks?: { name: string; note: string; images: string[] }[] | null;
+  looks_for?: string | null;
 }
 
 export interface Visual {
@@ -645,6 +651,20 @@ export interface ThreadView {
   git_error: string | null;
   /** Where a local worker's commits stand. */
   delivery: { uncommitted: boolean; unpushed: number; pushed: boolean; commits: number } | null;
+}
+
+/** A finished worker's folder on this computer. `keep`: why it stays; null when it can go. */
+export interface WorktreeRow { id: string; number: number; title: string; project: string; done: boolean; bytes: number; keep: { key: string; why: string } | null }
+export interface WorktreeSurvey {
+  phase: "" | "looking" | "looked" | "removing" | "removed";
+  done: number;
+  total: number;
+  rows: WorktreeRow[];
+  /** Folders that no worker here belongs to. */
+  unknown: number;
+  removed: number;
+  freed: number;
+  error: string | null;
 }
 
 export interface FileChange {
@@ -1182,7 +1202,7 @@ export const api = {
   fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
   fileDelete: (projectId: string, name: string) => invoke<void>("file_delete", { projectId, name }),
   fileOpenExternal: (projectId: string, name: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("file_open_external", { projectId, name }),
-  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; orchestration_task?: OrchestrationTask & { review_head?: string }; effort?: string; speed?: "standard"; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
+  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; orchestration_task?: OrchestrationTask & { review_head?: string }; effort?: string; speed?: "standard"; issue?: number | null; visual?: boolean; small_tweak?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   // Header reads may target a reserved assistant ID. Page reads validate a revision.
@@ -1200,6 +1220,9 @@ export const api = {
   threadSwitch: (id: string, accountId: string, model: string | null) => invoke<void>("thread_switch", { id, accountId, model }),
   threadMarkDone: (id: string) => invoke<void>("thread_mark_done", { id }),
   threadRerunDenied: (id: string, itemId: string) => invoke<void>("thread_rerun_denied", { id, itemId }),
+  worktreesFound: () => invoke<WorktreeSurvey>("worktrees_found"),
+  worktreesLook: () => invoke<WorktreeSurvey>("worktrees_look"),
+  worktreesRemove: (ids: string[]) => invoke<WorktreeSurvey>("worktrees_remove", { ids }),
   threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }).then(result => { forgetHistory({ kind: "thread", id }); return result; }),
   threadChanges: (id: string) => invoke<FileChange[]>("thread_changes", { id }),
   threadRunning: (id: string) => invoke<boolean>("thread_running", { id }),

@@ -8,6 +8,7 @@
   import BackupSettings from "../lib/BackupSettings.svelte";
   import DeviceSettings from "../lib/DeviceSettings.svelte";
   import VoiceSettings from "../lib/VoiceSettings.svelte";
+  import WorktreeCleanup from "../lib/WorktreeCleanup.svelte";
   import RoutingPanel from "../lib/RoutingPanel.svelte";
   import DispatchHolds from "../lib/DispatchHolds.svelte";
   import { notify, askNotifications } from "../lib/remote.svelte";
@@ -318,6 +319,16 @@
     </div>
     {@render toggle("resume_after_restart", "Resume workers after a restart", "Otherwise they wait for you to press Resume.")}
 
+    <h3>Folders of finished workers</h3>
+    <div class="grid">
+      <label for="wkd">Remove after</label>
+      <div class="col">
+        <div class="row small wrap"><input id="wkd" type="number" min="0" max="365" bind:value={draft.worktree_keep_days} class="narrow" /> days (0 = never)</div>
+        {@render more("Each worker on this computer gets its own copy of the project. Council removes that folder once the worker is done and its work is merged, and nothing in it is uncommitted or waits for you. The branch and the history stay, and a worker that you resume gets its folder back. Folders that were there when Council learned this go only when you remove them below.")}
+      </div>
+    </div>
+    <WorktreeCleanup />
+
     <h3>Reviews and handoffs</h3>
     {@render toggle("autonomous_handoffs", "Hand off finished work by itself", "A read-only reviewer checks each finished commit, and passed work starts what was waiting on it.",
       "Failed reviews go back to the worker to fix (up to 2 times; what a reviewer missed before doesn't count). Council asks the coordinator and you only when it runs out of corrections or reviewers. This covers local and Codex cloud workers (cloud work is reviewed on this computer). Approvals, publishing and visual sign-offs are unchanged.")}
@@ -439,6 +450,8 @@
       <label class="check"><input type="checkbox" bind:checked={draft.github_enabled} /> Use my signed-in <code>gh</code> for issues, the board, claims and PRs</label>
       <span></span>
       <label class="check"><input type="checkbox" bind:checked={draft.github_confirm_writes} /> Ask me before the coordinator changes anything on GitHub</label>
+      <span></span>
+      <label class="check"><input type="checkbox" bind:checked={draft.copy_unapproved_work} disabled={!draft.github_enabled || draft.github_confirm_writes} /> Keep a copy of unapproved work in the project's private GitHub repository (not while Council asks before changing GitHub)</label>
       <label for="ghp">gh path</label>
       <input id="ghp" type="text" placeholder="Empty = find gh on PATH" bind:value={draft.gh_path} />
     </div>

@@ -379,7 +379,7 @@ pub(crate) async fn sort(st: &Arc<AppState>, project: &str, args: &Value) -> Res
         "unclear" | "not_a_bug" => {}
         _ => bail!("verdict is bug, duplicate, unclear or not_a_bug"),
     }
-    let brief = json!({"title": title, "notes": notes, "files": files, "visual": args["visual"].as_bool().unwrap_or(false)});
+    let brief = json!({"title": title, "notes": notes, "files": files, "visual": args["visual"].as_bool().unwrap_or(false), "small_tweak": Some(line("small_tweak", 300)).filter(|w| !w.is_empty())});
     // Only from the state just read: the heartbeat may be starting its worker right now.
     let n = st.store.conn().execute(
         "UPDATE player_reports SET state=?4, severity=?5, brief=?6, duplicate_of=?7, tries=0, next_try=0, after_worker=?9 WHERE project_id=?1 AND repo=?2 AND number=?3 AND state=?8",
@@ -497,9 +497,15 @@ async fn start(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, seat: &
     }
     // Only ever in the cloud: a stranger's words have no business in a session on the user's computer.
     let mut args = json!({"title": title, "task": task(repo, r, issue), "issue": r.number, "cloud": true, "files": r.brief["files"]});
+    // Always said, because the player's words may sound like it is about looks when it isn't.
+    args["visual"] = json!(r.brief["visual"] == true);
     if r.brief["visual"] == true {
         // Graphical work runs on Codex cloud only.
-        args["visual"] = json!(true);
+        // Somebody else's words, which the task has.
+        args["user_words"] = json!([]);
+        if r.brief["small_tweak"].is_string() {
+            args["small_tweak"] = r.brief["small_tweak"].clone();
+        }
         args["provider"] = json!("codex");
     }
     // The coordinator's own way to start a worker, with its account, cloud and usage rules.

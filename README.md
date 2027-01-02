@@ -159,6 +159,13 @@ the assistant asks it for those, and can ask it questions. Both chats show that.
 it can only answer, once for each question. Your approvals and decision cards stay yours. The assistant runs on
 one of your accounts (Claude first, change it in its Seats) and uses that account's usage.
 
+## Work you judge by looking
+
+Say in your own words what looks wrong. For rain, lighting, a screen or anything else you judge by eye, Council gives the worker
+your exact words, and the worker first makes about three different looks in a quick demo. You pick one on a card, and can write what
+should be different. Only then does it go into the project, and the reviewer compares pictures of the real thing with your pick.
+Small tweaks skip the demo. See [Graphical work](docs/graphical-work.md).
+
 ## The project chat and coordinator
 
 Pick the coordinator's account at the top of a project's chat and tell it what you want. It splits the
@@ -183,7 +190,27 @@ Find boards).
   "Give to the coordinator" and "Start a worker on it". Cards show the Council worker on that issue. It
   opens from a local cache and refreshes from GitHub every 2 minutes while open.
 * **Claims**: a worker started for an issue claims it (labels `claimed` and `lane: claude|codex`, assigned
-  to you, a `CLAIM lane:… branch:… next:…` comment). **Release issue** undoes that with a `RELEASE` comment.
+  to you, a `CLAIM lane:… branch:… next:…` comment) once it starts, not while it waits in the queue. **Release issue**
+  undoes that with a `RELEASE` comment. Council does the same when you remove the worker, or the coordinator marks its
+  work as not needed, without a pull request. A claim that somebody else
+  holds stays as it is, and when a worker goes while another one works on the same issue, its claim passes to that one.
+* **Copies of unapproved work**: a local worker's commits stay on this computer until their review or pull request needs
+  them, which can be days when they wait for your answer. So Council copies them to the project's GitHub repository within a
+  few minutes. The worker's thread links the copy. It is not a branch: GitHub doesn't list it, no workflow runs for it, and nothing
+  reviews or merges it. Council does this only while the repository is private, with "Ask me before the coordinator
+  changes anything on GitHub" off, and never for work that starts from commits you haven't pushed yourself. It never deletes
+  a copy, so before you make such a repository public, look at `git ls-remote origin 'refs/council/*'`. Not copied:
+  uncommitted changes, and workers on your other computers. Everything a worker commits is
+  copied unchecked, also large files and a secret that it committed by mistake. To get the copies back:
+  `git fetch origin 'refs/council/unapproved/*:refs/heads/recovered/*'`. Turn it off in Settings → GitHub and backup.
+* **Folders of finished workers**: each local worker has its own copy of the project. Three days after a worker is done
+  (Settings → Workers), Council removes that folder if all its work is merged, nothing in it is uncommitted, and nothing of it
+  waits for you or for other work. Files that Git ignores also keep a folder, unless they are known build output or caches such as
+  `target` and `node_modules`. The branch and the worker's history stay, and resuming the worker makes the folder again. Folders
+  from before this version go only when you pick them under **Look for folders to remove**. That
+  list also has the folders of workers that ended without being marked done, at least three days ago, if they pass the same
+  checks. Workers on your other computers and
+  projects without a repo aren't covered.
 * **PRs**: with automatic handoffs on and "Ask me before the coordinator changes anything on GitHub" off, Council opens a
   worker's PR by itself once its review (and your visual sign-off, for graphical work) passed on its latest commit, and
   pushes later reviewed commits to it. Tell the coordinator to hold a piece of work and it stays unpublished until you let

@@ -152,12 +152,18 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     steps::run(st, sink, "handoffs".into(), PART, |st, sink| Box::pin(async move { super::autopilot::reconcile(&st, &sink).await })).await;
     // Reviewed work that has no pull request yet.
     steps::run(st, sink, "publishing".into(), PART, |st, sink| Box::pin(async move { super::auto_publish::run(&st, &sink).await })).await;
+    // Unapproved commits that exist only on this computer.
+    steps::run(st, sink, "copies".into(), PART, |st, sink| Box::pin(async move { super::work_copy::run(&st, &sink).await })).await;
+    // Issues whose worker is gone.
+    steps::run(st, sink, "claims".into(), STEP, |st, sink| Box::pin(async move { super::issue_claim::run(&st, &sink).await })).await;
     // Pull requests from before Council cleared them by itself.
     steps::run(st, sink, "clearing".into(), PART, |st, sink| Box::pin(async move { super::clear_sweep::run(&st, &sink).await })).await;
     // Cleared pull requests that the repository's own merge robot leaves behind.
     steps::run(st, sink, "merging".into(), PART, |st, sink| Box::pin(async move { super::merge_keeper::run(&st, &sink).await })).await;
     // New problems that players reported, and workers for them.
     steps::run(st, sink, "reports".into(), PART, |st, sink| Box::pin(async move { super::player_reports::run(&st, &sink).await })).await;
+    // Folders of finished workers whose work is merged.
+    steps::run(st, sink, "worktrees".into(), PART, |st, sink| Box::pin(async move { super::worktree_cleanup::run(&st, &sink).await })).await;
     // Cards on the plan boards that Council keeps up to date.
     steps::run(st, sink, "plan".into(), PART, |st, _| Box::pin(async move { crate::design::plan::run(&st).await })).await;
     // Workers stopped to save memory: prompt their coordinator once it has recovered.

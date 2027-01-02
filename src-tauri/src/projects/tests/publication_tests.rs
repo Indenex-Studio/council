@@ -173,7 +173,7 @@ fn attach_pr(st: &AppState, t: &Thread) -> Thread {
     st.store.thread(&t.id).unwrap()
 }
 
-fn local_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
+pub(super) fn local_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
     let (d, st, sink, project) = web_fixture();
     // Even on a regression the test cannot dispatch a push.
     st.settings.write().unwrap().github_enabled = false;

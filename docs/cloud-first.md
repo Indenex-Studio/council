@@ -47,8 +47,8 @@ and local hardware.
    - **Graphical work** (`visual=true`) that doesn't name a GPU or desktop app: the cloud worker
      captures screenshots or CPU renders headlessly and commits them under `.council/visuals/` on
      its branch. The coordinator shares them with `share_media` (the worker's id and the file's
-     repository path; Council reads it from the pushed branch at its head), and the usual concept
-     and final sign-offs follow with `request_visual_signoff`.
+     repository path; Council reads it from the pushed branch at its head), and the pick and the
+     final sign-off follow ([graphical-work.md](graphical-work.md)).
    - **A `model`, `effort` or `speed` choice, or a Claude backend or account**, is dropped: a
      Codex cloud task can't honor it. The placement says so. A review asked of Claude is the
      exception: it runs on Claude's web when that can take it.
