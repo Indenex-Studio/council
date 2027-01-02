@@ -417,6 +417,7 @@ fn redacted_settings(s: &Settings) -> Settings {
     s.auto_approve = defaults.auto_approve;
     s.github_confirm_writes = defaults.github_confirm_writes;
     s.worktree_keep_days = defaults.worktree_keep_days;
+    s.copy_unapproved_work = defaults.copy_unapproved_work;
     for m in &mut s.mcp_servers {
         for v in m.env.values_mut() {
             v.clear();
@@ -1180,6 +1181,7 @@ fn keep_local(s: &mut Settings, here: &Settings) {
     s.auto_approve = here.auto_approve.clone();
     s.github_confirm_writes = here.github_confirm_writes;
     s.worktree_keep_days = here.worktree_keep_days;
+    s.copy_unapproved_work = here.copy_unapproved_work;
     // Handing work off without anyone is a per-computer choice too.
     s.autonomous_handoffs = here.autonomous_handoffs;
     s.single_owner = here.single_owner;
@@ -1427,6 +1429,17 @@ mod tests {
         let r = redacted_settings(&s);
         assert_eq!(r.mcp_servers[0].env["API_KEY"], "");
         assert!(!toml::to_string(&r).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn copying_unapproved_work_is_each_computers_own_choice() {
+        for here in [false, true] {
+            let there = Settings { copy_unapproved_work: !here, ..Settings::default() };
+            assert!(redacted_settings(&there).copy_unapproved_work, "the choice isn't in the backup");
+            let mut s = there;
+            keep_local(&mut s, &Settings { copy_unapproved_work: here, ..Settings::default() });
+            assert_eq!(s.copy_unapproved_work, here);
+        }
     }
 
     #[test]

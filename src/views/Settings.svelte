@@ -450,6 +450,8 @@
       <label class="check"><input type="checkbox" bind:checked={draft.github_enabled} /> Use my signed-in <code>gh</code> for issues, the board, claims and PRs</label>
       <span></span>
       <label class="check"><input type="checkbox" bind:checked={draft.github_confirm_writes} /> Ask me before the coordinator changes anything on GitHub</label>
+      <span></span>
+      <label class="check"><input type="checkbox" bind:checked={draft.copy_unapproved_work} disabled={!draft.github_enabled || draft.github_confirm_writes} /> Keep a copy of unapproved work in the project's private GitHub repository (not while Council asks before changing GitHub)</label>
       <label for="ghp">gh path</label>
       <input id="ghp" type="text" placeholder="Empty = find gh on PATH" bind:value={draft.gh_path} />
     </div>

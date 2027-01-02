@@ -128,6 +128,9 @@ pub struct Settings {
     /// Days after which a finished local worker's folder is removed, once its work is merged (0 =
     /// never; see projects::worktree_cleanup). Per computer (see backup::keep_local).
     pub worktree_keep_days: u32,
+    /// Keep a copy of local workers' unapproved commits in the project's private GitHub repository
+    /// (see projects::work_copy). Per computer: never backed up or synced (see backup::keep_local).
+    pub copy_unapproved_work: bool,
     pub notifications: bool,
     /// Branch name pattern per backend. `{ticket}` and `{slug}` are filled in.
     pub claude_branch_pattern: String,
@@ -283,6 +286,7 @@ impl Default for Settings {
             github_enabled: false,
             github_confirm_writes: false,
             worktree_keep_days: 3,
+            copy_unapproved_work: true,
             notifications: true,
             claude_branch_pattern: "claude/{ticket}-{slug}".into(),
             codex_branch_pattern: "codex/{ticket}-{slug}".into(),

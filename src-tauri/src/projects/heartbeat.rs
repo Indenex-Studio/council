@@ -152,6 +152,10 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     steps::run(st, sink, "handoffs".into(), PART, |st, sink| Box::pin(async move { super::autopilot::reconcile(&st, &sink).await })).await;
     // Reviewed work that has no pull request yet.
     steps::run(st, sink, "publishing".into(), PART, |st, sink| Box::pin(async move { super::auto_publish::run(&st, &sink).await })).await;
+    // Unapproved commits that exist only on this computer.
+    steps::run(st, sink, "copies".into(), PART, |st, sink| Box::pin(async move { super::work_copy::run(&st, &sink).await })).await;
+    // Issues whose worker is gone.
+    steps::run(st, sink, "claims".into(), STEP, |st, sink| Box::pin(async move { super::issue_claim::run(&st, &sink).await })).await;
     // Pull requests from before Council cleared them by itself.
     steps::run(st, sink, "clearing".into(), PART, |st, sink| Box::pin(async move { super::clear_sweep::run(&st, &sink).await })).await;
     // Cleared pull requests that the repository's own merge robot leaves behind.
