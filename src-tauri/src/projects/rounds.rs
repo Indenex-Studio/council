@@ -23,7 +23,7 @@ use super::{autopilot, cloud_capacity, coordinator, looks, note, web_watch, Boxe
 use crate::backends::{turn::{self, TurnStatus}, BackendKind};
 use crate::design::plan::{self, docs::Doc, lanes, parts::Part, PlanCard};
 use crate::mcp::{tools, Grant, Owner};
-use crate::orchestration::{dashboard, overview::{self, Now}};
+use crate::orchestration::{dashboard, overview::{self, Now}, web_refusal};
 use crate::state::AppState;
 use crate::store::{now_ms, Decision, Project, Store, Thread};
 use anyhow::{bail, ensure, Context, Result};
@@ -560,7 +560,10 @@ fn rooms(st: &AppState, p: &Project, mine: &[Thread]) -> Result<(bool, Vec<Strin
             let _ = write!(line, ", {now} of {most} Codex cloud tasks");
             room |= !a.limited && now < most;
         } else {
-            room |= !a.limited && super::leads::cloud(st, p, "claude");
+            // It may still work on this computer, which the worker slots speak for.
+            let refused = web_refusal::held(&st.store, &a.id);
+            room |= !a.limited && !refused && super::leads::cloud(st, p, "claude");
+            if refused { line.push_str(", CLAUDE REFUSES NEW WEB SESSIONS on it now: start no cloud work there"); }
         }
         if a.limited { line.push_str(", OUT OF USAGE"); }
         out.push(line + ".");

@@ -1,7 +1,7 @@
 <script lang="ts">
   // The plan: the project's GitHub board as four lanes. Council moves the cards on what it saw happen, and people can always move them too.
   import { onMount, tick, untrack } from "svelte";
-  import { api, onEvent, visualUrl, type Project } from "../../lib/api.svelte";
+  import { api, onEvent, previewUrl, type Project } from "../../lib/api.svelte";
   import { CATEGORIES, ago, inCard, lanesOf, rowsOf, stageOf, tagCounts, tagsOf, wholeOf, type Category, type Lane, type Plan, type PlanCard } from "../../lib/design/plan";
   import { docDrafts } from "../../lib/design/drafts.svelte";
   import { trail, type PlanSpot } from "../../lib/back.svelte";
@@ -330,7 +330,7 @@
     {#if whole}<span class="reason">In #{whole.number} {whole.title}</span>{/if}
     {#if inner.length}<span class="inner"><span class="track"><i style:width="{100 * done / inner.length}%"></i></span>{done} of {inner.length} {inner.length === 1 ? "card" : "cards"} completed</span>{/if}
     {#if partOf(c) && !rows}<span class="reason">{partOf(c)}</span>{/if}
-    {#if pictureOf(c)}<img src={visualUrl(pictureOf(c)!.id)} alt="" loading="lazy" />{/if}
+    {#if pictureOf(c)}<img src={previewUrl(pictureOf(c)!.id)} alt="" loading="lazy" />{/if}
     {#if c.tags.length}<span class="tags">{#each c.tags.slice(0, 4) as t}<span>{t}</span>{/each}{#if c.tags.length > 4}<span>+{c.tags.length - 4}</span>{/if}</span>{/if}
     {#if c.waiting}<span class="reason bad">{c.waiting}</span>
     {:else if c.reason && busyOf(c)}<span class="worker {stageOf(busyOf(c)!.stage)[1]}"><i></i>{c.reason}</span>

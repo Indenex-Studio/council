@@ -306,3 +306,22 @@ async fn measure() {
         eprintln!("{:<44} {:>8.2} s, {} KB", if room { "list_workers, account has room" } else { "list_workers" }, at.elapsed().as_secs_f64(), out.len() / 1024);
     }
 }
+
+/// The window reads this list again at every change of a worker. In a project of 2,200 workers their tasks made up
+/// most of it.
+#[tokio::test]
+async fn the_windows_list_leaves_out_tasks_which_their_own_pages_still_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("list.db")).unwrap();
+    let account = store.add_account(BackendKind::Claude, "Claude", None).unwrap();
+    let project = store.create_project(&ProjectInput { name: "List".into(), short: "li".into(), ..Default::default() }).unwrap();
+    let task = "Rebuild the dock. ".repeat(500);
+    let ids: Vec<String> = (0..300).map(|n| store.create_thread(&project.id, &format!("Worker {n}"), &task, "claude", &account.id, None, "edit_in_worktree", "coordinator").unwrap().id).collect();
+    let st = AppState::new(Paths::under(dir.path()), store, Settings::default());
+    let rows = workers(&st).await.unwrap();
+    assert_eq!(rows.len(), ids.len());
+    assert!(rows.iter().all(|r| r.thread.task.is_empty() && r.thread.title.starts_with("Worker ")));
+    let size = serde_json::to_string(&rows).unwrap().len() / rows.len();
+    assert!(size < 1_500, "{size} bytes for each worker");
+    assert_eq!(st.store.thread(&ids[0]).unwrap().task.trim(), task.trim(), "the task itself stays");
+}

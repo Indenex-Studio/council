@@ -3,7 +3,7 @@
   import { untrack } from "svelte";
   import { app } from "../../state.svelte";
   import { projects } from "../../projects.svelte";
-  import { visualUrl, type Project, type Visual } from "../../api.svelte";
+  import { previewUrl, type Project, type Visual } from "../../api.svelte";
   import { format, key, kind, paired, revision, short, title, type Revision } from "./media";
   import Workbench from "./Workbench.svelte";
   import Icon from "./Icon.svelte";
@@ -118,7 +118,7 @@
             title={title(v) + " · " + v.id} onclick={() => select(revision(v), paired(v, list))}>
             <span class="thumb">
               {#if kind(v) === "image"}
-                <img src={visualUrl(v.id)} alt="" loading="lazy" onerror={e => e.currentTarget.setAttribute("hidden", "")} />
+                <img src={previewUrl(v.id)} alt="" loading="lazy" onerror={e => e.currentTarget.setAttribute("hidden", "")} />
               {:else if kind(v) === "video"}
                 {#if (a || b) && posters[v.id]}<img src={posters[v.id]} alt="" />{/if}
                 <span class="play"><svg viewBox="0 0 16 16" fill="currentColor" width="14" height="14" aria-hidden="true"><path d="M4 2L14 8 4 14Z"/></svg></span>

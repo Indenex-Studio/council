@@ -29,6 +29,7 @@ pub mod projects;
 pub mod remote;
 pub mod repeats;
 pub mod paths;
+mod previews;
 pub mod settings;
 pub mod settings_patch;
 pub mod shortcut;
@@ -104,7 +105,7 @@ pub fn run() {
             let path = request.uri().path().to_string();
             let range = request.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from);
             tauri::async_runtime::spawn(async move {
-                responder.respond(visuals::respond(&st, &path, range.as_deref()));
+                responder.respond(previews::respond(&st, &path, range.as_deref()).await);
             });
         })
         .manage(state.clone())
