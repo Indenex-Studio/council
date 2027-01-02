@@ -196,6 +196,8 @@ export interface Settings {
   visual_rules: string;
   heartbeat_minutes: number;
   stall_minutes: number;
+  /** Days until a finished, merged local worker's folder is removed (0 = never). */
+  worktree_keep_days: number;
   resume_after_restart: boolean;
   autonomous_handoffs: boolean;
   single_owner: boolean;
@@ -646,6 +648,20 @@ export interface ThreadView {
   git_error: string | null;
   /** Where a local worker's commits stand. */
   delivery: { uncommitted: boolean; unpushed: number; pushed: boolean; commits: number } | null;
+}
+
+/** A finished worker's folder on this computer. `keep`: why it stays; null when it can go. */
+export interface WorktreeRow { id: string; number: number; title: string; project: string; bytes: number; keep: { key: string; why: string } | null }
+export interface WorktreeSurvey {
+  phase: "" | "looking" | "looked" | "removing" | "removed";
+  done: number;
+  total: number;
+  rows: WorktreeRow[];
+  /** Folders that no worker here belongs to. */
+  unknown: number;
+  removed: number;
+  freed: number;
+  error: string | null;
 }
 
 export interface FileChange {
@@ -1201,6 +1217,9 @@ export const api = {
   threadSwitch: (id: string, accountId: string, model: string | null) => invoke<void>("thread_switch", { id, accountId, model }),
   threadMarkDone: (id: string) => invoke<void>("thread_mark_done", { id }),
   threadRerunDenied: (id: string, itemId: string) => invoke<void>("thread_rerun_denied", { id, itemId }),
+  worktreesFound: () => invoke<WorktreeSurvey>("worktrees_found"),
+  worktreesLook: () => invoke<WorktreeSurvey>("worktrees_look"),
+  worktreesRemove: (ids: string[]) => invoke<WorktreeSurvey>("worktrees_remove", { ids }),
   threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }).then(result => { forgetHistory({ kind: "thread", id }); return result; }),
   threadChanges: (id: string) => invoke<FileChange[]>("thread_changes", { id }),
   threadRunning: (id: string) => invoke<boolean>("thread_running", { id }),

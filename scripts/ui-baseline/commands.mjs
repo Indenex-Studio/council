@@ -12,7 +12,7 @@ export const READ = words(`
   orchestration_throughput orchestration_dashboard orchestration_stale project_delivery
   artifacts_list artifact_get artifact_read artifact_diff artifact_preview_url
   projects_list project_get assistant_project files_list file_read threads_list thread_get thread_changes thread_running thread_instructions
-  workers_list project_chat decisions_open project_group_chats visuals_list visual_get video_address
+  workers_list worktrees_found project_chat decisions_open project_group_chats visuals_list visual_get video_address
   knowledge_list knowledge_search knowledge_get index_list parked_list
   voice_status runners_rule backup_status update_status selftest_mode repo_check
   design_get design_files design_texts design_media design_plan_doc
@@ -22,7 +22,7 @@ export const READ = words(`
  *  but they cost something, so each view that makes them is recorded in the baseline. */
 export const PROBE = words(`
   setup_status github_issues github_issue board_get github_boards thread_pr_state mcp_import_candidates
-  knowledge_overview runners_overview device_check remote_status backup_list update_check
+  knowledge_overview runners_overview device_check remote_status backup_list update_check worktrees_look
   design_preview design_evidence design_plan design_plan_recent
 `);
 
@@ -55,7 +55,7 @@ export const EXTERNAL = words(`
 export const LOCAL = words(`
   settings_set preferences_patch account_add account_rename account_remove chat_rename chat_delete chat_set_project
   artifact_create artifact_save artifact_rename project_create project_update project_delete
-  file_upload file_delete thread_remove chat_image_add clipboard_image visual_delete visual_upload
+  file_upload file_delete thread_remove worktrees_remove chat_image_add clipboard_image visual_delete visual_upload
   knowledge_save knowledge_update knowledge_delete index_update index_delete
   parked_add parked_update parked_delete parked_move_many parked_delete_many runners_patterns devices_set devices_default backup_configure
   orchestration_set orchestration_archive orchestration_restore

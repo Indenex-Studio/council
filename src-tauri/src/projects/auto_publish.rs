@@ -248,6 +248,8 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
             || !st.store.project(&t.project_id).is_ok_and(|p| p.github_repo.is_some())
             || clear_sweep::at_work(st, &t) || held(st, &t.id).is_some() || super::pause::is(st, &t.project_id)
             || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
+            // Its folder went because its work is merged.
+            || !matches!(super::worktree_cleanup::removed(st, &t), Ok(None))
         {
             continue;
         }
