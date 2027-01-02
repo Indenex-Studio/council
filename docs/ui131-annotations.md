@@ -1,7 +1,7 @@
 # Frame notes: how to use the data model
 
-`src/lib/ui131/annotations/index.ts` holds private notes on a project's visuals. It draws nothing and nothing
-uses it yet; Visual Studio (T622) is meant to. Tests: `index.test.ts` beside it.
+`src/lib/ui131/annotations/index.ts` holds the user's notes on a project's visuals. It draws nothing; Visual Studio
+(`src/lib/ui131/studio`) does. Tests: `index.test.ts` beside it, and `src/lib/pictureNotes.mounted.test.ts` for sending.
 
 ## Using it
 
@@ -31,6 +31,14 @@ const box = toView(note.shape, video.getBoundingClientRect(), target);          
 - **Editing.** `add`, `update`, `remove`, `undo`. While someone types, pass `merge` so one undo takes the typing
   back. `discard` deletes the whole draft for good: ask first.
 
+## Sending
+
+A note stays on the device until the user presses a Send button. `sendNotes` in `src/lib/pictureNotes.ts` then puts it
+in the project chat as the user's message, with the media ID, the place, the time in a video, and for an image a copy
+with the numbers drawn on it. Only after that succeeds does the view call `draft.markSent(notes)`. A note without
+`sent_at` hasn't reached anyone, so the view must say so. Changing a note clears `sent_at`. `listDrafts` counts them as
+`unsent`, and the Visuals page points them out. Notes on the Design Studio's pictures go the same way.
+
 ## What the view must show
 
 Refused edits throw `AnnotationError` with a readable message and change nothing. Failed saves don't throw. The
@@ -51,8 +59,8 @@ draft is on screen. `stale` in the view means the media no longer has the proper
 
 ## Limits
 
-- Notes are kept in this window's `localStorage`. A phone on Remote has its own. They aren't synced, backed up, sent
-  to workers or part of a sign-off. Sharing them would need its own explicit action.
+- Notes are kept in this window's `localStorage`. A phone on Remote has its own. They aren't synced or backed up,
+  and sending one doesn't answer a sign-off.
 - Deleting a project deletes its notes. A project deleted while this browser wasn't connected leaves them behind.
   Unpairing a browser keeps them there, so an unpaired device still holds what was written on it.
 - Two windows saving in the same instant isn't covered; `localStorage` has no lock.

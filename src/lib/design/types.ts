@@ -86,7 +86,7 @@ export interface Snapshot {
 }
 
 // ---- what people write ----------------------------------------------------------------------------------
-export interface NoteData { text: string; at?: number /* seconds, on a video */ }
+export interface NoteData { text: string; at?: number /* seconds, on a video */; /** When the coordinator got it as it reads now. */ sent?: number }
 export type Verdict = "approve" | "revise" | "reject" | "defer";
 /** A design decision. Never an in-game release, a code review or Council's visual sign-off. Decisions are only added. */
 export interface DecisionData {

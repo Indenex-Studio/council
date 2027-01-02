@@ -248,7 +248,7 @@ async function loadPicture() {
   img.dispatchEvent(new Event("load"));
   await settle();
 }
-const note = () => $<HTMLTextAreaElement>('dialog [aria-label="Private note"]');
+const note = () => $<HTMLTextAreaElement>('dialog [aria-label="Note"]');
 async function writeNote(text: string) {
   await click($("dialog .addNote")!);
   note()!.focus();

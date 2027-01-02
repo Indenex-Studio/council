@@ -12,7 +12,7 @@ export interface Target extends Size {
   created_at: number;
   commit: string | null;
 }
-export interface Note { id: string; text: string; time: number | null; shape: Shape }
+export interface Note { id: string; text: string; time: number | null; shape: Shape; sent_at?: number }
 export interface DraftView {
   target: Target;
   notes: readonly Note[];
@@ -26,6 +26,7 @@ export interface Draft {
   subscribe(run: (view: DraftView) => void): () => void;
   add(note: Omit<Note, "id">): string;
   update(id: string, patch: Partial<Pick<Note, "shape" | "text">>): void;
+  markSent(sent: readonly Pick<Note, "id" | "text" | "shape">[]): void;
   remove(id: string): void;
   undo(): boolean;
   discard(): void;
@@ -37,7 +38,7 @@ interface Annotations {
   openDraft(target: Target): Draft;
   mediaState(target: Target, list: readonly Visual[] | null, now: { commit: string | null; size?: Size; loadFailed?: boolean }): "current" | "stale" | "unknown" | "unavailable";
   listDrafts(projectId: string): {
-    drafts: { target: Target; notes: number; saved: boolean; canUndo: boolean }[];
+    drafts: { target: Target; notes: number; unsent: number; saved: boolean; canUndo: boolean }[];
     unreadable: string[];
     available: boolean;
   };
