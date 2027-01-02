@@ -15,6 +15,7 @@ Quests. **History** holds Decisions and Delivery.
   the project, not to a version, so they survive an update, a switch and the removal of Council's copies.
 - A note or decision about a picture can be sent to the coordinator, as a message in the project chat. One that is only saved
   reaches nobody. Decisions about anything else, and notes on records, are only saved.
+- Cards and lists show a small copy of a picture (`src-tauri/src/previews.rs`). Opening one loads the original.
 - JSON, CSV, Markdown, pictures and videos are read. Interactive HTML and scripts are left out. Open them in a browser.
 - A file that Council can't read, or only in part, is listed with a reason under **Worth a look**. The rest is still imported.
 

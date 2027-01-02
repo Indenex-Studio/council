@@ -44,7 +44,7 @@ it("uploads from the Remote client and passes only image IDs on every send", asy
     return { status: 200, json: async () => ({ ok: "image-id" }) };
   });
   try {
-    const { api, visualUrl } = await import("./api.svelte");
+    const { api, previewUrl, visualUrl } = await import("./api.svelte");
     expect(api.clipboardImage).toBeUndefined();
     const images = [await api.chatImageAdd("data:image/png;base64,fixture")];
     await api.askSend(null, "", ["a"], images, "ask-id");
@@ -61,6 +61,7 @@ it("uploads from the Remote client and passes only image IDs on every send", asy
       ["/api/invoke/thread_send", { id: "w", text: "text" }],
     ]);
     expect(visualUrl(images[0])).toBe("/api/visual/image-id");
+    expect(previewUrl(images[0])).toBe("/api/visual/image-id/preview");
   } finally {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
