@@ -4,6 +4,7 @@
   import { projects } from "../../lib/projects.svelte";
   import { openWorker, targets, threadParts, threadsNamed } from "../../lib/threadLinks";
   import { earlier, SCOPES, stands, VERDICTS, type Decision, type History } from "../../lib/design/decisions";
+  import { sendDecision } from "../../lib/design/sendDecision";
   import { shortHash } from "../../lib/design/gallery";
   import type { Studio } from "../../lib/design/studio.svelte";
 
@@ -19,6 +20,15 @@
   // A thread is named ("T12") or given by its ID. Only one that exists in this project becomes a link.
   const named = $derived(d.thread ? targets(threadsNamed(d.thread, project.id)) : new Map());
   const direct = $derived(d.thread ? (projects.threads[project.id] ?? []).find(t => t.id === d.thread!.trim()) : undefined);
+  // Kept for this device only, so another one still offers to send it.
+  const sent = $derived(studio.sent.includes(d.id));
+  let sending = $state(false), told = $state(""), failed = $state("");
+  async function send() {
+    if (sending) return;
+    sending = true;
+    told = failed = "";
+    try { told = await sendDecision(studio, project, d); } catch (e) { failed = `This wasn't sent. ${e instanceof Error ? e.message : e}`; } finally { sending = false; }
+  }
   const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
   const line = (x: Decision) => `${VERDICTS[x.verdict]}${x.at ? ", " + day(x.at) : ""}${x.by ? ", " + x.by : ""}`;
 </script>
@@ -50,7 +60,11 @@
     {#each before as x (x.id)}<span>Replaced <button class="link" onclick={() => onshow?.(x.id)}>{line(x)}</button></span>{/each}
     {#each replacedBy as x (x.id)}<span>Replaced by <button class="link" onclick={() => onshow?.(x.id)}>{line(x)}</button></span>{/each}
     {#if d.origin === "files"}<span>Came with the files{d.revision ? `, ${d.revision}` : ""}. It wasn't made in Council.</span>{/if}
+    {#if sent && !told}<span>Sent to the project chat from this device.</span>{/if}
+    {#if told}<span role="status">{told}</span>{/if}
+    {#if failed}<b role="alert">{failed}</b>{/if}
   </div>
+  {#if d.media && d.origin === "council" && !sent && stands(h, d) && project.coordinator_account_id}<button class="again" disabled={sending} onclick={send}>{sending ? "Sending…" : "Send to coordinator"}</button>{/if}
   {#if onreplace && stands(h, d) && !h.circular.has(d.id) && d.subject && (!d.media || media)}<button class="again" onclick={() => onreplace(d)}>{d.media ? "Look and decide again" : "Replace"}</button>{/if}
 </article>
 

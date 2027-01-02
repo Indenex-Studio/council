@@ -37,14 +37,15 @@
     // The note may be on an earlier import, whose file can differ from the one that is open.
     const { revision } = n;
     const open = revision === studio.snapshot?.revision;
+    let said: string;
     try {
-      await sendNotes(project, {
+      said = await sendNotes(project, {
         name: `the ${media.kind === "video" ? "video" : "picture"} "${media.title}" in the Design Studio (${media.path}${open ? "" : ", written on an earlier import"})`,
         notes: [{ number: 1, text: n.data.text, time: n.data.at }],
         picture: open && !video ? async () => api.chatImageAdd(await api.designMedia(studio.projectId, revision, media.path)) : undefined,
       });
     } catch (e) { problem = `The note is saved, but it wasn't sent. ${e instanceof Error ? e.message : e}`; busy = false; return; }
-    sent = "Sent to the coordinator. The answer comes in the project chat.";
+    sent = said;
     try { await studio.save("note", n.subject, { ...n.data, sent: Date.now() }, n.id, revision); }
     catch (e) { problem = `The note was sent, but Council couldn't mark it as sent. ${e}`; }
     finally { busy = false; }

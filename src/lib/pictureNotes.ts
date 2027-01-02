@@ -1,5 +1,6 @@
 // What the user writes on a picture or video goes to the coordinator as an ordinary message in the project chat.
 import { api, visualUrl, type Project, type Visual } from "./api.svelte";
+import { app } from "./state.svelte";
 import { formatTime } from "./ui131/studio/time";
 
 /** A note to send. `number` is the one the page shows beside it. */
@@ -34,13 +35,20 @@ export function notesMessage({ name, notes }: Pick<About, "name" | "notes">, pic
 // One per unconfirmed send. Trying again must carry the same ID and attachment, or it could arrive twice.
 const attempts = new Map<string, { id: string; images: string[]; sending: boolean }>();
 
-/** Resolves once the coordinator has the notes. Rejects when they weren't delivered, or that isn't known. */
-export async function sendNotes(project: Project, about: About): Promise<void> {
+/** The names Council reads as a message for the second seat (`mentions_reviewer` in coordinator.rs). */
+const secondSeat = (project: Project) => ["reviewer", app.accounts.find(a => a.id === project.reviewer_account_id)?.name]
+  .filter((n): n is string => !!n).map(n => "@" + n.toLowerCase());
+
+/**
+ * `words` is the message, told whether a copy of the picture goes with it. Resolves with what to tell the user once it is
+ * delivered. Rejects when it wasn't, or when that isn't known.
+ */
+export async function tellCoordinator(project: Project, words: (pictured: boolean) => string, picture?: () => Promise<string | null>): Promise<string> {
   if (!project.coordinator_account_id) throw Error("This project has no coordinator. Choose one in the project's settings.");
   const seats: [string, string | null, boolean] = [project.coordinator_account_id, project.reviewer_account_id, !!project.both_reply];
-  const key = JSON.stringify([project.id, seats, about.name, about.notes]);
+  const key = JSON.stringify([project.id, seats, words(false)]);
   let attempt = attempts.get(key);
-  if (attempt?.sending) throw Error("These notes are already being sent.");
+  if (attempt?.sending) throw Error("This is already being sent.");
   const fresh = !attempt;
   // getRandomValues works on non-HTTPS Remote too.
   attempt ??= { id: Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join(""), images: [], sending: false };
@@ -48,12 +56,26 @@ export async function sendNotes(project: Project, about: About): Promise<void> {
   attempt.sending = true;
   try {
     if (fresh) {
-      const copy = await about.picture?.().catch(() => null);
+      const copy = await picture?.().catch(() => null);
       if (copy) attempt.images = [copy];
     }
-    await api.projectChatSend(project.id, notesMessage(about, !!attempt.images.length), attempt.images, seats, attempt.id);
+    const text = words(!!attempt.images.length);
+    await api.projectChatSend(project.id, text, attempt.images, seats, attempt.id);
     attempts.delete(key);
+    const only = project.reviewer_account_id && !project.both_reply && secondSeat(project).some(n => text.toLowerCase().includes(n));
+    return `Sent to the ${only ? "reviewer, whom it mentions" : "coordinator"}. The answer comes in the project chat.`;
+  } catch (e) {
+    // The coordinator's session or model is another one since the first try, so this ID can never be delivered
+    // (`bind` in outgoing.rs). The user has just been told to check the chat. Their next press is a new message.
+    if (String(e).includes("recipients changed")) attempts.delete(key);
+    throw e;
   } finally { attempt.sending = false; }
+}
+
+export function sendNotes(project: Project, about: About): Promise<string> {
+  // A caption must not choose who reads the note. Only the user's own words may.
+  const name = secondSeat(project).reduce((s, n) => s.replace(new RegExp(n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), m => m.slice(1)), about.name);
+  return tellCoordinator(project, pictured => notesMessage({ name, notes: about.notes }, pictured), about.picture);
 }
 
 const LONGEST = 2000;

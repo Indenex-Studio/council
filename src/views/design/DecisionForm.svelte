@@ -4,6 +4,7 @@
   import type { Project } from "../../lib/api.svelte";
   import { projects } from "../../lib/projects.svelte";
   import { decisions, history, problemWith, replaceable, SCOPE_HELP, SCOPES, scopesFor, VERDICT_ACTIONS, VERDICTS, type Decision, type Scope } from "../../lib/design/decisions";
+  import { sendDecision } from "../../lib/design/sendDecision";
   import { shortHash } from "../../lib/design/gallery";
   import type { Studio } from "../../lib/design/studio.svelte";
   import type { DecisionData, Media, Verdict } from "../../lib/design/types";
@@ -20,7 +21,7 @@
   let scope = $state<Scope>(untrack(() => replaces && scopes.includes(replaces.scope) ? replaces.scope : scopes[0]));
   let verdict = $state<Verdict | null>(null);
   let reason = $state(""), alternatives = $state(""), tradeoffs = $state(""), thread = $state("");
-  let problem = $state(""), saving = $state(false), more = $state(false);
+  let problem = $state(""), told = $state(""), saving = $state(false), more = $state(false);
   const h = $derived(history(decisions(studio.snapshot, studio.state.entries)));
   const options = $derived(replaceable(h, subject, scope, seen));
   let picked = $state<string | null>(untrack(() => replaces?.id ?? null));
@@ -29,9 +30,11 @@
   const target = $derived(picked === "" ? undefined : options.find(d => d.id === picked) ?? (seen ? options[0] : undefined));
   const workers = $derived((projects.threads[project.id] ?? []).filter(t => t.kind === "worker"));
 
-  async function save(e: SubmitEvent) {
-    e.preventDefault();
+  // What is said about a picture goes to the coordinator. Other decisions are only recorded.
+  const sends = $derived(!!seen && !!project.coordinator_account_id);
+  async function save(send: boolean) {
     if (saving) return;
+    told = "";
     if (!verdict) { problem = "Choose what you decide."; return; }
     const text = (s: string) => s.trim() || undefined;
     const data: DecisionData = { verdict, scope, reason: reason.trim(), alternatives: text(alternatives), tradeoffs: text(tradeoffs), thread: text(thread), supersedes: target?.id,
@@ -43,13 +46,17 @@
       const saved = await studio.save("decision", subject, data);
       reason = alternatives = tradeoffs = thread = "";
       verdict = picked = null;
+      if (send) {
+        try { told = "Saved. " + await sendDecision(studio, project, { ...saved.data, id: saved.id, subject, origin: "council" }); }
+        catch (e) { problem = `The decision is saved, but it wasn't sent. ${e instanceof Error ? e.message : e} You can send it again from the list of decisions.`; }
+      }
       onsaved?.(saved.id);
     } catch (e) { problem = `This wasn't saved. ${e}`; }
     finally { saving = false; }
   }
 </script>
 
-<form onsubmit={save}>
+<form onsubmit={e => { e.preventDefault(); void save(sends); }}>
   {#if blocked}<p class="blocked">{blocked}</p>{/if}
   <fieldset disabled={!!blocked}>
     <legend>What is this about?</legend>
@@ -80,11 +87,13 @@
       </select></label>
   {/if}
   {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
+  {#if told}<p class="told" role="status">{told}</p>{/if}
   <div class="end">
-    <button class="primary" type="submit" disabled={saving || !!blocked}>{saving ? "Saving…" : "Save this decision"}</button>
+    <button class="primary" type="submit" disabled={saving || !!blocked}>{saving ? "Saving…" : sends ? "Save and send to coordinator" : "Save this decision"}</button>
+    {#if sends}<button type="button" disabled={saving || !!blocked} onclick={() => save(false)}>Only save</button>{/if}
     {#if oncancel}<button type="button" onclick={oncancel}>Cancel</button>{/if}
   </div>
-  <p class="muted help">{#if seen}Saved for exactly this version ({shortHash(seen.sha256)}). {/if}A saved decision can't be edited or deleted. You can only replace it with a new one. It doesn't merge, release or change anything in the game.</p>
+  <p class="muted help">{#if seen}Saved for exactly this version ({shortHash(seen.sha256)}).{" "}{/if}A saved decision can't be edited or deleted. You can only replace it with a new one. It doesn't merge, release or change anything in the game.</p>
 </form>
 
 <style>
@@ -102,7 +111,8 @@
   details .field { margin-top: 14px; }
   summary { cursor: pointer; color: var(--muted); font-size: 14px; }
   .help { margin: 8px 0 0; font-size: 13.5px; }
-  .end { display: flex; gap: 10px; }
+  .told { margin: 0; }
+  .end { display: flex; flex-wrap: wrap; gap: 10px; }
   .end button { min-height: 40px; padding: 0 18px; border-radius: 10px; }
   .end + .help { margin: -6px 0 0; }
   .problem { margin: 0; color: var(--bad); }

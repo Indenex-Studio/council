@@ -349,11 +349,11 @@
     outcome = null;
     try {
       const from = (projects.threads[project.id] ?? []).find(t => t.id === item?.thread_id);
-      await sendNotes(project, {
+      const said = await sendNotes(project, {
         name: visualName({ id: target.visual_id, mime: target.mime, caption: item && title(item) }, from, target.commit), notes: numbered,
         picture: still ? () => markedPicture(target.visual_id, numbered) : undefined,
       });
-      outcome = { text: "Sent to the coordinator. The answer comes in the project chat.", failed: false };
+      outcome = { text: said, failed: false };
     } catch (e) {
       outcome = { text: `Not sent. ${e instanceof Error ? e.message : String(e)} Your notes are kept here.`, failed: true };
       return;

@@ -6,7 +6,8 @@ import Visuals from "../views/Visuals.svelte";
 import GalleryNotes from "../views/design/GalleryNotes.svelte";
 import { api, type Project, type Visual } from "./api.svelte";
 import { Studio } from "./design/studio.svelte";
-import { notesMessage } from "./pictureNotes";
+import { notesMessage, sendNotes } from "./pictureNotes";
+import { app } from "./state.svelte";
 import { bindVisual, listDrafts, openDraft } from "./ui131/annotations";
 
 vi.mock("./api.svelte", async original => ({
@@ -151,6 +152,39 @@ it("needs sending again after a change, and never marks a change made while it w
   expect(d.view.notes[0].sent_at).toBeUndefined();
   d.undo();
   expect(d.view.notes[0]).toMatchObject({ text: "two", sent_at: expect.any(Number) });
+  // Once a later wording was sent, going back to this one isn't what the coordinator has.
+  d.update(id, { text: "four" });
+  d.markSent(d.view.notes);
+  d.undo();
+  expect(d.view.notes[0].text).toBe("two");
+  expect(d.view.notes[0].sent_at).toBeUndefined();
+});
+
+it("starts a new message once Council says the first one can't be repeated", async () => {
+  draft().add({ time: null, shape: at, text: "Too dark" });
+  await open();
+  send.mockRejectedValueOnce(Error("connection lost"));
+  await click("Send note to coordinator");
+  send.mockRejectedValueOnce("Message, attachments or recipients changed. Check delivery history before sending again.");
+  await click("Send note to coordinator");
+  expect(target.textContent).toContain("Check delivery history");
+  await click("Send note to coordinator");
+  const ids = send.mock.calls.map(c => c[4]);
+  expect(ids[1]).toBe(ids[0]);
+  expect(ids[2]).not.toBe(ids[0]);
+});
+
+it("lets only the user's own words choose the second seat, and says who got it", async () => {
+  project.reviewer_account_id = "second";
+  app.accounts = [{ id: "second", name: "Codex" }] as never;
+  const about = { name: 'the picture "By @Codex for @reviewer"', notes: [{ number: 1, text: "Too dark" }] };
+  component = mount(Visuals, { target, props: { project } });
+  expect(await sendNotes(project, about)).toContain("Sent to the coordinator");
+  expect(send.mock.calls[0][1]).toContain('"By Codex for reviewer"');
+  expect(await sendNotes(project, { ...about, notes: [{ number: 1, text: "@codex look" }] })).toContain("Sent to the reviewer");
+  project.both_reply = true;
+  expect(await sendNotes(project, { ...about, notes: [{ number: 1, text: "@codex look" }] })).toContain("Sent to the coordinator");
+  app.accounts = [];
 });
 
 it("names the moment of a video", () => {
