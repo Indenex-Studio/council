@@ -698,6 +698,10 @@ async fn recent_work_hears_a_web_worker_by_its_check_ins() {
         f.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'report',?3,?4,1)",
             params![w, sha, json!({"turn": 1, "waiting": false, "text": text}).to_string(), now_ms() - ago * 60_000]).unwrap();
     };
+    let started = |ago: i64| f.st.store.conn().execute("UPDATE threads SET started_at=?2 WHERE id=?1", params![w, now_ms() - ago * 60_000]).unwrap();
+    started(2);
+    assert!(recent::get(&f.st, &f.p, 60).await.unwrap().unfinished.is_empty(), "only just launched");
+    started(95);
     report("a", "Started", 90);
     let r = recent::get(&f.st, &f.p, 60).await.unwrap();
     assert!(r.items.is_empty());

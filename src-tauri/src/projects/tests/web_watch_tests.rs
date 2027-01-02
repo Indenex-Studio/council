@@ -560,9 +560,13 @@ async fn a_web_session_shows_as_working_only_while_it_gives_signs() {
     check_in(&f, 0, "waiting: Which port?");
     after(&f, 3).await;
     assert_eq!(state().await, "asked");
-    minutes_pass(st, t, 60);
     send(st.clone(), f.2.clone(), &t.id, "8080", "Coordinator").await.unwrap();
-    assert_eq!(state().await, "messaged");
+    assert_eq!(state().await, "messaged", "its question is no sign that it read the answer");
+    check_in(&f, 1, "working: on port 8080");
+    after(&f, 3).await;
+    minutes_pass(st, t, 1);
+    send(st.clone(), f.2.clone(), &t.id, "And log it", "Coordinator").await.unwrap();
+    assert_eq!(state().await, "working", "a message in the middle of its work doesn't stop it");
     minutes_pass(st, t, 46);
     autopilot::advance(st, &f.2, &t.id).await;
     assert_eq!(said(st, t, "Council has seen no push"), 2, "once after the launch, and once now");

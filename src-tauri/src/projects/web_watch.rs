@@ -327,13 +327,17 @@ pub(crate) fn web_session(store: &Store, t: &Thread, now: i64) -> Result<WebSess
     let sign = pushed.max(report.as_ref().map(|(at, _)| *at)).filter(|at| *at > launched);
     let messaged = autopilot::last_message(store, &t.id)?.unwrap_or(0);
     let recent = |at: i64| now - at < SILENT_MS;
+    // It had asked something or finished, so its turn was over when it was last sent something. Until its next
+    // sign nothing shows that it went on. One that gets a message in the middle of its work just works on.
+    let resting = sign.is_some_and(|at| at < messaged)
+        && (report.as_ref().is_some_and(|(at, r)| r.waiting && sign == Some(*at)) || autopilot::head_marked(store, &t.id)?.is_some());
     let state = if web_turns::finished(store, t)? {
         "finished"
     } else if report.as_ref().is_some_and(|(at, r)| r.waiting && sign == Some(*at) && *at >= messaged) {
         "asked"
     } else if given_up(store, t)? {
         "quiet"
-    } else if sign.is_some_and(recent) {
+    } else if sign.is_some_and(recent) && !resting {
         "working"
     } else if sign.is_none() && recent(launched) {
         "starting"

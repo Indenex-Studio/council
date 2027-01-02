@@ -256,7 +256,8 @@ pub async fn get(st: &AppState, project: &str, minutes: i64) -> Result<Recent> {
         w.workers.push(t.number);
         item.at = w.at;
     }
-    let mut unfinished: Vec<Item> = unfinished.into_values().collect();
+    // One that was only just launched has done nothing yet, and isn't quiet either.
+    let mut unfinished: Vec<Item> = unfinished.into_values().filter(|i| i.at < since).collect();
     unfinished.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.title.cmp(&b.title)));
 
     let mut items: Vec<Item> = items.into_values().collect();
