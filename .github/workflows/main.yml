@@ -4,7 +4,7 @@
 #  - builds the Linux app with lighter optimization (thin LTO, 16 codegen units instead of fat LTO and
 #    1) and publishes it as the rolling "edge" prerelease. That roughly halves the
 #    build; the binary is a little larger and slower than a release. Tagged releases keep the full
-#    profile from Cargo.toml. Install edge with `scripts/install.sh edge`. The app's update check reads releases/latest, which
+#    profile from Cargo.toml. Edge isn't signed, so scripts/install.sh refuses it. The app's update check reads releases/latest, which
 #    never points at a prerelease, so installed copies are never offered an edge build.
 # Pull requests that change the workflows run the jobs too, without publishing.
 name: Main
@@ -85,4 +85,4 @@ jobs:
           gh release delete edge --repo "$REPO" --yes --cleanup-tag 2>/dev/null || true
           gh release create edge out/* --repo "$REPO" --target "$SHA" --prerelease --latest=false \
             --title "Council edge (${SHA::7})" \
-            --notes "Unreleased build of main at $SHA, built $(date -u +%Y-%m-%dT%H:%MZ). Lighter optimization than a release (thin LTO). Install with scripts/install.sh edge. Not offered as an update."
+            --notes "Unreleased build of main at $SHA, built $(date -u +%Y-%m-%dT%H:%MZ). Lighter optimization than a release (thin LTO). Not signed, so scripts/install.sh refuses it. Not offered as an update."

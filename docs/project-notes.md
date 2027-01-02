@@ -125,7 +125,7 @@ The steps are in [proof.md](proof.md#releases). What went wrong before:
   keeps its default line. Put the notes in the version pull request too.
 - `git tag -a` needs a name and email. Pass them for that one command instead of changing the settings.
 - Tag and build take about 6 to 10 minutes. Each merge to `main` also publishes the `edge` prerelease, built
-  with lighter optimization. Installed copies are never offered it.
+  with lighter optimization. Installed copies are never offered it, and `scripts/install.sh` refuses it because it isn't signed.
 
 ## What each version brought
 

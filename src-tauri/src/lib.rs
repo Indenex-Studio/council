@@ -30,6 +30,7 @@ pub mod remote;
 pub mod paths;
 pub mod settings;
 pub mod settings_patch;
+pub mod shortcut;
 mod selftest;
 pub mod setup;
 pub mod signin;
@@ -112,6 +113,7 @@ pub fn run() {
             user_env::warm();
             let _ = state.sink_cell.set(chats::tauri_sink(app.handle().clone()));
             updater::start(app.handle().clone(), state.clone());
+            std::thread::spawn(shortcut::refresh);
             dbguard::watch(app.handle().clone(), state.clone());
             remote::apply(app.handle(), &state);
             voice::setup_webview(app.handle());

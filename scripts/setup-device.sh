@@ -37,6 +37,36 @@ command -v sudo >/dev/null || die "sudo is missing."
 if command -v apt-get >/dev/null; then PM=apt; elif command -v dnf >/dev/null; then PM=dnf; elif command -v rpm-ostree >/dev/null; then PM=ostree; else PM=none; fi
 sudo -v
 
+# The release's own signature, made with the key that the app's update check trusts
+# (src-tauri/tauri.conf.json). Minisign: Ed25519 over the file's BLAKE2b hash.
+verify() {  # verify <file> <signature>
+  local key="RWSCUtFmekzzTVlcOa4WTdqUWV7foVHydPeBsZ+/mcslOdqVEuEaY6Wy" work="$1.check"
+  command -v openssl >/dev/null || { echo "openssl is missing: it checks the download. Install it, then run this again." >&2; return 1; }
+  [ -f "$2" ] || { echo "This build isn't signed (edge builds never are), so nothing was installed." >&2; return 1; }
+  mkdir -p "$work"
+  base64 -d "$2" | sed -n 2p | base64 -d > "$work/sig"
+  base64 -d <<<"$key" > "$work/key"
+  if [ "$(head -c 2 "$work/sig")" = ED ] && [ "$(wc -c < "$work/sig")" = 74 ] && cmp -s <(tail -c +3 "$work/sig" | head -c 8) <(tail -c +3 "$work/key" | head -c 8); then
+    { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; tail -c 32 "$work/key"; } > "$work/pub"
+    tail -c 64 "$work/sig" > "$work/raw"
+    openssl dgst -blake2b512 -binary "$1" > "$work/hash"
+    openssl pkeyutl -verify -pubin -keyform DER -inkey "$work/pub" -rawin -in "$work/hash" -sigfile "$work/raw" >/dev/null 2>&1 && return 0
+  fi
+  echo "The download's signature doesn't match Council's key, so nothing was installed." >&2
+  return 1
+}
+# A path as one argument of a menu entry's Exec line.
+exec_arg() {
+  local LC_ALL=C  # or A-Z would cover letters like é
+  case "$1" in *[!A-Za-z0-9/._+,:@=-]*) printf '"%s"' "$(printf '%s' "$1" | sed -e 's/[\\"`$]/\\&/g' -e 's/\\/\\\\/g' -e 's/%/%%/g')" ;; *) printf '%s' "$1" ;; esac
+}
+page() {  # page <Exec line> [<more lines>]: the menu entry as Council writes it (src-tauri/src/shortcut/mod.rs)
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Council' 'Comment=Claude and ChatGPT together, locally' "Exec=$1" \
+    'Icon=council' 'Terminal=false' 'Categories=Utility;Development;' 'StartupWMClass=council' "${@:2}"
+}
+# An ordinary file of yours that isn't locked and has no second name somewhere else.
+replaceable() { [ -O "$1" ] && [ -n "$(find "$1" -maxdepth 0 -type f -links 1 -perm -200 2>/dev/null)" ]; }
+
 pkg_install() {  # pkg_install <apt names> -- <dnf names>
   local apt=() dnf=() side=apt
   for p in "$@"; do if [ "$p" = -- ]; then side=dnf; elif [ $side = apt ]; then apt+=("$p"); else dnf+=("$p"); fi; done
@@ -50,9 +80,9 @@ pkg_install() {  # pkg_install <apt names> -- <dnf names>
 
 # ---- 1. Basics -----------------------------------------------------------------------------------------------------------
 say "1/5 Basic tools"
-need=(); for c in curl git jq; do command -v $c >/dev/null || need+=($c); done
+need=(); for c in curl git jq openssl; do command -v $c >/dev/null || need+=($c); done
 [ ${#need[@]} -eq 0 ] || pkg_install "${need[@]}" -- "${need[@]}"
-ok "curl, git, jq"
+ok "curl, git, jq, openssl"
 
 # ---- 2. Tailscale SSH ----------------------------------------------------------------------------------------------------
 say "2/5 Tailscale SSH (how the desktop reaches this computer)"
@@ -82,24 +112,41 @@ fi
 APP="$HOME/.local/share/council/app"
 mkdir -p "$APP" "$HOME/.local/bin" "$HOME/.local/share/applications"
 if [ ! -x "$APP/council" ]; then
-  tmp="$(mktemp -d)"
-  curl -fsSL --retry 3 -o "$tmp/council" https://github.com/Indenex/council/releases/latest/download/council-linux-x86_64
-  chmod +x "$tmp/council"; mv -f "$tmp/council" "$APP/council"; rm -rf "$tmp"
+  tmp="$(mktemp -d "$APP/.install.XXXXXX")"
+  trap 'rm -rf "$tmp"' EXIT
+  for f in council-linux-x86_64 council-linux-x86_64.sig; do
+    curl -fsSL --retry 3 -o "$tmp/$f" "https://github.com/Indenex/council/releases/latest/download/$f"
+  done
+  verify "$tmp/council-linux-x86_64" "$tmp/council-linux-x86_64.sig"
+  chmod +x "$tmp/council-linux-x86_64"; mv -fT "$tmp/council-linux-x86_64" "$APP/council"; rm -rf "$tmp"
   curl -fsSL --retry 3 -o "$HOME/.local/share/icons/hicolor/128x128/apps/council.png" --create-dirs \
     https://github.com/Indenex/council/releases/latest/download/council.png || true
 fi
 ln -sf "$APP/council" "$HOME/.local/bin/council"
-cat > "$HOME/.local/share/applications/council.desktop" <<DESK
-[Desktop Entry]
-Type=Application
-Name=Council
-Comment=Claude and ChatGPT together, locally
-Exec=$APP/council
-Icon=council
-Terminal=false
-Categories=Utility;Development;
-StartupWMClass=council
-DESK
+# An entry that is there stays: it is this one, your own, or one that starts Council in a distrobox. Two are
+# replaced: the one that versions up to v0.1.69 wrote, whose path had no quotes, and the start of one that an
+# interrupted setup left, which starts nothing.
+entry="$HOME/.local/share/applications/council.desktop"
+broken() {
+  replaceable "$entry" || return 1
+  cmp -s <(page "$APP/council") "$entry" && [ "$(exec_arg "$APP/council")" != "$APP/council" ] && return 0
+  # Cut off before its Exec line ended.
+  [ "$(wc -l < "$entry")" -lt 5 ] || return 1
+  local exec size; size="$(stat -c %s "$entry")"
+  [ "$size" != 0 ] || return 0
+  for exec in "$APP/council" "$(exec_arg "$APP/council")"; do
+    cmp -s -n "$size" <(page "$exec") "$entry" && return 0
+  done
+  return 1
+}
+if { [ ! -e "$entry" ] && [ ! -L "$entry" ]; } || broken; then
+  # Written beside it and moved there in one step, so it is never half an entry.
+  new_entry="$(mktemp "$HOME/.local/share/applications/.council.XXXXXX")"
+  trap 'rm -f "$new_entry"' EXIT
+  page "$(exec_arg "$APP/council")" > "$new_entry"
+  chmod 644 "$new_entry"
+  mv -fT "$new_entry" "$entry"
+fi
 hello="$(echo '{"op":"hello"}' | "$HOME/.local/bin/council" node 2>&1 || true)"
 echo "$hello" | jq -e .ok >/dev/null 2>&1 || die "Council's helper didn't start here: $hello"
 ok "Council $(echo "$hello" | jq -r .version) at ~/.local/bin/council (it updates itself when you open it)"
