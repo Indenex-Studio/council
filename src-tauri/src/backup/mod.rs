@@ -191,7 +191,7 @@ async fn git_from(st: &AppState, cwd: &Path, args: &[&str], auth: bool, input: O
     let mut c = tokio::process::Command::new("git");
     c.arg("-C").arg(cwd);
     if reads(args) {
-        c.args(NO_PACKING);
+        c.args(READING);
     }
     if auth {
         c.args(["-c", "credential.helper=", "-c", &helper(st)?]);
@@ -208,8 +208,9 @@ async fn git_from(st: &AppState, cwd: &Path, args: &[&str], auth: bool, input: O
     Ok(out.stdout)
 }
 
-/// Reading a backup never packs the clone: git would start that again and again, beside the download.
-const NO_PACKING: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+/// Reading a backup never packs the clone: git would start that again and again, beside the download. And it
+/// never says which commits are here: GitHub may take that to mean their files are too, and send none.
+const READING: [&str; 6] = ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.negotiationAlgorithm=noop"];
 fn reads(args: &[&str]) -> bool {
     args.contains(&"restore") || args.contains(&"--stdin")
 }
@@ -1209,7 +1210,7 @@ fn git_blocking_from(d: &Path, helper: Option<&str>, args: &[&str], secs: u64, i
     let mut c = std::process::Command::new("git");
     c.arg("-C").arg(d);
     if reads(args) {
-        c.args(NO_PACKING);
+        c.args(READING);
     }
     if let Some(h) = helper {
         c.args(["-c", "credential.helper=", "-c", h]);
@@ -2134,6 +2135,9 @@ mod tests {
             put(&desk.paths.projects().join(format!("p/files/many/{i}")), format!("file {i}"));
         }
         let commit = backup_now(&desk).await.last_commit.unwrap();
+        // As a large host does now and then. With a bitmap it leaves out what it thinks is here.
+        sh(&bare, &["repack", "-adbq"]);
+        assert!(fs::read_dir(bare.join("objects/pack")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".bitmap")));
 
         let lap = computer(t.path(), "laptop", &bare, false, 0);
         prepare_restore(&lap, &commit).await.unwrap();
