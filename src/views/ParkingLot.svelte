@@ -4,6 +4,7 @@
   // Each card moves with its Move menu and links back to where it came from.
   import { tick } from "svelte";
   import { app } from "../lib/state.svelte";
+  import { madeIt } from "../lib/assistant.svelte";
   import { projects } from "../lib/projects.svelte";
   import { api, type ParkStatus, type Parked, type Project } from "../lib/api.svelte";
   import { ask } from "../lib/ask";
@@ -244,6 +245,7 @@
 
   /** Where it came from, or null when that conversation is known to be gone. */
   function sourceName(c: Parked): string | null {
+    if (madeIt(c)) return "Assistant";
     if (c.source_kind === "thread") {
       const t = (projects.threads[project.id] ?? []).find((t) => t.id === c.source_id);
       if (t) return `Thread ${t.number}: ${t.title}`;
@@ -255,6 +257,7 @@
   }
   function goSource(c: Parked) {
     if (!c.source_id) return;
+    if (madeIt(c)) { app.view = { kind: "assistant" }; return; }
     if (c.source_kind === "thread") {
       if ((projects.threads[project.id] ?? []).some((t) => t.id === c.source_id)) app.view = { kind: "thread", id: c.source_id, projectId: project.id };
       else app.view = { kind: "project", id: project.id, section: "chat" };

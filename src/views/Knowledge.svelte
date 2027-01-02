@@ -7,6 +7,7 @@
   // and the repo's own docs (the source of truth), split into small sections. Search, browse, or ask.
   import { onMount } from "svelte";
   import { app } from "../lib/state.svelte";
+  import { madeIt } from "../lib/assistant.svelte";
   import { chat } from "../lib/chat.svelte";
   import { projects } from "../lib/projects.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -394,7 +395,7 @@
           {#if sel.kind === "doc"}From the repo: <code>{sel.source_id}</code> · changes come from the file itself.
           {:else}
             {sel.by_label ? `By ${sel.by_label} · ` : ""}{new Date(sel.created_at).toLocaleString()}{sel.updated_at !== sel.created_at ? ` · edited ${ago(sel.updated_at)}` : ""}
-            {#if sel.source_kind === "thread" || sel.source_kind === "chat"} · <button class="ghost link small" onclick={() => goSource(sel!.source_kind, sel!.source_id)}>Open where it came from</button>{/if}
+            {#if sel.source_kind === "thread" || sel.source_kind === "chat"} · <button class="ghost link small" onclick={() => madeIt(sel!) ? (app.view = { kind: "assistant" }) : goSource(sel!.source_kind, sel!.source_id)}>Open where it came from</button>{/if}
             {#if sel.source_url} · <button class="ghost link small" onclick={() => openGithub(sel!.source_url!)}>Open on GitHub</button>{/if}
           {/if}
         </div>

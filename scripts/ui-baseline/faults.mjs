@@ -52,6 +52,7 @@ export const FAULTS = [
   { name: "a hidden Tab stop", scenario: "keyboard in a narrow window", caughtBy: "Tab only stops on things that can be seen",
     inject: onReady(`const b = document.createElement("button"); b.textContent = "Extra"; b.style.cssText = "position: fixed; left: -500px"; document.body.prepend(b);`) },
   { name: "less conversation, where there is only just enough", scenario: "layout, desktop 951", caughtBy: "at least 120px of conversation is readable", inject: style("main textarea { min-height: 160px !important }") },
+  { name: "one button too many at the top of a phone", scenario: "layout, phone 390", caughtBy: "the buttons at the top share one row", inject: style("header .tools::after { content: ''; width: 90px; flex: none } header .tools > button { padding: 0 10px !important }") },
   { name: "a message box off screen", scenario: "layout, desktop 900", caughtBy: "the message box is wholly on screen", inject: style("main [aria-label=\"Message\"] { position: relative; top: 300px }") },
   // Each of these is on its way out of a page that a reload then replaces.
   { name: "a window opens as the page reloads", scenario: "preferences", caughtBy: "reaches nothing outside Council", inject: `addEventListener("pagehide", () => window.open("https://example.com"));` },

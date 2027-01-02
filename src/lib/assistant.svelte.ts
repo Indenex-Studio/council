@@ -7,6 +7,9 @@ import { app } from "./state.svelte";
 /** As in src-tauri/src/assistant.rs. */
 const ID = "00000000-0000-4000-8000-00000a551574";
 
+/** Whether it made this entry or idea, whose source is then its chat and not one of the project's. */
+export const madeIt = (x: { by_label: string; source_kind: string | null }) => x.source_kind === "thread" && x.by_label === "Assistant";
+
 class Assistant {
   project = $state.raw<Project | null>(null);
   error = $state<string | null>(null);
