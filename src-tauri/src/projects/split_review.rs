@@ -156,7 +156,8 @@ fn held(st: &AppState, t: &Thread, head: &str, r: &Thread) -> Result<Option<(Str
 fn codex(st: &AppState, project: &Project, author: &Thread, used: &[String]) -> Result<Account> {
     let all: Vec<Account> = autopilot::permitted(st, &project.id, st.store.accounts()?)?.into_iter()
         .filter(|a| a.kind == BackendKind::Codex && !crate::chats::nearly_out(st, &a.id)).collect();
-    let pick = |used: &[String]| autopilot::pick_reviewers(&all, &[], project.reviewer_account_id.as_deref(), "", author.account_id.as_deref().unwrap_or_default(), false, false, 1, used);
+    let aside = autopilot::aside(project, &all);
+    let pick = |used: &[String]| autopilot::pick_reviewers(&all, &[], &aside, project.reviewer_account_id.as_deref(), "", author.account_id.as_deref().unwrap_or_default(), false, false, 1, used);
     pick(used).or_else(|_| pick(&[]))?.pop().context("no Codex account")
 }
 

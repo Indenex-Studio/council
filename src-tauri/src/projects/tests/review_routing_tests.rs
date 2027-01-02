@@ -1263,3 +1263,57 @@ async fn a_reminded_reviewer_that_answered_is_not_retired_after_half_an_hour() {
     after(2).await;
     assert_eq!(status(), "cloud_pending", "retired 31 minutes after a check-in");
 }
+
+/// An account the user left unchecked for the project reviews only when no checked one can. The
+/// Codex pick looks at usage first too.
+#[tokio::test(flavor = "multi_thread")]
+async fn reviews_go_to_the_checked_accounts_with_usage_first() {
+    let (d, st, t, _head) = pushed().await;
+    let (claude, codex) = (account(&st, BackendKind::Claude), account(&st, BackendKind::Codex));
+    let add = |kind, name: &str| {
+        let folder = d.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        st.store.add_account(kind, name, Some(&folder)).unwrap()
+    };
+    let (claude2, codex2) = (add(BackendKind::Claude, "Claude2"), add(BackendKind::Codex, "Codex2"));
+    let check = |ids: &[&crate::backends::Account]| {
+        let mut input = project_input(&st.store.project(&t.project_id).unwrap());
+        input.default_worker_accounts = ids.iter().map(|a| a.id.clone()).collect();
+        st.store.update_project(&t.project_id, &input).unwrap();
+    };
+    let mut author = t.clone();
+    author.account_id = Some("somebody-else".into());
+    let web = || autopilot::web_reviewer_accounts(&st, &st.store.project(&t.project_id).unwrap(), &author, 1, &[]).unwrap()[0].id.clone();
+    let cloud = || autopilot::cloud_reviewer_accounts(&st, &st.store.project(&t.project_id).unwrap(), &author, 1, &[]).unwrap()[0].id.clone();
+    assert_eq!((web(), cloud()), (claude.id.clone(), codex.id.clone()));
+    check(&[&claude2, &codex2]);
+    assert_eq!((web(), cloud()), (claude2.id.clone(), codex2.id.clone()));
+    // Only Claude accounts are checked: that says nothing about which Codex account.
+    check(&[&claude2]);
+    assert_eq!((web(), cloud()), (claude2.id.clone(), codex.id.clone()));
+    // Without usage the next one takes it, also when it is unchecked.
+    weekly_left(&st, &claude2, 0.);
+    weekly_left(&st, &codex, 0.);
+    assert_eq!((web(), cloud()), (claude.id.clone(), codex2.id.clone()));
+}
+
+/// The six refusals of Jan 2 2027: a review that Claude refuses goes to another account next time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_refused_by_claude_goes_to_another_account() {
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    let folder = d.path().join("second");
+    fs::create_dir(&folder).unwrap();
+    let second = st.store.add_account(BackendKind::Claude, "Second", Some(&folder)).unwrap();
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    fs::write(d.path().join("refuse-accounts"), "default").unwrap();
+    let project = st.store.project(&t.project_id).unwrap();
+    let next = || autopilot::cloud_reviewer_accounts(&st, &project, &t, 1, &[]).unwrap().remove(0);
+    let first = next();
+    assert_ne!(first.id, second.id);
+    let e = autopilot::start_reviewer(&st, &st.sink(), &project, &t, &head, &first, &autopilot::Place::Cloud, None).await.unwrap_err();
+    assert!(format!("{e:#}").contains("error 403"), "{e:#}");
+    assert_eq!(next().id, second.id);
+    let (r, row) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    assert!(r.cloud && r.account_id.as_deref() == Some(&second.id) && r.status == "cloud_pending", "{row} {:?}", r.error);
+}

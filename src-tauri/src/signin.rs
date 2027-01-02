@@ -815,6 +815,8 @@ pub async fn save(st: &AppState, id: &str, name: &str) -> Result<Saved> {
         bail!("No new sign-in was confirmed");
     }
     let account_id = if a.existing {
+        // What Claude refused before may be right now.
+        crate::orchestration::web_refusal::clear(&st.store, &a.account.id)?;
         st.store.account(&a.account.id)?.id
     } else {
         let all = st.store.accounts()?;

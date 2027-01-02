@@ -21,7 +21,7 @@
 //! the message they answer, and the new session starts with a new number. Nor can it overwrite
 //! anything: nobody force-pushes, so the later push is refused until it has merged the earlier one.
 use super::{autopilot, claude_cloud, cloud, coordinator, note, web_turns, Sink};
-use crate::{backends::{Account, BackendKind}, github, state::AppState, store::{now_ms, Store, Thread}};
+use crate::{backends::{Account, BackendKind}, github, orchestration::web_refusal, state::AppState, store::{now_ms, Store, Thread}};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -662,8 +662,8 @@ async fn give_up(st: &Arc<AppState>, sink: &Sink, t: &Thread, why: &str) -> Resu
     Ok(())
 }
 
-/// Where a fresh session goes. The same account, unless it is out of usage or other sessions went
-/// silent there too: the cause isn't visible, and it may be the account.
+/// Where a fresh session goes. The same account, unless it is out of usage, Claude refuses it or other
+/// sessions went silent there too: the cause isn't visible, and it may be the account.
 fn next_account(st: &AppState, t: &Thread) -> Result<Option<Account>> {
     let own = t.account_id.as_deref().context("Missing Claude account")?;
     let troubled: bool = {
@@ -671,12 +671,15 @@ fn next_account(st: &AppState, t: &Thread) -> Result<Option<Account>> {
         init(&c)?;
         c.query_row("SELECT EXISTS(SELECT 1 FROM web_restarts WHERE account_id=?1 AND at>?2 AND outcome<>'unsent')", params![own, now_ms() - TROUBLED_MS], |r| r.get(0))?
     };
-    let spent = crate::chats::exhausted(st, own);
-    if troubled || crate::chats::nearly_out(st, own) {
+    let refused = web_refusal::held(&st.store, own);
+    let spent = refused || crate::chats::exhausted(st, own);
+    if troubled || refused || crate::chats::nearly_out(st, own) {
         // Critical work keeps the route it was given.
         if !crate::orchestration::dispatch::critical(&st.store, t)? {
-            let other = st.store.accounts()?.into_iter().find(|a| a.id != own && a.kind == BackendKind::Claude
-                && !crate::chats::nearly_out(st, &a.id) && allowed(st, t, a).is_ok());
+            let (project, all) = (st.store.project(&t.project_id)?, st.store.accounts()?);
+            let other = all.iter().filter(|a| a.id != own && a.kind == BackendKind::Claude
+                && !crate::chats::nearly_out(st, &a.id) && allowed(st, t, a).is_ok())
+                .min_by_key(|a| coordinator::set_aside(&project, &all, a)).cloned();
             if other.is_some() {
                 return Ok(other);
             }
@@ -705,7 +708,7 @@ pub(crate) async fn restart_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> 
     };
     ensure!(head.is_some() || pushed_at(&st.store, &t.id)?.is_none(),
         "The work thread {} had pushed is no longer on its branch, most likely because it was merged. A fresh session would start over. Use mark_worker_done if it was merged, or spawn_worker for what is left", t.number);
-    let account = next_account(st, t)?.context("Every Claude account that could take it is out of usage. Try again after the reset")?;
+    let account = next_account(st, t)?.context("Every Claude account that could take it is out of usage or refused by Claude. Try again after the reset")?;
     Box::pin(restart(st, sink, t, &account, head.as_deref().unwrap_or_default(), "The coordinator asked for a fresh session")).await
 }
 
@@ -718,7 +721,24 @@ pub(super) fn at_base(store: &Store, thread: &str, began: i64) -> Result<bool> {
 /// `account`. Until Claude is asked for one, any failure puts the old session back. After that the
 /// launch counts as made: it is never repeated blindly, and if it went through unnoticed, its
 /// check-ins and pushes still count.
+///
+/// An account that Claude refuses started nothing, so the next one gets its turn at once.
 async fn restart(st: &Arc<AppState>, sink: &Sink, t: &Thread, account: &Account, head: &str, why: &str) -> Result<()> {
+    let mut account = account.clone();
+    loop {
+        let Err(e) = restart_on(st, sink, t, &account, head, why).await else { return Ok(()) };
+        if !claude_cloud::note_refusal(st, sink, t, &account, &e).await {
+            return Err(e);
+        }
+        match next_account(st, t)? {
+            // Each refusal takes one out, so this ends.
+            Some(next) if next.id != account.id => account = next,
+            _ => return Err(e),
+        }
+    }
+}
+
+async fn restart_on(st: &Arc<AppState>, sink: &Sink, t: &Thread, account: &Account, head: &str, why: &str) -> Result<()> {
     github::enabled(st)?;
     let project = st.store.project(&t.project_id)?;
     // One new cloud session launches at a time (see `start_cloud_thread`).
@@ -749,6 +769,10 @@ async fn restart(st: &Arc<AppState>, sink: &Sink, t: &Thread, account: &Account,
         let brief = cloud::brief_from(&project, &fresh, &rules, Some(head))?;
         claude_cloud::launch(st, &project, &fresh, account, &format!("{brief}{missed}"), Some(turn)).await
     }.await;
+    if launched.as_ref().is_err_and(|e| e.is::<web_refusal::Refused>()) {
+        // Asked, and answered with a plain no: as good as never sent.
+        st.store.conn().execute("UPDATE threads SET cloud_phase='configured' WHERE id=?1 AND status='starting' AND session_id IS NULL", [&t.id])?;
+    }
     let outcome = settle(&st.store, &t.id, turn)?;
     let now = st.store.thread(&t.id)?;
     show(&now);

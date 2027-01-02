@@ -532,3 +532,100 @@ async fn both_status_branches_go_when_the_worker_is_done() {
     turn_ended(&f, 0, "finished");
     eventually("the second look", || !left()).await;
 }
+
+/// Another Claude account, with a folder of its own. The stand-in refuses those in "refuse-accounts"
+/// by the folder's name, and the first account as "default".
+fn second_account(f: &Fixture) -> crate::backends::Account {
+    let folder = f.0.path().join("second");
+    fs::create_dir(&folder).unwrap();
+    f.1.store.add_account(crate::backends::BackendKind::Claude, "Second", Some(&folder)).unwrap()
+}
+
+/// Hearthwood on Jan 2 2027: the account of the fresh session was refused with error 403. Nothing was
+/// started there, so the next account takes the work at once, and the refused one isn't tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_account_gives_way_to_the_next_one_at_once() {
+    let (f, _) = corrected().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    let (own, second) = (t.account_id.clone().unwrap(), second_account(&f));
+    after(&f, 50).await;
+    fs::write(root.join("refuse-accounts"), "default").unwrap();
+    after(&f, 50).await;
+    let now = st.store.thread(&t.id).unwrap();
+    assert_eq!((now.account_id.as_deref(), now.status.as_str(), lines(root, "launches")), (Some(second.id.as_str()), "cloud_pending", 3), "{:?}", st.store.items(&t.id, None).unwrap().iter().map(|i| &i.text).collect::<Vec<_>>());
+    assert_ne!(now.session_id, t.session_id);
+    let refusals = || notes(st, t, "Claude refuses to open web sessions on");
+    assert_eq!((refusals(), notes(st, t, "gave the work to a fresh session on Second")), (1, 1));
+    assert!(crate::orchestration::web_refusal::held(&st.store, &own) && !crate::orchestration::web_refusal::held(&st.store, &second.id));
+
+    // No route gives the refused account web work: a review, a worker, or one that names it.
+    let project = st.store.project(&t.project_id).unwrap();
+    let pick = |args: serde_json::Value| crate::orchestration::delegate_or_default(st, &project, &args, &mut json!({"task":{}})).unwrap().id;
+    assert_eq!(pick(json!({"title":"x","task":"y","backend":"claude","cloud":true})), second.id);
+    let name = st.store.account(&own).unwrap().name;
+    assert_eq!(pick(json!({"title":"x","task":"y","account":name,"cloud":true})), second.id);
+    let author = st.store.insert_thread(&t.project_id, "Codex", "task", "codex", "x", None, "edit_in_worktree", "user", "worker", true).unwrap();
+    let web = || autopilot::web_reviewer_accounts(st, &project, &author, 1, &[]).map(|a| a[0].id.clone());
+    assert_eq!(web().unwrap(), second.id);
+    // Its open sessions and work on this computer go on.
+    let old = st.store.insert_thread(&t.project_id, "Open", "task", "claude", &own, None, "edit_in_worktree", "user", "worker", true).unwrap();
+    st.store.conn().execute("UPDATE threads SET session_id='session_12345678' WHERE id=?1", [&old.id]).unwrap();
+    let launch = |id: Option<&str>| crate::orchestration::launch(&st.store, &st.settings(), &st.store.account(&own).unwrap(), Some(&t.project_id), id, None, None);
+    launch(Some(&old.id)).unwrap();
+    launch(None).unwrap();
+
+    // With every account refused, nothing is launched and the review isn't either.
+    crate::orchestration::web_refusal::record(&st.store, &second.id, 403).unwrap();
+    assert!(web().is_err());
+    crate::orchestration::web_refusal::clear(&st.store, &own).unwrap();
+    assert_eq!(web().unwrap(), own);
+}
+
+/// The only account is refused: the old session stays, and Claude isn't asked again each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_without_another_account_waits() {
+    let (f, _) = corrected().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    after(&f, 50).await;
+    fs::write(root.join("refuse-accounts"), "default").unwrap();
+    for _ in 0..3 {
+        after(&f, 50).await;
+    }
+    let now = st.store.thread(&t.id).unwrap();
+    assert_eq!((now.session_id, now.status.as_str(), lines(root, "launches")), (t.session_id.clone(), "cloud_pending", 2));
+    assert_eq!(notes(st, t, "Claude refuses to open web sessions on"), 1);
+    // The hold is over and Claude lets it in again.
+    fs::remove_file(root.join("refuse-accounts")).unwrap();
+    st.store.conn().execute("UPDATE web_refusals SET until=1", []).unwrap();
+    after(&f, 50).await;
+    assert_ne!(st.store.thread(&t.id).unwrap().session_id, t.session_id);
+    assert_eq!(st.store.conn().query_row("SELECT count(*) FROM web_refusals", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+/// A reviewer that Claude refuses is replaced in the same pass, and nobody is asked to step in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_reviewer_is_replaced_at_once() {
+    let f = started().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    second_account(&f);
+    let folder = root.join("third");
+    fs::create_dir(&folder).unwrap();
+    let third = st.store.add_account(crate::backends::BackendKind::Claude, "Third", Some(&folder)).unwrap();
+    for codex in st.store.accounts().unwrap().into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex) {
+        let now = crate::store::now_ms();
+        let out = json!({"account_id":codex.id,"provider":"codex","observed_at_ms":now,"weekly_remaining_pct":0.,"weekly_reset_at_ms":now + 86_400_000,"thread_id":null});
+        st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", rusqlite::params![codex.id, out.to_string()]).unwrap();
+    }
+    fs::write(root.join("refuse-accounts"), "second").unwrap();
+    // Only the worker's branch is on GitHub, not its reviewers'.
+    for dir in ["branches", "messages"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("branches").join(t.branch.as_deref().unwrap().replace('/', "+")), "c".repeat(40)).unwrap();
+    fs::write(root.join("messages").join("c".repeat(40)), claude_cloud::done_line(t, 0)).unwrap();
+    autopilot::advance(st, &f.2, &t.id).await;
+    let live: Vec<_> = reviewers(st, t).into_iter().filter(|r| r.status == "cloud_pending").collect();
+    assert_eq!(live.len(), 1, "{:?} {:?}", reviewers(st, t).iter().map(|r| (&r.status, &r.error)).collect::<Vec<_>>(), st.store.items(&t.id, None).unwrap().iter().map(|i| &i.text).collect::<Vec<_>>());
+    assert_eq!(live[0].account_id.as_deref(), Some(third.id.as_str()));
+    assert_eq!((notes(st, t, "could not start a reviewer"), notes(st, t, "Claude refuses to open web sessions on Second")), (0, 1));
+}

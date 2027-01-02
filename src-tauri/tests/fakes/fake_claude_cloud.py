@@ -249,6 +249,10 @@ elif '--cloud' in a:
     sid=f'session_{os.getpid():08d}'
     with open(root/'launches','a') as f: print(sid,file=f)
     with open(root/'briefs','a') as f: print(a[-1],file=f)
+    # As Claude Code prints it: cursor moves stand where the spaces were.
+    refused=root/'refuse-accounts'
+    if refused.exists() and os.environ.get('CLAUDE_CONFIG_DIR','default').split('/')[-1] in refused.read_text().split():
+        print('Error:Cloudsessioncreatefailed:Requestfailedwithstatuscode403', flush=True); sys.exit(1)
     if (root/'refuse-launch').exists(): sys.exit('Your organization does not allow cloud sessions')
     if (root/'pause').exists():
         import time

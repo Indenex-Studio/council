@@ -935,7 +935,8 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     projects::note(st, &sink, &t.id, "No model has confirmed subscription coverage for this kind of task, so Council started it on the account's default model.");
                 }
                 if let Some(from) = &rerouted {
-                    projects::note(st, &sink, &t.id, &format!("{from} is at or near its usage limit, so Council started this on {} instead.", account.name));
+                    let why = if args["account"].is_string() && crate::orchestration::web_refusal::held(&st.store, &st.store.accounts()?.iter().find(|a| a.id == *from || a.name.eq_ignore_ascii_case(from)).map(|a| a.id.clone()).unwrap_or_default()) { "gets no web sessions from Claude now" } else { "is at or near its usage limit" };
+                    projects::note(st, &sink, &t.id, &format!("{from} {why}, so Council started this on {} instead.", account.name));
                 }
                 if let Some(rest) = placement.strip_prefix("cloud: cloud first") {
                     let why = rest.trim().trim_start_matches('(').trim_end_matches(')');

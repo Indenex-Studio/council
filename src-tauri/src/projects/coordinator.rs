@@ -180,6 +180,13 @@ Holds: only the user sets lasting limits on launching, cloud, spending or mergin
     out
 }
 
+/// The user checked other accounts of this provider as the project's worker accounts, and not this
+/// one. It works for the project only when none of those can.
+pub(crate) fn set_aside(project: &Project, accounts: &[Account], a: &Account) -> bool {
+    let checked = |id: &str| project.default_worker_accounts.iter().any(|d| d == id);
+    !checked(&a.id) && accounts.iter().any(|o| o.kind == a.kind && checked(&o.id))
+}
+
 /// The account for a new worker: the one named, else the project's default for that backend, else
 /// any account of that backend that isn't at its usage limit.
 pub fn pick_account(st: &AppState, project: &Project, backend: &str, named: Option<&str>) -> Result<Account> {

@@ -1086,6 +1086,9 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread) -> R
         // adapter verifies it again immediately before provider dispatch.
         crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
         let result = claude_cloud::create(&st, &project, thread, &account, &brief).await;
+        if let Err(e) = &result {
+            claude_cloud::note_refusal(&st, &sink, thread, &account, e).await;
+        }
         // Nothing was asked of Claude yet and the cause can pass: `run_cloud_launch` decides.
         if result.as_ref().is_err_and(|e| autopilot::may_pass(e) || pause::caused(e) || crate::account_gate::caused(e)) && st.store.cloud_unsent(&thread.id)? {
             result?;
