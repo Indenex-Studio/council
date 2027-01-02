@@ -24,14 +24,15 @@ because nothing but running workers was ever looked at, and the long chat had lo
   is on that, a hold needs the user's own words. Any other reason to wait is taken as given, but judged again soon. What is
   missing or untrue comes back.
 - **Holds stay.** The page shows the words that put an item on hold, older messages that may be about an open item, `hold_pr`, and who
-  stopped a worker. A check can't continue a worker that the user stopped.
+  stopped a worker. What the user stopped goes on only
+  when they say so: a check can't continue, close or replace it, nor start the same card or title again.
 - **Skipped without a model** when nothing changed and all work moves. A reason given in words is judged
   again after three hours, or after 30 minutes when there is room for a worker.
 - **One coordinator, two sessions.** The chat starts no worker while the check starts one, and the other way round. What it did reaches the chat
   before the chat's next tool call, without waking it, and until then the chat can't start a worker. A check whose account runs out
   after it did something ends there: the next one starts from a new page.
 - **It can't fail silently.** After three checks that leave an item open, Council tells the user itself. It also
-  does when nobody has been on an item for a day, whatever reasons the coordinator gave. `watch`, which is
+  does when nobody has been on an item for a day, whatever reasons the coordinator gave, at most once a day for each project. `watch`, which is
   apart from the heartbeat, does so when checks that are due don't get done. Neither needs a model.
 - **Cost.** It runs on the coordinator's account, or another with usage left, with Sonnet on Claude. `round_runs` has the
   tokens and the result of every check.

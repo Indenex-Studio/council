@@ -197,3 +197,88 @@ async fn pause_during_a_check() {
     let all = w.st.store.threads(Some(&w.p.id)).unwrap();
     assert!(all.len() == before || all.iter().all(|t| t.id == w.web.id || t.kind != "worker" || t.status == "queued"));
 }
+
+fn awake(w: &World) { live(&w.st, &w.p.id, |l| l.since = now_ms() - 2 * HOUR); }
+
+/// Neither as its replacement nor under another name, until the user says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_the_user_stopped_isnt_started_anew() {
+    let w = world().await;
+    w.part("Phase 1", None, "");
+    let t = w.st.store.create_thread(&w.p.id, "Fog", "Fog", "claude", w.web.account_id.as_deref().unwrap(), None, "edit_in_worktree", "coordinator").unwrap();
+    w.st.store.conn().execute("UPDATE threads SET status='stopped', session_id='s', issue=9, branch='council/fog', started_at=?2, updated_at=?2 WHERE id=?1", params![t.id, now_ms() - 20 * MINUTE]).unwrap();
+    w.st.store.add_item(&w.seat.id, "user", "You", "please do the fog now", None, None, None).unwrap();
+    w.st.store.conn().execute("UPDATE thread_items SET created_at=created_at-5000 WHERE thread_id=?1", [&w.seat.id]).unwrap();
+    stopping(&w.st.store, &t.id, "user");
+    let key = format!("T{}", t.number);
+    w.open().await;
+    let task = |title: &str, more: Value| {
+        let mut v = json!({"title": title, "task": "Do the thing", "visual": false, "backend": "claude", "cloud": true, "files": ["x"]});
+        for (k, x) in more.as_object().unwrap() { v[k] = x.clone(); }
+        v
+    };
+    let before = w.st.store.threads(Some(&w.p.id)).unwrap().len();
+    for args in [task(&format!("Mist (replaces {key})"), json!({})), task("fog", json!({})), task("Mist", json!({"issue": 9})), task("Mist", json!({"start_from_branch": "council/fog"})),
+        // They wrote that before they stopped it.
+        task("Fog", json!({"user_words": ["please do the fog now"]}))] {
+        let said = w.tool("spawn_worker", args).await.unwrap_err().to_string();
+        assert!(said.contains("themself"), "{said}");
+    }
+    assert!(w.tool("mark_worker_done", json!({"id": key, "not_needed": true, "reason": "x"})).await.is_err(), "closing it would hide the stop");
+    assert_eq!(w.st.store.threads(Some(&w.p.id)).unwrap().len(), before);
+
+    // It is theirs, so it isn't asked about all day, and they aren't told that nobody is on it.
+    w.settle(json!({"items": [key], "outcome": "waiting", "note": "They stopped it"})).await;
+    w.earlier(20 * 60);
+    assert!(!w.due().await.contains(&key));
+    w.earlier(3 * 24 * 60);
+    awake(&w);
+    idle(&w.st, &w.sink, &w.p, &w.seat, &w.look().await).unwrap();
+    assert!(!w.st.store.items(&w.seat.id, None).unwrap().iter().any(|i| i.text.contains("Nobody has worked") && i.text.contains(&format!("{key} "))));
+
+    let it = w.st.store.add_item(&w.seat.id, "user", "You", "ok go on with the fog, but softer", None, None, None).unwrap();
+    w.st.store.conn().execute("UPDATE thread_items SET created_at=created_at+5000 WHERE id=?1", [&it.id]).unwrap();
+    w.tool("spawn_worker", task(&format!("Fog (replaces {key})"), json!({"user_words": ["go on with the fog, but softer"]}))).await.unwrap();
+}
+
+/// One notice a day for a project, and in time every item is named.
+#[tokio::test(flavor = "multi_thread")]
+async fn standstill_is_told_once_a_day_and_names_everything() {
+    let w = world().await;
+    let phase = w.part("Phase 1", None, "");
+    let ids: Vec<String> = (1..=12).map(|n| w.part(&format!("1.{n} Thing{n}x"), Some(&phase), "")).collect();
+    let due = w.open().await;
+    for id in &ids { w.settle(json!({"items": [key_of(id)], "outcome": "waiting", "note": "Not now"})).await; }
+    w.end(&due, Ok(Used::default())).await;
+    for (n, id) in ids.iter().enumerate() { w.st.store.conn().execute("UPDATE round_items SET first_at=?2 WHERE item=?1", params![key_of(id), now_ms() - 24 * HOUR + n as i64 * 10 * MINUTE]).unwrap(); }
+    let pass = |minutes: i64| { w.st.store.conn().execute("UPDATE round_items SET first_at=first_at-?1, told=max(0,told-?1)", [minutes * MINUTE]).unwrap(); };
+    for _ in 0..12 {
+        awake(&w);
+        idle(&w.st, &w.sink, &w.p, &w.seat, &w.look().await).unwrap();
+        pass(10);
+    }
+    assert_eq!(w.said("Nobody has worked on this"), 1);
+    for _ in 0..2 {
+        pass(25 * 60);
+        awake(&w);
+        idle(&w.st, &w.sink, &w.p, &w.seat, &w.look().await).unwrap();
+    }
+    assert_eq!(w.said("Nobody has worked on this"), 3);
+    for n in 1..=12 { assert!(w.said(&format!("Thing{n}x\" (")) > 0, "{n}"); }
+}
+
+/// The page cuts long messages off, and takes what it shows back as a quote.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_hold_can_be_given_again() {
+    let w = world().await;
+    let key = key_of(&w.part("Phase 1", None, ""));
+    let long = format!("leave the fog to me {}", (0..120).map(|n| format!("word{n}")).collect::<Vec<_>>().join(" "));
+    let it = w.st.store.add_item(&w.seat.id, "user", "You", &long, None, None, None).unwrap();
+    w.st.store.conn().execute("UPDATE thread_items SET created_at=?2 WHERE id=?1", params![it.id, now_ms() - 60 * HOUR]).unwrap();
+    w.open().await;
+    for words in [long.clone(), clip(&long, 400)] {
+        let said = w.settle(json!({"items": [key], "outcome": "waiting", "user_words": words, "note": "hold"})).await;
+        assert!(!said.contains("NOT accepted"), "{said}");
+        assert_eq!(answers(&w.st.store, &w.p.id).unwrap()[&key].words, long, "kept whole");
+    }
+}

@@ -538,6 +538,12 @@ pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Opti
     review::branch_head(st, repo, branch).await
 }
 
+/// How large GitHub says the repository is, in bytes.
+pub async fn repo_size(st: &AppState, repo: &str) -> Result<u64> {
+    let v: Value = serde_json::from_str(&gh(st, &a(&["api", &format!("repos/{repo}"), "--method", "GET"])).await?)?;
+    Ok(v["size"].as_u64().context("GitHub gave no repository size")? * 1000)
+}
+
 // ---- Read-only views for the coordinator and workers (PRs, checks, Actions runs and logs, releases) ----
 
 /// A value passed to gh as an argument, not a flag.

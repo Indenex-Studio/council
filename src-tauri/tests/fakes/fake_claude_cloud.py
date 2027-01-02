@@ -52,7 +52,9 @@ configured, canonical = (root/'transfer').read_text().split() if transferred els
 owner = canonical.split('/')[0]
 # "visibility" holds what GitHub calls the repository, if it isn't private.
 visibility = (root/'visibility').read_text() if (root/'visibility').exists() else 'private'
-repo = dict(id=123, full_name=canonical, owner=dict(login=owner), private=visibility!='public', visibility=visibility)
+# "size" holds the repository's size on GitHub, in KB.
+size = int((root/'size').read_text()) if (root/'size').exists() else 1
+repo = dict(id=123, size=size, full_name=canonical, owner=dict(login=owner), private=visibility!='public', visibility=visibility)
 url = f'https://github.com/{canonical}/pull/7'
 # "uses-cleared": the repository merges by the `cleared` label. "labels" holds the pull request's.
 labels = lambda: [dict(name=l) for l in (root/'labels').read_text().split()] if (root/'labels').exists() else []
@@ -78,7 +80,11 @@ elif a[:2]==['repo','clone'] and (root/'slow-clones').exists() and int((root/'sl
     (pathlib.Path(a[3])/'partial').write_text('x')
     sys.exit('gh took too long')
 elif a[:2]==['repo','clone']:
-    git('clone','-q',str(root/'repo'),a[3])
+    assert a[4]=='--'
+    if (root/'no-filter').exists() and '--sparse' in a: sys.exit('error: unknown option `filter')
+    origin = (root/'repo').as_uri()
+    git('-C',str(root/'repo'),'config','uploadpack.allowFilter','true')
+    git('clone','-q',*a[5:],origin,a[3])
     git('-C',a[3],'remote','set-url','origin','https://github.com/org/demo.git')
     # "main-moves": during this many downloads, something is merged to main.
     moves = int((root/'main-moves').read_text()) if (root/'main-moves').exists() else 0
@@ -242,8 +248,21 @@ elif '--cloud' in a and '-p' in a:
     with (root/'followups').open('a') as log: print(a[a.index('-p')+1], file=log)
     print('{"ok":true,"session_id":"'+a[-1]+'"}')
 elif '--cloud' in a:
+    light = subprocess.run(['git','config','--bool','core.sparseCheckout'],capture_output=True,text=True).stdout.strip()=='true'
+    with open(root/'checkouts-asked','a') as f: print('light' if light else 'whole',file=f)
+    # "refuse-light": what Claude prints when it turns down a checkout that lacks files. May be nothing.
+    if light and (root/'refuse-light').exists():
+        # "made-anyway": there is a session all the same.
+        if (root/'made-anyway').exists():
+            with open(root/'launches','a') as f: print('session_unnamed1',file=f)
+        print((root/'refuse-light').read_text(), end='', flush=True)
+        sys.exit(int((root/'refuse-exit').read_text()) if (root/'refuse-exit').exists() else 1)
     assert git('status','--porcelain')=='' and 'Council requires org/demo' in a[-1]
     assert 'private-file' not in os.listdir()
+    # The files of the launcher checkout, and how many of the repository's it didn't download.
+    here = git('ls-files','-t').splitlines()
+    missing = git('rev-list','--objects','--missing=print','HEAD').splitlines()
+    (root/'checkout').write_text(json.dumps(dict(files=[l[2:] for l in here if l[0]=='H'], missing=sum(l[0]=='?' for l in missing))))
     with open(root/'launch-paths','a') as f: print(os.getcwd(),file=f)
     # Pad the PID: a short one (after PID wraparound) would make an ID too short for valid_id.
     sid=f'session_{os.getpid():08d}'
