@@ -304,11 +304,7 @@ fn a_backup_that_reads_only_what_changed_is_as_complete() {
         let mut kept = HashSet::new();
         write(&s, &mut scan, &mut items, "desk", &d, &mut kept).unwrap();
         items.save(&notes).unwrap();
-        for f in sorted(&d.join("db/items")).unwrap() {
-            if !kept.contains(f.strip_prefix(&d).unwrap()) {
-                fs::remove_file(f).unwrap();
-            }
-        }
+        super::super::prune(&d, &d, &kept).unwrap();
         assert_eq!(copies(t.path(), &d, &mut n), dump(&s.conn()));
     };
     let sql = |q: &str| { s.conn().execute_batch(q).unwrap(); };
@@ -334,6 +330,34 @@ fn a_backup_that_reads_only_what_changed_is_as_complete() {
     // A change that no stamp tells of: the number of entries gives it away.
     sql("DROP TRIGGER item_blocks_delete; DELETE FROM thread_items WHERE id='i3000'");
     backup(&[]);
+}
+
+thread_local! {
+    /// Done once by the next backup of this thread, when it has read ahead and is about to hold the database.
+    pub(super) static BEFORE_THE_HOLD: std::cell::RefCell<Option<fn(&Store)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A block that was read ahead and then lost its rows, or some of its parts, leaves no file behind: a
+/// restore reads every file there is.
+#[test]
+fn a_block_that_shrinks_during_the_backup_leaves_no_file() {
+    let t = tempfile::tempdir().unwrap();
+    let s = filled(&t.path().join("live.db"), 2, 2500);
+    s.conn().execute("INSERT INTO thread_items(rowid,id,thread_id,kind,text,created_at) VALUES(9000,'huge','t1','tool',?1,5)", ["x".repeat(PART + 10)]).unwrap();
+    let d = t.path().join("backup");
+    fs::create_dir_all(&d).unwrap();
+    let mut items = Items::default();
+    BEFORE_THE_HOLD.set(Some(|s| s.conn().execute_batch(
+        "DELETE FROM thread_items WHERE rowid>=2000 AND rowid<4000; UPDATE thread_items SET text='small' WHERE id='huge'").unwrap()));
+    let mut n = 0;
+    for _ in 0..2 {
+        let mut kept = HashSet::new();
+        let done = write(&s, &mut LogScan::default(), &mut items, "desk", &d, &mut kept).unwrap();
+        assert!(!kept.contains(Path::new("db/items/0000001.000")) && !kept.contains(Path::new("db/items/0000004.001")), "{kept:?}");
+        super::super::prune(&d, &d, &kept).unwrap();
+        assert_eq!(done.bytes, kept.iter().map(|f| fs::metadata(d.join(f)).unwrap().len()).sum::<u64>());
+        assert_eq!(copies(t.path(), &d, &mut n), dump(&s.conn()));
+    }
 }
 
 /// Council goes on while a backup is made, and what the backup shows is still one moment.
