@@ -654,7 +654,7 @@ export interface ThreadView {
 }
 
 /** A finished worker's folder on this computer. `keep`: why it stays; null when it can go. */
-export interface WorktreeRow { id: string; number: number; title: string; project: string; bytes: number; keep: { key: string; why: string } | null }
+export interface WorktreeRow { id: string; number: number; title: string; project: string; done: boolean; bytes: number; keep: { key: string; why: string } | null }
 export interface WorktreeSurvey {
   phase: "" | "looking" | "looked" | "removing" | "removed";
   done: number;

@@ -1102,7 +1102,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let t = worker_of(st, g, s(args, "id")?)?;
             // Local workers only: a cloud worker's changes aren't in a worktree here.
             let delivery = projects::delivery_of(&t);
-            if !args["force"].as_bool().unwrap_or(false) && !t.cloud && t.branch.is_some() {
+            if !args["force"].as_bool().unwrap_or(false) && !t.cloud && t.branch.is_some()
+                // Council removes only folders without such changes.
+                && projects::worktree_cleanup::removed(&st, &t)?.is_none() {
                 // Checked on its own, so a failure elsewhere in `delivery_of` (counting commits
                 // against a deleted base, say) can't pass for a clean worktree.
                 let dirty = t.worktree_path.as_deref()

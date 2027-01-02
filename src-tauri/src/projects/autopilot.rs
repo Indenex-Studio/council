@@ -2424,7 +2424,9 @@ const RECONNECT_SENDS: usize = 3;
 pub(crate) fn continues_after_drop(st: &AppState, t: &Thread) -> bool {
     enabled(st) && !t.cloud && t.kind == "worker" && t.status == "failed" && t.session_id.is_some()
         && !crate::orchestration::review_host::assigned(t)
-        && t.worktree_path.as_deref().is_none_or(|w| crate::devices::split(w).is_some() || Path::new(w).exists())
+        && (t.worktree_path.as_deref().is_none_or(|w| crate::devices::split(w).is_some() || Path::new(w).exists())
+            // Its next start makes the folder again.
+            || matches!(super::worktree_cleanup::removed(st, t), Ok(Some(_))))
         && enabled_since(st).is_ok_and(|since| t.started_at.is_none_or(|at| at >= since))
         && !crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
 }

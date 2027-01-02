@@ -1156,7 +1156,10 @@ pub async fn current_head(st: &AppState, t: &Thread) -> Result<String> {
         let project = st.store.project(&t.project_id)?;
         return cloud::remote_head(st, &project, t).await?.context("The worker's branch isn't on GitHub yet");
     }
-    publication::local_head(t)
+    match worktree_cleanup::head_without_folder(st, t)? {
+        Some(head) => Ok(head),
+        None => publication::local_head(t),
+    }
 }
 
 pub(crate) fn note(st: &AppState, sink: &Sink, thread_id: &str, text: &str) {
@@ -2099,7 +2102,7 @@ pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, kno
     let metadata = limit.unwrap_or(0) == 0;
     let (delivery, git_error) = if metadata {
         match worktree_cleanup::removed(st, &thread).and_then(|gone| match gone {
-            // Everything it had was merged.
+            // It held nothing that the project doesn't have.
             Some(_) => Ok(Some(git::Delivery { pushed: true, ..Default::default() })),
             None => checked_delivery(&thread),
         }) {
@@ -2139,7 +2142,7 @@ pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {
         bail!("This is a cloud worker: its changes are on its branch on GitHub");
     }
     if worktree_cleanup::removed(st, &t)?.is_some() {
-        bail!("Council removed this worker's folder once its work was merged. Its commits are on branch {}", t.branch.as_deref().unwrap_or_default());
+        bail!("Council removed this worker's folder, which held no work of its own any more. Its commits are on branch {}", t.branch.as_deref().unwrap_or_default());
     }
     match (&t.worktree_path, &t.base, &t.branch) {
         (Some(wt), Some(base), Some(_)) => git::changes(Path::new(wt), base),
