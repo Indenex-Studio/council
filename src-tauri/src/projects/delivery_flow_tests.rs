@@ -1157,8 +1157,11 @@ async fn takes_in_main(r: &Rig, id: &str) -> String {
     git::git(&repo, &[&who[..], &["commit", "--allow-empty", "-qm", "main moves"]].concat()).unwrap();
     let wt = PathBuf::from(thread(r, id).worktree_path.unwrap());
     git::git(&wt, &[&who[..], &["merge", "-q", "--no-ff", "--no-edit", "main"]].concat()).unwrap();
-    tool(r, "ready_for_review", json!({"id": id})).await.unwrap();
-    head(r, id)
+    // Council may look before that is handed in, and then asks the worker, which commits nothing ("[steady]").
+    beats(r, 2).await;
+    let new = head(r, id);
+    delivery::mark_ready(&r.st().store, &thread(r, id), &new, "the test").unwrap();
+    new
 }
 
 /// The `n`th correction is over and committed nothing ("[steady]"): Council has finished sending it, its turn has

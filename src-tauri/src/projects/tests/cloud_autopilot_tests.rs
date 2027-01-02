@@ -1983,7 +1983,7 @@ async fn a_message_held_by_a_pause_keeps_the_pass_from_counting() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_base_only_correction_survives_github_going_away() {
     use std::os::unix::fs::PermissionsExt;
-    // Council's first and last look that succeeds, and what an exit left.
+    // Council's first and last look that succeeds before GitHub is back for good, and what an exit left.
     for (from, to, cut) in [(1, 1, None), (1, 0, Some(Some("base: "))), (3, 99, None), (3, 99, Some(None))] {
         let case = format!("looks {from} to {to}, cut off: {cut:?}");
         let l = lost_review(false).await;
@@ -1995,7 +1995,7 @@ async fn a_base_only_correction_survives_github_going_away() {
         fs::write(&gh, format!(r#"#!/bin/sh
 dir=$(dirname "$0")
 case "$2" in
-  */commits/{head}) echo x >> "$dir/looks"; n=$(wc -l < "$dir/looks"); [ "$n" -ge {from} ] && [ "$n" -le {to} ] || {{ echo 'error connecting to api.github.com' >&2; exit 1; }}; echo "{first} {main}" ;;
+  */commits/{head}) echo x >> "$dir/looks"; n=$(wc -l < "$dir/looks"); [ "$n" -ge 8 ] || {{ [ "$n" -ge {from} ] && [ "$n" -le {to} ]; }} || {{ echo 'error connecting to api.github.com' >&2; exit 1; }}; echo "{first} {main}" ;;
   */compare/*...{main}) echo 0 ;;
   *) exec "$dir/fake" "$@" ;;
 esac

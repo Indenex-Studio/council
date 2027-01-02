@@ -29,7 +29,7 @@ turn with `COUNCIL_READY: <its commit>`, unless its task has one of these marker
 * `[checkpoint]`: the first turn only commits a checkpoint. Asked whether it is finished, it
   commits the rest and hands that in.
 * `[question]`: it never hands anything in.
-* `[steady]`: a correction commits nothing new.
+* `[steady]`: a correction commits nothing new, nor does being asked to hand the work in.
 
 A worker's task can name files as `writes:a,b`; each turn then adds a line to every one of them.
 CONTROL_DIR/pace holds the seconds that the work on one file takes.
@@ -168,6 +168,8 @@ while True:
         os._exit(3)
     elif "without handing the work in" in text and "[question]" in task:
         result = "Which colour should it be?"
+    elif "without handing the work in" in text and os.path.exists(steady):
+        result = "Finished."
     elif "without handing the work in" in text:
         commit(f"the rest (turn {turn})")
         result = "Finished."
