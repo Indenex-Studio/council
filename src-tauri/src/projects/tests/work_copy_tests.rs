@@ -146,5 +146,27 @@ async fn a_repository_made_public_gets_no_more_copies() {
     h.commit("more");
     h.pass().await;
     assert_eq!(h.refs(), copied);
+    assert_eq!(h.said("If it contains a password or key, replace that"), 1);
     assert_eq!((h.said(&format!("git push origin --delete {}", copied[0].0)), h.said("This worker's commits are only")), (1, 0));
+}
+
+/// Looking costs several Git calls, so a commit that stays here isn't looked at in every pass.
+#[tokio::test]
+async fn a_base_that_is_pushed_later_is_noticed() {
+    let h = fixture();
+    let repo = h.d.path().join("repo");
+    git::git(&repo, &["commit", "--allow-empty", "-qm", "private"]).unwrap();
+    git::git(&h.wt, &["merge", "-q", "--no-edit", "main"]).unwrap();
+    h.pass().await;
+    assert_eq!((h.refs().len(), h.said("aren't on GitHub")), (0, 1));
+    git::git(&h.wt, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
+    work_copy::run(&h.st, &h.sink).await;
+    assert!(h.refs().is_empty(), "looked again at once");
+    h.st.claude_polls.lock().unwrap().values_mut().for_each(|at| *at -= 10 * 60_000);
+    work_copy::run(&h.st, &h.sink).await;
+    assert_eq!(h.refs().len(), 1);
+    // A new commit doesn't wait.
+    let newer = h.commit("more");
+    work_copy::run(&h.st, &h.sink).await;
+    assert_eq!(h.refs()[0].1, newer);
 }

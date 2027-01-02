@@ -189,7 +189,7 @@ Find boards).
   holds stays as it is, and when a worker goes while another one works on the same issue, its claim passes to that one.
 * **Copies of unapproved work**: a local worker's commits stay on this computer until their review or pull request needs
   them, which can be days when they wait for your answer. So Council copies them to the project's GitHub repository within a
-  minute or so. The worker's thread links the copy. It is not a branch: GitHub doesn't list it, no workflow runs for it, and nothing
+  few minutes. The worker's thread links the copy. It is not a branch: GitHub doesn't list it, no workflow runs for it, and nothing
   reviews or merges it. Council does this only while the repository is private, with "Ask me before the coordinator
   changes anything on GitHub" off, and never for work that starts from commits you haven't pushed yourself. It never deletes
   a copy, so before you make such a repository public, look at `git ls-remote origin 'refs/council/*'`. Not copied:

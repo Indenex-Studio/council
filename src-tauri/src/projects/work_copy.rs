@@ -24,8 +24,10 @@ use std::sync::Arc;
 const COPIED: &str = "work-copy";
 /// Why there is no copy was said, once for each reason.
 const WHY_NOT: &str = "no-work-copy:";
-/// Copies made in one heartbeat pass (every 30 seconds).
+/// Workers looked at in one heartbeat pass (every 30 seconds). A look takes Git about half a second.
 const PER_PASS: usize = 5;
+/// A commit that isn't copied is looked at again after this: its base may have been pushed since.
+const LOOK_AGAIN_MS: i64 = 10 * 60_000;
 
 fn allowed(st: &AppState) -> bool {
     let s = st.settings();
@@ -117,11 +119,28 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     if !allowed(st) {
         return;
     }
-    let mut made = 0;
+    let mut looks = 0;
     for t in st.store.threads(None).unwrap_or_default() {
         if !covers(st, &t) {
             continue;
         }
+        // One cheap question for each worker. Most have nothing new.
+        let now = {
+            let wt = t.worktree_path.clone().unwrap_or_default();
+            tokio::task::spawn_blocking(move || git::git(Path::new(&wt), &["rev-parse", "--verify", "HEAD"])).await
+        };
+        let Ok(Ok(now)) = now else { continue };
+        let now = now.trim();
+        if autopilot::completed_at(st, &t.id, now, COPIED).is_some()
+            || !super::clear_sweep::due_every(st, format!("copy-look:{}:{now}", t.id), LOOK_AGAIN_MS) {
+            continue;
+        }
+        if looks == PER_PASS {
+            // Not looked at after all: first in line in the next pass.
+            st.claude_polls.lock().unwrap_or_else(|p| p.into_inner()).remove(&format!("copy-look:{}:{now}", t.id));
+            return;
+        }
+        looks += 1;
         let looked = {
             let t = t.clone();
             tokio::task::spawn_blocking(move || work(&t)).await
@@ -132,7 +151,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
                 explain(st, sink, &t, "base", &format!("it seems to contain commits from your own `{}` that aren't on GitHub, and a copy would publish those too. Once those are pushed, Council makes the copy", t.base.as_deref().unwrap_or_default()));
                 continue;
             }
-            // A checkout that can't be read now (a rebase, say) is looked at again in the next pass.
+            // Also a checkout that can't be read now, in a rebase, say: its next commit is looked at again.
             _ => continue,
         };
         let last = latest(st, &t.id).ok().flatten();
@@ -157,10 +176,6 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
                 }
             }
         }
-        made += 1;
-        if made == PER_PASS {
-            return;
-        }
     }
 }
 
@@ -175,7 +190,7 @@ fn explain(st: &AppState, sink: &Sink, t: &Thread, key: &str, why: &str) {
     autopilot::record(st, &t.id, "", &step);
     let text = match last {
         None => format!("This worker's commits are only on this computer. Council couldn't keep a copy on GitHub: {why}."),
-        Some((sha, place)) if key == "public" => format!("Council stopped copying this worker's work to GitHub: {why} any more. Its earlier copy is still there, so others may be able to see that unapproved work: commit {sha} at `{place}`. To remove it: `git push origin --delete {place}`. Newer commits are only on this computer."),
+        Some((sha, place)) if key == "public" => format!("Council stopped copying this worker's work to GitHub: {why} any more. Its earlier copy is still there, so others may be able to see that unapproved work: commit {sha} at `{place}`. `git push origin --delete {place}` takes it off the repository, but GitHub may keep showing the commit to anyone who has its address. If it contains a password or key, replace that. Newer commits are only on this computer."),
         Some((sha, _)) => format!("This worker's commits after {} are only on this computer. Council couldn't add them to the copy on GitHub: {why}.", &sha[..8.min(sha.len())]),
     };
     super::note(st, sink, &t.id, &text);
