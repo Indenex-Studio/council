@@ -99,6 +99,7 @@ impl Store {
         crate::projects::leads::init(&conn)?;
         crate::projects::looks::init(&conn)?;
         crate::projects::pause::init(&conn)?;
+        crate::projects::rounds::init(&conn)?;
         crate::projects::worktree_cleanup::init(&conn)?;
         coordinator_notes::init(&conn)?;
         blocks::init(&conn)?;

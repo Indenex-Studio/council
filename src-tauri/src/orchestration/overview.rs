@@ -249,6 +249,13 @@ fn memory_used(load: &Value) -> Option<f64> {
     (total > 0.).then(|| (total - free) * 100. / total)
 }
 
+/// The accounts as they are now, with how many of `threads` run on each.
+pub(crate) fn accounts_now(st: &AppState, threads: &[Thread]) -> Result<Vec<Account>> {
+    let now = now_ms();
+    let workers: Vec<(&Thread, Now)> = threads.iter().filter(|t| t.kind == "worker" && t.status != "done").map(|t| (t, now_of(st, t, now))).collect();
+    accounts(st, &workers)
+}
+
 fn accounts(st: &AppState, workers: &[(&Thread, Now)]) -> Result<Vec<Account>> {
     let limits = crate::chats::limits(st);
     let confirmed = confirmed_models(st)?;

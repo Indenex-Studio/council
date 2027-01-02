@@ -70,6 +70,8 @@ pub struct AppState {
     pub(crate) worktree_survey: Mutex<crate::projects::worktree_cleanup::Survey>,
     /// See `projects::stall`.
     pub(crate) stalls: crate::projects::stall::Watches,
+    /// See `projects::rounds`.
+    pub(crate) rounds: crate::projects::rounds::Rounds,
     /// Held while one new cloud worker is launched, which downloads from GitHub first and can take
     /// minutes. Never waited for with `queue_lock` held, so a slow launch holds up no other start.
     pub(crate) cloud_start: Arc<tokio::sync::Mutex<()>>,
@@ -135,6 +137,7 @@ impl AppState {
             queue_lock: Default::default(),
             worktree_survey: Default::default(),
             stalls: Default::default(),
+            rounds: Default::default(),
             cloud_start: Default::default(),
             cloud_waits: Default::default(),
             recovery_after: Default::default(),
