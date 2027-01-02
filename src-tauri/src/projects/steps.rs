@@ -5,6 +5,7 @@
 //! halfway is no answer: it may be between asking a provider for something and writing that down.
 //! So after its limit a step goes on by itself, and the pass goes on without it.
 use super::{AppState, Boxed, Sink};
+use crate::repeats;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,9 +45,16 @@ pub(super) async fn run<T: Send + 'static>(
         work.await
     });
     match tokio::time::timeout(limit, task).await {
-        Ok(done) => done.inspect_err(|e| eprintln!("council: background step {name} failed: {e}")).ok(),
+        Ok(Ok(done)) => {
+            repeats::over("step", &name);
+            Some(done)
+        }
+        Ok(Err(e)) => {
+            repeats::note("step", &name, &e.to_string(), format!("background step {name} failed: {e}"));
+            None
+        }
         Err(_) => {
-            eprintln!("council: background step {name} takes over {} s; the rest goes on without it", limit.as_secs());
+            repeats::note("step", &name, "takes long", format!("background step {name} takes over {} s; the rest goes on without it", limit.as_secs()));
             None
         }
     }

@@ -162,10 +162,9 @@ pub(crate) fn nearly_exhausted(store: &Store, account: &str) -> bool {
 }
 
 fn window_at_most(store: &Store, account: &str, left: f64) -> bool {
-    window_left(store, account, left).unwrap_or_else(|e| {
-        eprintln!("council: couldn't read the stored usage of account {account}: {e:#}");
-        false
-    })
+    let out = window_left(store, account, left);
+    crate::repeats::check("usage", account, &out, || format!("couldn't read the stored usage of account {account}"));
+    out.unwrap_or(false)
 }
 
 fn window_left(store: &Store, account: &str, left: f64) -> Result<bool> {

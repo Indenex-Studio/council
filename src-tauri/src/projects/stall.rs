@@ -17,6 +17,7 @@
 use super::{autopilot, cloud, cloud_capacity, coordinator, net, note, seat_move, status, steps, web_watch, Sink};
 use crate::optimization::{admission, notices};
 use crate::orchestration::{overview, review_host};
+use crate::repeats;
 use crate::state::AppState;
 use crate::store::{Project, Store, Thread};
 use anyhow::Result;
@@ -95,16 +96,12 @@ pub(super) async fn check(st: &Arc<AppState>, sink: &Sink, now: i64) {
             w.seen = now;
         }
         if let Some(c) = &seat {
-            if let Err(e) = news(st, sink, c, now) {
-                eprintln!("council: couldn't check whether the coordinator of project {} is stuck: {e:#}", p.id);
-            }
+            repeats::check("stall-news", &p.id, &news(st, sink, c, now), || format!("couldn't check whether the coordinator of project {} is stuck", p.id));
         }
-        if let Err(e) = queue(st, sink, &p.id, seat.as_ref(), now).await {
-            eprintln!("council: couldn't check whether the queue of project {} is stuck: {e:#}", p.id);
-        }
-        if let Err(e) = lost(st, sink, &p, now).await {
-            eprintln!("council: couldn't look for lost Codex work of project {}: {e:#}", p.id);
-        }
+        let looked = queue(st, sink, &p.id, seat.as_ref(), now).await;
+        repeats::check("stall-queue", &p.id, &looked, || format!("couldn't check whether the queue of project {} is stuck", p.id));
+        let looked = lost(st, sink, &p, now).await;
+        repeats::check("stall-lost", &p.id, &looked, || format!("couldn't look for lost Codex work of project {}", p.id));
     }
 }
 

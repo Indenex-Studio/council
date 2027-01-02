@@ -142,6 +142,7 @@ fn observe_delivery(st: &AppState, t: &Thread) {
 }
 
 pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
+    crate::repeats::settle();
     let s = st.settings();
     // One global pass per enabled tick, even without a seat or pending notes.
     let mut pass = None;

@@ -236,8 +236,9 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
         }
         return;
     }
-    if let Err(e) = draw_line(st) {
-        eprintln!("council: couldn't start opening pull requests: {e:#}");
+    let ready = draw_line(st);
+    crate::repeats::check("publishing", "", &ready, || "couldn't start opening pull requests".into());
+    if ready.is_err() {
         return;
     }
     let mut tried = 0;

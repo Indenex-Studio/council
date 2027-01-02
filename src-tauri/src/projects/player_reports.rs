@@ -11,6 +11,7 @@
 //! card (unless they turned that off for the project).
 use super::{autopilot, cloud_rescue, coordinator, note, status, web_watch, AppState, Sink};
 use crate::github;
+use crate::repeats;
 use crate::store::{now_ms, Decision, PlayerReports, Project, Thread};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -159,16 +160,13 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
             continue;
         }
         if due(st, &p.id) {
-            if let Err(e) = import(st, &p, &repo).await {
-                eprintln!("council: couldn't read player reports of {repo}: {e:#}");
-            }
+            let read = import(st, &p, &repo).await;
+            repeats::check("reports-read", &p.id, &read, || format!("couldn't read player reports of {repo}"));
         }
-        if let Err(e) = tell(st, &p, &repo, now_ms()) {
-            eprintln!("council: couldn't tell the coordinator about player reports: {e:#}");
-        }
-        if let Err(e) = start_ready(st, sink, &p, &repo).await {
-            eprintln!("council: couldn't start work on player reports of {repo}: {e:#}");
-        }
+        let told = tell(st, &p, &repo, now_ms());
+        repeats::check("reports-told", &p.id, &told, || format!("couldn't tell the coordinator about player reports of {repo}"));
+        let started = start_ready(st, sink, &p, &repo).await;
+        repeats::check("reports-started", &p.id, &started, || format!("couldn't start work on player reports of {repo}"));
     }
 }
 

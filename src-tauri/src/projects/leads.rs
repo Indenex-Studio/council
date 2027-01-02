@@ -449,9 +449,7 @@ pub(super) fn mind(st: &AppState, sink: &Sink, only: Option<&str>) {
         }
         Ok(())
     };
-    if let Err(e) = run() {
-        eprintln!("council: couldn't look after the leads: {e:#}");
-    }
+    crate::repeats::check("leads", only.unwrap_or_default(), &run(), || "couldn't look after the leads".into());
 }
 
 fn pass_on_needs(st: &AppState, sink: &Sink, lead: &Thread) -> Result<()> {

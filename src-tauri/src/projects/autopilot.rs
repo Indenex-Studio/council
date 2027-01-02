@@ -63,6 +63,7 @@
 //! (`escalate_lost_reviews`). A verdict that arrives later counts.
 use super::cloud::Outcome;
 use super::{coordinator, delivery, git, parts, split_review, web_watch::Signs, Sink};
+use crate::repeats;
 use crate::state::AppState;
 use crate::backends::Account;
 use crate::store::{now_ms, CloudMonitor, Item, Store, Thread};
@@ -1432,12 +1433,12 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     if !eligible(&t, since) || t.status == "done" {
         return;
     }
-    if let Err(e) = advance_worker(st, sink, &t).await {
-        if slot_hold(&e, &t.id) {
-            eprintln!("council: autonomous handoff for thread {} waits for a free worker slot", t.number);
-        } else {
-            eprintln!("council: autonomous handoff for thread {} skipped: {e:#}", t.number);
+    match advance_worker(st, sink, &t).await {
+        Ok(()) => repeats::over("handoff", &t.id),
+        Err(e) if slot_hold(&e, &t.id) => {
+            repeats::note("handoff", &t.id, "slot", format!("autonomous handoff for thread {} waits for a free worker slot", t.number));
         }
+        Err(e) => repeats::note("handoff", &t.id, &format!("{e:#}"), format!("autonomous handoff for thread {} skipped: {e:#}", t.number)),
     }
 }
 
@@ -2958,7 +2959,9 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
     // An obsolete review is never reminded or continued. Its turn is over, so it is just finished.
     // While the head can't be read, nothing is sent either; the next heartbeat looks again.
     if matches!(r.status.as_str(), "idle" | "stopped") && !answered {
-        match superseded(st, r, target).await {
+        let old = superseded(st, r, target).await;
+        repeats::check("reviewed-head", &r.id, &old, || format!("reviewer thread {} waits: its worker's head can't be read", r.number));
+        match old {
             Ok(false) => {
                 if !super::same_turn(st, r).unwrap_or(false) {
                     return;
@@ -2970,10 +2973,7 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
                 }
                 return;
             }
-            Err(e) => {
-                eprintln!("council: reviewer thread {} waits: its worker's head can't be read: {e:#}", r.number);
-                return;
-            }
+            Err(_) => return,
         }
     }
     if r.status == "stopped" && !answered {
