@@ -243,6 +243,10 @@ async fn what_may_be_missed_stays() {
     case("question", "waiting", &|t, _| {
         d.st.store.conn().execute("INSERT INTO decisions(id,chat_id,project_id,thread_id,question,options,ts) VALUES('d','',?1,?2,'?','[]',0)", [&t.project_id, &t.id]).unwrap();
     });
+    // The coordinator asked which of this worker's looks to build.
+    case("looks", "waiting", &|t, _| {
+        d.st.store.conn().execute("INSERT INTO decisions(id,chat_id,project_id,thread_id,question,options,ts,looks_for) VALUES('l','',?1,'seat','?','[]',0,?2)", [&t.project_id, &t.id]).unwrap();
+    });
     case("changed", "uncommitted", &|_, wt| fs::write(wt.join("a.txt"), "two\n").unwrap());
     case("staged", "uncommitted", &|_, wt| { fs::write(wt.join("b.txt"), "b").unwrap(); run(wt, &["add", "b.txt"]); });
     case("untracked", "uncommitted", &|_, wt| fs::write(wt.join("notes.md"), "n").unwrap());
@@ -296,6 +300,21 @@ async fn what_may_be_missed_stays() {
         assert_eq!(row.keep.as_ref().map(|k| k.key), Some(*want), "{}: {:?}", t.title, row.keep);
         assert!(wt.join(".git").exists(), "{} was removed", t.title);
     }
+}
+
+#[tokio::test]
+async fn looks_the_user_passed_over_keep_no_folder() {
+    let d = desk();
+    let (t, wt) = d.worker("claude/looks");
+    for id in ["seen", "unseen"] {
+        d.st.store.conn().execute("INSERT INTO visuals(id,project_id,thread_id,kind,file,mime,by_label,by_backend,created_at) VALUES(?3,?1,?2,'concept','f','image/png','x','claude',0)", [&t.project_id, &t.id, id]).unwrap();
+    }
+    d.st.store.conn().execute("INSERT INTO decisions(id,chat_id,project_id,thread_id,question,options,ts,looks_for,images,answer) VALUES('l','',?1,'seat','?','[]',0,?2,'[\"seen\"]','Mist')", [&t.project_id, &t.id]).unwrap();
+    d.pass().await;
+    assert!(wt.join(".git").exists(), "the user never saw one of them");
+    d.sql("DELETE FROM visuals WHERE id=?1", "unseen");
+    d.pass().await;
+    assert!(!wt.exists());
 }
 
 #[tokio::test]
