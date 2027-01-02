@@ -428,8 +428,9 @@ def no_desktop_tools_at_all(new, b):
 
 def end(h, pid):
     h.killed.add(pid)
-    # One that ended by itself since it was listed, because its parent did, is as good.
-    h.check(h.kill(pid) or not alive(pid), "scenario ends only its own process", pid)
+    # One that ended by itself since it was listed, because its parent did, is as good. While it is ending it has no
+    # environment any more, so it can't be told whose it was, and still counts as alive for a moment.
+    h.check(h.kill(pid) or h.wait(lambda: not alive(pid), 2), "scenario ends only its own process", pid)
 
 
 @scenario
