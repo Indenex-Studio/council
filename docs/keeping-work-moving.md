@@ -10,6 +10,31 @@ that stopped until someone noticed.
 4. A launch that may have reached Claude or Codex is never repeated by itself, except for a review
    and for a Claude web session that stays silent (below).
 
+## The regular check
+
+`projects/rounds.rs`. Every `heartbeat_minutes` (5), and within a minute after a worker ends, fails or goes
+quiet, the coordinator looks over all open work in a fresh, short session. Phases once waited for days
+because nothing but running workers was ever looked at, and the long chat had lost track of them.
+
+- **Facts from Council, judgment from the model.** Council builds a page of a few KB from its records: room for
+  workers, the plan's phases and steps, cards, workers, the user's latest messages, the project's rules. What to
+  start, how many and what can go side by side is up to the session. No rule in the code fills slots.
+- **Every item needs an outcome.** `settle_items` takes one for each item and checks it against the real state: a
+  started worker has to exist and move, waiting has to name something that moves, a hold needs the user's own
+  words. What is missing or untrue comes back with its age.
+- **Skipped without a model** when nothing changed and all work moves. A reason given in words is judged
+  again after three hours, or after 30 minutes when there is room for a worker.
+- **One coordinator, two sessions.** The chat starts no worker while the check starts one, and the other way round. What it did reaches the chat
+  before the chat's next tool call, without waking it, and until then the chat can't start a worker.
+- **It can't fail silently.** After three checks that leave an item open, Council tells the user itself. `watch`, which is
+  apart from the heartbeat, does so when checks that are due don't get done. Neither needs a model.
+- **Cost.** It runs on the coordinator's account, or another with usage left, with Sonnet on Claude. `round_runs` has the
+  tokens and the result of every check.
+
+`COUNCIL_REPLAY=<empty folder>` and the test `rounds::tests::replay::replay` rebuild a night on which a phase waited and a
+worker's new session was refused (`COUNCIL_REPLAY_CASE=refused`). It writes the prompt, tools and page there,
+answers tool calls from files, and so lets a real model do the check. See `projects/tests/rounds_replay.rs`.
+
 ## When work stalls
 
 Every rule here answers something that went wrong before. `projects/stall.rs` looks only at the outcome, every

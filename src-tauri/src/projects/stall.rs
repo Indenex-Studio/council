@@ -83,6 +83,7 @@ pub(super) async fn check(st: &Arc<AppState>, sink: &Sink, now: i64) {
             watches(st).remove(&p.id);
             continue;
         }
+        super::rounds::watch(st, sink, &p, now);
         let Ok(seat) = st.store.seat_thread(&p.id, "coordinator") else { continue };
         {
             let mut w = watches(st);

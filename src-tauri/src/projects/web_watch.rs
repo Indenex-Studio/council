@@ -147,7 +147,7 @@ pub(super) fn public_id(t: &Thread) -> String {
 /// How the turn that answered message `turn` ended: "finished", "background" (something still runs
 /// and wakes the session), or "failed" and why.
 #[derive(Debug, Clone, PartialEq)]
-struct TurnEnd {
+pub(super) struct TurnEnd {
     turn: i64,
     state: String,
     uncommitted: bool,
@@ -163,7 +163,7 @@ fn parse_end(message: &str, t: &Thread) -> Option<TurnEnd> {
 }
 
 /// The newest end of a turn, and when Council first saw it.
-fn newest_end(store: &Store, thread: &str) -> Result<Option<(i64, TurnEnd)>> {
+pub(super) fn newest_end(store: &Store, thread: &str) -> Result<Option<(i64, TurnEnd)>> {
     let c = store.conn();
     autopilot::init(&c)?;
     let row: Option<(i64, String)> = c.query_row(
@@ -388,6 +388,14 @@ pub(crate) fn pushed_at(store: &Store, thread: &str) -> Result<Option<i64>> {
     let c = store.conn();
     autopilot::init(&c)?;
     Ok(c.query_row("SELECT max(created_at) FROM autopilot_actions WHERE thread_id=?1 AND action='seen' AND completed=1", [thread], |r| r.get(0))?)
+}
+
+/// When Claude was last asked for a fresh session and didn't confirm one.
+pub(super) fn unconfirmed(store: &Store, thread: &str) -> Result<Option<i64>> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row("SELECT at, outcome FROM web_restarts WHERE thread_id=?1 ORDER BY at DESC, turn DESC LIMIT 1", [thread], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .optional()?.filter(|(_, outcome)| outcome == "unsure").map(|(at, _)| at))
 }
 
 fn event_at(store: &Store, thread: &str, action: &str) -> Result<Option<i64>> {
@@ -723,6 +731,7 @@ async fn tell(st: &Arc<AppState>, sink: &Sink, t: &Thread, text: &str, how: &str
 async fn give_up(st: &Arc<AppState>, sink: &Sink, t: &Thread, why: &str) -> Result<()> {
     let silent = (now_ms() - last_sign(&st.store, t)?) / 60_000;
     autopilot::web_session_event(&st.store, &t.id, "gave-up")?;
+    super::rounds::wanted(st, &t.project_id);
     let text = format!("Thread {} \"{}\" has shown nothing for {silent} minutes. {why}. It holds no slot and no files any more. Council never deletes its branch `{}`.", t.number, t.title, t.branch.as_deref().unwrap_or_default());
     note(st, sink, &t.id, &text);
     tell(st, sink, t, &text, "Settle it yourself: mark_worker_done with not_needed=true when it was merged, other work covers it or it isn't needed any more, restart_worker for a fresh session that goes on from its last push. The user has nothing to check or stop.").await?;

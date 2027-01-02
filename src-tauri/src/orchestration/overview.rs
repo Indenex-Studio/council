@@ -116,8 +116,7 @@ pub struct Account {
     pub usage_read_at: Option<i64>,
 }
 
-/// What a worker is doing now, as far as Council knows.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Now {
     Running,
     NeedsYou,
@@ -126,7 +125,6 @@ pub(crate) enum Now {
     Over,
 }
 
-/// For a Claude web session, `web_watch::web_session` says more: when it last gave a sign, and what it said.
 pub(crate) fn now_of(st: &AppState, t: &Thread, now: i64) -> Now {
     match t.status.as_str() {
         "queued" => Now::Queued,
@@ -247,6 +245,13 @@ fn sample() -> Value {
 fn memory_used(load: &Value) -> Option<f64> {
     let (total, free) = (load["memory_total_bytes"].as_f64()?, load["memory_available_bytes"].as_f64()?);
     (total > 0.).then(|| (total - free) * 100. / total)
+}
+
+/// The accounts as they are now, with how many of `threads` run on each.
+pub(crate) fn accounts_now(st: &AppState, threads: &[Thread]) -> Result<Vec<Account>> {
+    let now = now_ms();
+    let workers: Vec<(&Thread, Now)> = threads.iter().filter(|t| t.kind == "worker" && t.status != "done").map(|t| (t, now_of(st, t, now))).collect();
+    accounts(st, &workers)
 }
 
 fn accounts(st: &AppState, workers: &[(&Thread, Now)]) -> Result<Vec<Account>> {
