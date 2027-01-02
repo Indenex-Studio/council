@@ -1,6 +1,6 @@
 <script lang="ts">
   // A shared image, video or 3D model: a thumbnail that opens full size (models open in the viewer).
-  import { api, playerUrl, visualUrl } from "./api.svelte";
+  import { api, playerUrl, previewUrl, visualUrl } from "./api.svelte";
   import { videoProblem } from "./videoProblem";
   import ImageViewer from "./ImageViewer.svelte";
   import ModelViewer from "./ModelViewer.svelte";
@@ -61,7 +61,7 @@
     <span class="ph model">⬡</span>
     <span class="badge">3D {type === "model/fbx" ? "FBX" : "GLB"}</span>
   {:else}
-    <img src={visualUrl(id)} alt={caption || "Shared image"} loading="lazy" />
+    <img src={previewUrl(id)} alt={caption || "Shared image"} loading="lazy" />
   {/if}
 </button>
 {#if open && kind === "image"}

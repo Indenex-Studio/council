@@ -271,7 +271,9 @@ pub fn respond(st: &AppState, url_path: &str, range_header: Option<&str>) -> tau
 pub fn remove(st: &AppState, id: &str) -> Result<()> {
     let v = st.store.visual(id)?;
     let _ = std::fs::remove_file(dir(&st.paths.data, &v.project_id).join(&v.file));
-    st.store.delete_visual(id)
+    st.store.delete_visual(id)?;
+    crate::previews::remove(&st.paths.data, &v.project_id, id);
+    Ok(())
 }
 
 #[cfg(test)]

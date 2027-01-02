@@ -280,7 +280,7 @@ fn cleanup_project_folder(dir: &Path) -> std::io::Result<()> {
     if root.canonicalize()? != dir {
         return Err(Error::new(ErrorKind::InvalidInput, "project folder resolves to another path"));
     }
-    for name in ["files", "artifacts", "visuals", "design", "scratch", "cloud-launcher", cloud::LAUNCHERS_DIR] {
+    for name in ["files", "artifacts", "visuals", "previews", "design", "scratch", "cloud-launcher", cloud::LAUNCHERS_DIR] {
         let child = root.join(name);
         match fs::symlink_metadata(&child) {
             Ok(meta) if !meta.is_dir() => return Err(Error::new(ErrorKind::InvalidInput, "unexpected project content")),
@@ -2178,7 +2178,9 @@ pub async fn workers(st: &AppState) -> Result<Vec<WorkerRow>> {
             running: running.get(&t.id).is_some_and(|entry| entry.check_generation(t.generation).is_ok()),
             archived: archived.contains(&t.id),
             review_of: review_of.remove(&t.id),
-            thread: t,
+            // Pages get a thread's task from its instructions. With it this list was 8 MB for 2,200 workers, and the
+            // window read all of that again at every change.
+            thread: Thread { task: String::new(), ..t },
         })
         .collect())
 }
