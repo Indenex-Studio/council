@@ -424,3 +424,78 @@ async fn a_worker_can_go_on_when_something_wrote_during_the_removal() {
     d.prepare(&t, &wt).await.unwrap();
     assert!(wt.join("a.txt").is_file());
 }
+
+/// Council ended while it was checking a folder, and a build made its output folder again meanwhile.
+#[tokio::test]
+async fn a_folder_is_put_back_over_the_output_of_a_build() {
+    for resumed_first in [false, true] {
+        let d = desk();
+        let (t, wt) = d.worker("claude/build");
+        fs::write(wt.join("late.md"), "only copy").unwrap();
+        fs::rename(&wt, wt.with_file_name(".council-checking-build")).unwrap();
+        fs::create_dir_all(wt.join("target/debug")).unwrap();
+        if !resumed_first { d.pass().await }
+        d.prepare(&t, &wt).await.unwrap();
+        d.pass().await;
+        assert!(wt.join("late.md").exists());
+        assert_eq!(beside(&wt), ["build"]);
+    }
+}
+
+/// The last check finds a new file while a build takes the folder's name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_file_goes_back_while_a_build_goes_on() {
+    let d = desk();
+    let (t, wt) = d.worker("claude/both");
+    for i in 0..3000 { fs::create_dir_all(wt.join(format!("target/{i}"))).unwrap() }
+    let (checking, place) = (wt.with_file_name(".council-checking-both"), wt.clone());
+    let writer = std::thread::spawn(move || {
+        for _ in 0..500_000 {
+            if checking.exists() {
+                fs::write(checking.join("late.md"), "only copy").unwrap();
+                fs::create_dir_all(place.join("target/debug")).unwrap();
+                return true;
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
+        false
+    });
+    d.pass().await;
+    assert!(writer.join().unwrap());
+    assert!(wt.join("late.md").exists());
+    d.prepare(&t, &wt).await.unwrap();
+}
+
+/// Cut off between the record and the second rename, and resumed before the next pass.
+#[tokio::test]
+async fn nothing_is_left_when_a_worker_resumes_before_the_next_pass() {
+    let d = desk();
+    let (t, wt) = d.worker("claude/mid");
+    let head = run(&wt, &["rev-parse", "HEAD"]);
+    d.st.store.conn().execute("INSERT INTO removed_worktrees VALUES(?1,?2,0,0)", [&t.id, &head]).unwrap();
+    fs::rename(&wt, wt.with_file_name(".council-checking-mid")).unwrap();
+    d.prepare(&t, &wt).await.unwrap();
+    assert_eq!(beside(&wt), ["mid"]);
+    // And it can be removed later like any other.
+    d.pass().await;
+    assert_eq!(beside(&wt), Vec::<String>::new());
+}
+
+/// Something that isn't build output has the folder's name: both stay, and the worker's thread says where, once.
+#[tokio::test]
+async fn a_folder_that_cannot_go_back_is_pointed_out() {
+    let d = desk();
+    let (t, wt) = d.worker("claude/taken");
+    let checking = wt.with_file_name(".council-checking-taken");
+    fs::rename(&wt, &checking).unwrap();
+    fs::create_dir(&wt).unwrap();
+    fs::write(wt.join("notes.md"), "mine").unwrap();
+    d.pass().await;
+    assert!(wt.join("notes.md").exists() && checking.join("a.txt").exists());
+    let told = d.st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains(".council-checking-taken")).count();
+    assert_eq!(told, 1);
+    assert!(format!("{:#}", d.prepare(&t, &wt).await.unwrap_err()).contains(".council-checking-taken"));
+    fs::remove_dir_all(&wt).unwrap();
+    d.prepare(&t, &wt).await.unwrap();
+    assert!(wt.join("a.txt").exists());
+}

@@ -12,7 +12,7 @@
 //!
 //! A folder is first renamed, then checked once more where nobody finds it, and only then taken out
 //! of Git and deleted. So it is either all there or gone, whatever stops Council in between.
-use super::{clear_sweep, delivery, instructions, launch, note, pause, reopen, worker, workspace, Sink};
+use super::{autopilot, clear_sweep, delivery, instructions, launch, note, pause, reopen, worker, workspace, Sink};
 use crate::github::clearance;
 use crate::state::AppState;
 use crate::store::{now_ms, Thread};
@@ -126,16 +126,61 @@ pub(crate) fn removed(st: &AppState, t: &Thread) -> Result<Option<String>> {
     Ok(st.store.conn().query_row("SELECT head FROM removed_worktrees WHERE thread_id=?1", [&t.id], |r| r.get(0)).optional()?)
 }
 
+/// The name `dir` gets while it is put aside.
+fn beside(dir: &Path, mark: &str) -> Result<PathBuf> {
+    Ok(dir.with_file_name(format!("{mark}{}", dir.file_name().and_then(|n| n.to_str()).context("Unusual folder name")?)))
+}
+
+/// A build that was still running may have made the folder again, for its output only. That goes out of the way.
+fn output_aside(cwd: &Path) -> Result<()> {
+    let output = std::fs::read_dir(cwd).is_ok_and(|mut all| all.all(|e| e.is_ok_and(|e| e.file_name().to_str().is_some_and(rebuilt))));
+    if output {
+        let mut gone = beside(cwd, REMOVED)?.into_os_string();
+        gone.push(format!("-{}", uuid::Uuid::new_v4()));
+        std::fs::rename(cwd, gone)?;
+    }
+    Ok(())
+}
+
+/// Give a folder that was being checked its own name again.
+fn put_back(checking: &Path, cwd: &Path) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(checking, cwd) {
+            Ok(()) => return Ok(()),
+            // The build may be quicker than this once or twice.
+            Err(e) if tries == 20 => return Err(e).with_context(|| format!("couldn't put the folder back: all of it is at {}", checking.display())),
+            Err(_) => {}
+        }
+        tries += 1;
+        let _ = output_aside(cwd);
+    }
+}
+
+/// Say once in the worker's thread where its folder is, when it couldn't be put back.
+fn tell_where(st: &AppState, sink: &Sink, t: &Thread, checking: &Path) {
+    let Ok(m) = checking.symlink_metadata() else { return };
+    let step = format!("folder-aside:{}", m.ino());
+    if autopilot::completed_at(st, &t.id, "", &step).is_some() {
+        return;
+    }
+    autopilot::record(st, &t.id, "", &step);
+    note(st, sink, &t.id, &format!(
+        "Council was checking whether this worker's folder can be removed, and couldn't give it its name back, because something else is at `{}` now. Nothing was deleted: the whole folder is at `{}`. Move away what is in its place, and Council puts it back within about an hour, or when the worker is resumed.",
+        t.worktree_path.as_deref().unwrap_or_default(), checking.display(),
+    ));
+}
+
 /// Put back the folder of a worker that goes on after all. Nothing to do when Council didn't remove it.
 pub(super) fn restore(st: &AppState, t: &Thread, repo: &Path, cwd: &Path) -> Result<()> {
+    // Council ended while it was checking the folder: that one is still whole.
+    let checking = beside(cwd, CHECKING)?;
+    if checking.symlink_metadata().is_ok() && cwd.join(".git").symlink_metadata().is_err() {
+        return put_back(&checking, cwd);
+    }
     let Some(head) = removed(st, t)? else { return Ok(()) };
     let branch = t.branch.as_deref().context("Missing branch")?;
-    // A build that was still running may have made the folder again, for its output only.
-    let again = std::fs::read_dir(cwd).is_ok_and(|mut all| all.all(|e| e.is_ok_and(|e| e.file_name().to_str().is_some_and(rebuilt))));
-    if again {
-        let name = cwd.file_name().and_then(|n| n.to_str()).context("Unusual folder name")?;
-        std::fs::rename(cwd, cwd.with_file_name(format!("{REMOVED}{name}-{}", now_ms())))?;
-    }
+    output_aside(cwd)?;
     workspace::restore_local(repo, cwd, branch, &head).with_context(|| format!("Council removed this worker's folder when its work was merged, and couldn't make it again from its branch {branch}"))?;
     st.store.conn().execute("DELETE FROM removed_worktrees WHERE thread_id=?1", [&t.id])?;
     Ok(())
@@ -404,15 +449,17 @@ fn delete(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Finish what was cut off: a folder that was still being checked goes back, one that was settled is deleted.
-async fn finish_cut_off(st: &AppState) -> Result<()> {
+async fn finish_cut_off(st: &AppState, sink: &Sink) -> Result<()> {
     let _moving = MOVING.lock().await;
     let root = st.paths.projects();
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    let stuck = tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, PathBuf)>> {
+        let mut stuck = vec![];
         for path in folders(&root)? {
             if let Some(name) = aside(&path, CHECKING) {
                 let back = path.with_file_name(name);
-                if back.symlink_metadata().is_err() {
-                    std::fs::rename(&path, back)?;
+                if let Err(e) = put_back(&path, &back) {
+                    eprintln!("council: {e:#}");
+                    stuck.push((path, back));
                 }
             } else if aside(&path, REMOVED).is_some() {
                 if let Err(e) = delete(&path) {
@@ -420,8 +467,20 @@ async fn finish_cut_off(st: &AppState) -> Result<()> {
                 }
             }
         }
-        Ok(())
-    }).await?
+        Ok(stuck)
+    }).await??;
+    if stuck.is_empty() {
+        return Ok(());
+    }
+    let threads = st.store.threads(None)?;
+    for (path, back) in stuck {
+        // The folder itself may be gone, so only what is above it can be resolved.
+        let at = |w: &str| Some(Path::new(w).parent()?.canonicalize().ok()?.join(Path::new(w).file_name()?));
+        if let Some(t) = threads.iter().find(|t| t.kind == "worker" && !t.cloud && t.worktree_path.as_deref().and_then(at).as_ref() == Some(&back)) {
+            tell_where(st, sink, t, &path);
+        }
+    }
+    Ok(())
 }
 
 /// Remove one folder after checking everything again, while the worker can't start. Returns what that freed.
@@ -436,8 +495,7 @@ async fn remove(st: &AppState, sink: &Sink, id: &str, rest_ms: i64, proven: Opti
     let _moving = MOVING.lock().await;
     let (bytes, head) = (found.bytes, found.head.clone());
     let (cwd, repo) = (found.checkout.cwd.clone(), found.checkout.repo.clone());
-    let name = cwd.file_name().and_then(|n| n.to_str()).context("Unusual folder name").map_err(unclear)?;
-    let (checking, gone) = (cwd.with_file_name(format!("{CHECKING}{name}")), cwd.with_file_name(format!("{REMOVED}{name}")));
+    let (checking, gone) = (beside(&cwd, CHECKING).map_err(unclear)?, beside(&cwd, REMOVED).map_err(unclear)?);
     // What an earlier removal of the same worker left.
     if gone.symlink_metadata().is_ok() {
         let gone = gone.clone();
@@ -461,7 +519,7 @@ async fn remove(st: &AppState, sink: &Sink, id: &str, rest_ms: i64, proven: Opti
                 ensure!(workspace::git(&checking, &["rev-parse", "HEAD"])? == found.head, "its commit has changed");
                 Ok(measure(&checking)?.err())
             };
-            let back = || std::fs::rename(&checking, &cwd).context("putting the folder back");
+            let back = || put_back(&checking, &cwd);
             match look() {
                 Ok(None) => Ok(Ok(())),
                 Ok(Some(why)) => { back()?; Ok(Err(why)) }
@@ -469,12 +527,18 @@ async fn remove(st: &AppState, sink: &Sink, id: &str, rest_ms: i64, proven: Opti
             }
         }).await.map_err(|e| unclear(e.into()))?
     };
+    if !matches!(last, Ok(Ok(()))) {
+        // Only there if it couldn't be put back.
+        tell_where(st, sink, &t, &checking);
+    }
     last.map_err(unclear)??;
     // Written down first: from the second rename on, the folder is gone for good, also if Council ends here.
     let written = st.store.conn().execute("INSERT OR REPLACE INTO removed_worktrees(thread_id,head,bytes,removed_at) VALUES(?1,?2,?3,?4)", params![t.id, head, bytes, now_ms()])
         .map_err(anyhow::Error::from).and_then(|_| Ok(std::fs::rename(&checking, &gone)?));
     if let Err(e) = written {
-        std::fs::rename(&checking, &cwd).context("putting the folder back").map_err(unclear)?;
+        let back = put_back(&checking, &cwd);
+        tell_where(st, sink, &t, &checking);
+        back.map_err(unclear)?;
         return Err(unclear(e));
     }
     let forgotten = tokio::task::spawn_blocking(move || workspace::forget_missing(&repo, &cwd)).await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -504,7 +568,7 @@ fn human(bytes: i64) -> String {
 /// The heartbeat's pass: only folders made since this computer does this by itself.
 pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     if clear_sweep::due_every(st, "worktrees-cut-off".into(), 60 * 60_000) {
-        if let Err(e) = finish_cut_off(st).await {
+        if let Err(e) = finish_cut_off(st, sink).await {
             eprintln!("council: couldn't finish removing folders: {e:#}");
         }
     }
