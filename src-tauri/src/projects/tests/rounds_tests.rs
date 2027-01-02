@@ -279,6 +279,19 @@ fn a_check_has_no_tool_that_waits_for_the_user_or_touches_files() {
     assert!(ACTS.iter().all(|a| TOOLS.contains(a)));
 }
 
+/// It acts as the coordinator, so it is bound by all that the user wrote for it, however long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_gets_every_rule_of_the_user() {
+    let mut w = world().await;
+    w.st.settings.write().unwrap().coordinator_rules = format!("{}Never start cloud work at night.", "x ".repeat(6000));
+    w.p.coordinator_rules = "Hold the website.".into();
+    w.p.instructions = format!("{}Keep saves safe.", "y ".repeat(6000));
+    w.p.coordinator_prompt = "You lead {project}. {instructions} At most {cap} workers.".into();
+    let s = system(&w.st, &w.p);
+    for rule in ["Never start cloud work at night.", "Hold the website.", "Keep saves safe.", &format!("At most {} workers.", w.st.settings().max_workers)] { assert!(s.contains(rule), "{rule}"); }
+    assert!(!s.contains("{instructions}"));
+}
+
 /// One push was told again after every start of Council.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_is_news_once() {

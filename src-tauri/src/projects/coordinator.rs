@@ -52,15 +52,48 @@ Be a critical, concise second opinion: check the coordinator's plans and the wor
 {repo_rules}"#;
 
 /// Repo rules files shown to the coordinator (first 20,000 characters).
-fn repo_rules(project: &Project) -> String {
+fn repo_rules(project: &Project, files: &[&str]) -> String {
     let Some(repo) = &project.repo_path else { return String::new() };
     let mut out = String::new();
-    for f in ["COORDINATION.md", "AGENTS.md", "CLAUDE.md"] {
+    for f in files {
         if let Ok(t) = std::fs::read_to_string(Path::new(repo).join(f)) {
             out.push_str(&format!("\nThe repository's {f} (follow it):\n{}\n", t.chars().take(20_000).collect::<String>()));
         }
     }
     out
+}
+
+/// The user's rules for the coordinator, for all projects and for this one.
+fn user_rules(st: &AppState, project: &Project) -> String {
+    let global = st.settings().coordinator_rules;
+    let mut rules = vec![];
+    if !global.trim().is_empty() {
+        rules.push(format!("For every project:\n{}", global.trim()));
+    }
+    if !project.coordinator_rules.trim().is_empty() {
+        rules.push(format!("For {}:\n{}", project.name, project.coordinator_rules.trim()));
+    }
+    if rules.is_empty() {
+        return String::new();
+    }
+    format!("\n\nThe user's rules for you as coordinator (workers don't see these; follow them over Council's defaults above, but never past what Council or the user allows):\n{}", rules.join("\n\n"))
+}
+
+/// Everything the user wrote for the coordinator, for its regular check: whole, as in the chat.
+pub(super) fn standing_rules(st: &AppState, project: &Project) -> String {
+    let mut out = String::new();
+    if !project.instructions.trim().is_empty() {
+        out.push_str(&format!("\n\nProject instructions:\n{}", project.instructions.trim()));
+    }
+    let own = ["{instructions}", "{split}", "{repo_rules}"].iter().fold(project.coordinator_prompt.replace("{project}", &project.name).replace("{cap}", &st.settings().max_workers.to_string()), |t, x| t.replace(x, ""));
+    if !own.trim().is_empty() {
+        out.push_str(&format!("\n\nWhat the user wrote as your instructions in the project chat. Its limits and holds apply here too:\n{}", own.trim()));
+    }
+    let repo = repo_rules(project, &["COORDINATION.md"]);
+    if !repo.is_empty() {
+        out.push_str(&format!("\n{}", repo.trim_end()));
+    }
+    out + &user_rules(st, project)
 }
 
 pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
@@ -78,7 +111,7 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
         .replace("{instructions}", &instructions)
         .replace("{split}", if super::delivery::on(st) { ONE_OWNER } else { SPLIT })
         .replace("{cap}", &st.settings().max_workers.to_string())
-        .replace("{repo_rules}", &repo_rules(project));
+        .replace("{repo_rules}", &repo_rules(project, &["COORDINATION.md", "AGENTS.md", "CLAUDE.md"]));
     if project.github_repo.is_some() {
         out.push_str("\n\n");
         if kind == "coordinator" {
@@ -161,17 +194,7 @@ Holds: only the user sets lasting limits on launching, cloud, spending or mergin
     }
     // The user's own rules for the coordinator: last, so they take precedence over Council's defaults.
     if kind == "coordinator" {
-        let global = st.settings().coordinator_rules;
-        let mut rules = vec![];
-        if !global.trim().is_empty() {
-            rules.push(format!("For every project:\n{}", global.trim()));
-        }
-        if !project.coordinator_rules.trim().is_empty() {
-            rules.push(format!("For {}:\n{}", project.name, project.coordinator_rules.trim()));
-        }
-        if !rules.is_empty() {
-            out.push_str(&format!("\n\nThe user's rules for you as coordinator (workers don't see these; follow them over Council's defaults above, but never past what Council or the user allows):\n{}", rules.join("\n\n")));
-        }
+        out.push_str(&user_rules(st, project));
     }
     // Added after any custom template so the coordinator always knows what it may approve.
     if kind == "coordinator" && project.worker_tools.coordinator_approves {
