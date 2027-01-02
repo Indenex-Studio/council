@@ -38,6 +38,8 @@ fn desk() -> Desk {
     paths.ensure().unwrap();
     let settings = Settings { github_enabled: true, gh_path: gh.to_string_lossy().into_owned(), ..Default::default() };
     let st = Arc::new(AppState::new(paths, Store::in_memory().unwrap(), settings));
+    // Council has run here before: what follows is new.
+    fs::write(st.paths.data.join("worktrees-before-cleanup.json"), "[]").unwrap();
     let project = st.store.create_project(&ProjectInput {
         name: "Demo".into(), short: "dm".into(), repo_path: Some(repo.to_string_lossy().into_owned()),
         base_branch: Some("main".into()), github_repo: Some("org/demo".into()), ..Default::default()
@@ -46,6 +48,17 @@ fn desk() -> Desk {
 }
 
 impl Desk {
+    fn line(&self) -> PathBuf {
+        self.st.paths.data.join("worktrees-before-cleanup.json")
+    }
+
+    async fn prepare(&self, t: &Thread, wt: &Path) -> Result<()> {
+        let account = Account { id: "a".into(), kind: BackendKind::Claude, name: "a".into(), folder: None };
+        let mut spec = LaunchSpec::chat_seat("claude".into(), account, wt.to_owned());
+        spec.branch = t.branch.clone();
+        launch::prepare(&self.st, t, self.repo.to_str(), &mut spec).await.map(|_| ())
+    }
+
     /// A worker that was marked done ten days ago, and its folder.
     fn worker(&self, branch: &str) -> (Thread, PathBuf) {
         let t = self.st.store.create_thread(&self.project.id, branch, "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
@@ -114,11 +127,11 @@ async fn merged_work_loses_its_folder_and_gets_it_back() {
     let head = d.commit(&wt, "new.txt");
     // GitHub squashed it, so its commit isn't in main.
     d.pull_request(&t, "MERGED", &head);
-    for dir in ["target", ".council-tmp", ".codex"] {
+    fs::write(d.repo.join(".git/info/exclude"), "/.council-tmp/\n").unwrap();
+    for dir in ["target", ".council-tmp"] {
         fs::create_dir(wt.join(dir)).unwrap();
         fs::write(wt.join(dir).join("x"), [1u8; 9000]).unwrap();
     }
-    fs::write(wt.join("AGENTS.md"), "rules").unwrap();
     d.pass().await;
     assert!(!wt.exists());
     assert_eq!(run(&d.repo, &["rev-parse", "refs/heads/claude/merged"]), head, "the branch stays");
@@ -131,9 +144,7 @@ async fn merged_work_loses_its_folder_and_gets_it_back() {
     assert!(changes(&d.st, &t.id).unwrap_err().to_string().contains("removed this worker's folder"));
 
     // Going on after all: every launch prepares the folder first.
-    let account = Account { id: "a".into(), kind: BackendKind::Claude, name: "a".into(), folder: None };
-    let mut spec = LaunchSpec::chat_seat("claude".into(), account, wt.clone());
-    launch::prepare(&d.st, &t, d.repo.to_str(), &mut spec).await.unwrap();
+    d.prepare(&t, &wt).await.unwrap();
     assert_eq!(run(&wt, &["rev-parse", "HEAD"]), head);
     assert!(wt.join("new.txt").is_file());
     workspace::inspect_local(&wt, &d.repo, "claude/merged").unwrap();
@@ -168,14 +179,12 @@ async fn folders_from_before_go_only_when_the_user_picks_them() {
     let d = desk();
     let (old, old_wt) = d.worker("claude/old");
     let (kept, kept_wt) = d.worker("claude/kept");
-    {
-        let c = d.st.store.conn();
-        c.execute("DELETE FROM meta WHERE key='worktree_cleanup_since'", []).unwrap();
-        cleanup::draw_line(&c).unwrap();
-    }
+    // This computer's first start with the feature, here with the setting off.
+    fs::remove_file(d.line()).unwrap();
+    d.st.settings.write().unwrap().worktree_keep_days = 0;
+    d.pass().await;
+    d.st.settings.write().unwrap().worktree_keep_days = 3;
     let (_, new_wt) = d.worker("claude/new");
-    // Later starts don't move the line.
-    cleanup::draw_line(&d.st.store.conn()).unwrap();
     d.pass().await;
     assert!(old_wt.exists() && kept_wt.exists() && !new_wt.exists());
 
@@ -246,6 +255,20 @@ async fn what_may_be_missed_stays() {
         fs::write(wt.join("a.txt"), "two\n").unwrap();
     });
     case("ignored", "ignored", &|_, wt| fs::write(wt.join("key.secret"), "k").unwrap());
+    // A worker may have been asked to write these.
+    case("agents", "uncommitted", &|_, wt| fs::write(wt.join("AGENTS.md"), "rules").unwrap());
+    case("skill", "uncommitted", &|_, wt| { fs::create_dir(wt.join(".agents")).unwrap(); fs::write(wt.join(".agents/s.md"), "s").unwrap(); });
+    case("clone", "ignored", &|_, wt| { fs::create_dir_all(wt.join("target/x")).unwrap(); run(&wt.join("target/x"), &["init", "-q"]); });
+    case("bare", "ignored", &|_, wt| { fs::create_dir_all(wt.join("target/x")).unwrap(); run(&wt.join("target/x"), &["init", "-q", "--bare"]); });
+    case("tried", "unmerged", &|_, wt| {
+        run(wt, &["checkout", "-q", "--detach"]);
+        d.commit(wt, "tried.txt");
+        run(wt, &["checkout", "-q", "tried"]);
+    });
+    case("private-ref", "unmerged", &|_, wt| {
+        let c = run(wt, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "kept"]);
+        run(wt, &["update-ref", "refs/worktree/keep", &c]);
+    });
     case("locked", "uncommitted", &|_, wt| { run(wt, &["worktree", "lock", "."]); });
     case("detached", "unclear", &|_, wt| { run(wt, &["checkout", "-q", "--detach"]); });
     case("local-commit", "unmerged", &|_, wt| { d.commit(wt, "mine.txt"); });
@@ -305,4 +328,99 @@ async fn a_folder_without_a_worker_is_counted_and_left_alone() {
     assert_eq!((s.rows.len(), s.unknown), (0, 1));
     d.pass().await;
     assert!(wt.exists());
+}
+
+#[tokio::test]
+async fn commits_rewritten_on_the_branch_dont_keep_a_folder() {
+    let d = desk();
+    let (t, wt) = d.worker("claude/rewritten");
+    d.commit(&wt, "one.txt");
+    run(&wt, &["commit", "-q", "--amend", "-m", "better"]);
+    run(&wt, &["rebase", "-q", "--force-rebase", "main"]);
+    d.pull_request(&t, "MERGED", &run(&wt, &["rev-parse", "HEAD"]));
+    assert_eq!(d.reason(&t).await, None);
+}
+
+/// The database comes from a computer that has the feature already. The line doesn't come with it.
+#[tokio::test]
+async fn each_computer_draws_its_own_line() {
+    let d = desk();
+    fs::remove_file(d.line()).unwrap();
+    let (_, wt) = d.worker("claude/laptop");
+    d.pass().await;
+    assert!(wt.exists());
+    // A list that can't be read lets nothing go.
+    let (_, new) = d.worker("claude/new");
+    let text = fs::read(d.line()).unwrap();
+    fs::write(d.line(), "{").unwrap();
+    d.pass().await;
+    assert!(new.exists());
+    fs::write(d.line(), text).unwrap();
+    d.pass().await;
+    assert!(wt.exists() && !new.exists());
+}
+
+/// Names of the folders beside `wt`.
+fn beside(wt: &Path) -> Vec<String> {
+    fs::read_dir(wt.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_removal_that_was_cut_off_is_finished_or_undone() {
+    let d = desk();
+    // Before it was settled: everything is put back.
+    let (t, wt) = d.worker("claude/early");
+    d.st.settings.write().unwrap().worktree_keep_days = 0;
+    fs::rename(&wt, wt.with_file_name(".council-checking-early")).unwrap();
+    d.pass().await;
+    d.prepare(&t, &wt).await.unwrap();
+    assert!(wt.join("a.txt").is_file());
+
+    // After: Git still lists it. It can be resumed at once, and the rest is deleted later.
+    let (t, wt) = d.worker("claude/late");
+    let head = run(&wt, &["rev-parse", "HEAD"]);
+    d.st.store.conn().execute("INSERT INTO removed_worktrees VALUES(?1,?2,0,0)", [&t.id, &head]).unwrap();
+    fs::rename(&wt, wt.with_file_name(".council-removed-late")).unwrap();
+    d.prepare(&t, &wt).await.unwrap();
+    d.pass().await;
+    assert!(wt.join("a.txt").is_file());
+    let left = beside(&wt);
+    assert!(left.iter().all(|n| !n.starts_with('.')), "{left:?}");
+}
+
+#[tokio::test]
+async fn folders_without_write_permission_are_deleted_too() {
+    let d = desk();
+    let (t, wt) = d.worker("claude/readonly");
+    let locked = wt.join("target/ro");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("x"), "x").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    d.pass().await;
+    assert_eq!(beside(&wt), Vec::<String>::new());
+    d.prepare(&t, &wt).await.unwrap();
+}
+
+/// Something that isn't in the folder goes on writing there. Whatever comes of it, the worker can go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_can_go_on_when_something_wrote_during_the_removal() {
+    let d = desk();
+    let (t, wt) = d.worker("claude/writer");
+    let out = wt.join("target");
+    fs::create_dir_all(&out).unwrap();
+    for i in 0..2000 { fs::write(out.join(format!("o{i}")), "x").unwrap(); }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (stop, out) = (stop.clone(), out.clone());
+        std::thread::spawn(move || for i in 0.. {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) { break }
+            let _ = fs::create_dir_all(&out);
+            let _ = fs::write(out.join(format!("n{i}")), "x");
+        })
+    };
+    d.pass().await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+    d.prepare(&t, &wt).await.unwrap();
+    assert!(wt.join("a.txt").is_file());
 }

@@ -7,12 +7,15 @@
 //! can't be established counts as a reason to keep it. A copy of unapproved commits (a ref under
 //! `refs/council/`) is no approval, so it never makes a folder removable.
 //!
-//! By itself Council does this only for workers that started after it learned to. The folders that
-//! were there before ([`draw_line`]) go only when the user picks them in Settings → Workers.
-use super::{clear_sweep, delivery, git, instructions, launch, note, pause, reopen, worker, workspace, Sink};
+//! By itself Council does this only for folders made since this computer learned to. Those that
+//! were there before ([`Line`]) go only when the user picks them in Settings → Workers.
+//!
+//! A folder is first renamed, then checked once more where nobody finds it, and only then taken out
+//! of Git and deleted. So it is either all there or gone, whatever stops Council in between.
+use super::{clear_sweep, delivery, instructions, launch, note, pause, reopen, worker, workspace, Sink};
 use crate::github::clearance;
 use crate::state::AppState;
-use crate::store::{now_ms, Store, Thread};
+use crate::store::{now_ms, Thread};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -35,35 +38,88 @@ const REBUILT: &[&str] = &[
     ".DS_Store", "Thumbs.db",
 ];
 
+/// Beside the folder, so that links between it and the project keep working. A branch name can't start with a dot.
+const CHECKING: &str = ".council-checking-";
+const REMOVED: &str = ".council-removed-";
+
+/// Held while folders are moved.
+static MOVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) fn init(c: &Connection) -> Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS removed_worktrees(
             thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
-            head TEXT NOT NULL, bytes INTEGER NOT NULL, removed_at INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS older_worktrees(
-            thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE);",
+            head TEXT NOT NULL, bytes INTEGER NOT NULL, removed_at INTEGER NOT NULL);",
     )?;
     Ok(())
 }
 
-/// Note which workers were here before Council removed folders by itself. Once, at the first start
-/// with this version, before any new worker can start.
-pub(crate) fn draw_line(c: &Connection) -> Result<()> {
-    init(c)?;
-    let tx = c.unchecked_transaction()?;
-    if tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('worktree_cleanup_since',?1)", [now_ms().to_string()])? == 1 {
-        tx.execute("INSERT OR IGNORE INTO older_worktrees(thread_id) SELECT id FROM threads", [])?;
+/// The folders that were on this computer when Council first ran here with this feature. A file of this
+/// computer's own: the database travels to other computers, where other folders are.
+struct Line(HashSet<PathBuf>);
+
+impl Line {
+    fn file(st: &AppState) -> PathBuf {
+        st.paths.data.join("worktrees-before-cleanup.json")
     }
-    Ok(tx.commit()?)
+
+    /// Draws it the first time. What can't be read or written is an error, and then nothing is removed.
+    fn read(st: &AppState) -> Result<Self> {
+        let file = Self::file(st);
+        match std::fs::read(&file) {
+            Ok(text) => Ok(Self(serde_json::from_slice(&text).context("The list of older folders is damaged")?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let here: HashSet<PathBuf> = folders(&st.paths.projects())?.into_iter().collect();
+                let tmp = file.with_extension("tmp");
+                std::fs::write(&tmp, serde_json::to_vec(&here)?)?;
+                std::fs::File::open(&tmp)?.sync_all()?;
+                std::fs::rename(&tmp, &file)?;
+                Ok(Self(here))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn older(&self, t: &Thread) -> bool {
+        t.worktree_path.as_deref().and_then(|w| Path::new(w).canonicalize().ok()).is_none_or(|w| self.0.contains(&w))
+    }
 }
 
-fn older(store: &Store, thread: &str) -> Result<bool> {
-    Ok(store.conn().query_row("SELECT EXISTS(SELECT 1 FROM older_worktrees WHERE thread_id=?1)", [thread], |r| r.get(0))?)
+/// Every worktree in Council's folder, with the ones that are being removed, as real paths.
+fn folders(projects: &Path) -> Result<Vec<PathBuf>> {
+    let list = |dir: &Path| -> Result<Vec<PathBuf>> {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => Ok(entries.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e).with_context(|| format!("reading {}", dir.display())),
+        }
+    };
+    let mut out = vec![];
+    let mut open: Vec<(PathBuf, usize)> = list(projects)?.into_iter().filter(|p| p.is_dir()).map(|p| (p.join("worktrees"), 0)).collect();
+    while let Some((dir, depth)) = open.pop() {
+        for path in list(&dir)? {
+            if !path.symlink_metadata()?.is_dir() {
+                continue;
+            }
+            if path.join(".git").symlink_metadata().is_ok() || aside(&path, CHECKING).is_some() || aside(&path, REMOVED).is_some() {
+                out.push(path.canonicalize()?);
+            } else if depth < 5 {
+                // Branch names have slashes.
+                open.push((path, depth + 1));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The name a folder that was put aside had before.
+fn aside<'a>(path: &'a Path, mark: &str) -> Option<&'a str> {
+    path.file_name()?.to_str()?.strip_prefix(mark)
 }
 
 /// The commit this worker's branch was at when Council removed its folder, if it did and the folder is still gone.
 pub(crate) fn removed(st: &AppState, t: &Thread) -> Result<Option<String>> {
-    let here = t.worktree_path.as_deref().is_some_and(|w| crate::devices::split(w).is_some() || Path::new(w).symlink_metadata().is_ok());
+    let here = t.worktree_path.as_deref().is_some_and(|w| crate::devices::split(w).is_some() || Path::new(w).join(".git").symlink_metadata().is_ok());
     if here {
         return Ok(None);
     }
@@ -74,6 +130,12 @@ pub(crate) fn removed(st: &AppState, t: &Thread) -> Result<Option<String>> {
 pub(super) fn restore(st: &AppState, t: &Thread, repo: &Path, cwd: &Path) -> Result<()> {
     let Some(head) = removed(st, t)? else { return Ok(()) };
     let branch = t.branch.as_deref().context("Missing branch")?;
+    // A build that was still running may have made the folder again, for its output only.
+    let again = std::fs::read_dir(cwd).is_ok_and(|mut all| all.all(|e| e.is_ok_and(|e| e.file_name().to_str().is_some_and(rebuilt))));
+    if again {
+        let name = cwd.file_name().and_then(|n| n.to_str()).context("Unusual folder name")?;
+        std::fs::rename(cwd, cwd.with_file_name(format!("{REMOVED}{name}-{}", now_ms())))?;
+    }
     workspace::restore_local(repo, cwd, branch, &head).with_context(|| format!("Council removed this worker's folder when its work was merged, and couldn't make it again from its branch {branch}"))?;
     st.store.conn().execute("DELETE FROM removed_worktrees WHERE thread_id=?1", [&t.id])?;
     Ok(())
@@ -97,7 +159,7 @@ fn unclear(e: anyhow::Error) -> Keep {
 /// A local worker with a worktree on this computer.
 fn has_folder(t: &Thread) -> bool {
     t.kind == "worker" && !t.cloud && t.branch.is_some()
-        && t.worktree_path.as_deref().is_some_and(|w| crate::devices::split(w).is_none() && Path::new(w).symlink_metadata().is_ok())
+        && t.worktree_path.as_deref().is_some_and(|w| crate::devices::split(w).is_none() && Path::new(w).join(".git").symlink_metadata().is_ok())
 }
 
 /// Workers that unfinished ones depend on or review.
@@ -143,8 +205,7 @@ struct Looked {
     head: String,
     /// It made no commits, or they are all in the base branch on GitHub.
     merged: bool,
-    /// Untracked files that Council or the agents' tools put there.
-    tooling: Vec<String>,
+    bytes: i64,
 }
 
 /// What the folder itself says. Reads only.
@@ -152,24 +213,43 @@ fn look(t: &Thread, cwd: &Path, repo: &Path) -> Result<Result<Looked, Keep>> {
     let branch = t.branch.as_deref().context("Missing branch")?;
     // Also refuses a detached HEAD and another branch.
     let checkout = workspace::inspect_local(cwd, repo, branch)?;
+    if let Some(why) = contents(cwd, &checkout.own)? {
+        return Ok(Err(why));
+    }
+    let run = |args: &[&str]| workspace::git(cwd, args);
+    let head = run(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let began = run(&["reflog", "show", "--format=%H %gs", &format!("refs/heads/{branch}"), "--"])?;
+    let untouched = began.lines().last().and_then(|l| l.split_once(' ')).is_some_and(|(sha, how)| sha == head && how.starts_with("branch: Created from"));
+    if let Some(why) = only_here(cwd, &checkout.own, branch)? {
+        return Ok(Err(why));
+    }
+    let base = format!("refs/remotes/origin/{}", t.base.as_deref().context("Missing base branch")?);
+    let merged = untouched || run(&["merge-base", "--is-ancestor", &head, &base]).is_ok();
+    let bytes = match measure(cwd)? {
+        Ok(bytes) => bytes,
+        Err(why) => return Ok(Err(why)),
+    };
+    Ok(Ok(Looked { checkout, head, merged, bytes }))
+}
+
+/// Anything in the files that no commit has. Also works for a folder that was put aside.
+fn contents(cwd: &Path, own: &Path) -> Result<Option<Keep>> {
     for state in ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "locked"] {
-        if checkout.own.join(state).symlink_metadata().is_ok() {
-            return Ok(Err(keep("uncommitted", "a merge, rebase or lock is open in it")));
+        if own.join(state).symlink_metadata().is_ok() {
+            return Ok(Some(keep("uncommitted", "a merge, rebase or lock is open in it")));
         }
     }
     let run = |args: &[&str]| workspace::git(cwd, args);
-    let mut tooling = vec![];
     // Whatever the user's own Git settings hide is asked for here.
     let status = run(&["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none"])?;
     for entry in status.split('\0').filter(|e| !e.is_empty()) {
         if let Some(path) = entry.strip_prefix("!! ") {
-            if !rebuilt(path) && !git::managed(path) {
-                return Ok(Err(keep("ignored", format!("it has a file that Git ignores and that may be the only copy: {path}"))));
+            if !rebuilt(path) {
+                return Ok(Some(keep("ignored", format!("it has a file that Git ignores and that may be the only copy: {path}"))));
             }
-        } else if let Some(path) = entry.strip_prefix("?? ").filter(|p| git::managed(p)) {
-            tooling.push(path.to_owned());
         } else {
-            return Ok(Err(keep("uncommitted", format!("it has uncommitted changes: {}", entry.get(3..).unwrap_or(entry)))));
+            // Also AGENTS.md and the like, which don't count as uncommitted work elsewhere: a worker may have written them.
+            return Ok(Some(keep("uncommitted", format!("it has uncommitted changes: {}", entry.get(3..).unwrap_or(entry)))));
         }
     }
     // Files that Git was told not to look at: `status` is silent about changes to them.
@@ -177,15 +257,50 @@ fn look(t: &Thread, cwd: &Path, repo: &Path) -> Result<Result<Looked, Keep>> {
         let Some((tag, path)) = line.split_once(' ') else { continue };
         let hidden = tag.starts_with(|c: char| c.is_ascii_lowercase()) || tag == "S" && cwd.join(path).symlink_metadata().is_ok();
         if hidden {
-            return Ok(Err(keep("uncommitted", format!("Git was told to ignore changes to {path}"))));
+            return Ok(Some(keep("uncommitted", format!("Git was told to ignore changes to {path}"))));
         }
     }
-    let head = run(&["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let began = run(&["reflog", "show", "--format=%H %gs", &format!("refs/heads/{branch}"), "--"])?;
-    let untouched = began.lines().last().and_then(|l| l.split_once(' ')).is_some_and(|(sha, how)| sha == head && how.starts_with("branch: Created from"));
-    let base = format!("refs/remotes/origin/{}", t.base.as_deref().context("Missing base branch")?);
-    let merged = untouched || run(&["merge-base", "--is-ancestor", &head, &base]).is_ok();
-    Ok(Ok(Looked { checkout, head, merged, tooling }))
+    Ok(None)
+}
+
+/// Commits that go with the folder: Git keeps its HEAD log and some refs for this worktree alone.
+fn only_here(cwd: &Path, own: &Path, branch: &str) -> Result<Option<Keep>> {
+    let run = |args: &[&str]| workspace::git(cwd, args);
+    let why = || Some(keep("unmerged", "it has commits that are on no branch, from work that was tried or rewritten there"));
+    if own.join("modules").symlink_metadata().is_ok() || !run(&["for-each-ref", "--count=1", "refs/worktree", "refs/bisect", "refs/rewritten"])?.is_empty() {
+        return Ok(why());
+    }
+    ensure!(own.join("logs/HEAD").is_file(), "Git kept no log of what was done in it");
+    let been = run(&["reflog", "show", "--format=%H", "HEAD", "--"])?;
+    let shared = run(&["reflog", "show", "--format=%H", &format!("refs/heads/{branch}"), "--"])?;
+    let mut been: Vec<&str> = been.lines().collect();
+    been.sort_unstable();
+    been.dedup();
+    let mut shared: HashSet<&str> = shared.lines().collect();
+    shared.retain(|s| !s.is_empty());
+    // A few at a time, so that a long log fits on the command line.
+    for some in been.chunks(500) {
+        let fresh: Vec<&str> = some.iter().filter(|s| !shared.contains(*s)).copied().collect();
+        if fresh.is_empty() {
+            continue;
+        }
+        let args: Vec<&str> = ["rev-list", "--ignore-missing"].into_iter().chain(fresh).chain(["--not", "--branches", "--tags", "--remotes"]).collect();
+        // What the branch's own log has stays with the branch, and so do the commits before it.
+        let mut left: HashSet<String> = run(&args)?.lines().map(String::from).collect();
+        if left.is_empty() {
+            continue;
+        }
+        for start in shared.iter().collect::<Vec<_>>().chunks(500) {
+            let args: Vec<&str> = ["rev-list", "--ignore-missing"].into_iter().chain(start.iter().map(|s| **s)).chain(["--not", "--branches", "--tags", "--remotes"]).collect();
+            for known in run(&args)?.lines() {
+                left.remove(known);
+            }
+        }
+        if !left.is_empty() {
+            return Ok(why());
+        }
+    }
+    Ok(None)
 }
 
 fn rebuilt(path: &str) -> bool {
@@ -247,21 +362,66 @@ async fn check(st: &AppState, t: &Thread, needed: &HashSet<String>, rest_ms: i64
     Ok(found)
 }
 
-/// About what deleting `dir` frees. Never follows a link.
-fn size(dir: &Path) -> i64 {
+/// About what deleting `dir` frees. Never follows a link. Another Git repository in it, such as a clone
+/// below `target`, may have commits of its own.
+fn measure(dir: &Path) -> Result<Result<i64, Keep>> {
     let mut total = 0;
     let mut open = vec![dir.to_owned()];
     while let Some(d) = open.pop() {
-        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-            let Ok(m) = e.path().symlink_metadata() else { continue };
+        if d != dir && (d.join(".git").symlink_metadata().is_ok() || ["HEAD", "objects", "refs"].iter().all(|f| d.join(f).symlink_metadata().is_ok())) {
+            return Ok(Err(keep("ignored", format!("it has another Git repository in it: {}", d.strip_prefix(dir).unwrap_or(&d).display()))));
+        }
+        for e in std::fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))? {
+            let path = e?.path();
+            let m = match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                m => m?,
+            };
             if m.is_dir() {
-                open.push(e.path());
+                open.push(path);
             } else if m.nlink() == 1 {
                 total += m.blocks() as i64 * 512;
             }
         }
     }
-    total
+    Ok(Ok(total))
+}
+
+/// Delete a folder that was put aside for good. What can't be deleted now is tried again later.
+fn delete(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::remove_dir_all(dir).is_ok() {
+        return Ok(());
+    }
+    // A build may have left folders without write permission.
+    let mut open = vec![dir.to_owned()];
+    while let Some(d) = open.pop() {
+        let mode = d.symlink_metadata()?.permissions().mode();
+        let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode | 0o700));
+        open.extend(std::fs::read_dir(&d)?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+    }
+    std::fs::remove_dir_all(dir)
+}
+
+/// Finish what was cut off: a folder that was still being checked goes back, one that was settled is deleted.
+async fn finish_cut_off(st: &AppState) -> Result<()> {
+    let _moving = MOVING.lock().await;
+    let root = st.paths.projects();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        for path in folders(&root)? {
+            if let Some(name) = aside(&path, CHECKING) {
+                let back = path.with_file_name(name);
+                if back.symlink_metadata().is_err() {
+                    std::fs::rename(&path, back)?;
+                }
+            } else if aside(&path, REMOVED).is_some() {
+                if let Err(e) = delete(&path) {
+                    eprintln!("council: couldn't delete {}: {e}", path.display());
+                }
+            }
+        }
+        Ok(())
+    }).await?
 }
 
 /// Remove one folder after checking everything again, while the worker can't start. Returns what that freed.
@@ -273,28 +433,61 @@ async fn remove(st: &AppState, sink: &Sink, id: &str, rest_ms: i64, proven: Opti
     }
     let needed = st.store.threads(None).and_then(|all| needed(st, &all)).map_err(unclear)?;
     let found = check(st, &t, &needed, rest_ms, proven).await?;
-    // Written first: if Council is closed halfway, a folder that is gone is known to be Council's doing.
-    let head = found.head.clone();
-    let bytes = {
-        let cwd = found.checkout.cwd.clone();
-        tokio::task::spawn_blocking(move || size(&cwd)).await.map_err(|e| unclear(e.into()))?
+    let _moving = MOVING.lock().await;
+    let (bytes, head) = (found.bytes, found.head.clone());
+    let (cwd, repo) = (found.checkout.cwd.clone(), found.checkout.repo.clone());
+    let name = cwd.file_name().and_then(|n| n.to_str()).context("Unusual folder name").map_err(unclear)?;
+    let (checking, gone) = (cwd.with_file_name(format!("{CHECKING}{name}")), cwd.with_file_name(format!("{REMOVED}{name}")));
+    // What an earlier removal of the same worker left.
+    if gone.symlink_metadata().is_ok() {
+        let gone = gone.clone();
+        tokio::task::spawn_blocking(move || delete(&gone)).await.map_err(|e| unclear(e.into()))?.map_err(|e| unclear(e.into()))?;
+    }
+    let last = {
+        let checking = checking.clone();
+        tokio::task::spawn_blocking(move || -> Result<Result<(), Keep>> {
+            let cwd = found.checkout.cwd.clone();
+            found.checkout.recheck()?;
+            ensure!(checking.symlink_metadata().is_err(), "an earlier removal wasn't finished");
+            std::fs::rename(&cwd, &checking)?;
+            // From here on nobody finds it by its name. Whoever was in it still is.
+            let look = || -> Result<Option<Keep>> {
+                if in_use(&checking) {
+                    return Ok(Some(keep("needed", "a program is open in it")));
+                }
+                if let Some(why) = contents(&checking, &found.checkout.own)? {
+                    return Ok(Some(why));
+                }
+                ensure!(workspace::git(&checking, &["rev-parse", "HEAD"])? == found.head, "its commit has changed");
+                Ok(measure(&checking)?.err())
+            };
+            let back = || std::fs::rename(&checking, &cwd).context("putting the folder back");
+            match look() {
+                Ok(None) => Ok(Ok(())),
+                Ok(Some(why)) => { back()?; Ok(Err(why)) }
+                Err(e) => { back()?; Err(e) }
+            }
+        }).await.map_err(|e| unclear(e.into()))?
     };
-    st.store.conn().execute("INSERT OR REPLACE INTO removed_worktrees(thread_id,head,bytes,removed_at) VALUES(?1,?2,?3,?4)", params![t.id, head, bytes, now_ms()])
-        .map_err(|e| unclear(e.into()))?;
-    let done = tokio::task::spawn_blocking(move || -> Result<()> {
-        found.checkout.recheck()?;
-        for path in &found.tooling {
-            let path = found.checkout.cwd.join(path.trim_end_matches('/'));
-            if path.symlink_metadata()?.is_dir() { std::fs::remove_dir_all(path)? } else { std::fs::remove_file(path)? }
-        }
-        // Without force, Git itself refuses when a file was changed or added since.
-        found.checkout.remove_local(false)
-    }).await.map_err(anyhow::Error::from).and_then(|r| r);
-    if let Err(e) = done {
-        if has_folder(&t) {
-            let _ = st.store.conn().execute("DELETE FROM removed_worktrees WHERE thread_id=?1", [&t.id]);
-        }
+    last.map_err(unclear)??;
+    // Written down first: from the second rename on, the folder is gone for good, also if Council ends here.
+    let written = st.store.conn().execute("INSERT OR REPLACE INTO removed_worktrees(thread_id,head,bytes,removed_at) VALUES(?1,?2,?3,?4)", params![t.id, head, bytes, now_ms()])
+        .map_err(anyhow::Error::from).and_then(|_| Ok(std::fs::rename(&checking, &gone)?));
+    if let Err(e) = written {
+        std::fs::rename(&checking, &cwd).context("putting the folder back").map_err(unclear)?;
         return Err(unclear(e));
+    }
+    let forgotten = tokio::task::spawn_blocking(move || workspace::forget_missing(&repo, &cwd)).await.map_err(anyhow::Error::from).and_then(|r| r);
+    if let Err(e) = forgotten {
+        // `restore` does it otherwise.
+        eprintln!("council: Git still lists the removed folder of thread {}: {e:#}", t.number);
+    }
+    let deleted = {
+        let gone = gone.clone();
+        tokio::task::spawn_blocking(move || delete(&gone)).await.map_err(|e| unclear(e.into()))?
+    };
+    if let Err(e) = deleted {
+        eprintln!("council: couldn't delete all of {} yet: {e}", gone.display());
     }
     note(st, sink, &t.id, &format!(
         "Council removed this worker's folder to free {}. Its work is merged, and its branch `{}` stays. If the worker is resumed, Council makes the folder again.",
@@ -308,8 +501,21 @@ fn human(bytes: i64) -> String {
     if gb >= 1.0 { format!("about {gb:.1} GB") } else { format!("about {} MB", (bytes as f64 / 1e6).ceil()) }
 }
 
-/// The heartbeat's pass: only workers that started since Council does this by itself.
+/// The heartbeat's pass: only folders made since this computer does this by itself.
 pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
+    if clear_sweep::due_every(st, "worktrees-cut-off".into(), 60 * 60_000) {
+        if let Err(e) = finish_cut_off(st).await {
+            eprintln!("council: couldn't finish removing folders: {e:#}");
+        }
+    }
+    // Drawn whatever the setting says, so that turning it on later doesn't sweep what was there before.
+    let line = match Line::read(st) {
+        Ok(line) => line,
+        Err(e) => {
+            eprintln!("council: removes no folders by itself: {e:#}");
+            return;
+        }
+    };
     let days = st.settings().worktree_keep_days as i64;
     if days == 0 {
         return;
@@ -318,7 +524,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     let Ok(needed) = needed(st, &threads) else { return };
     let (mut looked, mut gone) = (0, 0);
     for t in threads.iter().filter(|t| t.status == "done" && has_folder(t)) {
-        if older(&st.store, &t.id).unwrap_or(true) || pause::is(st, &t.project_id)
+        if line.older(t) || pause::is(st, &t.project_id)
             || !matches!(settled(st, t, &needed, days * DAY_MS), Ok(Ok(())))
             || !clear_sweep::due_every(st, format!("worktree:{}", t.id), AGAIN_MS) {
             continue;
@@ -401,7 +607,8 @@ async fn look_at_all(st: &AppState) -> Result<()> {
     let unknown = {
         let known: HashSet<PathBuf> = here.iter().filter_map(|t| Path::new(t.worktree_path.as_deref()?).canonicalize().ok()).collect();
         let root = st.paths.projects();
-        tokio::task::spawn_blocking(move || strangers(&root, &known)).await?
+        tokio::task::spawn_blocking(move || folders(&root)).await??.iter()
+            .filter(|p| !known.contains(*p) && aside(p, CHECKING).is_none() && aside(p, REMOVED).is_none()).count()
     };
     {
         let mut s = survey(st);
@@ -410,10 +617,7 @@ async fn look_at_all(st: &AppState) -> Result<()> {
     }
     for t in here {
         let (head, bytes, keep) = match check(st, t, &needed, REST_BY_HAND_MS, None).await {
-            Ok(found) => {
-                let cwd = found.checkout.cwd.clone();
-                (found.head, tokio::task::spawn_blocking(move || size(&cwd)).await?, None)
-            }
+            Ok(found) => (found.head, found.bytes, None),
             Err(why) => (String::new(), 0, Some(why)),
         };
         let row = Row { id: t.id.clone(), number: t.number, title: t.title.clone(), project: names.get(&t.project_id).cloned().unwrap_or_default(), bytes, keep, head };
@@ -422,24 +626,6 @@ async fn look_at_all(st: &AppState) -> Result<()> {
         s.done += 1;
     }
     Ok(())
-}
-
-/// Worktrees in Council's folder that none of `known` is.
-fn strangers(projects: &Path, known: &HashSet<PathBuf>) -> usize {
-    let mut count = 0;
-    let mut open: Vec<(PathBuf, usize)> = std::fs::read_dir(projects).into_iter().flatten().flatten().map(|p| (p.path().join("worktrees"), 0)).collect();
-    while let Some((dir, depth)) = open.pop() {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
-            let path = e.path();
-            if path.join(".git").symlink_metadata().is_ok() {
-                count += usize::from(!path.canonicalize().is_ok_and(|p| known.contains(&p)));
-            } else if depth < 3 {
-                // Branch names have slashes.
-                open.push((path, depth + 1));
-            }
-        }
-    }
-    count
 }
 
 /// Remove the folders that the user picked from the last look. Each is checked again first.

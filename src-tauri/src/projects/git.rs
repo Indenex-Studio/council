@@ -148,7 +148,7 @@ pub fn is_dirty(wt: &Path) -> Result<bool> {
 /// "have uncommitted changes". The same files tracked by the repository still count.
 pub const MANAGED_UNTRACKED: &[&str] = &["AGENTS.md", ".codex/", ".agents/", ".council-tmp/"];
 
-pub(super) fn managed(path: &str) -> bool {
+fn managed(path: &str) -> bool {
     MANAGED_UNTRACKED.iter().any(|m| match m.strip_suffix('/') {
         Some(dir) => path == dir || path.starts_with(m),
         None => path == *m,
