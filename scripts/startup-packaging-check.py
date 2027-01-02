@@ -4,7 +4,7 @@
 
     python3 scripts/startup-packaging-check.py
 
-Builds two versions in a temporary folder: BEFORE, the last main without the launcher, and this commit with a higher version
+Builds two versions in a temporary folder: BEFORE, a main without the launcher, and this commit with a higher version
 number. The first is installed in an empty home folder that has the menu entry of v0.1.69. Its own updater then finds the
 second in a made-up release on this machine. It has to refuse that twice, signed with another key and altered after signing,
 and then to install it, quit and start it. After that the entry is looked at, and the app opened again in different states.
@@ -59,7 +59,7 @@ json.dump(sys.argv, open(__file__ + ".started", "w"))
 """
 NAMES = ("council-launcher.py", "council-startup-dialog.py")
 OLD = b"# from an older version\n"
-BEFORE = "72dcb38b641d653723ffca2aad12f15a19a54353"  # main at 0.15.1, the last one without the launcher
+BEFORE = "87fe9c114a3fd7633b00ca2445e8551c2be1e023"  # main at 0.15.3, which has no launcher yet
 ENTRY = "[Desktop Entry]\nType=Application\nName=Council\nComment=Claude and ChatGPT together, locally\n" \
         "Exec=distrobox enter claude -- {app}\nIcon=council\nTerminal=false\nCategories=Utility;Development;\nStartupWMClass=council\n"
 SOON = 120  # for what has to happen. Only a failure ever waits that long
@@ -375,7 +375,7 @@ class Installed:
 
 
 def update(before, after, signature, refusals, release, home, scripts, versions):
-    """From the last version without the launcher to this one, by its own updater. Returns the home folder after it."""
+    """From a version without the launcher to this one, by its own updater. Returns the home folder after it."""
     here, (old, new) = Installed(home, before, release), versions
     direct = here.entry.read_text()
 

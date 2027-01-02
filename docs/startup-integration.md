@@ -43,7 +43,7 @@ In a cloud container, on made-up home folders, with stand-ins for Podman, `gh` a
 | [Start-up scenarios](../scripts/startup-regression/evidence/README.md) with the real launcher, window program, `install.sh` and Council, among them six clicks at once, exit code 125, and a setup line that never comes | 58 of 58 |
 | The suite's own tests, which break a launcher and an installer on purpose | 24 of 24 |
 | The same scenarios with 24 busy processes beside them on 4 processors | 58 of 58 |
-| `scripts/startup-packaging-check.py`: the real updater takes the last `main` without the launcher to this version, see below | Passed |
+| `scripts/startup-packaging-check.py`: the real updater takes a `main` without the launcher to this version, see below | Passed |
 | The window in KDialog 23.08 on a private virtual display, started by the launcher: Retry from the details tries again, Close and Escape end it, without KDialog a notification appears | As described |
 | A box that is never ready | Window after 121 seconds, 13 log lines |
 
@@ -61,16 +61,16 @@ The full proof's report is in the last commit message of the branch and belongs 
 
 ### The update, with the real updater
 
-`scripts/startup-packaging-check.py` builds `main` `72dcb38b` (0.15.1, the last one without the launcher) and this code as 0.16.0. The
+`scripts/startup-packaging-check.py` builds `main` `87fe9c11` (0.15.3, which has no launcher yet) and this code as 0.16.0. The
 first one is installed with the menu entry of v0.1.69, automatic updates on, as they come. What happens then is its own doing:
 
-| The release on offer | What 0.15.1's updater does |
+| The release on offer | What 0.15.3's updater does |
 |---|---|
 | Its own version | Asks for it, downloads nothing |
 | 0.16.0, signed with another key | Downloads all of it and refuses: "The signature was created with a different key than the one provided". Stays open. Program and menu entry are as they were |
 | 0.16.0, altered after signing | The same, with "The signature verification failed" |
 | 0.16.0, signed with the right key | Puts it in place, quits with code 0 and starts it. 0.16.0 takes over the same database, finds nothing newer, writes both scripts and moves the menu entry to the launcher |
-| The same, while the real launcher has 0.15.1 open | It updates, quits and starts 0.16.0 in the same way. The launcher ends with code 0, shows nothing and stops nothing. Distrobox and Podman are stand-ins, and this home folder has no menu entry |
+| The same, while the real launcher has 0.15.3 open | It updates, quits and starts 0.16.0 in the same way. The launcher ends with code 0, shows nothing and stops nothing. Distrobox and Podman are stand-ins, and this home folder has no menu entry |
 
 The release is on this machine, over https and with GitHub's redirects. Its key is made for the run. The project's key is never used, and
 the two builds know neither it nor the real address. Only the exported copies are changed: the key and the address in `tauri.conf.json`, and
@@ -89,7 +89,7 @@ On Bazzite with KDE, before or right after the first release:
    the timeout window. **Open without startup checks** in the entry's right-click menu still starts Council then.
 3. The window and the notification in Plasma on Wayland, in the user's theme and scale.
 4. The update from the installed version through a release that GitHub built, signed and published, and that the menu entry moves
-   after it. Here it ran only against a made-up release, from `main` at 0.15.1.
+   after it. Here it ran only against a made-up release, from `main` at 0.15.3.
 5. SELinux, rootless Podman with overlay storage, and journald's own rate limit.
 
 The cause of the failure isn't proven, neither the overlay nor the suppressed journal ([bazzite-startup.md](bazzite-startup.md)). The launcher
