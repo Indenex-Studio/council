@@ -29,7 +29,7 @@ pub(crate) fn filled(path: &Path, workers: i64, items_each: i64) -> Store {
 }
 
 /// Every row of every table, row numbers included, and everything that defines the database.
-fn dump(c: &Connection) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn dump(c: &Connection) -> BTreeMap<String, Vec<String>> {
     let mut out = BTreeMap::new();
     let mut st = c.prepare("SELECT type||' '||name, coalesce(sql,'') FROM sqlite_master").unwrap();
     let all: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
@@ -54,7 +54,7 @@ fn export(s: &Store, d: &Path) -> (HashSet<PathBuf>, Contents) {
     (kept, done.contents)
 }
 
-fn copy_dir(from: &Path, to: &Path) {
+pub(crate) fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for e in fs::read_dir(from).unwrap().flatten() {
         if e.file_type().unwrap().is_dir() {

@@ -772,3 +772,9 @@ pub fn assemble(dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod old;
+#[cfg(test)]
+mod probe;

@@ -2254,4 +2254,70 @@ mod tests {
         let c = load_state(&p).conflict.unwrap();
         assert_eq!((c.commit.as_str(), c.message.as_str(), c.first), (third.as_str(), "Backup from laptop, 3", false));
     }
+
+    /// Probe: real git, many backups with failures between, every commit restores through the app's own path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_every_commit_restores() {
+        let _turn = TURN.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bare = github(t.path());
+        let desk = computer(t.path(), "desktop", &bare, false, 6);
+        desk.store.conn().execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<9000) INSERT INTO thread_items(id,thread_id,kind,text,created_at) SELECT 'z'||i,'t1','assistant','z '||i,i FROM n").unwrap();
+        let d = repo_dir(&desk.paths);
+        let mut want = vec![];
+        for n in 0..8 {
+            desk.store.conn().execute_batch(&format!("UPDATE thread_items SET text='round {n}' WHERE id='z{}'; INSERT INTO thread_items(id,thread_id,kind,text,created_at) VALUES('r{n}','t2','user','x',1); DELETE FROM thread_items WHERE id='z{}'", 1 + n * 1100, 50 + n * 700)).unwrap();
+            if n % 2 == 1 {
+                // The upload fails: files and notes are ahead of GitHub.
+                fs::rename(&bare, t.path().join("away")).unwrap();
+                assert!(backup_now(&desk).await.last_error.is_some());
+                fs::rename(t.path().join("away"), &bare).unwrap();
+                desk.store.conn().execute("UPDATE thread_items SET text='again' WHERE id='z42'", []).unwrap();
+            }
+            if n == 3 {
+                // Fails halfway through writing the database.
+                fs::create_dir(d.join("core.tmp")).unwrap();
+                desk.store.conn().execute("UPDATE thread_items SET text='half' WHERE id='z5000'", []).unwrap();
+                assert!(backup_now(&desk).await.last_error.is_some());
+                fs::remove_dir(d.join("core.tmp")).unwrap();
+            }
+            if n == 5 {
+                fs::remove_dir_all(d.join(".git/objects/info")).ok();
+                fs::write(d.join("db/items/0000002.000"), "junk").unwrap();
+            }
+            let s = backup_now(&desk).await;
+            assert_eq!(s.last_error, None);
+            want.push((s.last_commit.unwrap(), archive::tests::dump(&desk.store.conn())));
+        }
+        for (i, (commit, want)) in want.into_iter().enumerate() {
+            let lap = computer(t.path(), &format!("lap{i}"), &bare, false, 0);
+            prepare_restore(&lap, &commit).await.unwrap();
+            let p = lap.paths.clone();
+            drop(lap);
+            apply_pending(&p).unwrap().unwrap();
+            let s = crate::store::Store::open(&p.db()).unwrap();
+            assert_eq!(archive::tests::dump(&s.conn()), want, "{i}");
+            s.conn().execute("UPDATE thread_items SET text='after' WHERE id='z42'", []).unwrap();
+        }
+        // The desktop goes back to an old backup, and goes on from there.
+        let log = list(&desk).await.unwrap();
+        prepare_restore(&desk, &log[3].commit).await.unwrap();
+        let (p, set) = (desk.paths.clone(), desk.settings());
+        let stale = fs::read(items_file(&p)).unwrap();
+        drop(desk);
+        apply_pending(&p).unwrap().unwrap();
+        assert!(!items_file(&p).exists());
+        // As if a power cut brought the notes back.
+        fs::write(items_file(&p), stale).unwrap();
+        let desk = std::sync::Arc::new(AppState::new(p.clone(), crate::store::Store::open(&p.db()).unwrap(), set));
+        desk.store.conn().execute("UPDATE thread_items SET text='went on' WHERE id='z42'", []).unwrap();
+        let s = backup_now(&desk).await;
+        assert_eq!(s.last_error, None);
+        let lap = computer(t.path(), "last", &bare, false, 0);
+        prepare_restore(&lap, &s.last_commit.unwrap()).await.unwrap();
+        let p = lap.paths.clone();
+        drop(lap);
+        apply_pending(&p).unwrap().unwrap();
+        assert_eq!(archive::tests::dump(&rusqlite::Connection::open(p.db()).unwrap()), archive::tests::dump(&desk.store.conn()));
+    }
 }
