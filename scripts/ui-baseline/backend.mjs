@@ -211,6 +211,7 @@ export class Backend {
       case "voice_status": return { ready: false, downloading: false, progress: 0, error: null, model_bytes: 0, loaded: false };
       case "remote_status": return { enabled: false, port: 1, listening: false, error: null, tailscale: { installed: false, running: false, state: "", dns_name: null, served: false },
         serve_command: "", url: null, devices: [], public_host: "", cloudflared: { installed: false, running: false } };
+      case "worktrees_found": return { phase: "", done: 0, total: 0, rows: [], unknown: 0, removed: 0, freed: 0, error: null };
       case "runners_rule": return { rule: "", path: "" };
       case "orchestration_holds": return { total: 0, holds: [], next: null };
       case "orchestration_get": return { policy: {}, models: [], usage: [], agents: [] };

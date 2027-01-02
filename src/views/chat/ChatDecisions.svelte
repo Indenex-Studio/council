@@ -8,7 +8,7 @@
   let folded = $state(window.innerHeight < 620);
 </script>
 
-<section aria-label="Pending decisions">
+<section aria-label="Pending decisions" class:looks={decisions.some(d => d.looks?.length)}>
   <button class="ghost toggle" aria-expanded={!folded} onclick={() => folded = !folded}>
     {decisions.length} pending {decisions.length === 1 ? "decision" : "decisions"}
     <span>{folded ? "Review" : "Collapse"}</span>
@@ -32,6 +32,8 @@
     min-height: 34px;
     flex: 0 1 auto;
   }
+  /* Pictures to choose from need more room than a question. */
+  section.looks { max-height: 70%; }
   section:has(.cards:not([hidden])) { min-height: min(94px, 25cqh); }
   .toggle {
     display: flex;

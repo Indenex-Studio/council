@@ -30,10 +30,12 @@ pub(crate) mod parts;
 pub(crate) mod pause;
 pub(crate) mod player_reports;
 pub(crate) mod workspace;
+pub(crate) mod worktree_cleanup;
 pub mod heartbeat;
 pub mod net;
 pub mod instructions;
 pub(crate) mod leads;
+pub(crate) mod looks;
 pub(crate) mod queue;
 pub(crate) mod recovery;
 pub(crate) mod reopen;
@@ -55,6 +57,8 @@ pub(crate) mod lifecycle;
 mod review;
 mod seat_move;
 pub(crate) mod review_gate;
+pub(crate) mod issue_claim;
+mod work_copy;
 use review::GITHUB_REVIEW;
 #[cfg(test)]
 mod review_tests;
@@ -374,7 +378,7 @@ pub fn house_rules(s: &crate::settings::Settings, thread: &Thread) -> String {
 
 /// [`house_rules`], and for the owner of a deliverable what that means and where the work stands.
 pub(crate) fn worker_rules(st: &AppState, thread: &Thread) -> String {
-    house_rules(&st.settings(), thread) + &delivery::brief(st, thread)
+    house_rules(&st.settings(), thread) + &delivery::brief(st, thread) + &looks::brief(st, thread)
 }
 
 /// Everything a worker is told before its task, as Council would send it now.
@@ -443,11 +447,11 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }
     if thread.visual {
-        s.push_str("- This is graphical work, and the user wants to see it as it goes. Use Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption):\n  1. Concept first: before building anything, make concept art (in Tripo when the project uses it; follow the repository's asset docs), share it as kind \"concept\", then call `request_visual_signoff` and wait. Build only from an approved concept; if the user asks for changes, revise and ask again.\n  2. Progress: at each milestone, share a screenshot, render, short video or the model itself (GLB/FBX, with its animations) as kind \"progress\" with a caption saying what changed. Before and after: never join them into one image. Capture the same view at the same size twice, as two files, and share them in one `share_media` call with the earlier one as `before`, so the user can compare them.\n");
+        s.push_str("- This is graphical work, and the user wants to see it as it goes. Show it with Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption): kind \"concept\" for demos and concept art (made in Tripo when the project uses it; follow the repository's asset docs), \"progress\" at each milestone with a caption saying what changed, \"final\" for the finished look. Before and after: never join them into one image. Capture the same view at the same size twice, as two files, and share them in one `share_media` call with the earlier one as `before`, so the user can compare them.\n");
         if scratch {
-            s.push_str("  3. Share the finished look as kind \"final\". In this scratch workspace only concept images can receive sign-off.\n");
+            s.push_str("- In this scratch workspace only concept images can receive sign-off.\n");
         } else {
-            s.push_str("  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
+            s.push_str("- When the finished work has its code review, call `request_visual_signoff`. Your PR can only open after both.\n");
         }
     }
     s.push_str("- Build, test and lint with Council's `verify` tool (e.g. command \"cargo test --lib\", dir \"src-tauri\") rather than running them in the shell: Council runs compilers one at a time on this computer, joins an identical run already in progress and reuses a passing result for the same files, so nobody waits behind duplicate builds.\n");
@@ -708,7 +712,7 @@ pub struct NewThread {
     pub model: Option<String>,
     pub created_by: String,
     pub issue: Option<i64>,
-    /// Graphical work: concept art first, and the user's visual sign-off before its PR.
+    /// Graphical work: the user picks a look first, and signs off the result before its PR (`looks`).
     pub visual: bool,
     /// Run as a cloud task instead of on this computer.
     pub cloud: bool,
@@ -810,6 +814,7 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     // Recorded before anything can go wrong with the launch, which may leave the thread behind.
     let hold = options.as_object_mut().and_then(|o| o.remove("hold_pr"));
     let record = options.as_object_mut().and_then(|o| o.remove("delivery"));
+    let asked_looks = options.as_object_mut().and_then(|o| o.remove("looks"));
     let thread = {
         let round = record.as_ref().map(|r| &r["review"]).filter(|r| r.is_object());
         // Nothing in here waits for anything outside Council.
@@ -843,6 +848,12 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     }
     if n.visual {
         st.store.set_thread_visual(&thread.id, true)?;
+        if n.profile != "read_only" {
+            if let Err(e) = looks::enrol(&st.store, &thread, asked_looks.as_ref(), n.created_by == "user") {
+                st.store.delete_thread(&thread.id)?;
+                return Err(e);
+            }
+        }
     }
     let thread = st.store.thread(&thread.id)?;
     if n.cloud {
@@ -914,21 +925,6 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     if let Some(why) = moved {
         note(&st, &sink, &thread.id, &why);
     }
-    // Issue work: claim it on GitHub (labels, assignee, CLAIM comment) when GitHub features are on.
-    if let (Some(issue), Some(repo), Some(branch)) = (thread.issue, project.github_repo.clone(), thread.branch.clone()) {
-        if st.settings().github_enabled {
-            let (st2, sink2, tid, backend, next) = (st.clone(), sink.clone(), thread.id.clone(), account.kind.as_str().to_string(), thread.title.clone());
-            let reserved = thread.clone();
-            tokio::spawn(async move {
-                let msg = match crate::github::claim(&st2, &repo, issue, &backend, &branch, &next,
-                    || st2.store.check_worker_target(&reserved, Some(&repo))).await {
-                    Ok(()) => format!("Claimed issue #{issue} on GitHub (labels claimed and lane: {backend}, assigned to you, CLAIM comment)."),
-                    Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
-                };
-                note(&st2, &sink2, &tid, &msg);
-            });
-        }
-    }
     let label = if n.created_by == "user" || crate::orchestration::review_host::assigned(&thread) { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
@@ -979,7 +975,7 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     st.store.thread(&thread.id)
 }
 
-/// A new cloud worker: name its branch, claim its issue, and start the cloud task with its brief.
+/// A new cloud worker: name its branch, and start the cloud task with its brief.
 async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str) -> Result<Thread> {
     let fail = |e: anyhow::Error| -> Result<Thread> {
         st.store.delete_thread(&thread.id)?;
@@ -1037,28 +1033,24 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
 /// A new cloud worker that left the queue and is now to be launched, once.
 struct CloudClaim {
     thread: Thread,
-    claim_issue: bool,
 }
 
 /// Only a durable, unconsumed queue entry can start a new cloud task.
 /// The queue lock spans the capacity checks and this claim. From here on the worker counts as
 /// starting everywhere, so its launch runs without the lock (but with `cloud_start`).
 fn claim_cloud_launch(st: &AppState, queued: &Thread) -> Result<Option<CloudClaim>> {
-    // Older Codex starts stamped started_at and claimed the issue before
-    // checking capacity. Never repeat that external write on upgrade.
-    let claim_issue = queued.started_at.is_none();
     let Some(thread) = st.store.claim_cloud_queue(&queued.id)? else { return Ok(None) };
     // The claim moves the row to starting without a status change report.
     throughput::observe(st, &thread, "queued", "starting");
-    Ok(Some(CloudClaim { thread, claim_issue }))
+    Ok(Some(CloudClaim { thread }))
 }
 
 /// Launch a claimed cloud worker. A failure that can pass (GitHub is slow or unreachable) before
 /// the provider was asked for anything puts it back in the queue instead of failing it for good.
 async fn run_cloud_launch(st: &Arc<AppState>, sink: &Sink, claimed: CloudClaim) -> Result<()> {
-    let CloudClaim { thread, claim_issue } = claimed;
+    let CloudClaim { thread } = claimed;
     let id = &thread.id;
-    let result = launch_cloud_queue(st.clone(), sink.clone(), &thread, claim_issue).await;
+    let result = launch_cloud_queue(st.clone(), sink.clone(), &thread).await;
     if let Err(e) = &result {
         if cloud_capacity::try_later(st, sink, &thread, e).await { return Ok(()); }
         let msg = format!("Cloud launch failed: {e:#}");
@@ -1073,7 +1065,7 @@ async fn run_cloud_launch(st: &Arc<AppState>, sink: &Sink, claimed: CloudClaim) 
     result
 }
 
-async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, claim_issue: bool) -> Result<()> {
+async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread) -> Result<()> {
     let project = st.store.project(&thread.project_id)?;
     let account = st.store.account(thread.account_id.as_deref().context("Missing cloud account")?)?;
     let claude = account.kind == BackendKind::Claude;
@@ -1113,22 +1105,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
     } else {
         start_codex_cloud(st.clone(), sink.clone(), thread, Some(brief), worker::CloudStart::Create).await?;
     }
-    if !claim_issue { return Ok(()); }
-    if let (Some(issue), Some(repo)) = (thread.issue, project.github_repo.clone()) {
-        if st.settings().github_enabled {
-            let (st2, sink2, tid, next) = (st.clone(), sink.clone(), thread.id.clone(), thread.title.clone());
-            let branch = branch.to_owned();
-            let reserved = thread.clone();
-            tokio::spawn(async move {
-                let msg = match crate::github::claim(&st2, &repo, issue, backend, &branch, &next,
-                    || st2.store.check_worker_target(&reserved, Some(&repo))).await {
-                    Ok(()) => format!("Claimed issue #{issue} on GitHub."),
-                    Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
-                };
-                note(&st2, &sink2, &tid, &msg);
-            });
-        }
-    }
+    issue_claim::started(&st, &sink, thread);
     Ok(())
 }
 
@@ -1743,7 +1720,9 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         if let Some(m) = msg {
             crate::chats::validate_prompt(&m)?;
             let label = st.settings().user_name;
-            return queue_codex(st, sink, thread, &m, &label, None).await;
+            queue_codex(st.clone(), sink.clone(), thread.clone(), &m, &label, None).await?;
+            issue_claim::started(&st, &sink, &thread);
+            return Ok(());
         }
         return start_cloud(st, sink, &thread, None).await;
     }
@@ -1753,7 +1732,11 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         emit_item(&sink, &it);
     }
     if claude_cloud::applies(&thread) {
-        return start_cloud(st, sink, &thread, msg).await;
+        let more = msg.is_some();
+        start_cloud(st.clone(), sink.clone(), &thread, msg).await?;
+        // Without a message it was only looked at.
+        if more { issue_claim::started(&st, &sink, &thread); }
+        return Ok(());
     }
     note(&st, &sink, thread_id, "Resumed.");
     let spec = worker_spec(&st, &thread).await?;
@@ -2022,6 +2005,8 @@ async fn remove_claimed(st: &AppState, thread_id: &str, delete_worktree: bool, f
         bail!("Only worker threads can be removed");
     }
     let project = st.store.project(&thread.project_id)?;
+    // Council removed the folder before.
+    let delete_worktree = delete_worktree && worktree_cleanup::removed(st, &thread)?.is_none();
     // A force confirmation covers known changes, never a failed Git lookup.
     // Verify the whole local mapping before stopping the worker.
     let mut local = None;
@@ -2043,6 +2028,8 @@ async fn remove_claimed(st: &AppState, thread_id: &str, delete_worktree: bool, f
     }
     // Even when the worktree is kept: deleting the record frees its reservations.
     confirm_stopped(st, thread_id, limit).await?;
+    let claim = issue_claim::held(st, &thread)?;
+    let left_behind = if claim.is_some() { work_copy::whereabouts(st, &thread) } else { String::new() };
     if thread.branch.is_some() && !thread.cloud && delete_worktree {
         let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
         if let Some((dev, dir)) = crate::devices::split(path) {
@@ -2062,7 +2049,12 @@ async fn remove_claimed(st: &AppState, thread_id: &str, delete_worktree: bool, f
             std::fs::remove_dir_all(cwd)?;
         }
     }
-    st.store.delete_thread(thread_id)
+    st.store.delete_thread(thread_id)?;
+    // The worker is gone either way: a claim that can't be taken back doesn't undo that.
+    if let Err(e) = issue_claim::released(st, &thread, claim, &left_behind) {
+        eprintln!("council: couldn't plan the release of thread {}'s issue: {e:#}", thread.number);
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -2106,7 +2098,11 @@ pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, kno
     };
     let metadata = limit.unwrap_or(0) == 0;
     let (delivery, git_error) = if metadata {
-        match checked_delivery(&thread) {
+        match worktree_cleanup::removed(st, &thread).and_then(|gone| match gone {
+            // Everything it had was merged.
+            Some(_) => Ok(Some(git::Delivery { pushed: true, ..Default::default() })),
+            None => checked_delivery(&thread),
+        }) {
             Ok(info) => (info, None),
             Err(e) => (None, Some(format!("Cannot verify Git worktree: {e:#}"))),
         }
@@ -2141,6 +2137,9 @@ pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {
     let t = st.store.thread(thread_id)?;
     if t.cloud {
         bail!("This is a cloud worker: its changes are on its branch on GitHub");
+    }
+    if worktree_cleanup::removed(st, &t)?.is_some() {
+        bail!("Council removed this worker's folder once its work was merged. Its commits are on branch {}", t.branch.as_deref().unwrap_or_default());
     }
     match (&t.worktree_path, &t.base, &t.branch) {
         (Some(wt), Some(base), Some(_)) => git::changes(Path::new(wt), base),
@@ -2202,8 +2201,12 @@ mod tests {
     mod dispatch_tests;
     mod overflow_tests;
     mod leads_tests;
+    mod looks_tests;
     mod reopen_tests;
     mod worker_list_tests;
+    mod worktree_cleanup_tests;
+    mod work_copy_tests;
+    mod issue_claim_tests;
     #[path = "player_reports_tests.rs"]
     mod player_reports_tests;
     use super::*;

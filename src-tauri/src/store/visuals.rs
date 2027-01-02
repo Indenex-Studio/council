@@ -24,9 +24,12 @@ pub struct Visual {
     pub created_at: i64,
     /// The media this one is the "after" of, for the comparison view.
     pub before_id: Option<String>,
+    /// Where the file is in the repository, as `<commit>:<path>`, when it is there.
+    #[serde(skip)]
+    pub source: Option<String>,
 }
 
-const COLS: &str = "id, project_id, thread_id, kind, caption, file, mime, by_label, by_backend, status, feedback, created_at, before_id";
+const COLS: &str = "id, project_id, thread_id, kind, caption, file, mime, by_label, by_backend, status, feedback, created_at, before_id, source";
 
 fn row(r: &Row) -> rusqlite::Result<Visual> {
     Ok(Visual {
@@ -43,6 +46,7 @@ fn row(r: &Row) -> rusqlite::Result<Visual> {
         feedback: r.get(10)?,
         created_at: r.get(11)?,
         before_id: r.get(12)?,
+        source: r.get(13)?,
     })
 }
 
@@ -62,10 +66,15 @@ impl Store {
     pub fn add_visual(&self, v: NewVisual) -> Result<Visual> {
         anyhow::ensure!(["concept", "progress", "final"].contains(&v.kind), "kind must be concept, progress or final");
         self.conn().execute(
-            &format!("INSERT INTO visuals({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'new', NULL, ?10, NULL)"),
+            &format!("INSERT INTO visuals({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'new', NULL, ?10, NULL, NULL)"),
             params![v.id, v.project_id, v.thread_id, v.kind, v.caption, v.file, v.mime, v.by_label, v.by_backend, now_ms()],
         )?;
         self.visual(v.id)
+    }
+
+    pub fn set_visual_source(&self, id: &str, source: &str) -> Result<Visual> {
+        self.conn().execute("UPDATE visuals SET source = ?2 WHERE id = ?1", params![id, source])?;
+        self.visual(id)
     }
 
     pub fn visual(&self, id: &str) -> Result<Visual> {

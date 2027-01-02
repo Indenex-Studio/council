@@ -1,6 +1,6 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { OrchestrationInput, OrchestrationPolicy, Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import type { OrchestrationInput, OrchestrationPolicy, Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread, WorktreeSurvey } from "./api.svelte";
 import { mockDelivery } from "./deliveryMock";
 import { mockDashboard } from "./dashboardMock";
 import { mockOverview } from "./optimization/mock";
@@ -32,6 +32,14 @@ const mockBoard = {
 };
 const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs (T2) go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now(), images: [] as string[], signoff_for: null as string | null, signoff_sha: null as string | null, concept_only: false },
   { id: "d2", project_id: "p1", thread_id: "t6", asked_by: "Thread 6", question: "Is the status page of the check runner ready to publish?", options: ["Approve", "Ask for changes"], recommended: null, answer: null as string | null, ts: Date.now() - 120_000, images: ["8a1c0000-0000-4000-8000-000000000004"], signoff_for: "t6", signoff_sha: CORRECTED, concept_only: false }];
+// `?looks` adds a card with looks to pick from.
+if (typeof location !== "undefined" && new URLSearchParams(location.search).has("looks")) {
+  const look = (n: number, name: string, note: string, more: string[] = []) => ({ name, note, images: [`8a1c0000-0000-4000-8000-00000000001${n}`, ...more] });
+  const looks = [look(1, "Fine drizzle, wet ground", "Closest to real rain. The ground does most of the work, and it costs the least."),
+    look(5, "Heavy downpour", "Dramatic, with splashes and grey sheets in the distance. Costs the most.", ["8a1c0000-0000-4000-8000-000000000018"]),
+    look(7, "Soft mist", "Calm and cheap, but it hides the far hills.")];
+  mockDecisions.splice(0, mockDecisions.length, Object.assign({ id: "d3", project_id: "p1", thread_id: "t2", asked_by: "Coordinator", question: "Which rain should go in the game?", options: looks.map(l => l.name), recommended: 0, answer: null, ts: Date.now(), images: looks.flatMap(l => l.images), signoff_for: null, signoff_sha: null, concept_only: false }, { looks, looks_for: "t2" }));
+}
 const item = (id: string, kind: string, label: string, text: string, extra: object = {}) => ({ id, thread_id: "t1", kind, label, text, data: null, status: null, ref: null, created_at: Date.now(), ...extra }) as Item;
 const mockItems: Item[] = [
   item("i0", "system", "Council", "Started Claude on Claude on branch `claude/hw-t1-fix-login-bug`, profile: edit in worktree."),
@@ -140,12 +148,13 @@ function runGroup(chatId: string, rounds: number) {
 }
 
 let mockPaused = false;
+let mockWorktrees: WorktreeSurvey = { phase: "", done: 0, total: 0, rows: [], unknown: 0, removed: 0, freed: 0, error: null };
 let settings: Settings = {
   claude_path: "", codex_path: "", max_workers: 3,
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", theme_light: "paper", theme_dark: "navy", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: false, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, autonomous_handoffs: true, single_owner: true, local_leads: true, cloud_first: true, codex_reviews_here: true, cloud_overflow: false, cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, ui_preferences: {}, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: false, copy_unapproved_work: true, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, worktree_keep_days: 3, resume_after_restart: false, autonomous_handoffs: true, single_owner: true, local_leads: true, cloud_first: true, codex_reviews_here: true, cloud_overflow: false, cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, ui_preferences: {}, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },
@@ -390,6 +399,19 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "runners_move": return "started 2 on laptop; stopped 8 on this computer";
       case "runners_rule": return { rule: "// rule", path: "/etc/polkit-1/rules.d/50-council-runners.rules" };
       case "runners_patterns": return null;
+      case "worktrees_look": {
+        const row = (id: string, number: number, title: string, bytes: number, keep: WorktreeSurvey["rows"][number]["keep"] = null) => ({ id, number, title, project: "Hearthwood", bytes, keep });
+        mockWorktrees = { phase: "looked", done: 5, total: 5, unknown: 1, removed: 0, freed: 0, error: null, rows: [
+          row("w1", 1201, "Terrain streaming: load distant chunks first", 3_420_000_000), row("w2", 1188, "Review: Terrain streaming", 910_000_000), row("w3", 1164, "Fix the torch flicker in caves", 264_000_000),
+          row("w4", 1313, "Rain concept", 0, { key: "waiting", why: "something of it still waits for your answer" }),
+          row("w5", 1290, "Loot tables per zone", 0, { key: "uncommitted", why: "it has uncommitted changes: data/loot.json" })] };
+        return mockWorktrees;
+      }
+      case "worktrees_found": return mockWorktrees;
+      case "worktrees_remove": {
+        const ids = args.ids as string[], went = mockWorktrees.rows.filter(r => ids.includes(r.id));
+        return mockWorktrees = { ...mockWorktrees, phase: "removed", removed: went.length, freed: went.reduce((n, r) => n + r.bytes, 0), rows: mockWorktrees.rows.filter(r => !ids.includes(r.id)) };
+      }
       case "backup_status": return { state: { last_at: Date.now() - 3_600_000, last_commit: "4f9dbe88bde642fa", last_error: null, skipped: ["data/projects/p1/visuals/big.mp4 (240 MB)"], files: 312, bytes: 48_000_000, restored_from: null }, problem: null, running: false, repo: "Indenex/council-backup", hours: 24, media: true, sync: true, device: "desktop", device_name: "" };
       case "backup_configure": case "backup_restore": return null;
       case "backup_now": return { last_at: Date.now(), last_commit: "aa11bb22cc33", last_error: null, skipped: [], files: 312, bytes: 48_000_000, restored_from: null };

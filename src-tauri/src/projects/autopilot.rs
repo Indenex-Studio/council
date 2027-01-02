@@ -3077,7 +3077,7 @@ pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &cr
          For a failure, state exactly what must change.",
         number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task), later = later_instructions(&st.store, t)?,
     );
-    let task = match round { Some(r) => task + &delivery::review_contract(&st.store, t, r, false)?, None => task };
+    let task = match round { Some(r) => task + &delivery::review_contract(&st.store, t, r, false)?, None => task } + &super::looks::review(st, t, false)?;
     let task = match place {
         // Local only for lack of usage: that is no reason to build here.
         Place::ReadOnly => format!("{task}\n\n{NO_LOCAL_BUILDS}"),
@@ -3276,7 +3276,7 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
          or with `COUNCIL_VERDICT: BLOCKED {head}` when you found nothing wrong but this environment can't run a check the repository requires.",
         number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task), later = later_instructions(&st.store, t)?,
     );
-    let task = match round { Some(r) => task + &delivery::review_contract(&st.store, t, r, true)?, None => task };
+    let task = match round { Some(r) => task + &delivery::review_contract(&st.store, t, r, true)?, None => task } + &super::looks::review(st, t, true)?;
     let task = if before_codex { format!("{task}\n\n{}", split_review::TESTER) } else { task };
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
     let mut facts = json!({"task_kind":"review","review_of":t.id});
@@ -3501,7 +3501,8 @@ pub(crate) async fn push_for_review(st: &AppState, t: &Thread, head: &str) -> Re
 /// A file a cloud worker committed (a screenshot under `.council/visuals/`, say), read from its
 /// branch on GitHub at its current head: fetched into the project's repository under Council's
 /// own ref, then read from that exact commit. At most 64 MB.
-pub(crate) async fn file_at_cloud_head(st: &AppState, t: &Thread, path: &str) -> Result<Vec<u8>> {
+/// Also says where that is, as `<commit>:<path>`.
+pub(crate) async fn file_at_cloud_head(st: &AppState, t: &Thread, path: &str) -> Result<(Vec<u8>, String)> {
     anyhow::ensure!(t.cloud, "Not a cloud worker");
     let rel = path.trim_start_matches("./");
     anyhow::ensure!(
@@ -3528,7 +3529,7 @@ pub(crate) async fn file_at_cloud_head(st: &AppState, t: &Thread, path: &str) ->
         .await?;
     anyhow::ensure!(out.status.success(), "No file {rel} on the worker's branch at {}", &head[..8]);
     anyhow::ensure!(out.stdout.len() <= 64 << 20, "{rel} is too large");
-    Ok(out.stdout)
+    Ok((out.stdout, format!("{head}:{rel}")))
 }
 
 /// The worker a cloud reviewer reviews, for a read-only cloud worker with `review_of`.

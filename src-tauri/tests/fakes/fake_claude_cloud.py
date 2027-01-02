@@ -26,6 +26,8 @@ if a[:2] in (['issue','list'],['issue','view']) and (root/'issues.json').exists(
 if a[0]=='issue' or a[:2]==['label','create']:
     with (root/'writes').open('a') as log:
         print(' '.join(a[:2]),a[a.index('--repo')+1],file=log)
+    if '--body' in a:
+        with (root/'bodies').open('a') as log: print(a[a.index('--body')+1],file=log)
 # Pause help separately from a prompt that has reached the transport.
 phase = ' '.join(a if probe else a[:2])
 if (root/'pause').is_file() and (root/'pause').read_text() == phase:
@@ -48,7 +50,9 @@ git=lambda *args: subprocess.check_output(['git',*args],text=True).strip()
 transferred = (root/'transfer').exists()
 configured, canonical = (root/'transfer').read_text().split() if transferred else ('org/demo',)*2
 owner = canonical.split('/')[0]
-repo = dict(id=123, full_name=canonical, owner=dict(login=owner))
+# "visibility" holds what GitHub calls the repository, if it isn't private.
+visibility = (root/'visibility').read_text() if (root/'visibility').exists() else 'private'
+repo = dict(id=123, full_name=canonical, owner=dict(login=owner), private=visibility!='public', visibility=visibility)
 url = f'https://github.com/{canonical}/pull/7'
 # "uses-cleared": the repository merges by the `cleared` label. "labels" holds the pull request's.
 labels = lambda: [dict(name=l) for l in (root/'labels').read_text().split()] if (root/'labels').exists() else []

@@ -66,6 +66,8 @@ pub struct AppState {
     pub interrupted: Mutex<Vec<String>>,
     /// Serializes admission. A heartbeat can continue past a page of held workers.
     pub(crate) queue_lock: tokio::sync::Mutex<crate::optimization::admission::Cursor>,
+    /// What Settings last found about finished workers' folders.
+    pub(crate) worktree_survey: Mutex<crate::projects::worktree_cleanup::Survey>,
     /// See `projects::stall`.
     pub(crate) stalls: crate::projects::stall::Watches,
     /// Held while one new cloud worker is launched, which downloads from GitHub first and can take
@@ -131,6 +133,7 @@ impl AppState {
             notice_timers: Default::default(),
             interrupted: Default::default(),
             queue_lock: Default::default(),
+            worktree_survey: Default::default(),
             stalls: Default::default(),
             cloud_start: Default::default(),
             cloud_waits: Default::default(),

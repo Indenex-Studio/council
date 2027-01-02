@@ -186,8 +186,13 @@ fn known_files(store: &Store, peer: &Thread) -> Result<Vec<String>> {
 }
 
 /// Task facts with the files that were added since (`projects::delivery::expand`). Work that declared
-/// none reserves the whole project already.
+/// none reserves the whole project already. Graphical work whose look isn't picked yet writes none of
+/// them, so it neither waits for them nor keeps them from others while the user makes up their mind.
 fn with_extra(store: &Store, id: &str, mut task: Value) -> Result<Value> {
+    if crate::projects::looks::only_demos(store, id)? {
+        task["files"] = json!([format!("{}looks/{id}", crate::projects::looks::OWN)]);
+        return Ok(task);
+    }
     if let Some(files) = task.get_mut("files").and_then(Value::as_array_mut).filter(|f| !f.is_empty()) {
         files.extend(crate::projects::delivery::extra_files(store, id)?.into_iter().map(Value::String));
     }
@@ -205,7 +210,7 @@ pub(crate) fn holds_files(store: &Store, t: &Thread) -> Result<bool> {
 /// Another writer that holds one of these files, with the file.
 pub(crate) fn writer_of(st: &AppState, t: &Thread, wanted: &[String]) -> Result<Option<(Thread, String)>> {
     for peer in st.store.threads(Some(&t.project_id))? {
-        if peer.kind != "worker" || peer.id == t.id || !holds_files(&st.store, &peer)? {
+        if peer.kind != "worker" || peer.id == t.id || crate::projects::looks::only_demos(&st.store, &peer.id)? || !holds_files(&st.store, &peer)? {
             continue;
         }
         let files = known_files(&st.store, &peer)?;
@@ -409,7 +414,9 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
         return Ok(None);
     }
     let store = &st.store;
-    let task = with_extra(store, &t.id, facts(store, &t.id)?)?;
+    let task = facts(store, &t.id)?;
+    let declares = task != json!({});
+    let task = with_extra(store, &t.id, task)?;
     let mut config = json!({});
     for p in routing::layers(store, &t.backend, Some(&t.project_id), Some(&t.id), None)? {
         for k in ["profile", "max_parallel", "max_retries", "provider_caps"] {
@@ -431,7 +438,11 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
     // Launches whose worker was removed before anyone confirmed them.
     let removed: Vec<_> = unconfirmed.iter()
         .filter(|(id, _)| t.session_id.is_none() && !all.iter().any(|r| r.id == **id)).collect();
-    if config == json!({}) && task == json!({}) {
+    if config == json!({}) && !declares {
+        // Demos are in a folder of their own, so nobody's files are in their way.
+        if crate::projects::looks::only_demos(store, &t.id)? {
+            return Ok(None);
+        }
         // A legacy writer still competes with an active planned reservation.
         // Registration repeats this check under the worker lock in either order.
         let mut reserved = t.profile != "read_only" && !removed.is_empty();
@@ -442,7 +453,7 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
                     && r.kind == "worker"
             }) {
                 // This candidate declared no files: see `undeclared` below.
-                if !states[peer.id.as_str()].slot() {
+                if !states[peer.id.as_str()].slot() || crate::projects::looks::only_demos(store, &peer.id)? {
                     continue;
                 }
                 // A stopped monitor cannot certify that a remote writer
@@ -523,6 +534,10 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
             && row["files"].as_array().is_none_or(Vec::is_empty)
         {
             row["files"] = json!(["."])
+        }
+        // One that declared nothing waits for every writer, but not for a demo apart from the project.
+        if undeclared && crate::projects::looks::only_demos(store, &peer.id)? {
+            row["files"] = json!([]);
         }
         tasks.push(row);
     }

@@ -291,6 +291,39 @@ pub(super) fn add_local_from_commit(
     add_checked(repo, dir, branch, resolve, local_project)
 }
 
+/// Let Git forget a worktree whose folder is gone.
+pub(super) fn forget_missing(repo: &Path, dir: &Path) -> Result<()> {
+    check_dir(repo)?;
+    let (_guard, root) = pinned(repo)?;
+    local_project(&root, repo)?;
+    forget_at(&root, dir)
+}
+
+fn forget_at(root: &Path, dir: &Path) -> Result<()> {
+    check_destination(dir)?;
+    let list = git(root, &["--git-dir=.git", "worktree", "list", "--porcelain", "-z"])?;
+    if list.split('\0').filter_map(|f| f.strip_prefix("worktree ")).any(|p| Path::new(p) == dir) {
+        // Git touches only its own record of it: there is no folder.
+        remove_at(root, dir, false)?;
+    }
+    Ok(())
+}
+
+/// Make the worktree of an existing branch again, at the commit the branch had when it was removed.
+pub(super) fn restore_local(repo: &Path, dir: &Path, branch: &str, head: &str) -> Result<()> {
+    check_branch(branch)?;
+    check_destination(dir)?;
+    check_dir(repo)?;
+    let (_guard, root) = pinned(repo)?;
+    local_project(&root, repo)?;
+    let now = git(&root, &["rev-parse", "--verify", "--end-of-options", &format!("refs/heads/{branch}^{{commit}}")])
+        .with_context(|| format!("branch {branch} is gone"))?;
+    ensure!(now == head, "branch {branch} has moved since, from {head} to {now}");
+    forget_at(&root, dir)?;
+    git(&root, &["--git-dir=.git", "worktree", "add", "-q", dir.to_str().context("invalid worktree path")?, branch])?;
+    Ok(())
+}
+
 /// Pin the configured checkout across fetch and worktree creation. Recheck
 /// the destination after a potentially slow fetch. Never reuse an existing tree.
 fn add_checked<T: PartialEq>(
