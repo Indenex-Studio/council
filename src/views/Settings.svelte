@@ -8,6 +8,7 @@
   import BackupSettings from "../lib/BackupSettings.svelte";
   import DeviceSettings from "../lib/DeviceSettings.svelte";
   import VoiceSettings from "../lib/VoiceSettings.svelte";
+  import WorktreeCleanup from "../lib/WorktreeCleanup.svelte";
   import RoutingPanel from "../lib/RoutingPanel.svelte";
   import DispatchHolds from "../lib/DispatchHolds.svelte";
   import { notify, askNotifications } from "../lib/remote.svelte";
@@ -317,6 +318,16 @@
       </div>
     </div>
     {@render toggle("resume_after_restart", "Resume workers after a restart", "Otherwise they wait for you to press Resume.")}
+
+    <h3>Folders of finished workers</h3>
+    <div class="grid">
+      <label for="wkd">Remove after</label>
+      <div class="col">
+        <div class="row small wrap"><input id="wkd" type="number" min="0" max="365" bind:value={draft.worktree_keep_days} class="narrow" /> days (0 = never)</div>
+        {@render more("Each worker on this computer gets its own copy of the project. Council removes that folder once the worker is done and its work is merged, and nothing in it is uncommitted or waits for you. The branch and the history stay, and a worker that you resume gets its folder back. Folders that were there when Council learned this go only when you remove them below.")}
+      </div>
+    </div>
+    <WorktreeCleanup />
 
     <h3>Reviews and handoffs</h3>
     {@render toggle("autonomous_handoffs", "Hand off finished work by itself", "A read-only reviewer checks each finished commit, and passed work starts what was waiting on it.",

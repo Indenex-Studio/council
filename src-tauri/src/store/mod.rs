@@ -99,6 +99,7 @@ impl Store {
         crate::projects::leads::init(&conn)?;
         crate::projects::looks::init(&conn)?;
         crate::projects::pause::init(&conn)?;
+        crate::projects::worktree_cleanup::init(&conn)?;
         coordinator_notes::init(&conn)?;
         blocks::init(&conn)?;
         Ok(Self { conn: Mutex::new(conn), handoffs: Default::default(), files: None, streams: Default::default(), #[cfg(test)] whole: Default::default() })

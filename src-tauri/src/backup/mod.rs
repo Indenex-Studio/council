@@ -416,6 +416,7 @@ fn redacted_settings(s: &Settings) -> Settings {
     let defaults = Settings::default();
     s.auto_approve = defaults.auto_approve;
     s.github_confirm_writes = defaults.github_confirm_writes;
+    s.worktree_keep_days = defaults.worktree_keep_days;
     s.copy_unapproved_work = defaults.copy_unapproved_work;
     for m in &mut s.mcp_servers {
         for v in m.env.values_mut() {
@@ -1179,6 +1180,7 @@ fn keep_local(s: &mut Settings, here: &Settings) {
     // Older backups hold the other computer's approval choices; they never apply here.
     s.auto_approve = here.auto_approve.clone();
     s.github_confirm_writes = here.github_confirm_writes;
+    s.worktree_keep_days = here.worktree_keep_days;
     s.copy_unapproved_work = here.copy_unapproved_work;
     // Handing work off without anyone is a per-computer choice too.
     s.autonomous_handoffs = here.autonomous_handoffs;

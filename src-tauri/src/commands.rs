@@ -694,6 +694,22 @@ pub async fn thread_rerun_denied(st: State<'_, Shared>, app: AppHandle, id: Stri
     projects::rerun_denied(st.inner().clone(), chats::tauri_sink(app), &id, &item_id).await.map_err(err)
 }
 
+/// What was last found about finished workers' folders (Settings → Workers).
+#[tauri::command]
+pub fn worktrees_found(st: State<'_, Shared>) -> projects::worktree_cleanup::Survey {
+    projects::worktree_cleanup::current(&st)
+}
+
+#[tauri::command]
+pub async fn worktrees_look(st: State<'_, Shared>) -> R<projects::worktree_cleanup::Survey> {
+    projects::worktree_cleanup::start_survey(st.inner()).map_err(err)
+}
+
+#[tauri::command]
+pub async fn worktrees_remove(st: State<'_, Shared>, ids: Vec<String>) -> R<projects::worktree_cleanup::Survey> {
+    projects::worktree_cleanup::remove_picked(st.inner(), &ids).map_err(err)
+}
+
 #[tauri::command]
 pub async fn thread_remove(st: State<'_, Shared>, id: String, delete_worktree: bool, force: bool) -> R<()> {
     projects::remove_thread(&st, &id, delete_worktree, force).await.map_err(err)?;

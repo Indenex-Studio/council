@@ -82,6 +82,7 @@ pub(super) async fn prepare(
     } else {
         let cwd = local_worktree(st, &thread.project_id, branch, &spec.cwd)?;
         let repo = Path::new(repo.context("worker repository missing")?);
+        super::worktree_cleanup::restore(st, thread, repo, &cwd)?;
         (workspace::inspect_local(&cwd, repo, branch)?, None)
     };
     apply(spec, checkout)?;
