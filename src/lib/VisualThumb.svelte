@@ -8,6 +8,8 @@
   import { openLayer } from "./layers";
 
   let { id, caption = "", size = 160, mime = null, onopen }: { id: string; caption?: string; size?: number; mime?: string | null; onopen?: () => void } = $props();
+  /** Wider than this a small copy would look soft on a screen with two pixels for one (`COVER` in previews.rs). */
+  const PREVIEW_WIDTH = 280;
   let open = $state(false);
   let thumb = $state<HTMLButtonElement>();
   $effect(() => {
@@ -61,7 +63,7 @@
     <span class="ph model">⬡</span>
     <span class="badge">3D {type === "model/fbx" ? "FBX" : "GLB"}</span>
   {:else}
-    <img src={previewUrl(id)} alt={caption || "Shared image"} loading="lazy" />
+    <img src={size > PREVIEW_WIDTH ? visualUrl(id) : previewUrl(id)} alt={caption || "Shared image"} loading="lazy" />
   {/if}
 </button>
 {#if open && kind === "image"}

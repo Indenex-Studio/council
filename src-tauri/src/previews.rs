@@ -6,7 +6,7 @@
 use crate::state::AppState;
 use crate::visuals;
 use image::codecs::{jpeg::JpegEncoder, png::PngEncoder};
-use image::{imageops, ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
+use image::{imageops, ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits, Rgba, RgbaImage};
 use std::io::{BufReader, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -15,12 +15,15 @@ use tokio::sync::Semaphore;
 
 /// The end of a picture's address that asks for the small copy.
 const SUFFIX: &str = "/preview";
-/// A preview still covers a box of this size: the largest card, on a screen that shows two pixels for one.
+/// A preview still covers a box of this size: a card 280 wide on a screen that shows two pixels for one. Wider ones
+/// load the original (`PREVIEW_WIDTH` in `VisualThumb.svelte`).
 const COVER: (u32, u32) = (560, 370);
 /// A copy that is hardly smaller than the original isn't worth it.
 const WORTH: f64 = 0.75;
-/// Memory one picture may take while it is read. A larger one is shown as it is.
+/// Memory one picture may take while it is read, with the copy in plain colours. A larger one is shown as it is.
 const DECODE_BYTES: u64 = 256 * 1024 * 1024;
+/// Real colour profiles are smaller. One that is packed to grow to hundreds of MB doesn't go into the copy.
+const PROFILE_BYTES: usize = 4 * 1024 * 1024;
 /// Pictures read at once, so that the first visit to a long list takes neither all memory nor every core.
 static MAKING: Semaphore = Semaphore::const_new(2);
 
@@ -58,6 +61,10 @@ async fn preview(st: Arc<AppState>, id: String) -> Option<Vec<u8>> {
     }
     let original = visuals::dir(&st.paths.data, &visual.project_id).join(&visual.file);
     let _turn = MAKING.acquire().await.ok()?;
+    // Another request for it may have had its turn first.
+    if let Ok(bytes) = std::fs::read(&kept) {
+        return Some(bytes);
+    }
     tokio::task::spawn_blocking(move || {
         let bytes = shrink(&original)?;
         keep(&folder, &kept, &bytes);
@@ -74,7 +81,10 @@ async fn preview(st: Arc<AppState>, id: String) -> Option<Vec<u8>> {
 /// Written whole or not at all. Without it the preview is made again next time.
 fn keep(folder: &Path, kept: &Path, bytes: &[u8]) {
     let save = || -> std::io::Result<()> {
-        std::fs::create_dir_all(folder)?;
+        // Only beside the pictures: a project deleted in the meantime doesn't get its folder back.
+        if !folder.is_dir() {
+            std::fs::create_dir(folder)?;
+        }
         let mut file = tempfile::NamedTempFile::new_in(folder)?;
         file.write_all(bytes)?;
         file.persist(kept)?;
@@ -89,27 +99,25 @@ fn shrink(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(DECODE_BYTES);
-    reader.limits(limits);
+    reader.limits(limits());
     let mut decoder = reader.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
     let turn = decoder.orientation().ok()?;
     let scale = (COVER.0 as f64 / w as f64).max(COVER.1 as f64 / h as f64);
-    if scale > WORTH || decoder.total_bytes() > DECODE_BYTES {
+    if scale > WORTH || decoder.total_bytes().saturating_add(w as u64 * h as u64 * 4) > DECODE_BYTES {
         return None;
     }
     // Colours outside sRGB keep their profile. One for CMYK or grey no longer fits the pixels below.
     let profile = match decoder.original_color_type() {
         image::ExtendedColorType::Cmyk8 => None,
         _ if !decoder.color_type().has_color() => None,
-        _ => decoder.icc_profile().ok().flatten(),
+        _ => decoder.icc_profile().ok().flatten().filter(|p| p.len() <= PROFILE_BYTES),
     };
     let whole = DynamicImage::from_decoder(decoder).ok()?;
     let size = |n: u32| ((n as f64 * scale).round() as u32).max(1);
     let clear = whole.color().has_alpha();
     let mut small = if clear {
-        DynamicImage::ImageRgba8(imageops::thumbnail(&whole.into_rgba8(), size(w), size(h)))
+        DynamicImage::ImageRgba8(shrink_clear(whole.into_rgba8(), size(w), size(h)))
     } else {
         DynamicImage::ImageRgb8(imageops::thumbnail(&whole.into_rgb8(), size(w), size(h)))
     };
@@ -128,6 +136,28 @@ fn shrink(path: &Path) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(DECODE_BYTES);
+    limits
+}
+
+/// Each pixel counts by how solid it is. Otherwise the unseen colour of clear pixels darkens soft edges.
+fn shrink_clear(mut whole: RgbaImage, w: u32, h: u32) -> RgbaImage {
+    for Rgba([r, g, b, a]) in whole.pixels_mut() {
+        for c in [r, g, b] {
+            *c = ((*c as u32 * *a as u32 + 127) / 255) as u8;
+        }
+    }
+    let mut small = imageops::thumbnail(&whole, w, h);
+    for Rgba([r, g, b, a]) in small.pixels_mut().filter(|p| p.0[3] > 0) {
+        for c in [r, g, b] {
+            *c = ((*c as u32 * 255 + *a as u32 / 2) / *a as u32).min(255) as u8;
+        }
+    }
+    small
+}
+
 /// Whether the picture is an animation, which a still copy would stop.
 fn moves(path: &Path) -> Option<bool> {
     let mut file = BufReader::new(std::fs::File::open(path).ok()?);
@@ -135,7 +165,7 @@ fn moves(path: &Path) -> Option<bool> {
     let n = std::io::Read::read(&mut file, &mut head).ok()?;
     file.rewind().ok()?;
     match visuals::sniff(&head[..n])?.0 {
-        "image/png" => image::codecs::png::PngDecoder::new(file).ok()?.is_apng().ok(),
+        "image/png" => image::codecs::png::PngDecoder::with_limits(file, limits()).ok()?.is_apng().ok(),
         "image/webp" => Some(image::codecs::webp::WebPDecoder::new(file).ok()?.has_animation()),
         _ => Some(false),
     }
@@ -145,7 +175,7 @@ fn moves(path: &Path) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::store::{NewVisual, ProjectInput};
-    use image::{Rgb, RgbImage, Rgba, RgbaImage};
+    use image::{GrayImage, Rgb, RgbImage};
 
     struct Shared {
         _dir: tempfile::TempDir,
@@ -211,6 +241,44 @@ mod tests {
         let (mime, bytes) = s.get(&id).await;
         let small = image::load_from_memory(&bytes).unwrap().into_rgba8();
         assert_eq!((mime.as_str(), small.dimensions(), small.get_pixel(5, 5).0[3]), ("image/png", (1244, 370), 128));
+    }
+
+    #[tokio::test]
+    async fn soft_edges_keep_their_colour() {
+        let s = Shared::new();
+        // White stripes on clear pixels, which are stored as black.
+        let id = s.add(&png(RgbaImage::from_fn(1680, 1110, |x, _| if x % 3 == 0 { Rgba([255; 4]) } else { Rgba([0; 4]) })));
+        let small = image::load_from_memory(&s.get(&id).await.1).unwrap().into_rgba8();
+        let Rgba([r, g, b, a]) = *small.get_pixel(200, 200);
+        assert!(r > 250 && g > 250 && b > 250 && (60..110).contains(&a), "{r} {g} {b} {a}");
+    }
+
+    #[tokio::test]
+    async fn a_small_file_that_unpacks_to_a_lot_stays_small() {
+        let s = Shared::new();
+        // 8,000 x 8,000 in grey: 64 MB as it is, 256 MB more in plain colours.
+        let wide = png(GrayImage::new(8_000, 8_000));
+        let id = s.add(&wide);
+        assert!(s.get(&id).await.1 == wide, "sent whole");
+        // Packed colour profiles, over the limit for memory and over the one for profiles.
+        for size in [DECODE_BYTES as usize + 1, PROFILE_BYTES + 1] {
+            let mut packed = Vec::new();
+            let mut encoder = PngEncoder::new(&mut packed);
+            encoder.set_icc_profile(vec![0; size]).unwrap();
+            encoder.write_image(RgbaImage::new(1_600, 1_200).as_raw(), 1_600, 1_200, ColorType::Rgba8.into()).unwrap();
+            let id = s.add(&packed);
+            let bytes = s.get(&id).await.1;
+            let mut copy = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().unwrap().into_decoder().unwrap();
+            assert_eq!((copy.dimensions(), copy.icc_profile().unwrap()), ((560, 420), None));
+        }
+    }
+
+    #[test]
+    fn a_deleted_project_does_not_get_its_folder_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("gone/previews");
+        keep(&folder, &folder.join("x"), b"y");
+        assert!(!dir.path().join("gone").exists());
     }
 
     #[tokio::test]
