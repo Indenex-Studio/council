@@ -863,6 +863,12 @@ pub(crate) async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value
         bail!("Nothing was done: {} stopped T{} themself, so only they get it going again or close it. Settle it as waiting, or with ask_user if it is in the way", st.settings().user_name, t.number);
     }
     live(st, &project.id, |l| l.acted = true);
+    // For other work than graphical they only show that the user let it go on, which was checked above.
+    let mut args = args.clone();
+    if name == "spawn_worker" && args["visual"] != json!(true) {
+        if let Some(o) = args.as_object_mut() { o.remove("user_words"); }
+    }
+    let args = &args;
     let out = tools::call_as(st, &as_coordinator, name, args).await?;
     let named = on.map(|t| format!("T{} \"{}\"", t.number, clip(&t.title, 100))).unwrap_or_default();
     let what = match name {
