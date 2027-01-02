@@ -404,6 +404,11 @@ folder and GitHub repository under `$XDG_DATA_HOME/council/claude-launchers/<key
 (default data root `~/.local/share`). Same-path launches take turns until the local CLI exits.
 Their remote sessions can run concurrently. Each temporary clone is removed on normal exit.
 
+The session itself clones from GitHub, so from 500 MB on (GitHub's size for the repository) the launcher
+clone holds only the files in the top folder and in `.claude`. Claude uploads the local checkout instead when
+the repository lacks its GitHub App. That needs every file and allows at most 100 MB, so smaller
+repositories are still cloned whole at depth 1. A large repository needs the app.
+
 **Manual folder setup.** If Claude requests trust, first inspect claude.ai/code and any
 recovery link. A session may already exist. Wait until no launches for that account and
 repository are pending. Open a terminal in the exact empty folder shown in the launch

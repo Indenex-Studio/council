@@ -322,6 +322,43 @@ async fn a_cloud_launch_that_github_held_up_starts_again_by_itself() {
     assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 1);
 }
 
+/// Every launch used to download all of a large repository, 5.7 GB for one game, and delete it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_from_a_large_repository_leaves_its_files_on_github() {
+    let (d, st, sink, proj) = web_fixture();
+    let repo = d.path().join("repo");
+    for (file, text) in [("CLAUDE.md", "rules"), (".claude/settings.json", "{}"), ("art/world.bin", "large"), ("src/game/main.rs", "fn main() {}")] {
+        fs::create_dir_all(repo.join(file).parent().unwrap()).unwrap();
+        fs::write(repo.join(file), text).unwrap();
+        git::git(&repo, &["add", file]).unwrap();
+    }
+    git::git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "files"]).unwrap();
+    let all: Vec<String> = git::git(&repo, &["ls-files"]).unwrap().lines().map(String::from).collect();
+    let head = git::git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+    let launch = |title: &str| {
+        let mut req = new(&proj, &st, BackendKind::Claude, title);
+        req.cloud = true;
+        start_thread(st.clone(), sink.clone(), req)
+    };
+    let checkout = || -> (Vec<String>, u64) {
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(d.path().join("checkout")).unwrap()).unwrap();
+        (serde_json::from_value(v["files"].clone()).unwrap(), v["missing"].as_u64().unwrap())
+    };
+
+    // Where Claude can't clone by itself, it uploads the checkout, so a small one is whole.
+    let t = launch("small").await.unwrap();
+    assert_eq!(t.status, "cloud_pending", "{:?}", t.error);
+    assert_eq!(checkout(), (all.clone(), 0));
+
+    fs::write(d.path().join("size"), "2500000").unwrap();
+    let t = launch("large").await.unwrap();
+    assert_eq!(t.status, "cloud_pending", "{:?}", t.error);
+    let expected: Vec<String> = all.into_iter().filter(|f| !f.contains('/') || f.starts_with(".claude/")).collect();
+    assert!(expected.contains(&"CLAUDE.md".into()) && expected.contains(&".claude/settings.json".into()));
+    assert_eq!(checkout(), (expected, 2), "art and src stay on GitHub");
+    assert_eq!(st.store.thread(&t.id).unwrap().cloud_env.unwrap(), format!("org/demo@{head}"));
+}
+
 /// A merge to main during the download used to fail the launch for good.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merge_during_the_download_does_not_fail_a_cloud_launch() {

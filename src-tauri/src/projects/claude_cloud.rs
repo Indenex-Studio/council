@@ -315,17 +315,45 @@ fn clean(dir: &Path, repo: &str, base: &str, expected: &str) -> Result<()> {
 /// goes back to the queue.
 const MOVED_TRIES: usize = 2;
 
+/// From this size on GitHub, a launch gets a checkout without most files.
+///
+/// Claude's session clones from GitHub by itself. The files here matter only where it can't (the
+/// repository lacks Claude's GitHub App): then the CLI uploads this checkout, needs every file for
+/// that, and takes at most 100 MB. So a small repository is still downloaded whole. For a large one
+/// that was gigabytes, written and deleted again with every launch.
+const LARGE: u64 = 500_000_000;
+
+/// Claude Code's settings for the repository, which can name the cloud environment to use.
+const SETTINGS: &str = ".claude";
+
+/// Download the newest commit of `base` into `dir`. Of a large repository, only the files in its top
+/// folder and in `SETTINGS`.
+async fn download(st: &AppState, dir: &Path, repo: &str, base: &str, large: bool) -> Result<()> {
+    let path = dir.to_str().context("Invalid launcher path")?;
+    let mut clone = ["repo", "clone", repo, path, "--", "--depth", "1", "--single-branch", "--branch", base].map(String::from).to_vec();
+    if large {
+        clone.extend(["--filter=blob:none", "--sparse"].map(String::from));
+    }
+    github::gh_within(st, &clone, CLONE_LIMIT).await?;
+    if large {
+        // Fetches the files that it adds.
+        let args = ["-c", "credential.helper=", "-c", &cloud::gh_helper(st)?, "sparse-checkout", "add", SETTINGS].map(String::from);
+        cloud::run_git(args.to_vec(), Some(dir.to_path_buf()), CLONE_LIMIT).await?;
+    }
+    Ok(())
+}
+
 /// A fresh checkout of the base on GitHub to launch from, and its commit. Only reads GitHub.
 ///
 /// The download takes minutes in a large repository, and a merge may land on the base meanwhile.
 /// The session starts from GitHub's newest commit and is told to stop on any other, so an outdated
 /// download is made again. It used to fail the launch for good, more often the more was merged.
 async fn checkout(st: &AppState, slot: &LaunchSlot, repo: &str, base: &str, branch: &str, continues: bool) -> Result<(tempfile::TempDir, String)> {
+    // Without an answer, download it whole: that works for every repository.
+    let large = github::repo_size(st, repo).await.is_ok_and(|bytes| bytes >= LARGE);
     for _ in 0..MOVED_TRIES {
         let dir = slot.fresh()?;
-        let path = dir.path().to_str().context("Invalid launcher path")?;
-        let clone = ["repo", "clone", repo, path, "--", "--depth", "1", "--single-branch", "--branch", base].map(String::from);
-        github::gh_within(st, &clone, CLONE_LIMIT).await?;
+        download(st, dir.path(), repo, base, large).await?;
         let expected = github::branch_head(st, repo, base)
             .await?
             .filter(|v| sha(v))
