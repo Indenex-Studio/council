@@ -1,5 +1,12 @@
 # Results
 
+## Under load, 2027-01-02, UTC
+
+T840 commit `de6acc096f390e3ddf8b6b5877c391a7524637af`, based on main `72dcb38b641d653723ffca2aad12f15a19a54353`, with 24 busy processes of the
+same priority beside the run, on 4 processors: 58 of 58, packaging 7 of 7, with the usual limits
+([integrated-t840-under-load.md](integrated-t840-under-load.md)). With 8 busy processes: 58 of 58 too. Here the updater is the stand-in's.
+For the real one see [docs/startup-integration.md](../../../docs/startup-integration.md#the-update-with-the-real-updater).
+
 ## The integrated launcher, 2027-01-02, UTC
 
 T588 commit `2e7512a2fd6ecef8769e849e11cd365ed63fc0ae`: launcher, window, installer and Council from one tree, based on main `5fbba3c121a9155bea319d1c6fa6c66b795724df`.

@@ -25,7 +25,7 @@ the launcher. `--report` writes a table, which says whether a real launcher or a
 | Podman, desktop tools, `gh` | `fakes/fake.py`. Anything that would stop, remove, create, reset or prune is refused and fails the run |
 | Distrobox | A copy of what `distrobox enter` 1.7.0 asks Podman. `--real-distrobox FOLDER` uses a distribution's own scripts instead, on the same fake Podman |
 | The box | A real process that ends its setup in a real `sleep 15` loop, because launchers look at `/proc` |
-| Council | `fakes/app.c`, a real program at the installed path, with its lock, socket, `mcp` helpers and self-update |
+| Council | `fakes/app.c`, a real program at the installed path, with its lock, socket and `mcp` helpers. Its self-update only swaps the file: the real updater runs in `scripts/startup-packaging-check.py`, also with the real launcher |
 | The failure window | A stand-in that keeps what it was given and answers as the scenario says. With `--dialog FILE`, or when the commit has one, the real program, on a stand-in for KDialog that opens its diagnostics and then presses Retry or Close |
 
 `guard/sitecustomize.py` is loaded into the launcher. It refuses, and reports, every program outside the
@@ -81,7 +81,7 @@ only finished logs: `NAME.log`, whole to the last line, and its rotations `NAME.
 else there fails the run, whatever its name, also when a launcher that was killed during setup left it.
 
 After a crash, a scenario launches again only when every process of the last launch is gone and its socket is dead, and gives
-that five seconds. After an update the menu entry is written anew and launched, first beside the open Council, then after it
+that thirty seconds. After an update the menu entry is written anew and launched, first beside the open Council, then after it
 closed.
 
 A desktop message counts only when a person would have seen it: a call that shows a text about Council, with a display,

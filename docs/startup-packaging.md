@@ -59,9 +59,11 @@ the build workflow.
 entry, and installs write the direct one.
 
 After a change to the scripts, `shortcut/` or `install.sh`, run `python3 scripts/startup-packaging-check.py` and
-[startup-regression](../scripts/startup-regression/README.md) with `--council`, then the proof. The check exports the commit
-to a temporary folder, builds it there from scratch (about ten minutes, 4 GB), opens it on a v0.1.69 home folder and looks
-at the entry. Every start has to take the database lock and write the scripts itself.
+[startup-regression](../scripts/startup-regression/README.md) with `--council`, then the proof. The check exports the commit and the
+last `main` without the launcher to a temporary folder and builds both there from scratch (about ten minutes, 4 GB). The older one
+then updates itself to the newer through its own updater, from a release on this machine that is signed with a key made for the run, after
+refusing it with a wrong signature ([what that shows](startup-integration.md#the-update-with-the-real-updater)). Then it looks at the
+entry and opens the app in other states, where every start has to take the database lock and write the scripts itself.
 
 What the packaging expects of the launcher:
 
