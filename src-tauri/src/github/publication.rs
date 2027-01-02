@@ -178,6 +178,28 @@ impl Destination {
         Ok(())
     }
 
+    /// Only what GitHub plainly calls private counts: an organization's "internal" repository is
+    /// open to everybody in its enterprise.
+    async fn require_private(&self, st: &AppState) -> Result<()> {
+        let args = super::a(&["api", &format!("repos/{}", self.canonical), "--method", "GET"]);
+        let meta: Value = serde_json::from_str(&super::gh(st, &args).await?)
+            .context("Could not verify the GitHub repository")?;
+        ensure!(meta["id"] == self.id, "The GitHub repository behind {} changed", self.canonical);
+        if meta["private"] != true || meta["visibility"] != "private" {
+            return Err(NotPrivate(self.canonical.clone()).into());
+        }
+        Ok(())
+    }
+
+    /// The worker's origin must still be the configured or proven original name. Redirects are
+    /// disabled for the push, so send it to the canonical name that was just verified.
+    fn plan(&self, worktree: &Path, branch: &str, commit: &str) -> Result<Push> {
+        Ok(Push {
+            url: format!("https://github.com/{}.git", self.canonical),
+            ..prepare(&self.configured, self.original.as_deref(), branch, commit, |args| crate::projects::git::git(worktree, args))?
+        })
+    }
+
     pub(crate) fn configured(&self) -> &str {
         &self.configured
     }
@@ -420,6 +442,117 @@ impl Tracking {
     }
 }
 
+/// Sends one exact commit from a worktree without any of its configuration, hooks or remotes.
+struct Isolated {
+    dir: tempfile::TempDir,
+    objects: std::path::PathBuf,
+    gh: String,
+}
+
+impl Isolated {
+    async fn new(st: &AppState, worktree: &Path) -> Result<Self> {
+        enabled(st)?;
+        if !worktree.is_absolute() {
+            bail!("Publication requires a verified local worktree. Device pushes are unsupported.")
+        }
+        let objects = crate::projects::git::git(worktree, &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ])?;
+        let objects = Path::new(objects.trim_end()).to_owned();
+        if !objects.is_absolute() || !objects.is_dir() {
+            bail!("Invalid Git object directory")
+        }
+        let gh_path = gh_program(st)?;
+        let gh = gh_path.to_str().context("Invalid gh path")?;
+        if !gh_path.is_absolute()
+            || !gh
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/-._+".contains(&c))
+        {
+            bail!("Choose a simple absolute gh executable path before publishing");
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("publish-")
+            .tempdir_in(&st.paths.runtime)?;
+        let found = Self { dir, objects, gh: gh.to_owned() };
+        if !found.command()
+            .args(["init", "--quiet", "--bare", "--template="])
+            .output()
+            .await?
+            .status
+            .success()
+        {
+            bail!("Could not isolate Git publication");
+        }
+        Ok(found)
+    }
+
+    fn command(&self) -> tokio::process::Command {
+        let mut c = tokio::process::Command::new("git");
+        for key in std::env::vars_os()
+            .map(|(k, _)| k)
+            .filter(|k| k.as_encoded_bytes().starts_with(b"GIT_"))
+        {
+            c.env_remove(key);
+        }
+        c.current_dir(self.dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", "https")
+            .env("GH_HOST", "github.com")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        c
+    }
+
+    /// A plain push of that one refspec, never forced.
+    async fn send(&self, _st: &AppState, plan: Push) -> Result<()> {
+        let mut push = self.command();
+        // Unit tests can only reach an isolated, local bare fixture.
+        #[cfg(test)]
+        let plan = {
+            let remote = _st.paths.runtime.join("test-origin.git");
+            if remote.is_dir() {
+                Push {
+                    url: remote.display().to_string(),
+                    ..plan
+                }
+            } else {
+                plan
+            }
+        };
+        #[cfg(test)]
+        push.env("GIT_ALLOW_PROTOCOL", "file")
+            .env("GIT_TRACE", _st.paths.runtime.join("push.trace"));
+        let out = push
+            .env("GIT_OBJECT_DIRECTORY", &self.objects)
+            .args([
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "credential.helper=",
+                "-c",
+                &format!("credential.helper={} auth git-credential", self.gh),
+                "push",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--",
+                &plan.url,
+                &plan.refspec,
+            ])
+            .output();
+        let out = tokio::time::timeout(crate::projects::git::NETWORK_LIMIT, out).await.context("git push timed out")??;
+        if !out.status.success() {
+            bail!("Git refused to push the approved commit")
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn push_branch(
     st: &AppState,
     target: &Destination,
@@ -430,60 +563,7 @@ pub(crate) async fn push_branch(
     approved: &str,
     check: impl Fn() -> Result<()>,
 ) -> Result<Tracking> {
-    enabled(st)?;
-    if !worktree.is_absolute() {
-        bail!("Publication requires a verified local worktree. Device pushes are unsupported.")
-    }
-    let git = |args: &[&str]| crate::projects::git::git(worktree, args);
-    let objects = git(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "objects",
-    ])?;
-    let objects = Path::new(objects.trim_end());
-    if !objects.is_absolute() || !objects.is_dir() {
-        bail!("Invalid Git object directory")
-    }
-    let gh_path = gh_program(st)?;
-    let gh = gh_path.to_str().context("Invalid gh path")?;
-    if !gh_path.is_absolute()
-        || !gh
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"/-._+".contains(&c))
-    {
-        bail!("Choose a simple absolute gh executable path before publishing");
-    }
-    let dir = tempfile::Builder::new()
-        .prefix("publish-")
-        .tempdir_in(&st.paths.runtime)?;
-    let isolated = || {
-        let mut c = tokio::process::Command::new("git");
-        for key in std::env::vars_os()
-            .map(|(k, _)| k)
-            .filter(|k| k.as_encoded_bytes().starts_with(b"GIT_"))
-        {
-            c.env_remove(key);
-        }
-        c.current_dir(dir.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ALLOW_PROTOCOL", "https")
-            .env("GH_HOST", "github.com")
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        c
-    };
-    if !isolated()
-        .args(["init", "--quiet", "--bare", "--template="])
-        .output()
-        .await?
-        .status
-        .success()
-    {
-        bail!("Could not isolate Git publication");
-    }
+    let isolated = Isolated::new(st, worktree).await?;
     // `cleared` belongs to the commit it was given for. Take it off before the head moves, so it
     // never covers a new commit, and so a repository that drops it on a push has nothing to drop
     // later, when Council may have cleared the new commit.
@@ -497,54 +577,52 @@ pub(crate) async fn push_branch(
     // Last network reads before push. Revalidate local state after those awaits.
     check_open_prs(st, target, branch, base, existing).await?;
     target.recheck(st).await?;
-    // The worker's origin must still be the configured or proven original name. Redirects are
-    // disabled for the push, so send it to the canonical name that was just verified.
-    let plan = Push {
-        url: format!("https://github.com/{}.git", target.canonical()),
-        ..prepare(target.configured(), target.original.as_deref(), branch, approved, git)?
-    };
+    let plan = target.plan(worktree, branch, approved)?;
     let tracking = Tracking::capture(worktree, branch)?;
     check()?;
-    let mut push = isolated();
-    // Unit tests can only reach an isolated, local bare fixture.
-    #[cfg(test)]
-    let plan = {
-        let remote = st.paths.runtime.join("test-origin.git");
-        if remote.is_dir() {
-            Push {
-                url: remote.display().to_string(),
-                ..plan
-            }
-        } else {
-            plan
-        }
-    };
-    #[cfg(test)]
-    push.env("GIT_ALLOW_PROTOCOL", "file")
-        .env("GIT_TRACE", st.paths.runtime.join("push.trace"));
-    let out = push
-        .env("GIT_OBJECT_DIRECTORY", objects)
-        .args([
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            "credential.helper=",
-            "-c",
-            &format!("credential.helper={gh} auth git-credential"),
-            "push",
-            "--no-follow-tags",
-            "--recurse-submodules=no",
-            "--",
-            &plan.url,
-            &plan.refspec,
-        ])
-        .output();
-    let out = tokio::time::timeout(crate::projects::git::NETWORK_LIMIT, out).await.context("git push timed out")??;
-    if !out.status.success() {
-        bail!("Git refused to push the approved commit")
-    }
+    isolated.send(st, plan).await?;
     Ok(tracking)
 }
+
+/// Where private copies of unapproved work go. Not a branch or a tag: GitHub lists it nowhere,
+/// starts no workflow for it and can't open a pull request from it, and a clone doesn't fetch it.
+pub(crate) const COPIES: &str = "refs/council/unapproved/";
+
+/// Copy the worker's exact commit to `reference`, in a private repository only. The worker's own
+/// branch and its tracking ref stay as they are, so the work counts as unpublished as before.
+pub(crate) async fn push_copy(
+    st: &AppState,
+    target: &Destination,
+    worktree: &Path,
+    branch: &str,
+    commit: &str,
+    reference: &str,
+    check: impl Fn() -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        reference.strip_prefix(COPIES).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b"-/".contains(&b))),
+        "Invalid place for a copy"
+    );
+    let isolated = Isolated::new(st, worktree).await?;
+    target.recheck(st).await?;
+    // The last read before the push: the repository may have been made public since the last copy.
+    target.require_private(st).await?;
+    let plan = Push { refspec: format!("{commit}:{reference}"), ..target.plan(worktree, branch, commit)? };
+    check()?;
+    isolated.send(st, plan).await
+}
+
+/// The repository isn't private, so unapproved work isn't copied there.
+#[derive(Debug)]
+pub(crate) struct NotPrivate(String);
+
+impl std::fmt::Display for NotPrivate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} isn't a private repository", self.0)
+    }
+}
+
+impl std::error::Error for NotPrivate {}
 
 #[cfg(test)]
 mod tests {

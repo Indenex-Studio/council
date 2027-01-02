@@ -184,6 +184,7 @@ export interface Settings {
   mcp_servers: McpServer[];
   gh_path: string;
   github_confirm_writes: boolean;
+  copy_unapproved_work: boolean;
   auto_update: boolean;
   allowed_sites: string[];
   remote_enabled: boolean;
