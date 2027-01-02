@@ -27,8 +27,10 @@
   const stats = $derived(Object.entries(categories).map(([key, [label, tone]]) => ({
     icon: key as WorkerIconName, label, tone, count: rows.filter(w => !w.archived && w.icon === key).length,
   })));
+  /** The tile that counts it. One that has gone quiet counts as Unknown. */
+  const tile = (w: WorkItem) => w.icon in categories ? categories[w.icon as keyof typeof categories][0] : null;
   const states = $derived([...new Set(rows.map(w => w.label).concat(stateFilter ? [stateFilter] : []))].sort());
-  const priorities = ["Needs you", "Failed", "Blocked", "On hold", "Unknown", "Pending", "Running"];
+  const priorities = ["Needs you", "Failed", "Stopped", "Blocked", "On hold", "Unknown", "Gone quiet", "Waiting", "Starting", "Running"];
   const rank = (w: WorkItem) => {
     if (monitor && w.icon === "unknown") return -1;
     const at = priorities.indexOf(w.label);
@@ -39,7 +41,7 @@
     const q = query.trim().toLowerCase();
     return sorted.filter(w =>
       (scope === "Archived" ? w.archived : !w.archived && (scope === "All tasks" || !w.finished))
-      && (!role || w.role === role) && (!stateFilter || w.label === stateFilter)
+      && (!role || w.role === role) && (!stateFilter || w.label === stateFilter || tile(w) === stateFilter)
       && (!q || ["T" + w.number, w.title, w.role, w.device, w.label, w.detail, w.branch, w.account, w.backend]
         .some(field => field?.toLowerCase().includes(q))));
   });
@@ -59,6 +61,7 @@
     scope = "Active";
     filtering = false;
   }
+  const openWeb = (session: string) => void api.openClaudeCloud(session).catch(e => (message = String(e)));
   async function restore(ids: string[]) {
     if (busy || stale || !dashboard || !ids.length) return;
     busy = true;
@@ -194,7 +197,7 @@
         {/if}
         <div class="evidence">
           <div class="row"><WorkerIcon name="time" size={16} />Last confirmed event <b>{@render stamp(w.eventAt)}</b></div>
-          {#if w.activity}<p>Last activity · {w.activity}</p>{/if}
+          {#if w.activity}<p>{w.webSession ? "Last check-in" : "Last activity"} · {w.activity}</p>{/if}
           {#if w.hold}<p>Hold · {w.hold}</p>
           {:else if !w.task || w.task.queue_phase === "uncertain"}<p>Hold status unknown</p>{/if}
           {#if w.dependencies === null}<p>Dependencies unknown</p>{/if}
@@ -218,6 +221,7 @@
           {#if !monitor && w.archived && dashboard}
             <button disabled={busy || stale} onclick={() => restore([w.id])}>Restore</button>
           {/if}
+          {#if w.webSession}<button class="ghost row link" onclick={() => openWeb(w.webSession!)}>Open on Claude <WorkerIcon name="up" size={17} /></button>{/if}
           <button class="ghost row link" onclick={() => open(w.id)}>Open thread <WorkerIcon name="up" size={17} /></button>
         </div>
       </div>

@@ -116,6 +116,8 @@ again with its form. Saving and Cancel end it, and so does closing or reloading 
 | Merged | The pull request of one of its workers was merged in that time. These are among the pushed ones too. It counts cards, and workers without a card, not pull requests: two merged pull requests on one card show as 1 |
 | Pushed | A push to the branch of one of its workers, or the merge of its pull request, as GitHub lists them |
 
+- **Unfinished, but quiet** below the list shows work that was started, was never marked done and had nothing happen in that
+  time, however long ago its last sign was. Cards in Completed, archived workers and queued ones are left out.
 - The line below a title is the first line of the last thing its worker said.
 - **Summarize** has a model write a few plain sentences about the chosen time: what needs you, what is finished and what is still
   being worked on (`src-tauri/src/design/plan/summary.rs`). It runs only when you press it, because it uses your account. It uses

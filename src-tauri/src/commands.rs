@@ -617,7 +617,9 @@ pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThread
 
 #[tauri::command]
 pub fn threads_list(st: State<'_, Shared>, project_id: String) -> R<Vec<Thread>> {
-    st.store.threads(Some(&project_id)).map_err(err)
+    let mut threads = st.store.threads(Some(&project_id)).map_err(err)?;
+    threads.iter_mut().for_each(|t| projects::web_watch::describe(&st.store, t));
+    Ok(threads)
 }
 
 #[tauri::command]
