@@ -28,6 +28,7 @@ pub(crate) fn init(c: &Connection) -> Result<()> {
             words TEXT NOT NULL,
             tweak TEXT,
             earlier TEXT,
+            source TEXT,
             told TEXT);",
     )?;
     Ok(())
@@ -46,8 +47,10 @@ struct Plan {
     words: Vec<String>,
     /// Why there are no looks to pick from.
     tweak: Option<String>,
-    /// The worker whose branch and pick this one goes on from, or only the branch.
+    /// The worker whose pick this one goes on from, because it is about the same words.
     earlier: Option<String>,
+    /// The branch it started from, whose changes aren't its own.
+    source: Option<String>,
     /// The last answered card that the worker knows of.
     told: Option<String>,
 }
@@ -78,6 +81,18 @@ fn about_looks(text: &str) -> Option<&'static str> {
     })
 }
 
+/// A lead can't look after graphical work: no user is in its chat to pick a look. `visual` is its own
+/// word on what it starts, and false has to be said when the task sounds like it.
+pub(crate) fn led(args: &Value) -> Result<()> {
+    const BACK: &str = "Do the rest of your deliverable, and tell the coordinator in your report what is left to do here, so that it starts that worker itself and the user picks a look first";
+    ensure!(args["visual"] != true, "Nothing was started: graphical work isn't a lead's. {BACK}");
+    let text = format!("{} {}", args["title"].as_str().unwrap_or_default(), args["task"].as_str().unwrap_or_default());
+    if let Some(word) = about_looks(&text).filter(|_| args["visual"] != false) {
+        bail!("Nothing was started: the task says {word:?}. If the user will judge the result by looking at it, it isn't a lead's work. {BACK}. Pass visual=false only when nothing they see changes");
+    }
+    Ok(())
+}
+
 /// The part of a `spawn_worker` call that is about looks. None for work that isn't graphical.
 pub(crate) fn request(st: &AppState, project: &str, args: &Value) -> Result<Option<Value>> {
     let edits = args["permission_profile"] != "read_only" && !args["review_of"].is_string();
@@ -100,51 +115,58 @@ pub(crate) fn request(st: &AppState, project: &str, args: &Value) -> Result<Opti
         None => None,
         Some(v) => Some(v.as_str().map(str::trim).filter(|w| !w.is_empty()).context("small_tweak says why no looks are needed, in one sentence")?),
     };
-    let earlier = match args["start_from_branch"].as_str().map(str::trim).filter(|b| !b.is_empty()) {
+    let source = args["start_from_branch"].as_str().map(str::trim).filter(|b| !b.is_empty());
+    let earlier = match source {
         Some(branch) => st.store.threads(Some(project))?.into_iter().rev().find(|t| t.visual && t.branch.as_deref() == Some(branch)),
         None => None,
     };
+    let before = earlier.as_ref().map(|t| plan(&st.store, &t.id)).transpose()?.flatten();
     let words = match args.get("user_words") {
+        Some(v) if before.is_some() && v.as_array().is_some_and(Vec::is_empty) => before.as_ref().map(|p| p.words.clone()).unwrap_or_default(),
         Some(v) => {
             let words: Vec<String> = serde_json::from_value(v.clone()).context("user_words is a list of quotes")?;
             quoted(&st.store, project, &words)?;
             words
         }
-        None => match earlier.as_ref().map(|t| plan(&st.store, &t.id)).transpose()?.flatten() {
-            Some(p) => p.words,
+        None => match &before {
+            Some(p) => p.words.clone(),
             None => bail!("Nothing was started: graphical work needs user_words, the user's own messages about it, copied word for word. The worker and its reviewer judge the result by them. Pass an empty list only if the user never wrote about it"),
         },
     };
-    // A branch that no graphical worker made still has changes that aren't this worker's.
-    let earlier = earlier.map(|t| t.id).or_else(|| args["start_from_branch"].as_str().map(String::from));
-    Ok(Some(json!({"words": words, "tweak": tweak, "earlier": earlier})))
+    // Another complaint needs a pick of its own, also on the same branch.
+    let same = before.is_some_and(|p| words.iter().all(|w| p.words.iter().any(|old| fold(old).contains(&fold(w)))));
+    let earlier = earlier.filter(|_| same).map(|t| t.id);
+    Ok(Some(json!({"words": words, "tweak": tweak, "earlier": earlier, "source": source})))
+}
+
+/// Text as it is compared: without what copying changes, such as capitals, line breaks and bold.
+fn fold(text: &str) -> String {
+    let text = text.to_lowercase().replace(['“', '”'], "\"").replace(['‘', '’'], "'").replace(['–', '—'], "-").replace('…', "...").replace(['*', '`'], "");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Refuse a quote that the user never wrote: a summary is how a request gets narrowed.
 pub(crate) fn quoted(store: &Store, project: &str, words: &[String]) -> Result<()> {
     ensure!(words.len() <= 10 && words.iter().all(|w| w.chars().count() <= 8_000), "user_words takes at most 10 quotes of 8,000 characters");
-    let plain = |s: &str| s.replace(['“', '”'], "\"").replace(['‘', '’'], "'").split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut left: Vec<(usize, String)> = words.iter().enumerate().map(|(i, w)| (i, plain(w))).collect();
+    let mut left: Vec<(usize, String)> = words.iter().enumerate().map(|(i, w)| (i, fold(w))).collect();
     ensure!(left.iter().all(|(_, w)| !w.is_empty()), "Empty quote in user_words");
     if left.is_empty() {
         return Ok(());
     }
-    let c = store.conn();
     // Any project's chat: they may have asked for it elsewhere. Of workers' threads only this project's.
-    let mut said = c.prepare(
-        "SELECT i.text FROM thread_items i JOIN threads t ON t.id=i.thread_id
+    const SAID: &str = "SELECT i.text FROM thread_items i JOIN threads t ON t.id=i.thread_id
             WHERE i.kind='user' AND i.label NOT IN ('Council','Coordinator','Lead') AND (t.kind<>'worker' OR (t.project_id=?1 AND t.created_by='user'))
-         UNION ALL SELECT answer FROM decisions WHERE project_id=?1 AND answer IS NOT NULL",
-    )?;
-    let mut rows = said.query([project])?;
-    while let Some(r) = rows.next()? {
-        let text = plain(&r.get::<_, String>(0)?);
-        left.retain(|(_, w)| !text.contains(w.as_str()));
+         UNION ALL SELECT answer FROM decisions WHERE project_id=?1 AND answer IS NOT NULL";
+    // Read first and compared after, so that others don't wait for the store meanwhile.
+    let said: Vec<String> = store.conn().prepare(SAID)?.query_map([project], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for text in said.iter().rev().map(|t| fold(t)) {
+        // A word or two out of a message would narrow the request again.
+        left.retain(|(_, w)| !(text == *w || w.split(' ').count() >= 3 && text.contains(w.as_str())));
         if left.is_empty() {
             return Ok(());
         }
     }
-    bail!("Nothing was done: the user never wrote {:?}. Copy their message into user_words exactly, without summing it up", words[left[0].0].chars().take(200).collect::<String>())
+    bail!("Nothing was done: the user never wrote {:?} in a chat. Copy their whole message into user_words exactly, without summing it up. What they wrote only elsewhere, such as in a GitHub issue, goes into the task instead", words[left[0].0].chars().take(200).collect::<String>())
 }
 
 /// Recorded with the thread, before anything starts. `asked` comes from [`request`]. A worker that the
@@ -156,15 +178,15 @@ pub(crate) fn enrol(store: &Store, t: &Thread, asked: Option<&Value>, by_user: b
         None => json!([]),
     };
     let text = |key: &str| asked.and_then(|a| a[key].as_str());
-    store.conn().execute("INSERT INTO worker_looks(thread_id,words,tweak,earlier) VALUES(?1,?2,?3,?4)", params![t.id, words.to_string(), text("tweak"), text("earlier")])?;
+    store.conn().execute("INSERT INTO worker_looks(thread_id,words,tweak,earlier,source) VALUES(?1,?2,?3,?4,?5)", params![t.id, words.to_string(), text("tweak"), text("earlier"), text("source")])?;
     Ok(())
 }
 
 fn plan(store: &Store, thread: &str) -> Result<Option<Plan>> {
-    let row = store.conn().query_row("SELECT words,tweak,earlier,told FROM worker_looks WHERE thread_id=?1", [thread], |r| {
-        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    let row = store.conn().query_row("SELECT words,tweak,earlier,source,told FROM worker_looks WHERE thread_id=?1", [thread], |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
     }).optional()?;
-    row.map(|(words, tweak, earlier, told)| Ok(Plan { words: serde_json::from_str(&words)?, tweak, earlier, told })).transpose()
+    row.map(|(words, tweak, earlier, source, told)| Ok(Plan { words: serde_json::from_str(&words)?, tweak, earlier, source, told })).transpose()
 }
 
 /// The newest card that asked about this worker's looks.
@@ -201,12 +223,16 @@ fn card(store: &Store, thread: &str, plan: &Plan) -> Result<Option<Decision>> {
 }
 
 fn stage(store: &Store, thread: &str, plan: &Plan) -> Result<Stage> {
-    let card = card(store, thread, plan)?;
-    Ok(match (&plan.tweak, card) {
-        // Looks that were shown after all count.
-        (Some(why), None) => Stage::Tweak(why.clone()),
-        (_, Some(d)) => answered_stage(&d),
-        (None, None) => Stage::Demos,
+    // Looks that were shown after all count, also for a tweak.
+    if let Some(own) = last_card(store, thread)? {
+        return Ok(answered_stage(&own));
+    }
+    Ok(match (card(store, thread, plan)?.map(|d| answered_stage(&d)), &plan.tweak) {
+        (Some(picked @ Stage::Picked { .. }), _) => picked,
+        (_, Some(why)) => Stage::Tweak(why.clone()),
+        (Some(again @ Stage::Again(_)), None) => again,
+        // An open card of the earlier worker is answered there.
+        _ => Stage::Demos,
     })
 }
 
@@ -266,8 +292,8 @@ pub(crate) async fn ask(st: &AppState, requester: &str, label: &str, t: &Thread,
         ensure!(st.store.visual(&l.images[0])?.mime.starts_with("image/"), "The first picture of {:?} has to be a still image. Put a video after it", l.name);
     }
     ensure!(images.len() <= 10, "At most 10 pictures on one card");
-    if p.earlier.is_none() && !matches!(stage(&st.store, &t.id, &p)?, Stage::Picked { .. }) {
-        let touched = touched(st, t).await?;
+    if !matches!(stage(&st.store, &t.id, &p)?, Stage::Picked { .. }) {
+        let touched = touched(st, t, p.source.clone()).await?;
         ensure!(touched.is_empty(), "Nothing was asked: this branch already changes {}. Until the user picks, the demo stays apart from the real project, under {OWN}looks/. Take those changes back, commit, and ask again", touched.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
     }
     let names: Vec<String> = looks.iter().map(|l| l.name.clone()).collect();
@@ -280,23 +306,43 @@ pub(crate) async fn ask(st: &AppState, requester: &str, label: &str, t: &Thread,
     st.store.decision(&id)
 }
 
-/// Files of the real project that this worker changed.
-async fn touched(st: &AppState, t: &Thread) -> Result<Vec<String>> {
-    let list = |dir: &Path, args: &[&str]| -> Result<Vec<String>> { Ok(git::git(dir, args)?.split('\0').filter(|f| !f.is_empty()).map(String::from).collect()) };
+fn list(dir: &Path, args: &[&str]) -> Result<Vec<String>> {
+    Ok(git::git(dir, args)?.split('\0').filter(|f| !f.is_empty()).map(String::from).collect())
+}
+
+/// Files of the real project that this worker changed. What `source` already had isn't its doing.
+async fn touched(st: &AppState, t: &Thread, source: Option<String>) -> Result<Vec<String>> {
+    // In a scratch folder there is no project to keep apart from.
+    if t.branch.is_none() && !t.cloud {
+        return Ok(vec![]);
+    }
+    let started = format!("refs/council/review/{}/source", t.id);
+    // Committed since the base. Without the source branch, which may be gone, nobody can tell whose those are.
+    let own = move |dir: &Path, base: &str, head: &str| -> Result<Vec<String>> {
+        let mut files = list(dir, &["diff", "--name-only", "-z", "--no-renames", &format!("{base}...{head}")])?;
+        if let Some(source) = &source {
+            if git::git(dir, &["fetch", "--quiet", "--no-tags", "origin", &format!("+refs/heads/{source}:{started}")]).is_err() {
+                return Ok(vec![]);
+            }
+            let differs = list(dir, &["diff", "--name-only", "-z", "--no-renames", &started, head])?;
+            files.retain(|f| differs.contains(f));
+        }
+        Ok(files)
+    };
     let mut files = if t.cloud {
         let project = st.store.project(&t.project_id)?;
         let repo = project.repo_path.context("The project needs its local repository to read a cloud worker's branch")?;
         let head = super::current_head(st, t).await?;
         tokio::task::block_in_place(|| {
             let base = autopilot::fetch_cloud_commit(Path::new(&repo), t, &head)?;
-            list(Path::new(&repo), &["diff", "--name-only", "-z", "--no-renames", &format!("{base}...{head}")])
+            own(Path::new(&repo), &base, &head)
         })?
     } else {
         let (Some(wt), Some(base)) = (t.worktree_path.clone(), t.base.clone()) else { bail!("Nothing was asked: thread {} has no worktree, so Council can't tell what it changed", t.number) };
         // On another computer too, where git may take a while to answer.
         tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
             let wt = Path::new(&wt);
-            let mut files = list(wt, &["diff", "--name-only", "-z", "--no-renames", &format!("{base}...HEAD")])?;
+            let mut files = own(wt, &base, "HEAD")?;
             files.extend(list(wt, &["diff", "--name-only", "-z", "--no-renames", "HEAD"])?);
             files.extend(list(wt, &["ls-files", "--others", "--exclude-standard", "-z"])?);
             Ok(files)
@@ -332,7 +378,34 @@ pub(crate) fn told(store: &Store, thread: &str, card: &str) -> Result<()> {
 /// next message, in the user's own words.
 pub(crate) fn untold(store: &Store, thread: &str) -> Result<Option<(String, String)>> {
     let Some(p) = plan(store, thread)? else { return Ok(None) };
-    Ok(last_card(store, thread)?.filter(|d| d.answer.is_some() && p.told.as_ref() != Some(&d.id)).map(|d| (answer_text(&answered_stage(&d)), d.id)))
+    Ok(last_card(store, thread)?.filter(|d| d.answer.is_some() && p.told.as_ref() != Some(&d.id)).map(|d| {
+        let stage = answered_stage(&d);
+        let mut text = answer_text(&stage);
+        // A cloud worker's brief is sent only once, before there was a pick.
+        if let (Stage::Picked { .. }, Ok(t)) = (&stage, store.thread(thread)) {
+            if t.cloud {
+                text.push_str(&format!("\n\n{}", building(&stage, true)));
+            }
+        }
+        (text, d.id)
+    }))
+}
+
+/// What is left to do once there are no looks to make (any more).
+fn building(stage: &Stage, in_cloud: bool) -> String {
+    let mut s = String::new();
+    let picked = matches!(stage, Stage::Picked { .. });
+    if let Stage::Picked { look, .. } = stage {
+        if !look.note.is_empty() {
+            s.push_str(&format!("- You described the look as: {}\n", look.note));
+        }
+        s.push_str("- Its pictures are the goal. Put pictures of the real project beside them, taken from a similar view, and go on until they match. Carry over what makes the look work, not only its numbers.\n");
+    }
+    let share = if in_cloud { "commit them under `.council/visuals/`, push, and name their paths in your last message" } else { "commit them under `.council/visuals/` too, and share them with `share_media` as kind \"final\"" };
+    s.push_str(&format!("- When it is built, take pictures of the real project, never of the demo: how it was before and how it is now, from the same view. Then {share}. A reviewer compares them with the user's words{} before the user signs off.\n\
+        - Measure what it costs in the real project, such as frame time or load time before and after, and report the numbers. If you can't measure it here, say so.\n\
+        - Remove `.council/looks/` before you finish.\n", if picked { " and with the pick" } else { "" }));
+    s
 }
 
 fn quote(text: &str) -> String {
@@ -394,20 +467,11 @@ pub(crate) fn brief(st: &AppState, t: &Thread) -> String {
         Stage::Demos => s.push_str(&demos),
         Stage::Again(_) => s.push_str(&format!("- {}\n{demos}", answer_text(&stage).replace('\n', "\n  "))),
         Stage::Waiting => s.push_str("- The user has a card with your looks. End your turn: their answer comes as a message. Don't build anything in the real project yet.\n"),
-        Stage::Picked { look, .. } => {
-            s.push_str(&format!("- {}\n", answer_text(&stage).replace('\n', "\n  ")));
-            if !look.note.is_empty() {
-                s.push_str(&format!("  You described it as: {}\n", look.note));
-            }
-            s.push_str("- Its pictures are the goal. Put pictures of the real project beside them, taken from a similar view, and go on until they match. Carry over what makes the look work, not only its numbers.\n");
-        }
+        Stage::Picked { .. } => s.push_str(&format!("- {}\n", answer_text(&stage).replace('\n', "\n  "))),
         Stage::Tweak(why) => s.push_str(&format!("- This counts as a small change, so you don't make looks to pick from: {why}\n  If that wouldn't fix what the user wrote about, stop and say so instead of finishing it.\n")),
     }
     if matches!(stage, Stage::Picked { .. } | Stage::Tweak(_)) {
-        let share = if t.cloud { "commit them under `.council/visuals/`, push, and name their paths in your last message" } else { "commit them under `.council/visuals/` too, and share them with `share_media` as kind \"final\"" };
-        s.push_str(&format!("- When it is built, take pictures of the real project, never of the demo: how it was before and how it is now, from the same view. Then {share}. A reviewer compares them with the user's words{} before the user signs off.\n\
-            - Measure what it costs in the real project, such as frame time or load time before and after, and report the numbers. If you can't measure it here, say so.\n\
-            - Remove `.council/looks/` before you finish.\n", if matches!(stage, Stage::Picked { .. }) { " and with the pick" } else { "" }));
+        s.push_str(&building(&stage, t.cloud));
     }
     s
 }

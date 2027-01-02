@@ -58,7 +58,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers (a Codex cloud reviewer for Codex cloud work, ending with a COUNCIL_VERDICT line); edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
-                "visual": {"type": "boolean", "description": "Say this every time. true for graphical work: anything the user will judge by looking at it (rain, lighting, models, textures, animation, UI style, levels), also when the change itself is code. The worker first shows at least three looks in a quick demo, the user picks one, and they sign off the real result before its PR. false for everything else, and for reviews and leads. With true, leave cloud, model and effort out: it runs on Codex cloud, also when the project's Claude workers run on the web"},
+                "visual": {"type": "boolean", "description": "Say this every time. true for graphical work: anything the user will judge by looking at it (rain, lighting, models, textures, animation, UI style, levels), also when the change itself is code. The worker first shows at least three looks in a quick demo, the user picks one, and they sign off the real result before its PR. false for everything else, and for reviews. A lead can't take graphical work, so start that worker yourself, without lead: false is right for a lead only when nothing in its task changes what the user sees. With true, leave cloud, model and effort out: it runs on Codex cloud, also when the project's Claude workers run on the web"},
                 "user_words": {"type":"array","items":{"type":"string"},"maxItems":10,"description":"Required with visual=true: the user's own messages about it, copied word for word from the chat, complaints and earlier feedback included. Council checks them and gives them to the worker and its reviewer, who judge the result by them. Never sum them up. An empty list only when the user never wrote about it"},
                 "small_tweak": {"type":"string","description":"With visual=true, only when no looks are needed: the user named the exact change (\"make this button blue\") or asked for no looks. Say why in one sentence. A complaint that something looks bad is never a small tweak"},
                 "scope": {"type":"array","items":{"type":"string"},"description":"Paths this worker may add to `files` by itself while it works (expand_files), when nobody else writes them. Give the folders the approved work could reasonably reach, so it doesn't have to stop and ask."},
@@ -233,7 +233,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "notes": {"type": "string", "description": "For a bug: where to look and what matters, in your own words"},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "For a bug: the files or folders the fix most likely touches, as narrow as you can. Other work on them waits meanwhile"},
                 "duplicate_of": {"type": "integer", "description": "The issue that already covers it"},
-                "visual": {"type": "boolean", "description": "Fixing it changes how something looks, so the user signs off the visuals"}
+                "visual": {"type": "boolean", "description": "Fixing it changes how something looks. The user picks a look first, unless you give small_tweak, and signs off the result"},
+                "small_tweak": {"type": "string", "description": "With visual, when the fix only puts back how it was meant to look, such as a flicker or a missing texture: why no looks are needed, in one sentence. Never for a report that something looks bad"}
             }),
             &["number", "verdict"],
         ));
@@ -449,7 +450,8 @@ fn lead_tools() -> Vec<Value> {
                 "risk": {"type": "string", "enum": ["routine", "standard", "low", "medium", "high", "critical"]},
                 "backend": {"type": "string", "enum": ["claude", "codex"], "description": "Only when your task says which. Council chooses otherwise."},
                 "output": {"type": "string", "description": "Only for a part: what it hands over, in one sentence"},
-                "why_parallel": {"type": "string", "description": "Only for a part: what doing it at the same time saves"}
+                "why_parallel": {"type": "string", "description": "Only for a part: what doing it at the same time saves"},
+                "visual": {"type": "boolean", "enum": [false], "description": "false when nothing the user sees changes. Anything they judge by looking at it isn't yours: leave it to the coordinator and say so in your report"}
             }),
             &["title", "task", "request_id"],
         ),
@@ -672,6 +674,8 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let mut standard = crate::orchestration::standard_request(args);
                 let mut record = json!({});
                 let _starts = if g.owner == Owner::Lead {
+                    projects::looks::led(args)?;
+                    if let Some(o) = standard.as_object_mut() { o.remove("visual"); }
                     let one = projects::leads::STARTS.lock().await;
                     standard = projects::leads::request(st, g, &standard)?;
                     record["led_by"] = json!(g.thread_id);
@@ -680,7 +684,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     None
                 };
                 let lead = standard.get("lead").map(|v| v.as_bool().context("lead must be a boolean")).transpose()?.unwrap_or(false);
-                // A lead never owns graphical work, and says so itself.
+                // A lead never owns graphical work, and says so itself. What one starts was checked above.
                 let looks = if g.owner == Owner::Lead || (lead && standard["visual"] == true) { None } else { projects::looks::request(st, &g.project_id, &standard)? };
                 if let Some(o) = standard.as_object_mut().filter(|o| o.get("visual").is_some_and(|v| v == false)) {
                     o.remove("visual");

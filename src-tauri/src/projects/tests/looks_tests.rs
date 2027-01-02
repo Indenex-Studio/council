@@ -42,7 +42,7 @@ fn rig(looks: serde_json::Value) -> Rig {
 }
 
 fn asked() -> serde_json::Value {
-    json!({"words": [COMPLAINT], "tweak": null, "earlier": null})
+    json!({"words": [COMPLAINT], "tweak": null, "earlier": null, "source": null})
 }
 
 impl Rig {
@@ -110,12 +110,12 @@ async fn graphical_work_starts_only_with_the_users_own_words() {
     let ask = |args| looks::request(&r.st, &r.project.id, &args).unwrap();
     // Line breaks and curly quotes may change on the way.
     let quote = "It's extremely white and streaky";
-    assert_eq!(ask(json!({"visual": true, "user_words": [quote]})).unwrap(), json!({"words": [quote], "tweak": null, "earlier": null}));
+    assert_eq!(ask(json!({"visual": true, "user_words": [quote]})).unwrap(), json!({"words": [quote], "tweak": null, "earlier": null, "source": null}));
     assert_eq!(ask(json!({"title": "Rain", "task": "x", "visual": false})), None);
     assert_eq!(ask(json!({"title": "Train brain", "task": "Look at the login test."})), None);
     // Work that goes on from this worker's branch keeps its words and its pick.
     let next = ask(json!({"visual": true, "start_from_branch": "codex/rain"})).unwrap();
-    assert_eq!(next, json!({"words": [COMPLAINT], "tweak": null, "earlier": r.t.id}));
+    assert_eq!(next, json!({"words": [COMPLAINT], "tweak": null, "earlier": r.t.id, "source": "codex/rain"}));
 }
 
 #[tokio::test]
@@ -330,4 +330,107 @@ async fn a_shared_picture_says_where_it_is_committed() {
     assert_eq!(share().await, Some(format!("{head}:.council/visuals/mist.png")));
     fs::write(&file, [PNG, b"2"].concat()).unwrap();
     assert_eq!(share().await, None, "another picture than the committed one");
+}
+
+/// A second graphical worker in the same project, asked for like this.
+fn next(r: &Rig, title: &str, args: serde_json::Value) -> Thread {
+    let asked = looks::request(&r.st, &r.project.id, &args).unwrap().unwrap();
+    let t = r.st.store.create_configured_thread(&r.project.id, title, title, "codex", r.t.account_id.as_ref().unwrap(), None, "edit_in_worktree",
+        "coordinator", "worker", &json!({"files": ["src/next"]}), &json!({}), false, false).unwrap();
+    r.st.store.set_thread_visual(&t.id, true).unwrap();
+    looks::enrol(&r.st.store, &t, Some(&asked), false).unwrap();
+    r.st.store.thread(&t.id).unwrap()
+}
+
+#[tokio::test]
+async fn another_complaint_on_a_picked_branch_needs_its_own_pick() {
+    let r = rig(asked());
+    r.call(Owner::Worker, "request_look_pick", r.three()).await.unwrap();
+    r.answer("Mist").await;
+    r.st.store.add_item(&r.seat.id, "user", "Justin", "Now the snow is ugly, flat grey dots", None, None, None).unwrap();
+    let on = |words: serde_json::Value| json!({"visual": true, "start_from_branch": "codex/rain", "user_words": words});
+    let snow = next(&r, "Snow", on(json!(["the snow is ugly, flat grey dots"])));
+    assert!(looks::signoff_held(&r.st, &snow).unwrap().is_some() && !looks::brief(&r.st, &snow).contains("Mist"));
+    // The same words go on with the same pick, whole, in part or left to the earlier worker.
+    for words in [json!([COMPLAINT]), json!(["The rain looks awful."]), json!([])] {
+        let t = next(&r, "Rain again", on(words));
+        assert_eq!(looks::signoff_held(&r.st, &t).unwrap(), None);
+        assert!(looks::brief(&r.st, &t).contains("extremely white") || looks::brief(&r.st, &t).contains("looks awful"));
+    }
+}
+
+#[tokio::test]
+async fn a_small_tweak_waits_for_no_card_of_an_earlier_worker() {
+    for answer in [None, Some("None of these, just make it less bright")] {
+        let r = rig(asked());
+        r.call(Owner::Worker, "request_look_pick", r.three()).await.unwrap();
+        if let Some(a) = answer {
+            r.answer(a).await;
+        }
+        let t = next(&r, "Less bright", json!({"visual": true, "start_from_branch": "codex/rain", "small_tweak": "The user asked for no looks."}));
+        assert_eq!(looks::signoff_held(&r.st, &t).unwrap(), None, "{answer:?}");
+    }
+}
+
+/// Without a repository there is nothing to keep the demo apart from.
+#[tokio::test]
+async fn looks_can_be_picked_in_a_scratch_folder() {
+    let mut r = rig(asked());
+    r.t = next(&r, "Logo", json!({"visual": true, "user_words": [COMPLAINT]}));
+    let dir = r.st.paths.data.join("scratch");
+    fs::create_dir_all(&dir).unwrap();
+    r.st.store.set_thread_worktree(&r.t.id, dir.to_str().unwrap(), None, None).unwrap();
+    r.call(Owner::Worker, "request_look_pick", r.three()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cloud_worker_hears_with_the_pick_what_comes_after_it() {
+    let r = rig(asked());
+    r.call(Owner::Worker, "request_look_pick", r.three()).await.unwrap();
+    let card = r.st.store.open_decisions().unwrap().pop().unwrap();
+    r.st.store.answer_decision(&card.id, "Mist").unwrap();
+    let said = || looks::untold(&r.st.store, &r.t.id).unwrap().unwrap().0;
+    assert!(!said().contains("Measure what it costs"), "one on a computer has it in its brief");
+    r.st.store.conn().execute("UPDATE threads SET cloud=1 WHERE id=?1", [&r.t.id]).unwrap();
+    for part in ["picked the look \"Mist\"", "pictures are the goal", "how it was before", ".council/visuals/", "Measure what it costs", "Remove `.council/looks/`"] {
+        assert!(said().contains(part), "{part}: {}", said());
+    }
+}
+
+/// What the branch it started from already had isn't this worker's doing, but the rest is.
+#[tokio::test]
+async fn a_demo_from_another_branch_is_checked_against_that_branch() {
+    let mut words = asked();
+    words["source"] = json!("codex/earlier");
+    let r = rig(words);
+    let origin = r.st.paths.data.join("origin.git");
+    git::git(&r.wt(), &["init", "--quiet", "--bare", origin.to_str().unwrap()]).unwrap();
+    let run = |args: &[&str]| git::git(&r.wt(), args).unwrap();
+    let commit = |file: &str| {
+        fs::write(r.wt().join(file), "changed").unwrap();
+        run(&["add", "-A"]);
+        run(&["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", file]);
+    };
+    run(&["config", "remote.origin.url", origin.to_str().unwrap()]);
+    commit("earlier.txt");
+    run(&["push", "-q", "origin", "HEAD:refs/heads/codex/earlier"]);
+    commit("mine.txt");
+    let e = format!("{:#}", r.call(Owner::Worker, "request_look_pick", r.three()).await.unwrap_err());
+    assert!(e.contains("already changes mine.txt."), "{e}");
+    run(&["reset", "-q", "--hard", "HEAD~1"]);
+    r.call(Owner::Worker, "request_look_pick", r.three()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_quote_survives_copying_but_is_no_fragment() {
+    let r = rig(asked());
+    r.st.store.add_item(&r.seat.id, "user", "Justin", "Make the lake nicer… and **less** blue — like glass", None, None, None).unwrap();
+    r.st.store.add_item(&r.seat.id, "user", "Justin", "Ugly snow", None, None, None).unwrap();
+    let ok = |q: &str| looks::quoted(&r.st.store, &r.project.id, &[q.into()]).is_ok();
+    for q in ["make the lake nicer... and less blue - like glass", "Ugly snow", "less blue — like glass"] {
+        assert!(ok(q), "{q}");
+    }
+    for q in ["lake", "nicer", "Make the lake blue"] {
+        assert!(!ok(q), "{q}");
+    }
 }
