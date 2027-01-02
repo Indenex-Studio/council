@@ -2,7 +2,7 @@
 
 `scripts/council-launcher.py` opens the installed Council from the KDE menu on a Bazzite host. It replaces
 `distrobox enter <box> -- <council>` as the menu entry's command. It is one file, Python 3.9+ standard
-library, and runs on the **host**, not in the box. Nothing installs it yet: that is the integrator's step.
+library, and runs on the **host**, not in the box. Council carries it and installs it: [startup-packaging.md](startup-packaging.md).
 
 ## Interface
 
@@ -12,7 +12,7 @@ council-launcher.py --box NAME --app ABSOLUTE_PATH
 
 - `NAME`: letters, digits, `_`, `.`, `-`. `ABSOLUTE_PATH`: only `A-Z a-z 0-9 _ . / @ + : , = -`, because
   `distrobox enter` puts the path in a shell command of its own. There is no way to pass a command or
-  further arguments.
+  further arguments. Council keeps the direct menu entry for anything else (`launcher_takes` in `shortcut/mod.rs`).
 - Menu entry: `Exec=/usr/bin/python3 <installed>/council-launcher.py --box claude --app <installed council>`.
 - Install both files side by side. Replace them with a rename, never in place.
 
@@ -51,8 +51,8 @@ The window needs a general text for a reason it doesn't know.
 
 Council needs no change. A start counts in two steps:
 
-1. **Handed over.** A process of this user runs the app path (`argv[0]`, or the same file) without `mcp` or
-   `node` as its first argument, and is still there 2 seconds later. Those two are Council's helpers.
+1. **Handed over.** A process of this user runs the app path (`argv[0]`, or the same file) without `mcp`,
+   `node` or `shortcut` as its first argument, and is still there 2 seconds later. Those three are Council's helpers.
 2. **Opened.** That Council process itself answers on `$XDG_RUNTIME_DIR/council/mcp.sock`: the socket's other end
    (`SO_PEERCRED`) has to be its pid. Council makes the socket after opening its database and creating its window. The
    launcher looks in Council's own view of the files (`/proc/PID/root`), as a box can have its own runtime folder.
@@ -69,7 +69,7 @@ The lock on `council.db`, which the packaging notes suggest, isn't used: it come
 
 An update that restarts Council counts as opened, although the first copy ends within seconds.
 
-Anyone who changes `mcp::socket_path` or the `mcp`/`node` arguments in `main.rs` has to change the launcher too.
+Anyone who changes `mcp::socket_path` or the `mcp`/`node`/`shortcut` arguments in `main.rs` has to change the launcher too.
 
 ## What a click does
 
@@ -147,6 +147,11 @@ One JSON-lines file per launch, 256 KiB at most. The newest ten are kept, and an
 failure window may be showing it. A line holds the time, elapsed milliseconds, the step, and fixed words and
 numbers: state, health, attempt, exit code, reason. Text that a program printed never gets in, nor do names or
 paths. A thread of its own writes it, so a disk that doesn't answer delays neither the start nor the message.
+
+While it waits, the launcher asks the same things again every few seconds. Only the first answer gets a line. The same answer again
+is counted, and the count is written as `"repeated": N` every 30 seconds, when the answer changes, and before any other
+step. So a different answer shows at once, and every step of the start (`begin`, `start`, `start_failed`, `launch`, `result`
+and so on) always has its own line. A wait of 120 seconds takes 13 lines, where it took about 100.
 
 ## What it can't do
 

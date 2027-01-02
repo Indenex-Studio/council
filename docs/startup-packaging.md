@@ -4,8 +4,8 @@ On Bazzite, KDE starts Council inside a distrobox. Up to v0.1.69 the menu entry 
 directly, so when the container doesn't start, nothing visible happens. This page covers how a host-side
 launcher gets onto computers that already have Council, and what keeps working meanwhile.
 
-**State:** the packaging is here and switched off. The launcher and its dialog are separate changes. Until
-both are in `scripts/` and switched on, updates touch no menu entry, and installs write the v0.1.69 entry.
+**State:** switched on in the code, and **not released yet**. The first release with it is pending: until one is published, no
+installed Council has the launcher. What was put together, and how it was checked: [startup-integration.md](startup-integration.md).
 
 ## How it gets there
 
@@ -36,6 +36,7 @@ change is accepted, because that is Fedora's default.
 | Deleted | Not made again by an update; `install.sh` makes it |
 | `scripts/setup-device.sh` (no distrobox) | Starts the app directly, as before. An entry that is already there stays, except the one with an unquoted path from v0.1.69 and one cut off by an interrupted setup |
 | `/usr/bin/python3` on the host isn't a program the user can start | Stays direct, or goes back to it |
+| The app's path has a space or another character that the launcher refuses, or the box's name is over 128 long | Stays direct, or goes back to it. An unquoted path from v0.1.69, which never started, gets its quotes |
 
 "Changed by hand" means that the whole text isn't exactly what Council writes for this app folder.
 `council node` and `~/.local/bin/council` don't use the menu entry.
@@ -52,25 +53,15 @@ anything is replaced, and need `openssl` for it. The signature covers the file, 
 Edge builds are unsigned, so `install.sh edge` refuses them and changes nothing. Signing them would need a change to
 the build workflow.
 
-## Switching it on
+## The switch, and checking it
 
-For the worker that brings the parts together, once `scripts/council-launcher.py` and
-`scripts/council-startup-dialog.py` are reviewed and pinned:
+`SCRIPTS` in `src-tauri/src/shortcut/mod.rs` holds both scripts. `None` switches the launcher off: updates then touch no
+entry, and installs write the direct one.
 
-1. In `src-tauri/src/shortcut/mod.rs`:
-
-   ```rust
-   const SCRIPTS: Option<Scripts> = Some(Scripts {
-       launcher: include_bytes!("../../../scripts/council-launcher.py"),
-       dialog: include_bytes!("../../../scripts/council-startup-dialog.py"),
-   });
-   ```
-
-2. Run `python3 scripts/startup-packaging-check.py`, then the proof. The check exports the commit to a temporary
-   folder, builds it there from scratch (about ten minutes, 4 GB), opens it on a v0.1.69 home folder and looks
-   at the entry. Every start has to take the database lock and write the scripts itself. It uses stand-ins for
-   scripts that are missing.
-3. Update **State** above.
+After a change to the scripts, `shortcut/` or `install.sh`, run `python3 scripts/startup-packaging-check.py` and
+[startup-regression](../scripts/startup-regression/README.md) with `--council`, then the proof. The check exports the commit
+to a temporary folder, builds it there from scratch (about ten minutes, 4 GB), opens it on a v0.1.69 home folder and looks
+at the entry. Every start has to take the database lock and write the scripts itself.
 
 What the packaging expects of the launcher:
 

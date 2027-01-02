@@ -427,7 +427,8 @@ line arrives.
 
 ### Recommended limit
 
-Worth doing for readable logs, at low priority, as a change of its own:
+Done since in `src-tauri/src/repeats.rs`, for the lines above that weren't limited and for the heartbeat's own steps and stall checks.
+It compares reasons without the times, sizes and ids in them. The recommendation was:
 
 - One helper in place of the unlimited lines above, keyed by **place and subject** (`handoff`, thread 12), not by text.
   Error texts carry times and request numbers, so comparing text alone would let everything through.
@@ -475,7 +476,9 @@ is the natural base. Ask for a decision again after that.
 
 ## What to fix
 
-In this order. None of it is done.
+In this order. None of it was done when this was written. Points 1 and 5 are since in the code, not yet released
+([startup-integration.md](startup-integration.md)). The launcher there differs from point 1: it never reads the box's log, and refuses
+a box that doesn't finish its setup instead of entering it anyway.
 
 1. **A host launcher with limits** (justified, needs approval). It replaces `distrobox enter` as the menu entry's
    command, runs programs with argument lists only, and never stops, removes or resets anything:
