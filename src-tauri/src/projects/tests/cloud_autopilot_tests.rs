@@ -1976,3 +1976,46 @@ async fn a_message_held_by_a_pause_keeps_the_pass_from_counting() {
         }
     }
 }
+
+/// GitHub goes away after Council has seen that a cloud owner's commit only takes in main. The correction goes
+/// out for that reason all the same, and so does one that an exit cut off after that look. While nobody can
+/// look at all, it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_only_correction_survives_github_going_away() {
+    use std::os::unix::fs::PermissionsExt;
+    // Council's first and last look that succeeds, and what an exit left.
+    for (from, to, cut) in [(1, 1, None), (1, 0, Some(Some("base: "))), (3, 99, None), (3, 99, Some(None))] {
+        let case = format!("looks {from} to {to}, cut off: {cut:?}");
+        let l = lost_review(false).await;
+        crate::projects::delivery::enrol(&l.st.store, &l.t, &json!({"enrol": true})).unwrap();
+        let (root, first, main) = (l.d.path(), "a".repeat(40), "e".repeat(40));
+        assert!(autopilot::claim(&l.st, &l.t.id, &first, "correct", Some("finding: F9")).unwrap());
+        autopilot::complete(&l.st, &l.t.id, &first, "correct");
+        let gh = root.join("one-look");
+        fs::write(&gh, format!(r#"#!/bin/sh
+dir=$(dirname "$0")
+case "$2" in
+  */commits/{head}) echo x >> "$dir/looks"; n=$(wc -l < "$dir/looks"); [ "$n" -ge {from} ] && [ "$n" -le {to} ] || {{ echo 'error connecting to api.github.com' >&2; exit 1; }}; echo "{first} {main}" ;;
+  */compare/*...{main}) echo 0 ;;
+  *) exec "$dir/fake" "$@" ;;
+esac
+"#, head = l.head)).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        l.st.settings.write().unwrap().gh_path = gh.display().to_string();
+        if let Some(detail) = cut {
+            l.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'correct',?3,?4,0)",
+                rusqlite::params![l.t.id, l.head, detail, now_ms() - 6 * 60_000]).unwrap();
+        }
+        l.touch("finished");
+        l.ends("No.\nCOUNCIL_FINDING: {\"problem\":\"It deletes data\",\"steps\":\"run\",\"acceptance\":\"kept\"}\nCOUNCIL_VERDICT: FAIL @").await;
+        let correction = || autopilot::history(&l.st, &l.t.id).unwrap().into_iter().find(|c| c.action == "correct" && c.sha == l.head && c.completed);
+        for _ in 0..40 {
+            if correction().is_some() { break; }
+            l.passes(1).await;
+        }
+        assert_eq!(correction().and_then(|c| c.detail).as_deref(), Some("base: F1"), "{case}, {:?}", l.st.store.items(&l.t.id, None).unwrap());
+        // Only the first one counts towards the limit.
+        let causes: Vec<_> = autopilot::history(&l.st, &l.t.id).unwrap().iter().filter(|c| c.action == "correct").map(crate::projects::corrections::Cause::of).collect();
+        assert_eq!(causes.iter().filter(|c| **c == crate::projects::corrections::Cause::Finding).count(), 1, "{case}");
+    }
+}

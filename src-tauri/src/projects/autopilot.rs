@@ -1587,7 +1587,10 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
             }
         }
         Step::Correct { findings } => {
-            if claim(st, &t.id, &head, "correct", None)? {
+            // What lets this correction go out is written down together with its claim, so neither an exit nor
+            // GitHub going away can change it. One that was claimed before has its own (`corrections::cause`).
+            let why = (!f.corrected).then(|| corrections::carries(f.cause, &[]));
+            if claim(st, &t.id, &head, "correct", why.as_deref())? {
                 // A correction resumes the worker on its route. When routing now blocks that route,
                 // fall back as a reviewer launch does, rather than let the send fail the worker.
                 if let Err(e) = correction_route(st, t) {
@@ -1619,7 +1622,11 @@ async fn next_step(st: &Arc<AppState>, sink: &Sink, t: &Thread, looked: &mut boo
                 };
                 // Read once, so that what goes out and what is written down as sent are the same.
                 let told = corrections::open(st, t, &head)?;
-                let cause = corrections::cause(st, t, &head).await?;
+                let cause = if f.corrected {
+                    corrections::cause(st, t, &head).await.inspect_err(|_| release(st, &t.id, &head, "correct"))?
+                } else {
+                    f.cause
+                };
                 carry(st, &t.id, &head, &corrections::carries(cause, &told))?;
                 let numbered: Vec<_> = told.iter().filter(|f| f.numbered()).collect();
                 if numbered.is_empty() {

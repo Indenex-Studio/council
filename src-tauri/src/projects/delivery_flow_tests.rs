@@ -1161,6 +1161,17 @@ async fn takes_in_main(r: &Rig, id: &str) -> String {
     head(r, id)
 }
 
+/// The `n`th correction is over and committed nothing ("[steady]"): Council has finished sending it, its turn has
+/// answered, and nothing is left in the worktree.
+async fn corrected(r: &Rig, id: &str, n: usize) {
+    until("the correction's turn", LIMIT, || {
+        let sent = autopilot::history(r.st(), id).unwrap().iter().filter(|c| c.action == "correct" && c.completed).count();
+        let answered = r.st().store.items(id, None).unwrap().iter().filter(|i| i.kind == "assistant" && i.text.contains("I see nothing to change")).count();
+        let clean = || !git::has_uncommitted_work(&PathBuf::from(thread(r, id).worktree_path.unwrap())).unwrap();
+        (sent == n && answered == n && told(r, id, "An independent review of your commit").len() == n && r.status(id) == "idle" && clean()).then_some(())
+    }).await;
+}
+
 /// The next review of this commit or a newer one than `old`.
 async fn review_after(r: &Rig, old: &str) -> (Thread, String, String, PathBuf) {
     let deadline = Instant::now() + LIMIT;
@@ -1211,7 +1222,7 @@ async fn a_commit_that_only_takes_in_main_uses_up_no_correction() {
         let old = w.2.clone();
         answer(&r, &w, if n == 0 { json!({"passed": false, "summary": "no", "findings": [finding("Empty input panics")]}) } else { json!({"passed": false, "summary": "no", "still_open": ["F1"]}) }).await.unwrap();
         // Its correction commits nothing.
-        until("the correction's turn", LIMIT, || (told(&r, &id, "An independent review of your commit").len() == n + 1 && r.status(&id) == "idle").then_some(())).await;
+        corrected(&r, &id, n + 1).await;
         let new = takes_in_main(&r, &id).await;
         assert!(corrections::cause(r.st(), &thread(&r, &id), &new).await.unwrap() == corrections::Cause::Base);
         w = review_after(&r, &old).await;
@@ -1254,12 +1265,12 @@ async fn a_cut_off_correction_keeps_its_cause() {
         let id = spawn(&r, "Export", "Do it. [steady]", &["a"], json!({})).await;
         let w = review_after(&r, "").await;
         answer(&r, &w, json!({"passed": false, "summary": "no", "findings": [finding("Empty input panics")]})).await.unwrap();
-        until("the correction's turn", LIMIT, || (told(&r, &id, "An independent review of your commit").len() == 1 && r.status(&id) == "idle").then_some(())).await;
+        corrected(&r, &id, 1).await;
         let new = takes_in_main(&r, &id).await;
         let w = review_after(&r, &w.2).await;
         cut(&r, &id, &new, detail);
         answer(&r, &w, json!({"passed": false, "summary": "no", "still_open": ["F1"]})).await.unwrap();
-        until("the second correction", LIMIT, || (told(&r, &id, "An independent review of your commit").len() == 2).then_some(())).await;
+        corrected(&r, &id, 2).await;
         assert_eq!(causes(&r, &id), ["finding", "base"], "{detail:?}");
         for w in waiting(&r) { std::fs::write(&w.3, "").unwrap(); }
     }

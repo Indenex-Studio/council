@@ -44,24 +44,27 @@ impl Cause {
 
     /// What this correction was for. One that an older version sent says nothing and counts.
     pub fn of(step: &Claimed) -> Self {
-        match step.detail.as_deref().and_then(|d| d.split_once(": ")).map(|(word, _)| word) {
-            Some("missed") => Cause::Missed,
-            Some("base") => Cause::Base,
-            _ => Cause::Finding,
-        }
+        Self::written(step).unwrap_or(Cause::Finding)
+    }
+
+    fn written(step: &Claimed) -> Option<Self> {
+        let (word, _) = step.detail.as_deref()?.split_once(": ")?;
+        [Cause::Finding, Cause::Missed, Cause::Base].into_iter().find(|c| c.word() == word)
     }
 }
 
-/// What the next correction of this commit is for.
+/// What the next correction of this commit is for. One that was claimed and cut off goes out for the
+/// reason that is written down with it.
 pub(super) async fn cause(st: &AppState, t: &Thread, head: &str) -> Result<Cause> {
     let done = autopilot::history(st, &t.id)?;
+    if let Some(cause) = done.iter().find(|c| c.action == "correct" && c.sha == head).and_then(Cause::written) {
+        return Ok(cause);
+    }
     let since = super::reopen::since(&done).unwrap_or(0);
     let Some(last) = done.iter().filter(|c| c.action == "correct" && c.completed && c.sha != head && c.created_at > since).max_by_key(|c| c.created_at) else {
         return Ok(Cause::Finding);
     };
-    // A correction that an exit cut off already says so: that needs no second look at GitHub.
-    let written = done.iter().any(|c| c.action == "correct" && c.sha == head && Cause::of(c) == Cause::Base);
-    if written || only_took_in_base(st, t, &last.sha, head).await {
+    if only_took_in_base(st, t, &last.sha, head).await? {
         return Ok(Cause::Base);
     }
     let found = open(st, t, head)?;
@@ -74,26 +77,30 @@ pub(super) async fn cause(st: &AppState, t: &Thread, head: &str) -> Result<Cause
 const MERGES: usize = 5;
 
 /// Whether everything from `from` to `head` is a merge of the base branch. What can't be read counts
-/// as a correction.
-async fn only_took_in_base(st: &AppState, t: &Thread, from: &str, head: &str) -> bool {
+/// as a correction, but while GitHub is away nobody knows yet: that is an error, and the next pass looks again.
+async fn only_took_in_base(st: &AppState, t: &Thread, from: &str, head: &str) -> Result<bool> {
     let mut at = head.to_string();
     for _ in 0..MERGES {
-        let Ok(parents) = parents(st, t, &at).await else { return false };
-        let [first, others @ ..] = parents.as_slice() else { return false };
+        let parents = match parents(st, t, &at).await {
+            Ok(parents) => parents,
+            Err(e) if t.cloud && autopilot::may_pass(&e) => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let [first, others @ ..] = parents.as_slice() else { return Ok(false) };
         if others.is_empty() {
-            return false;
+            return Ok(false);
         }
         for other in others {
-            if !in_base(st, t, other).await {
-                return false;
+            if !in_base(st, t, other).await? {
+                return Ok(false);
             }
         }
         if first == from {
-            return true;
+            return Ok(true);
         }
         at = first.clone();
     }
-    false
+    Ok(false)
 }
 
 async fn parents(st: &AppState, t: &Thread, sha: &str) -> Result<Vec<String>> {
@@ -107,17 +114,21 @@ async fn parents(st: &AppState, t: &Thread, sha: &str) -> Result<Vec<String>> {
     Ok(text.split_whitespace().map(String::from).collect())
 }
 
-async fn in_base(st: &AppState, t: &Thread, sha: &str) -> bool {
-    let Some(base) = t.base.as_deref() else { return false };
+async fn in_base(st: &AppState, t: &Thread, sha: &str) -> Result<bool> {
+    let Some(base) = t.base.as_deref() else { return Ok(false) };
     if t.cloud {
-        let Ok(Some(repo)) = st.store.project(&t.project_id).map(|p| p.github_repo) else { return false };
+        let Ok(Some(repo)) = st.store.project(&t.project_id).map(|p| p.github_repo) else { return Ok(false) };
         let ahead = crate::github::gh(st, &["api", &format!("repos/{repo}/compare/{base}...{sha}"), "-q", ".ahead_by"].map(String::from)).await;
-        return ahead.is_ok_and(|n| n.trim() == "0");
+        return match ahead {
+            Ok(n) => Ok(n.trim() == "0"),
+            Err(e) if autopilot::may_pass(&e) => Err(e),
+            Err(_) => Ok(false),
+        };
     }
-    let Some(wt) = t.worktree_path.as_deref() else { return false };
+    let Some(wt) = t.worktree_path.as_deref() else { return Ok(false) };
     let branch = st.store.project(&t.project_id).ok().and_then(|p| p.base_branch).unwrap_or_else(|| "main".into());
-    [base.to_string(), branch.clone(), format!("origin/{branch}")].iter()
-        .any(|b| git::git(Path::new(wt), &["merge-base", "--is-ancestor", sha, b]).is_ok())
+    Ok([base.to_string(), branch.clone(), format!("origin/{branch}")].iter()
+        .any(|b| git::git(Path::new(wt), &["merge-base", "--is-ancestor", sha, b]).is_ok()))
 }
 
 impl Found {
